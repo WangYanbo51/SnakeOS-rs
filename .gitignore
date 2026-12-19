@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+
+# Generated images, ISO, screenshots, serial logs and QEMU captures
+/build/
+*.ppm
+*.log
+
+# Project-local toolchains and firmware (large binaries, never commit)
+/.toolchain/
+/.tools/
+
+# Local caches
+/.cache/
+__pycache__/
+*.py[cod]
+
+# Generated font preview by gen_font.py
+/tools/font_preview.png
+*.miora
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

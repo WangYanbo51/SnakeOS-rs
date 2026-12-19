@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Install portable QEMU (MSYS2 mingw64 build) into .tools/qemu.
+
+Resolves the dependency closure from the MSYS2 `mingw64.db` repository index
+(package names, filenames, dependencies, provides), downloads what is missing
+from the TUNA mirror into a cache directory, and unpacks into
+`.tools/qemu/mingw64/...`:
+
+  - the qemu package itself: full `mingw64/` tree (exe, share/qemu firmware...),
+  - every runtime dependency: only `mingw64/bin/*.dll`.
+
+Usage: fetch_qemu.py <cache_dir> <mingw64.db> <seed_qemu_pkg.tar.zst>
+"""
+import io
+import os
+import re
+import shutil
+import sys
+import tarfile
+import urllib.request
+
+import compression.zstd as zstd
+
+MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/msys2/mingw/mingw64/"
+PREFIX = "mingw-w64-x86_64-"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(HERE)
+DEST = os.path.join(PROJ, ".tools", "qemu")
+
+cache_dir, db_path, seed_path = sys.argv[1], sys.argv[2], sys.argv[3]
+os.makedirs(cache_dir, exist_ok=True)
+
+
+def parse_key_values(text):
+    """Parse both `%KEY%` blocks (repo desc) and `key = value` (.PKGINFO)."""
+    info, key = {}, None
+    for line in text.splitlines():
+        if line.startswith("%") and line.endswith("%") and len(line) > 2:
+            key = line.strip("%")
+            info[key] = []
+        elif " = " in line and not line.startswith(" "):
+            k, v = line.split(" = ", 1)
+            info.setdefault(k, []).append(v.strip())
+            key = None
+        elif key and line.strip():
+            info[key].append(line.strip())
+    return info
+
+
+def load_db(path):
+    raw = zstd.decompress(open(path, "rb").read())
+    tf = tarfile.open(fileobj=io.BytesIO(raw))
+    pkgs = {}
+    for m in tf.getmembers():
+        if not (m.isfile() and m.name.endswith("/desc")):
+            continue
+        info = parse_key_values(tf.extractfile(m).read().decode("utf-8", "replace"))
+        name = (info.get("NAME") or [m.name.split("/")[0]])[0]
+        pkgs[name] = {
+            "filename": (info.get("FILENAME") or [""])[0],
+            "depends": info.get("DEPENDS", []),
+            "provides": info.get("PROVIDES", []),
+        }
+    return pkgs
+
+
+def norm(dep):
+    return re.split(r"[<>=]", dep, 1)[0].strip()
+
+
+pkgs = load_db(db_path)
+by_short = {name[len(PREFIX):]: name for name in pkgs if name.startswith(PREFIX)}
+provides = {}
+for name, info in pkgs.items():
+    for p in info["provides"]:
+        provides.setdefault(norm(p), name)
+        if p.startswith(PREFIX):
+            provides.setdefault(norm(p)[len(PREFIX):], name)
+
+
+def resolve(dep):
+    dep = norm(dep)
+    if dep in pkgs:
+        return dep
+    short = dep[len(PREFIX):] if dep.startswith(PREFIX) else dep
+    return by_short.get(short) or provides.get(short)
+
+
+def download(fname):
+    path = os.path.join(cache_dir, fname)
+    if os.path.exists(path) and os.path.getsize(path) > 1000:
+        return path
+    url = MIRROR + fname
+    tmp = path + ".part"
+    for _ in range(3):
+        try:
+            urllib.request.urlretrieve(url, tmp)
+            if os.path.getsize(tmp) > 1000:
+                os.replace(tmp, path)
+                return path
+        except Exception as e:  # noqa: BLE001
+            print("  retry", fname, e, flush=True)
+    raise RuntimeError("cannot download " + fname)
+
+
+def open_pkg(path):
+    raw = zstd.decompress(open(path, "rb").read())
+    return tarfile.open(fileobj=io.BytesIO(raw))
+
+
+def extract(path, only_dlls):
+    tf = open_pkg(path)
+    for m in tf.getmembers():
+        if not (m.isfile() and m.name.startswith("mingw64/")):
+            continue
+        if only_dlls and not (m.name.startswith("mingw64/bin/") and m.name.lower().endswith(".dll")):
+            continue
+        tf.extract(m, DEST, filter="data")
+
+
+# --- seed package: qemu itself ------------------------------------------------
+seed_tf = open_pkg(seed_path)
+seed_pk = parse_key_values(seed_tf.extractfile(".PKGINFO").read().decode("utf-8", "replace"))
+seed_deps = seed_pk.get("depend", [])
+
+if os.path.isdir(DEST):
+    shutil.rmtree(DEST)
+extract(seed_path, only_dlls=False)
+print(f"[qemu] extracted seed package ({os.path.basename(seed_path)})", flush=True)
+
+seen = set()
+queue = list(seed_deps)
+failed = []
+count = 0
+total = 0
+while queue:
+    dep = queue.pop(0)
+    name = resolve(dep)
+    if name is None:
+        failed.append(dep)
+        continue
+    if name in seen:
+        continue
+    seen.add(name)
+    info = pkgs[name]
+    fname = info["filename"]
+    if not fname:
+        failed.append(dep)
+        continue
+    path = download(fname)
+    extract(path, only_dlls=True)
+    count += 1
+    total += os.path.getsize(path)
+    queue.extend(info["depends"])
+    if count % 20 == 0:
+        print(f"[qemu] {count} packages resolved, {total / 1048576:.0f} MiB cached", flush=True)
+
+print(f"[qemu] done: {count} dependency packages ({total / 1048576:.1f} MiB)", flush=True)
+# Unresolved tokens are usually virtual feature names (e.g. libsharpyuv is a
+# separate option of libwebp); report them, they are not fatal.
+print("[qemu] unresolved tokens:", ", ".join(sorted(set(failed))) or "(none)", flush=True)

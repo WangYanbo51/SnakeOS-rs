@@ -1,0 +1,13 @@
+[package]
+name = "snake-kernel"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "snake-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }

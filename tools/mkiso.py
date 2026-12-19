@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Build a dual-boot (BIOS + UEFI) ISO-9660 image from a staging directory (pure Python).
+
+Layout
+  ISO-9660 (ECMA-119) volume with:
+    /EFI/BOOT/BOOTX64.EFI   the UEFI loader (visible in the ISO tree)
+    /KERNEL.ELF             the kernel (visible in the ISO tree)
+    /EFIBOOT.IMG            a 1.44 MiB FAT12 ESP image holding the same files
+    /BIOSBOOT.IMG           a 1.44 MiB floppy image: BIOS stage1 + stage2 + kernel
+  and an El Torito boot catalog with two platforms:
+    validation entry (platform 0x00 = 80x86 BIOS) + initial entry pointing at
+    BIOSBOOT.IMG with 1.44 MB floppy emulation;
+    section header (platform 0xEF = EFI) + section entry pointing at
+    EFIBOOT.IMG with no emulation.
+
+Legacy BIOS (SeaBIOS included) boots the floppy-emulation entry: it maps
+BIOSBOOT.IMG as drive 0, loads its boot sector at 0x7C00, and stage 1/2 do the
+rest (VBE, E820, ELF load, long mode, BootConfig). UEFI firmware (OVMF
+included) scans the EFI section and runs \\EFI\\BOOT\\BOOTX64.EFI from the FAT
+image as before.
+
+Usage: mkiso.py <staging_dir> <out.iso> [esp_mib]
+"""
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mkfat  # noqa: E402
+import mkbios  # noqa: E402
+
+SECTOR = 2048
+ESP_TOTAL_SECTORS = 2880   # 1.44 MiB FAT12 boot image
+ESP_SPC = 1
+ESP_ROOT_ENTRIES = 224
+
+# Directory-record date: [years since 1900, month, day, hour, minute, second, gmt]
+FIXED_DATE7 = bytes([126, 1, 1, 0, 0, 0, 0])
+# 17-byte volume date: YYYYMMDDHHMMSS + hundredths + GMT offset byte
+FIXED_DATE17 = b"2026010100000000\x00"
+
+L_PATH_LBA = 19
+M_PATH_LBA = 20
+FIRST_FREE_LBA = 21
+
+
+def _both16(v: int) -> bytes:
+    return struct.pack("<H", v) + struct.pack(">H", v)
+
+
+def _both32(v: int) -> bytes:
+    return struct.pack("<I", v) + struct.pack(">I", v)
+
+
+def _record(ident: bytes, extent: int, size: int, is_dir: bool) -> bytes:
+    """One ISO-9660 directory record; total length is always even."""
+    rec = bytearray()
+    rec += b"\x00\x00"                 # length placeholder, extended attr length
+    rec += _both32(extent)
+    rec += _both32(size)
+    rec += FIXED_DATE7
+    rec += bytes([0x02 if is_dir else 0x00, 0, 0])
+    rec += _both16(1)                  # volume sequence number
+    rec += bytes([len(ident)]) + ident
+    if len(rec) & 1:
+        rec += b"\x00"
+    rec[0] = len(rec)
+    return bytes(rec)
+
+
+class Node:
+    def __init__(self, ident: bytes, is_dir: bool, data: bytes = b""):
+        self.ident = ident
+        self.is_dir = is_dir
+        self.data = data
+        self.children = []
+        self.parent = None
+        self.parent_num = 0
+        self.extent = 0
+        self.size = 0
+
+
+def _iso_ident(name: str, is_dir: bool) -> bytes:
+    base, ext = mkfat.name83(name)
+    base = base.strip()
+    ext = ext.strip()
+    if is_dir:
+        return base
+    return base + (b"." + ext if ext else b"") + b";1"
+
+
+def _fill_dir(node: Node, path: str) -> None:
+    for item in sorted(os.listdir(path)):
+        if item.startswith("."):
+            continue
+        full = os.path.join(path, item)
+        if os.path.isdir(full):
+            child = Node(_iso_ident(item, True), True)
+            _fill_dir(child, full)
+        else:
+            with open(full, "rb") as f:
+                child = Node(_iso_ident(item, False), False, f.read())
+        node.children.append(child)
+    node.children.sort(key=lambda c: c.ident)
+
+
+def _collect_dirs(root: Node):
+    """Breadth-first order = path-table order (level, parent number, name)."""
+    root.parent = root
+    root.parent_num = 1
+    ordered = [root]
+    i = 0
+    while i < len(ordered):
+        node = ordered[i]
+        i += 1
+        for child in node.children:
+            if child.is_dir:
+                child.parent = node
+                child.parent_num = len(ordered) + 1
+                ordered.append(child)
+    return ordered
+
+
+def _path_table(dirs, big_endian: bool) -> bytes:
+    fmt_u32 = ">I" if big_endian else "<I"
+    fmt_u16 = ">H" if big_endian else "<H"
+    out = bytearray()
+    for idx, node in enumerate(dirs, start=1):
+        ident = b"\x00" if idx == 1 else node.ident
+        parent = 1 if idx == 1 else node.parent_num
+        out.append(len(ident))
+        out.append(0)  # extended attribute record length
+        out += struct.pack(fmt_u32, node.extent)
+        out += struct.pack(fmt_u16, parent)
+        out += ident
+        if len(ident) & 1:
+            out.append(0)
+    return bytes(out)
+
+
+def _dir_bytes(node: Node) -> bytes:
+    parts = [
+        _record(b"\x00", node.extent, SECTOR, True),
+        _record(b"\x01", node.parent.extent, SECTOR, True),
+    ]
+    for child in node.children:
+        parts.append(_record(child.ident, child.extent, child.size, child.is_dir))
+    out = bytearray()
+    for part in parts:
+        # a directory record must not straddle a sector boundary
+        if (len(out) % SECTOR) + len(part) > SECTOR:
+            out += b"\x00" * (SECTOR - (len(out) % SECTOR))
+        out += part
+    if len(out) > SECTOR:
+        raise RuntimeError("directory content exceeds one ISO sector")
+    out += b"\x00" * (SECTOR - len(out))
+    return bytes(out)
+
+
+def _pvd(total_sectors: int, root: Node, path_size: int) -> bytes:
+    pvd = bytearray(SECTOR)
+    pvd[0] = 1
+    pvd[1:6] = b"CD001"
+    pvd[6] = 1
+    pvd[8:40] = b"SNAKEOS-RS".ljust(32, b" ")
+    pvd[40:72] = b"SNAKEOS-RS".ljust(32, b" ")
+    pvd[80:88] = _both32(total_sectors)
+    pvd[120:124] = _both16(1)          # volume set size
+    pvd[124:128] = _both16(1)          # volume sequence number
+    pvd[128:132] = _both16(SECTOR)     # logical block size
+    pvd[132:140] = _both32(path_size)
+    struct.pack_into("<I", pvd, 140, L_PATH_LBA)
+    struct.pack_into(">I", pvd, 148, M_PATH_LBA)
+    root_rec = _record(b"\x00", root.extent, SECTOR, True)
+    assert len(root_rec) == 34, len(root_rec)
+    pvd[156:190] = root_rec
+    pvd[190:318] = b"SNAKEOS-RS".ljust(128, b" ")
+    pvd[318:446] = b"SNAKEOS-RS".ljust(128, b" ")
+    pvd[446:574] = b"SNAKEOS-RS".ljust(128, b" ")
+    pvd[574:702] = b"SNAKEOS-RS MKISO".ljust(128, b" ")
+    pvd[702:739] = b" " * 37           # copyright file id
+    pvd[739:776] = b" " * 37           # abstract file id
+    pvd[776:813] = b" " * 37           # bibliographic file id
+    pvd[813:830] = FIXED_DATE17        # creation
+    pvd[830:847] = FIXED_DATE17        # modification
+    pvd[847:864] = b"0" * 16 + b"\x00"  # expiration: not specified
+    pvd[864:881] = b"0" * 16 + b"\x00"  # effective: not specified
+    pvd[881] = 1                       # file structure version
+    return bytes(pvd)
+
+
+def _boot_record(catalog_lba: int) -> bytes:
+    br = bytearray(SECTOR)
+    br[0] = 0
+    br[1:6] = b"CD001"
+    br[6] = 1
+    br[7:39] = b"EL TORITO SPECIFICATION".ljust(32, b"\x00")
+    struct.pack_into("<I", br, 71, catalog_lba)
+    return bytes(br)
+
+
+def _terminator() -> bytes:
+    term = bytearray(SECTOR)
+    term[0] = 0xFF
+    term[1:6] = b"CD001"
+    term[6] = 1
+    return bytes(term)
+
+
+def _boot_catalog(bios_lba: int, bios_image: bytes,
+                  esp_lba: int, esp_image: bytes) -> bytes:
+    cat = bytearray(SECTOR)
+
+    # Validation entry: platform ID 0x00 = 80x86 (BIOS).
+    val = bytearray(32)
+    val[0] = 0x01
+    val[1] = 0x00
+    val[4:14] = b"SNAKEOS-RS"
+    val[30] = 0x55
+    val[31] = 0xAA
+    # Checksum covers the whole 32-byte entry (with the checksum field zeroed).
+    checksum = (-sum(struct.unpack("<16H", val))) & 0xFFFF
+    struct.pack_into("<H", val, 28, checksum)
+    cat[0:32] = val
+
+    # Initial/Default entry: bootable, 1.44 MB floppy emulation.
+    entry = bytearray(32)
+    entry[0] = 0x88
+    entry[1] = 0x02                  # 1.44 MB floppy emulation
+    struct.pack_into("<H", entry, 6, 1)   # sector count is ignored for emulation
+    struct.pack_into("<I", entry, 8, bios_lba)
+    cat[32:64] = entry
+
+    # Section header: final (0x91), platform 0xEF (EFI), one entry.
+    sh = bytearray(32)
+    sh[0] = 0x91
+    sh[1] = 0xEF
+    struct.pack_into("<H", sh, 2, 1)
+    sh[4:14] = b"SNAKEOS-RS"
+    cat[64:96] = sh
+
+    # Section entry (EFI): bootable, no emulation, whole FAT image.
+    efi = bytearray(32)
+    efi[0] = 0x88
+    efi[1] = 0x00
+    sectors = len(esp_image) // 512
+    if sectors > 0xFFFF:
+        raise ValueError("EFI boot image too large for El Torito sector count")
+    struct.pack_into("<H", efi, 6, sectors)
+    struct.pack_into("<I", efi, 8, esp_lba)
+    cat[96:128] = efi
+    return bytes(cat)
+
+
+def build_iso(stage: str, out_path: str, esp_total_sectors: int = ESP_TOTAL_SECTORS,
+              esp_spc: int = ESP_SPC, bios_image: bytes = None,
+              save_bios_image: str = None) -> dict:
+    esp, _ = mkfat.build_volume_bytes(stage, esp_total_sectors, esp_spc, 0, ESP_ROOT_ENTRIES)
+    if len(esp) % 512 or len(esp) // 512 > 0xFFFF:
+        raise ValueError("bad EFI boot image size")
+    if bios_image is None:
+        bios_image = mkbios.build_image(os.path.join(stage, "kernel.elf"), save_bios_image)
+    if len(bios_image) != 2880 * 512:
+        raise ValueError("BIOS boot image must be a 1.44 MiB floppy image")
+
+    root = Node(b"", True)
+    _fill_dir(root, stage)
+    esp_node = Node(b"EFIBOOT.IMG;1", False, esp)
+    bios_node = Node(b"BIOSBOOT.IMG;1", False, bios_image)
+    root.children.append(esp_node)
+    root.children.append(bios_node)
+    root.children.sort(key=lambda c: c.ident)
+
+    dirs = _collect_dirs(root)
+
+    next_lba = FIRST_FREE_LBA
+    for node in dirs:
+        node.extent = next_lba
+        node.size = SECTOR
+        next_lba += 1
+
+    files = []
+    for node in dirs:
+        for child in node.children:
+            if not child.is_dir:
+                files.append(child)
+    for f in files:
+        f.extent = next_lba
+        f.size = len(f.data)
+        next_lba += max(1, (len(f.data) + SECTOR - 1) // SECTOR)
+
+    catalog_lba = next_lba
+    next_lba += 1
+    total_sectors = next_lba
+
+    # EDK2's El Torito driver counts a no-emulation entry's SectorCount in
+    # 2 KiB blocks, so its logical partition is 4x the image's 512-byte sector
+    # count. Pad the ISO so that partition stays inside the media; the FAT
+    # filesystem itself is sized by its BPB and ignores the padding.
+    min_total = max(esp_node.extent + len(esp) // 512,
+                    bios_node.extent + len(bios_image) // 512)
+    if total_sectors < min_total:
+        total_sectors = min_total
+
+    l_path = _path_table(dirs, False)
+    m_path = _path_table(dirs, True)
+    if len(l_path) > SECTOR:
+        raise RuntimeError("path table exceeds one sector")
+
+    img = bytearray(total_sectors * SECTOR)
+    for node in dirs:
+        off = node.extent * SECTOR
+        img[off:off + SECTOR] = _dir_bytes(node)
+    for f in files:
+        off = f.extent * SECTOR
+        img[off:off + len(f.data)] = f.data
+
+    img[L_PATH_LBA * SECTOR:L_PATH_LBA * SECTOR + len(l_path)] = l_path
+    img[M_PATH_LBA * SECTOR:M_PATH_LBA * SECTOR + len(m_path)] = m_path
+    img[16 * SECTOR:17 * SECTOR] = _pvd(total_sectors, root, len(l_path))
+    img[17 * SECTOR:18 * SECTOR] = _boot_record(catalog_lba)
+    img[18 * SECTOR:19 * SECTOR] = _terminator()
+    img[catalog_lba * SECTOR:(catalog_lba + 1) * SECTOR] = _boot_catalog(
+        bios_node.extent, bios_image, esp_node.extent, esp
+    )
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(img)
+    return {
+        "total_sectors": total_sectors,
+        "esp_lba": esp_node.extent,
+        "bios_lba": bios_node.extent,
+        "catalog_lba": catalog_lba,
+        "files": [(f.ident.decode("ascii"), f.extent, f.size) for f in files],
+    }
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit("usage: mkiso.py <staging_dir> <out.iso> [esp_mib]")
+    stage, out = sys.argv[1], sys.argv[2]
+    esp_sectors = int(float(sys.argv[3]) * 1024 * 1024 // 512) if len(sys.argv) > 3 else ESP_TOTAL_SECTORS
+    bios_img_path = os.path.join(os.path.dirname(os.path.abspath(out)), "BIOSBOOT.IMG")
+    bios_image = mkbios.build_image(os.path.join(stage, "kernel.elf"), bios_img_path)
+    info = build_iso(stage, out, esp_sectors, bios_image=bios_image)
+    print(f"mkiso: {out} ({os.path.getsize(out)} bytes, {info['total_sectors']} sectors)")
+    for name, lba, size in info["files"]:
+        print(f"  {name:<16} lba {lba:<6} {size} bytes")
+    print(f"  boot catalog lba {info['catalog_lba']}, EFI image lba {info['esp_lba']}, "
+          f"BIOS image lba {info['bios_lba']} (saved to {bios_img_path})")
+
+
+if __name__ == "__main__":
+    main()

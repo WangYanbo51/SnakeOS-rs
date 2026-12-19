@@ -1,0 +1,4 @@
+[package]
+name = "boot-abi"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "snake-loader"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "snake-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }
+uefi = { version = "0.42", features = ["alloc", "global_allocator", "panic_handler"] }
+
+[features]
+default = []

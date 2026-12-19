@@ -1,0 +1,410 @@
+//! SnakeOS-rs kernel.
+//!
+//! Booted by `snake-loader` at a fixed physical address (see `linker.ld` and
+//! `boot-abi`). Entry details live in `entry.rs`: `_start` switches to the
+//! kernel's own stack and calls `kmain(rdi = &BootConfig)` with interrupts off.
+//!
+//! Ground rules kept throughout:
+//! - never touch the firmware's IDT/GDT/stack; build our own first,
+//! - no printing or service calls after hand-off (serial + our framebuffer),
+//! - interrupts stay disabled; input is polled with bounded waits,
+//! - no static multi-megabyte buffers: memory comes from the UEFI map.
+
+#![no_std]
+#![no_main]
+
+mod cpu;
+mod entry;
+mod font_data;
+mod gfx;
+mod input;
+mod mem;
+mod serial;
+mod time;
+
+use core::fmt::Write as _;
+use core::panic::PanicInfo;
+
+use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC};
+
+use gfx::{Gfx, TextWriter};
+use input::{Key, Keyboard};
+use mem::PhysAllocator;
+
+// ---------------------------------------------------------------------------
+// Serial logging macros
+// ---------------------------------------------------------------------------
+
+#[macro_export]
+macro_rules! kprint {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = core::write!($crate::serial::Serial, $($arg)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! kprintln {
+    () => { $crate::kprint!("\n") };
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = core::writeln!($crate::serial::Serial, $($arg)*);
+    }};
+}
+
+#[panic_handler]
+fn panic_handler(info: &PanicInfo) -> ! {
+    kprintln!();
+    kprintln!("[kernel] !!! PANIC !!!");
+    if let Some(loc) = info.location() {
+        kprintln!("[kernel] at {}:{}", loc.file(), loc.line());
+    }
+    kprintln!("[kernel] {}", info.message());
+    cpu::halt_loop();
+}
+
+fn fatal(msg: &str) -> ! {
+    kprintln!("[kernel] FATAL: {}", msg);
+    cpu::halt_loop();
+}
+
+// ---------------------------------------------------------------------------
+// Palette (0x00RRGGBB)
+// ---------------------------------------------------------------------------
+
+const BG: u32 = 0x0A0F1E;
+const PANEL: u32 = 0x121A2E;
+const FIELD: u32 = 0x0C1526;
+const BORDER: u32 = 0x263452;
+const ACCENT: u32 = 0x39C6FF;
+const CORAL: u32 = 0xFF7A59;
+const TEXT: u32 = 0xE6EDF7;
+const MUTED: u32 = 0x8194B3;
+const GOOD: u32 = 0x5EE6A8;
+
+/// Facts gathered at boot that the status screen displays.
+struct Info {
+    descriptors: usize,
+    conventional_bytes: u64,
+    back_buffer_kib: u64,
+    back_buffer_addr: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
+    serial::init();
+    kprintln!();
+    kprintln!("==============================================");
+    kprintln!(" SnakeOS-rs kernel  (Rust / x86-64 / no_std)");
+    kprintln!("==============================================");
+
+    cpu::init();
+    kprintln!("[kernel] own GDT and IDT installed");
+
+    // SAFETY: the loader passes a valid, aligned BootConfig in rdi.
+    let Some(cfg) = (unsafe { boot.as_ref() }) else {
+        fatal("null BootConfig pointer");
+    };
+    if cfg.magic != BOOT_MAGIC {
+        kprintln!("[kernel] magic was {:#x}", cfg.magic);
+        fatal("bad BootConfig magic");
+    }
+    if cfg.version != BOOT_ABI_VERSION {
+        fatal("unsupported BootConfig version");
+    }
+    kprintln!(
+        "[kernel] boot config ok: abi v{}, kernel base {:#x}, entry {:#x}",
+        cfg.version,
+        cfg.kernel_base,
+        cfg.kernel_entry
+    );
+    let boot_source = match cfg.boot_source {
+        boot_abi::BOOT_SOURCE_BIOS => "BIOS",
+        boot_abi::BOOT_SOURCE_UEFI => "UEFI",
+        _ => "unknown",
+    };
+    kprintln!("[kernel] boot source: {}", boot_source);
+
+    let (mut phys, summary) = PhysAllocator::init(&cfg.memory_map);
+    kprintln!(
+        "[kernel] memory map: {} descriptors, {} MiB conventional, {} KiB loader-owned",
+        summary.descriptors,
+        summary.conventional_bytes >> 20,
+        summary.loader_bytes >> 10
+    );
+
+    let video = cfg.video;
+    let fmt_name = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
+    kprintln!(
+        "[kernel] video: {}x{} stride {} fmt {} fb {:#x} ({} KiB)",
+        video.width,
+        video.height,
+        video.stride,
+        fmt_name,
+        video.framebuffer,
+        video.framebuffer_size >> 10
+    );
+
+    let mut gfx = match Gfx::new(&video, &mut phys) {
+        Ok(g) => g,
+        Err(e) => fatal(e),
+    };
+    kprintln!(
+        "[kernel] back buffer: {} KiB ({} pages) allocated from memory map at {:#x}",
+        (gfx.back_buffer_pages() * 4) as u64,
+        gfx.back_buffer_pages(),
+        gfx.back_buffer_addr()
+    );
+    kprintln!("[kernel] entering demo loop (polling keyboard; interrupts off)");
+
+    let info = Info {
+        descriptors: summary.descriptors,
+        conventional_bytes: summary.conventional_bytes,
+        back_buffer_kib: (gfx.back_buffer_pages() * 4) as u64,
+        back_buffer_addr: gfx.back_buffer_addr(),
+    };
+
+    let mut kb = Keyboard::new();
+    run_demo(&mut gfx, &mut kb, cfg, &info)
+}
+
+/// Screen geometry derived from the actual framebuffer size.
+struct Layout {
+    w: i32,
+    h: i32,
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    pf_x: i32,
+    pf_y: i32,
+    pf_w: i32,
+    pf_h: i32,
+    footer_h: i32,
+    box_size: i32,
+}
+
+impl Layout {
+    fn new(w: i32, h: i32) -> Self {
+        let top_h = 42;
+        let panel_x = 20;
+        let panel_y = top_h + 12;
+        let panel_h = 170;
+        let footer_h = 34;
+        let pf_x = 20;
+        let pf_y = panel_y + panel_h + 12;
+        let pf_w = w - 40;
+        let pf_h = (h - footer_h - pf_y).max(64);
+        let inner_w = pf_w - 4;
+        let inner_h = pf_h - 4;
+        let box_size = 96.min(inner_w).min(inner_h).max(16);
+        Self {
+            w,
+            h,
+            panel_x,
+            panel_y,
+            panel_w: w - 40,
+            panel_h,
+            pf_x,
+            pf_y,
+            pf_w,
+            pf_h,
+            footer_h,
+            box_size,
+        }
+    }
+}
+
+fn run_demo(gfx: &mut Gfx, kb: &mut Keyboard, cfg: &BootConfig, info: &Info) -> ! {
+    let l = Layout::new(gfx.width() as i32, gfx.height() as i32);
+    let inner_w = l.pf_w - 4;
+    let inner_h = l.pf_h - 4;
+
+    let mut bx = (inner_w - l.box_size) / 2;
+    let mut by = (inner_h - l.box_size) / 2;
+    let mut vx = 3i32;
+    let mut vy = 2i32;
+    let mut frames: u64 = 0;
+
+    loop {
+        // Input: drain everything that arrived since the last frame.
+        kb.poll();
+        while let Some(key) = kb.pop() {
+            let step = 28;
+            match key {
+                Key::Left => bx = (bx - step).max(0),
+                Key::Right => bx = (bx + step).min(inner_w - l.box_size),
+                Key::Up => by = (by - step).max(0),
+                Key::Down => by = (by + step).min(inner_h - l.box_size),
+            }
+            kprintln!("[kernel] key event: {:?} -> box {},{}", key, bx, by);
+        }
+
+        // Autonomous bounce inside the play field.
+        bx += vx;
+        by += vy;
+        if bx <= 0 {
+            bx = 0;
+            vx = vx.abs();
+        } else if bx >= inner_w - l.box_size {
+            bx = inner_w - l.box_size;
+            vx = -vx.abs();
+        }
+        if by <= 0 {
+            by = 0;
+            vy = vy.abs();
+        } else if by >= inner_h - l.box_size {
+            by = inner_h - l.box_size;
+            vy = -vy.abs();
+        }
+
+        draw_scene(gfx, cfg, info, &l, frames, bx, by);
+        gfx.present();
+
+        frames = frames.wrapping_add(1);
+        time::delay_cycles(1_500_000);
+    }
+}
+
+fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: u64, bx: i32, by: i32) {
+    let w = l.w;
+    let h = l.h;
+    gfx.clear(BG);
+
+    // ---- top bar ----------------------------------------------------------
+    gfx.fill_rect(0, 0, w, 40, PANEL);
+    gfx.fill_rect(0, 40, w, 2, ACCENT);
+    gfx.draw_text(20, 6, 2, TEXT, "SnakeOS-rs");
+    let subtitle = match cfg.boot_source {
+        boot_abi::BOOT_SOURCE_BIOS => "BIOS boot / Rust kernel",
+        _ => "UEFI boot / Rust kernel",
+    };
+    gfx.draw_text(20 + 10 * 16 + 14, 15, 1, MUTED, subtitle);
+
+    // Color swatches: quick visual check that pixel format conversion is right.
+    let swatches: [u32; 8] = [
+        0xFF3B30, 0x34C759, 0x0A84FF, 0x00E5FF, 0xFF2D95, 0xFFD60A, 0xFFFFFF, 0x7A869A,
+    ];
+    let sw_total = swatches.len() as i32 * 18 - 6;
+    let sw_x0 = w - 20 - sw_total;
+    let _ = write!(
+        TextWriter::new(gfx, (sw_x0 - 70).max(0) as usize, 15, 1, MUTED),
+        "pixel"
+    );
+    for (i, color) in swatches.iter().enumerate() {
+        gfx.fill_rect(sw_x0 + i as i32 * 18, 14, 12, 12, *color);
+    }
+
+    // ---- info panel -------------------------------------------------------
+    let px = l.panel_x;
+    let py = l.panel_y;
+    gfx.fill_rect(px, py, l.panel_w, l.panel_h, PANEL);
+    gfx.frame_rect(px, py, l.panel_w, l.panel_h, 1, BORDER);
+    gfx.fill_rect(px, py, 4, l.panel_h, CORAL);
+
+    let label_x = (px + 20) as usize;
+    let value_x = (px + 20 + 88) as usize;
+    let mut y = py + 12;
+    gfx.draw_text(label_x, y as usize, 1, ACCENT, "BOOT HANDOFF");
+    // small "abi ok" tag on the right
+    let tag_x = px + l.panel_w - 20 - 10 * 8;
+    gfx.draw_text(tag_x as usize, y as usize, 1, GOOD, "ABI OK");
+
+    y += 24;
+    let row_step = 19;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "kernel");
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "base {:#010x}   entry {:#010x}   abi v{}",
+        cfg.kernel_base,
+        cfg.kernel_entry,
+        cfg.version
+    );
+    y += row_step;
+
+    let video = &cfg.video;
+    let fmt_name = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "video");
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{}x{}   stride {}   {}   fb {:#010x}",
+        video.width,
+        video.height,
+        video.stride,
+        fmt_name,
+        video.framebuffer
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "memory");
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} descriptors   {} MiB conventional",
+        info.descriptors,
+        info.conventional_bytes >> 20
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "backbuf");
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} KiB at {:#010x} (from memory map)",
+        info.back_buffer_kib,
+        info.back_buffer_addr
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "acpi");
+    if cfg.acpi_rsdp != 0 {
+        let _ = write!(
+            TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+            "rsdp {:#012x}",
+            cfg.acpi_rsdp
+        );
+    } else {
+        let _ = write!(
+            TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+            "not published by firmware"
+        );
+    }
+
+    // ---- play field -------------------------------------------------------
+    gfx.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);
+    gfx.frame_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, 1, BORDER);
+
+    // Corner brackets for a little polish.
+    let cb = 14;
+    let c = ACCENT;
+    for &(cx, cy, sx, sy) in &[
+        (l.pf_x + 1, l.pf_y + 1, 1, 1),
+        (l.pf_x + l.pf_w - 2, l.pf_y + 1, -1, 1),
+        (l.pf_x + 1, l.pf_y + l.pf_h - 2, 1, -1),
+        (l.pf_x + l.pf_w - 2, l.pf_y + l.pf_h - 2, -1, -1),
+    ] {
+        gfx.fill_rect(cx, cy, cb * sx, 2 * sy, c);
+        gfx.fill_rect(cx, cy, 2 * sx, cb * sy, c);
+    }
+
+    // Moving box (shadow + outer + inset + core).
+    let ax = l.pf_x + 2 + bx;
+    let ay = l.pf_y + 2 + by;
+    let b = l.box_size;
+    gfx.fill_rect(ax + 4, ay + 4, b, b, 0x050912);
+    gfx.fill_rect(ax, ay, b, b, CORAL);
+    gfx.fill_rect(ax + 5, ay + 5, b - 10, b - 10, FIELD);
+    let core = (b / 3).max(8);
+    gfx.fill_rect(ax + (b - core) / 2, ay + (b - core) / 2, core, core, ACCENT);
+
+    // ---- footer -----------------------------------------------------------
+    let fy = h - l.footer_h;
+    gfx.fill_rect(0, fy, w, l.footer_h, PANEL);
+    gfx.fill_rect(0, fy, w, 1, BORDER);
+    gfx.draw_text(20, (fy + 9) as usize, 1, MUTED, "ARROWS / WASD  move");
+    let mut t = TextWriter::new(gfx, (w - 20 - 25 * 8).max(20) as usize, (fy + 9) as usize, 1, MUTED);
+    let _ = write!(
+        t,
+        "frame {:05}   box {:>3},{:>3}",
+        frames, bx, by
+    );
+}

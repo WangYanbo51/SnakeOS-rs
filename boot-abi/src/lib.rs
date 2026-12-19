@@ -1,0 +1,266 @@
+//! Boot ABI shared by the UEFI loader (`snake-loader`) and the bare-metal
+//! kernel (`snake-kernel`).
+//!
+//! Both sides are compiled from this single crate, so the hand-off structure is
+//! defined exactly once: no hand-synced C header, no `#pragma pack` surprises.
+//! Every type is `#[repr(C)]` with explicit padding, and every multi-byte field
+//! is little-endian (both sides are x86-64).
+
+#![no_std]
+
+/// Magic value at the start of [`BootConfig`] (`"SNKABI01"` little-endian).
+pub const BOOT_MAGIC: u64 = u64::from_le_bytes(*b"SNKABI01");
+/// ABI revision. Bump on any layout change.
+pub const BOOT_ABI_VERSION: u32 = 2;
+
+/// [`BootConfig::boot_source`] value: started through the UEFI loader.
+pub const BOOT_SOURCE_UEFI: u32 = 0;
+/// [`BootConfig::boot_source`] value: started through the legacy BIOS loader
+/// (VBE framebuffer + E820 memory map, converted to UEFI descriptors).
+pub const BOOT_SOURCE_BIOS: u32 = 1;
+
+/// Physical address the kernel is linked at and loaded to (64 MiB).
+///
+/// The kernel is a non-PIE `ET_EXEC` whose `PT_LOAD` segments are identity
+/// mapped (`p_vaddr == p_paddr`). The loader allocates exactly this range with
+/// `AllocateAddress`, so no runtime relocation is ever required.
+pub const KERNEL_BASE: u64 = 0x0400_0000;
+/// Upper bound for the loaded kernel image (32 MiB).
+pub const KERNEL_MAX_SIZE: u64 = 0x0200_0000;
+/// UEFI page size.
+pub const PAGE_SIZE: u64 = 0x1000;
+
+/// Pixel layout of the linear framebuffer, mirroring
+/// `EFI_GRAPHICS_OUTPUT_BLT_PIXEL_FORMAT` values.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PixelFormat {
+    /// PixelRedGreenBlueReserved8BitPerColor (bytes R,G,B,X).
+    Rgb = 0,
+    /// PixelBlueGreenRedReserved8BitPerColor (bytes B,G,R,X).
+    Bgr = 1,
+    /// Custom bitmask layout; not supported by the kernel.
+    Bitmask = 2,
+    /// Blt-only mode; no linear framebuffer.
+    BltOnly = 3,
+}
+
+impl PixelFormat {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Rgb),
+            1 => Some(Self::Bgr),
+            2 => Some(Self::Bitmask),
+            3 => Some(Self::BltOnly),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rgb => "RGBX",
+            Self::Bgr => "BGRX",
+            Self::Bitmask => "bitmask",
+            Self::BltOnly => "blt-only",
+        }
+    }
+}
+
+/// Description of the linear framebuffer handed to the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VideoConfig {
+    /// Physical base address of the framebuffer.
+    pub framebuffer: u64,
+    /// Size of the framebuffer in bytes.
+    pub framebuffer_size: u64,
+    /// Pixels per scanline (stride), in pixels, not bytes.
+    pub stride: u32,
+    /// Visible width in pixels.
+    pub width: u32,
+    /// Visible height in pixels.
+    pub height: u32,
+    /// One of the [`PixelFormat`] discriminants.
+    pub format: u32,
+    /// Explicit padding; must be zero.
+    pub reserved: u32,
+}
+
+/// Location and shape of the UEFI memory map buffer.
+///
+/// `ptr` points to `len` bytes of firmware memory (allocated as
+/// `EfiLoaderData`); it stays valid after `ExitBootServices`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryMapInfo {
+    pub ptr: u64,
+    pub len: u64,
+    /// Size of one descriptor in the buffer; may exceed
+    /// `size_of::<EfiMemoryDescriptor>()`.
+    pub desc_size: u32,
+    /// UEFI descriptor version.
+    pub desc_version: u32,
+}
+
+/// Structure the loader passes to the kernel in `rdi`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BootConfig {
+    pub magic: u64,
+    pub version: u32,
+    /// One of [`BOOT_SOURCE_UEFI`] / [`BOOT_SOURCE_BIOS`]; purely informational
+    /// (the kernel is booted identically either way).
+    pub boot_source: u32,
+    pub video: VideoConfig,
+    pub memory_map: MemoryMapInfo,
+    /// ACPI RSDP physical address, or 0 if the firmware did not publish one.
+    pub acpi_rsdp: u64,
+    /// Physical address the kernel image was loaded to (== [`KERNEL_BASE`]).
+    pub kernel_base: u64,
+    /// Physical address of the kernel's `_start` entry point.
+    pub kernel_entry: u64,
+}
+
+/// Compile-time guard: the BIOS boot loader (`bios/stage2.rs`) writes this
+/// struct with hard-coded offsets, so any layout drift must fail the build.
+const _: () = {
+    assert!(core::mem::offset_of!(BootConfig, boot_source) == 12);
+    assert!(core::mem::offset_of!(BootConfig, video) == 16);
+    assert!(core::mem::offset_of!(BootConfig, memory_map) == 56);
+    assert!(core::mem::offset_of!(BootConfig, acpi_rsdp) == 80);
+    assert!(core::mem::offset_of!(BootConfig, kernel_base) == 88);
+    assert!(core::mem::offset_of!(BootConfig, kernel_entry) == 96);
+    assert!(core::mem::size_of::<BootConfig>() == 104);
+};
+
+/// UEFI `EFI_MEMORY_DESCRIPTOR` as returned by `GetMemoryMap`.
+///
+/// Matches the firmware's 40-byte descriptor on x86-64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EfiMemoryDescriptor {
+    pub ty: u32,
+    pub pad: u32,
+    pub phys_start: u64,
+    pub virt_start: u64,
+    pub page_count: u64,
+    pub attributes: u64,
+}
+
+impl EfiMemoryDescriptor {
+    /// One past the last physical byte covered by this descriptor.
+    pub const fn end(&self) -> u64 {
+        self.phys_start
+            .wrapping_add(self.page_count.wrapping_mul(PAGE_SIZE))
+    }
+
+    pub const fn byte_len(&self) -> u64 {
+        self.page_count.wrapping_mul(PAGE_SIZE)
+    }
+}
+
+// UEFI memory types (EFI_MEMORY_TYPE), only the ones the kernel cares about.
+pub const EFI_RESERVED_MEMORY_TYPE: u32 = 0;
+pub const EFI_LOADER_CODE: u32 = 1;
+pub const EFI_LOADER_DATA: u32 = 2;
+pub const EFI_BOOT_SERVICES_CODE: u32 = 3;
+pub const EFI_BOOT_SERVICES_DATA: u32 = 4;
+pub const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+pub const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
+pub const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+pub const EFI_UNUSABLE_MEMORY: u32 = 8;
+pub const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+pub const EFI_ACPI_MEMORY_NVS: u32 = 10;
+pub const EFI_MEMORY_MAPPED_IO: u32 = 11;
+pub const EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
+pub const EFI_PAL_CODE: u32 = 13;
+pub const EFI_PERSISTENT_MEMORY: u32 = 14;
+
+/// Human readable name for a UEFI memory type; used in kernel diagnostics.
+pub const fn memory_type_name(ty: u32) -> &'static str {
+    match ty {
+        EFI_RESERVED_MEMORY_TYPE => "Reserved",
+        EFI_LOADER_CODE => "LoaderCode",
+        EFI_LOADER_DATA => "LoaderData",
+        EFI_BOOT_SERVICES_CODE => "BootServicesCode",
+        EFI_BOOT_SERVICES_DATA => "BootServicesData",
+        EFI_RUNTIME_SERVICES_CODE => "RuntimeServicesCode",
+        EFI_RUNTIME_SERVICES_DATA => "RuntimeServicesData",
+        EFI_CONVENTIONAL_MEMORY => "Conventional",
+        EFI_UNUSABLE_MEMORY => "Unusable",
+        EFI_ACPI_RECLAIM_MEMORY => "AcpiReclaim",
+        EFI_ACPI_MEMORY_NVS => "AcpiNvs",
+        EFI_MEMORY_MAPPED_IO => "Mmio",
+        EFI_MEMORY_MAPPED_IO_PORT_SPACE => "MmioPort",
+        EFI_PAL_CODE => "Pal",
+        EFI_PERSISTENT_MEMORY => "Persistent",
+        _ => "Unknown",
+    }
+}
+
+/// Iterator over the descriptors inside a raw UEFI memory map buffer.
+///
+/// The firmware may make `desc_size` larger than the 40-byte struct we
+/// understand; the extra bytes are skipped. All reads are bounds-checked and
+/// done byte-wise, so a truncated or oversized `desc_size` can never cause an
+/// out-of-bounds or misaligned access.
+#[derive(Clone)]
+pub struct MemoryIterator<'a> {
+    buf: &'a [u8],
+    desc_size: usize,
+    offset: usize,
+}
+
+impl<'a> Iterator for MemoryIterator<'a> {
+    type Item = EfiMemoryDescriptor;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        const SIZE: usize = core::mem::size_of::<EfiMemoryDescriptor>();
+        if self.desc_size < SIZE {
+            return None;
+        }
+        let end = self.offset.checked_add(self.desc_size)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let d = &self.buf[self.offset..self.offset + SIZE];
+        let desc = EfiMemoryDescriptor {
+            ty: u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+            pad: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
+            phys_start: u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]),
+            virt_start: u64::from_le_bytes([d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]]),
+            page_count: u64::from_le_bytes([d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]]),
+            attributes: u64::from_le_bytes([d[32], d[33], d[34], d[35], d[36], d[37], d[38], d[39]]),
+        };
+        self.offset = end;
+        Some(desc)
+    }
+}
+
+impl MemoryMapInfo {
+    /// View the memory map as descriptors.
+    ///
+    /// # Safety
+    /// `ptr`/`len` must describe the live memory-map buffer handed over by the
+    /// loader and remain valid for the returned lifetime.
+    pub unsafe fn descriptors(&self) -> MemoryIterator<'_> {
+        if self.ptr == 0 {
+            return MemoryIterator {
+                buf: &[],
+                desc_size: 0,
+                offset: 0,
+            };
+        }
+        let buf = unsafe {
+            core::slice::from_raw_parts(
+                self.ptr as *const u8,
+                usize::try_from(self.len).unwrap_or(0),
+            )
+        };
+        MemoryIterator {
+            buf,
+            desc_size: self.desc_size as usize,
+            offset: 0,
+        }
+    }
+}
