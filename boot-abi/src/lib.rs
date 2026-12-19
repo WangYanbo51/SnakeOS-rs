@@ -21,14 +21,22 @@ pub const BOOT_SOURCE_BIOS: u32 = 1;
 
 /// Physical address the kernel is linked at and loaded to (64 MiB).
 ///
-/// The kernel is a non-PIE `ET_EXEC` whose `PT_LOAD` segments are identity
-/// mapped (`p_vaddr == p_paddr`). The loader allocates exactly this range with
-/// `AllocateAddress`, so no runtime relocation is ever required.
+/// The kernel is a non-PIE `ET_EXEC` whose `PT_LOAD` segments live in the
+/// higher half: `p_vaddr == p_paddr + PHYS_MAP_BASE`, with `p_paddr` in the
+/// low physical range starting here. The loader allocates exactly the physical
+/// range with `AllocateAddress`, so no runtime relocation is ever required.
 pub const KERNEL_BASE: u64 = 0x0400_0000;
 /// Upper bound for the loaded kernel image (32 MiB).
 pub const KERNEL_MAX_SIZE: u64 = 0x0200_0000;
 /// UEFI page size.
 pub const PAGE_SIZE: u64 = 0x1000;
+
+/// Base of the kernel's high-half direct map of physical memory:
+/// virtual address `PHYS_MAP_BASE + phys` maps physical address `phys`
+/// (identity translation, 512 GiB window in PML4 slot 256).
+pub const PHYS_MAP_BASE: u64 = 0xFFFF_8000_0000_0000;
+/// Virtual address the kernel image is linked at (`PHYS_MAP_BASE + KERNEL_BASE`).
+pub const KERNEL_VIRT_BASE: u64 = PHYS_MAP_BASE + KERNEL_BASE;
 
 /// Pixel layout of the linear framebuffer, mirroring
 /// `EFI_GRAPHICS_OUTPUT_BLT_PIXEL_FORMAT` values.

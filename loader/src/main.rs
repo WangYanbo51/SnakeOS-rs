@@ -24,9 +24,7 @@ use boot_abi::{
     BootConfig, MemoryMapInfo, PixelFormat as AbiPixelFormat, VideoConfig, BOOT_ABI_VERSION,
     BOOT_MAGIC, KERNEL_BASE,
 };
-use core::cell::UnsafeCell;
 use core::fmt;
-use core::mem::MaybeUninit;
 use core::ptr;
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::fs::FileSystem;
@@ -35,15 +33,6 @@ use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat as GopPixelFormat};
 use uefi::table::cfg::ConfigTableEntry;
 use uefi::{println, CStr16, CString16};
-
-/// Boot configuration handed to the kernel. Lives in the loader image, which
-/// the firmware keeps mapped after `ExitBootServices`.
-struct BootConfigCell(UnsafeCell<MaybeUninit<BootConfig>>);
-// SAFETY: only touched by this single-threaded program before exiting boot
-// services (and once right after, before entering the kernel).
-unsafe impl Sync for BootConfigCell {}
-
-static BOOT_CONFIG: BootConfigCell = BootConfigCell(UnsafeCell::new(MaybeUninit::uninit()));
 
 enum LoaderError {
     Uefi(uefi::Error),
@@ -113,9 +102,10 @@ fn run() -> Result<(), LoaderError> {
     let entry = {
         let image = elf::parse(&kernel_file)?;
         println!(
-            "[loader] kernel.elf: {} bytes, entry {:#x}, {} segment(s), mem [{:#x}, {:#x}) = {} pages",
+            "[loader] kernel.elf: {} bytes, entry {:#x} (phys {:#x}), {} segment(s), mem [{:#x}, {:#x}) = {} pages",
             kernel_file.len(),
             image.entry,
+            image.phys_entry,
             image.segments.len(),
             image.alloc_start,
             image.alloc_end,
@@ -123,7 +113,8 @@ fn run() -> Result<(), LoaderError> {
         );
         for (i, seg) in image.segments.iter().enumerate() {
             println!(
-                "[loader]   seg{i}: paddr {:#x} filesz {:#x} memsz {:#x} flags {:#x}",
+                "[loader]   seg{i}: vaddr {:#x} paddr {:#x} filesz {:#x} memsz {:#x} flags {:#x}",
+                seg.vaddr,
                 seg.paddr,
                 seg.data.len(),
                 seg.memsz,
@@ -158,7 +149,7 @@ fn run() -> Result<(), LoaderError> {
                 ptr::copy_nonoverlapping(seg.data.as_ptr(), seg.paddr as *mut u8, seg.data.len());
             }
         }
-        image.entry
+        image.phys_entry
     };
     drop(kernel_file);
 
@@ -166,7 +157,20 @@ fn run() -> Result<(), LoaderError> {
     println!("[loader] acpi rsdp: {acpi_rsdp:#x}");
 
     // --- publish BootConfig (memory map field is filled after exit) -------
-    let cfg_ptr: *mut BootConfig = BOOT_CONFIG.0.get().cast();
+    // The kernel's bootstrap page tables only identity-map the first 4 GiB
+    // until it has parsed BootConfig, so keep BootConfig in a low page
+    // (firmware-loaded images can sit above 4 GiB on large-RAM machines).
+    let cfg_mem = boot::allocate_pages(
+        AllocateType::MaxAddress(0xFFFF_F000),
+        MemoryType::LOADER_DATA,
+        1,
+    )?;
+    let cfg_ptr = cfg_mem.as_ptr().cast::<BootConfig>();
+    if cfg_ptr as u64 + core::mem::size_of::<BootConfig>() as u64 > 0x1_0000_0000 {
+        return Err(LoaderError::Message(
+            "firmware returned a BootConfig page above 4 GiB",
+        ));
+    }
     unsafe {
         cfg_ptr.write(BootConfig {
             magic: BOOT_MAGIC,
@@ -186,6 +190,32 @@ fn run() -> Result<(), LoaderError> {
     }
 
     // --- hand-off ----------------------------------------------------------
+    // The kernel's bootstrap page tables identity-map only the first 4 GiB
+    // until it can parse the memory map, so the map buffer handed over must
+    // live below 4 GiB. Firmware pool allocations can land above 4 GiB when
+    // the machine has more RAM (e.g. -m 5G), so reserve a low buffer now and
+    // copy the post-ExitBootServices map into it afterwards.
+    let probe = boot::memory_map(MemoryType::LOADER_DATA)?;
+    let probe_len = probe.buffer().len();
+    let low_pages = (probe_len + 0xFFF) / 0x1000 + 8; // slack for map growth
+    let low_map = boot::allocate_pages(
+        AllocateType::MaxAddress(0xFFFF_F000),
+        MemoryType::LOADER_DATA,
+        low_pages,
+    )?;
+    let low_ptr = low_map.as_ptr() as u64;
+    if low_ptr + (low_pages as u64) * 0x1000 > 0x1_0000_0000 {
+        return Err(LoaderError::Message(
+            "firmware returned a memory map buffer above 4 GiB",
+        ));
+    }
+    println!(
+        "[loader] memory map buffer: low copy at {:#x} ({} pages, probe {} bytes)",
+        low_ptr,
+        low_pages,
+        probe_len
+    );
+
     println!("[loader] exiting boot services...");
     // SAFETY: no UEFI service is called afterwards. The library fetches the
     // map, calls ExitBootServices and retries on a stale map key (the
@@ -194,15 +224,18 @@ fn run() -> Result<(), LoaderError> {
     let map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
     let meta = map.meta();
     let buf = map.buffer();
+    let low_cap = low_pages * 0x1000;
+    let copy_len = buf.len().min(low_cap);
     let map_info = MemoryMapInfo {
-        ptr: buf.as_ptr() as u64,
-        len: buf.len() as u64,
+        ptr: low_ptr,
+        len: copy_len as u64,
         desc_size: meta.desc_size as u32,
         desc_version: meta.desc_version,
     };
 
     // From here on: no printing, no allocation, no UEFI calls.
     unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr(), low_map.as_ptr(), copy_len);
         ptr::write(ptr::addr_of_mut!((*cfg_ptr).memory_map), map_info);
         handoff(entry, cfg_ptr as u64);
     }

@@ -188,6 +188,10 @@ try {
                 Name = "ExitBootServices reached"
                 Pass = (Test-Marker $text "\[loader\] exiting boot services\.\.\.")
             })
+            [void]$checks.Add(@{
+                Name = "loader loaded high-half ELF (entry 0xffff800004000000 / phys 0x4000000)"
+                Pass = (Test-Marker $text "\[loader\] kernel\.elf: \d+ bytes, entry 0xffff800004000000 \(phys 0x4000000\), \d+ segment\(s\)")
+            })
         } else {
             [void]$checks.Add(@{
                 Name = "BIOS stage2 banner"
@@ -220,8 +224,12 @@ try {
 
         # ---- physical bitmap allocator + kernel heap -------------------------
         [void]$checks.Add(@{
-            Name = "bitmap allocator self-test ok"
-            Pass = (Test-Marker $text "\[kernel\] mem: allocator self-test ok \(single, contiguous 4p, below-4G, above-4G, double-free, accounting\)")
+            Name = "bitmap allocator self-test ok (incl. DMA region)"
+            Pass = (Test-Marker $text "\[kernel\] mem: allocator self-test ok \(single, contiguous 4p, below-4G, above-4G, DMA, double-free, accounting\)")
+        })
+        [void]$checks.Add(@{
+            Name = "DMA constrained region below 4 GiB (phys + direct-map virt)"
+            Pass = (Test-Marker $text "\[kernel\] mem: dma region ok \(3 contiguous pages at phys 0x[0-9a-f]+, virt 0xffff8000[0-9a-f]+; aligned 2p at 0x[0-9a-f]+; below 4 GiB\)")
         })
         [void]$checks.Add(@{
             Name = "bitmap allocator ready (regions/pages/max phys)"
@@ -241,6 +249,40 @@ try {
         [void]$checks.Add(@{
             Name = "kernel heap self-test ok (Box/Vec/String/align/leak-free)"
             Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, leak-free\); \d+ KiB reserved in \d+ segment\(s\), 0 live byte\(s\)")
+        })
+
+        # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
+        [void]$checks.Add(@{
+            Name = "vmem: double mapping (direct map + 2 aliases)"
+            Pass = (Test-Marker $text "\[kernel\] vmem: double mapping ok \(phys 0x[0-9a-f]+ via direct map \+ 2 vmem aliases\)")
+        })
+        [void]$checks.Add(@{
+            Name = "vmem: PAT memory attributes WB/WT/UC-/UC/WC round-trip"
+            Pass = (Test-Marker $text "\[kernel\] vmem: attributes ok \(5 types verified: WB/WT/UC-/UC/WC; PAT WC=1\)")
+        })
+        [void]$checks.Add(@{
+            Name = "vmem: RO write + NX execute fault"
+            Pass = (Test-Marker $text "\[kernel\] vmem: permissions ok \(RO write fault err=0x3, NX exec fault err=0x11\)")
+        })
+        [void]$checks.Add(@{
+            Name = "CPU: SMEP/SMAP probes (faults + STAC bypass + toggles)"
+            Pass = (Test-Marker $text "\[kernel\] cpu: SMEP/SMAP probes ok \(SMEP supported=1 exec fault err=0x11, SMAP supported=1 write fault err=0x3, STAC bypass, toggles verified\)")
+        })
+        [void]$checks.Add(@{
+            Name = "paging: 2MiB split/merge round trip, table page reclaimed"
+            Pass = (Test-Marker $text "\[kernel\] paging: 2MiB split/merge ok \(huge -> 4KiB override -> huge, table page reclaimed\)")
+        })
+        [void]$checks.Add(@{
+            Name = "vmem: self-test ok"
+            Pass = (Test-Marker $text "\[kernel\] vmem: self-test ok \(double mapping, attributes, RO/NX, SMEP/SMAP, split/merge\)")
+        })
+        [void]$checks.Add(@{
+            Name = "CPU features reported (PAT WC, SMEP, SMAP enabled)"
+            Pass = (Test-Marker $text "\[kernel\] cpu: features pat supported=1 wc=1, pcid supported=\d+ enabled=\d+, smep supported=1 enabled=1, smap supported=1 enabled=1")
+        })
+        [void]$checks.Add(@{
+            Name = "framebuffer mapped in vmem MMIO window (WC, RW, NX)"
+            Pass = (Test-Marker $text "\[kernel\] vmem: framebuffer mapped at 0xffffa[0-9a-f]+ \(phys 0x[0-9a-f]+, \d+ KiB, WC, RW, NX\)")
         })
         [void]$checks.Add(@{
             Name = "boot source = $($mode.Source)"

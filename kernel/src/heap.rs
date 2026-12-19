@@ -23,6 +23,7 @@ use boot_abi::PAGE_SIZE;
 
 use crate::kprintln;
 use crate::mem::PhysAllocator;
+use crate::paging::phys_to_virt;
 
 const ALIGN: usize = 16;
 
@@ -204,7 +205,10 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
             let size = pages * PAGE_SIZE as usize;
             heap.total_bytes += size;
             heap.segments += 1;
-            insert_free(heap, addr as *mut Block, size);
+            // Heap blocks live in the high-half direct map, not at the low
+            // physical alias (which the final page tables do not map).
+            let virt = phys_to_virt(addr) as *mut Block;
+            insert_free(heap, virt, size);
             return true;
         }
         if pages <= need_pages {

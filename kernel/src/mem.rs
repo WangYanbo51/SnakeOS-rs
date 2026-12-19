@@ -128,6 +128,7 @@ pub unsafe extern "C" fn bcmp(
 // ---------------------------------------------------------------------------
 
 use crate::kprintln;
+use crate::paging::phys_to_virt;
 
 const MAX_REGIONS: usize = 64;
 /// First physical address considered "high memory" (above the 4 GiB hole).
@@ -421,7 +422,7 @@ impl PhysAllocator {
             };
             meta_addrs[i] = addr;
             meta_pages[i] = pages;
-            regions[i].bitmap = addr as *mut u64;
+            regions[i].bitmap = phys_to_virt(addr) as *mut u64;
             regions[i].words = words;
             regions[i].total_pages = total_pages;
             regions[i].free_pages = total_pages;
@@ -597,6 +598,57 @@ impl PhysAllocator {
         None
     }
 
+    /// Allocate `pages` contiguous pages whose start address is aligned to
+    /// `align` bytes (power of two, >= PAGE_SIZE).
+    pub fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64> {
+        self.allocate_aligned_below(pages, align, u64::MAX)
+    }
+
+    /// Like `allocate_aligned`, restricted to pages ending at or below
+    /// `max_end` (used for DMA buffers that must stay below 4 GiB).
+    pub fn allocate_aligned_below(
+        &mut self,
+        pages: usize,
+        align: u64,
+        max_end: u64,
+    ) -> Option<u64> {
+        if pages == 0 || align < PAGE_SIZE || !align.is_power_of_two() {
+            return None;
+        }
+        let align_pages = (align / PAGE_SIZE) as usize;
+        for ri in 0..self.count {
+            let region = &mut self.regions[ri];
+            if pages > region.free_pages || region.start >= max_end {
+                continue;
+            }
+            let limit = max_end.min(region.end);
+            if limit <= region.start {
+                continue;
+            }
+            let hi = ((limit - region.start) / PAGE_SIZE) as usize;
+            let mut i = 0usize;
+            while i + pages <= hi {
+                let addr = region.start + (i as u64) * PAGE_SIZE;
+                let rem = addr % align;
+                if rem != 0 {
+                    let skip = ((align - rem) / PAGE_SIZE) as usize;
+                    i += skip.max(1);
+                    continue;
+                }
+                if !is_used(region, i) && scan_range(region, i, hi, pages) == Some(i) {
+                    mark_bits(region, i, pages, true);
+                    region.free_pages -= pages;
+                    region.next_word = (i + pages) >> 6;
+                    let out = region.start + (i as u64) * PAGE_SIZE;
+                    self.free_pages -= pages;
+                    return Some(out);
+                }
+                i += align_pages.max(1);
+            }
+        }
+        None
+    }
+
     /// Free `pages` contiguous pages starting at `addr`. Returns `false` for
     /// misaligned addresses, unknown ranges, or pages that were not allocated
     /// (double free / free of metadata or unmanaged memory).
@@ -653,6 +705,75 @@ impl PhysAllocator {
 }
 
 // ---------------------------------------------------------------------------
+// DMA constrained regions (contiguous pages below 4 GiB)
+// ---------------------------------------------------------------------------
+
+/// A contiguous physical buffer that a device can reach via 32-bit DMA:
+/// allocated strictly below 4 GiB, with both its physical address (for the
+/// device) and its high-half direct-map virtual address (for the CPU).
+pub struct DmaRegion {
+    phys: u64,
+    pages: usize,
+}
+
+impl DmaRegion {
+    /// Allocate `pages` contiguous pages below 4 GiB. Returns `None` when no
+    /// such run exists.
+    pub fn alloc(alloc: &mut PhysAllocator, pages: usize) -> Option<Self> {
+        if pages == 0 {
+            return None;
+        }
+        let phys = alloc.allocate_below(pages, HIGH_MEM_BASE)?;
+        Some(Self { phys, pages })
+    }
+
+    /// Allocate `pages` contiguous pages below 4 GiB with the given start
+    /// alignment (power of two, >= PAGE_SIZE).
+    pub fn alloc_aligned(
+        alloc: &mut PhysAllocator,
+        pages: usize,
+        align: u64,
+    ) -> Option<Self> {
+        if pages == 0 {
+            return None;
+        }
+        let phys = alloc.allocate_aligned_below(pages, align, HIGH_MEM_BASE)?;
+        Some(Self { phys, pages })
+    }
+
+    /// Physical base address (page aligned, below 4 GiB).
+    pub fn phys(&self) -> u64 {
+        self.phys
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.pages * PAGE_SIZE as usize
+    }
+
+    /// High-half direct-map virtual address of the buffer.
+    pub fn virt(&self) -> *mut u8 {
+        phys_to_virt(self.phys) as *mut u8
+    }
+
+    /// Zero the whole buffer.
+    pub fn zero(&self) {
+        // SAFETY: the region is owned by us and mapped through the direct map.
+        unsafe {
+            core::ptr::write_bytes(self.virt(), 0, self.bytes());
+        }
+    }
+
+    /// Release the pages back to the physical allocator.
+    pub fn free(self, alloc: &mut PhysAllocator) -> bool {
+        alloc.deallocate(self.phys, self.pages)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Allocator self-test
 // ---------------------------------------------------------------------------
 
@@ -674,9 +795,10 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     if p1 < PAGE_SIZE {
         return Err("mem selftest: page zero handed out");
     }
-    // SAFETY: `p1` is a freshly allocated conventional RAM page.
+    // SAFETY: `p1` is a freshly allocated conventional RAM page, accessed
+    // through the high-half direct map.
     unsafe {
-        let ptr = p1 as *mut u8;
+        let ptr = phys_to_virt(p1) as *mut u8;
         core::ptr::write_volatile(ptr, 0xA5);
         core::ptr::write_volatile(ptr.add(PAGE_SIZE as usize - 1), 0x5A);
         if core::ptr::read_volatile(ptr) != 0xA5
@@ -695,14 +817,15 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     // 2. Four contiguous pages: verify contiguity via per-page patterns and
     //    release them as one run.
     let p4 = alloc.allocate(4).ok_or("mem selftest: 4-page allocation failed")?;
+    let p4v = phys_to_virt(p4) as *mut u64;
     for i in 0..4usize {
         // SAFETY: `p4` covers 4 pages; write one marker per page.
         unsafe {
-            core::ptr::write_volatile((p4 as *mut u64).add(i * 512), 0x51A7_0000_0000_0000 | i as u64);
+            core::ptr::write_volatile(p4v.add(i * 512), 0x51A7_0000_0000_0000 | i as u64);
         }
     }
     for i in 0..4usize {
-        let v = unsafe { core::ptr::read_volatile((p4 as *mut u64).add(i * 512)) };
+        let v = unsafe { core::ptr::read_volatile(p4v.add(i * 512)) };
         if v != 0x51A7_0000_0000_0000 | i as u64 {
             return Err("mem selftest: contiguous 4-page readback mismatch");
         }
@@ -718,10 +841,11 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     if pb + 2 * PAGE_SIZE > HIGH_MEM_BASE {
         return Err("mem selftest: below-4G allocation crossed 4 GiB");
     }
-    // SAFETY: fresh pages below 4 GiB.
+    // SAFETY: fresh pages below 4 GiB, accessed through the direct map.
     unsafe {
-        core::ptr::write_volatile(pb as *mut u64, 0xB010_0000_0000_0001);
-        if core::ptr::read_volatile(pb as *mut u64) != 0xB010_0000_0000_0001 {
+        let pbv = phys_to_virt(pb) as *mut u64;
+        core::ptr::write_volatile(pbv, 0xB010_0000_0000_0001);
+        if core::ptr::read_volatile(pbv) != 0xB010_0000_0000_0001 {
             return Err("mem selftest: below-4G readback mismatch");
         }
     }
@@ -738,10 +862,12 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
         if pa < HIGH_MEM_BASE {
             return Err("mem selftest: above-4G allocation returned low page");
         }
-        // SAFETY: fresh page above 4 GiB, mapped identity by our page tables.
+        // SAFETY: fresh page above 4 GiB, reachable through the high-half
+        // direct map (PHYS_MAP_BASE + pa).
         unsafe {
-            core::ptr::write_volatile(pa as *mut u64, 0xDEAD_BEEF_CAFE_F00D);
-            if core::ptr::read_volatile(pa as *mut u64) != 0xDEAD_BEEF_CAFE_F00D {
+            let pav = phys_to_virt(pa) as *mut u64;
+            core::ptr::write_volatile(pav, 0xDEAD_BEEF_CAFE_F00D);
+            if core::ptr::read_volatile(pav) != 0xDEAD_BEEF_CAFE_F00D {
                 return Err("mem selftest: above-4G readback mismatch");
             }
         }
@@ -753,7 +879,63 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
         kprintln!("[kernel] mem: high memory test skipped (no RAM above 4 GiB in map)");
     }
 
-    // 5. Bogus frees must be rejected, and accounting must balance exactly.
+    // 5. DMA constrained region: contiguous pages below 4 GiB + direct-map
+    //    alias for CPU access.
+    if DmaRegion::alloc(alloc, 0).is_some() {
+        return Err("mem selftest: zero-page DMA allocation accepted");
+    }
+    let dma = DmaRegion::alloc(alloc, 3).ok_or("mem selftest: DMA allocation failed")?;
+    let dma_phys = dma.phys();
+    let dma_virt = dma.virt() as u64;
+    let dma_bytes = dma.bytes();
+    if (dma_phys & !PAGE_MASK) != 0 || dma_phys + dma_bytes as u64 > HIGH_MEM_BASE {
+        return Err("mem selftest: DMA region not aligned/below 4 GiB");
+    }
+    if dma.pages() != 3 || dma_bytes != 3 * PAGE_SIZE as usize {
+        return Err("mem selftest: DMA region size mismatch");
+    }
+    dma.zero();
+    // SAFETY: 3 freshly allocated contiguous pages, just zeroed.
+    unsafe {
+        let v = dma_virt as *const u8;
+        if core::ptr::read_volatile(v as *const u64) != 0
+            || core::ptr::read_volatile(v.add(dma_bytes - 8) as *const u64) != 0
+        {
+            return Err("mem selftest: DMA zero() did not clear the buffer");
+        }
+    }
+    // SAFETY: 3 freshly allocated contiguous pages.
+    unsafe {
+        let v = dma_virt as *mut u8;
+        core::ptr::write_volatile(v as *mut u64, 0xD4A0_0000_0000_0001);
+        core::ptr::write_volatile(v.add(dma_bytes - 8) as *mut u64, 0xD4A0_0000_0000_0002);
+        if core::ptr::read_volatile(v as *const u64) != 0xD4A0_0000_0000_0001
+            || core::ptr::read_volatile(v.add(dma_bytes - 8) as *const u64) != 0xD4A0_0000_0000_0002
+        {
+            return Err("mem selftest: DMA region readback mismatch");
+        }
+    }
+    if !dma.free(alloc) {
+        return Err("mem selftest: DMA region free failed");
+    }
+    // Aligned DMA run (64 KiB alignment) also stays below 4 GiB.
+    let dma2 = DmaRegion::alloc_aligned(alloc, 2, 0x1_0000)
+        .ok_or("mem selftest: aligned DMA allocation failed")?;
+    let dma2_phys = dma2.phys();
+    if (dma2_phys & 0xFFFF) != 0 || dma2_phys + dma2.bytes() as u64 > HIGH_MEM_BASE {
+        return Err("mem selftest: aligned DMA region not aligned/below 4 GiB");
+    }
+    if !dma2.free(alloc) {
+        return Err("mem selftest: aligned DMA region free failed");
+    }
+    kprintln!(
+        "[kernel] mem: dma region ok (3 contiguous pages at phys {:#x}, virt {:#x}; aligned 2p at {:#x}; below 4 GiB)",
+        dma_phys,
+        dma_virt,
+        dma2_phys
+    );
+
+    // 6. Bogus frees must be rejected, and accounting must balance exactly.
     if alloc.deallocate(p1 + 1, 1) {
         return Err("mem selftest: misaligned free was accepted");
     }
@@ -766,7 +948,7 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     }
 
     kprintln!(
-        "[kernel] mem: allocator self-test ok (single, contiguous 4p, below-4G, above-4G, double-free, accounting)"
+        "[kernel] mem: allocator self-test ok (single, contiguous 4p, below-4G, above-4G, DMA, double-free, accounting)"
     );
     Ok(())
 }

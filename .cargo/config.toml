@@ -1,4 +1,7 @@
 [target.x86_64-unknown-none]
 # no-redzone: an interrupt/exception frame is pushed below RSP by the CPU, so
 # the kernel must never keep live data in the SysV red zone (stage 1a).
-rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "panic=abort", "-C", "no-redzone=y"]
+# code-model=large: the kernel is linked in the higher half
+# (0xFFFF8000_04000000), outside the +-2 GiB reach of the small/kernel models,
+# so every symbol reference must be 64-bit.
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=large", "-C", "panic=abort", "-C", "no-redzone=y"]

@@ -445,8 +445,9 @@ load_kernel_elf:
     mov dword ptr [kernel_entry], eax
     mov eax, dword ptr es:[0x1C]
     mov dword ptr [kernel_entry + 4], eax
-    test eax, eax
-    jnz .Lelf_bad
+    # Higher-half kernel: e_entry == PHYS_MAP_BASE (0xFFFF800000000000) + phys
+    cmp eax, 0xFFFF8000
+    jne .Lelf_bad
 
     mov eax, dword ptr es:[0x24]
     test eax, eax
@@ -714,7 +715,10 @@ lm64_entry:
     mov eax, dword ptr [rip + acpi_rsdp]
     mov qword ptr [0x6050], rax
     mov qword ptr [0x6058], 0x04000000
+    # BootConfig.kernel_entry is the physical entry (high VMA - PHYS_MAP_BASE)
     mov rax, qword ptr [rip + kernel_entry]
+    mov rcx, 0xFFFF800000000000
+    sub rax, rcx
     mov qword ptr [0x6060], rax
 
     # --- convert E820 at 0x5400 into UEFI descriptors at 0x70000 ---

@@ -12,6 +12,7 @@ use boot_abi::{PixelFormat, VideoConfig};
 
 use crate::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
 use crate::mem::PhysAllocator;
+use crate::paging::phys_to_virt;
 
 const LAST_CHAR: u8 = 126;
 
@@ -25,13 +26,19 @@ pub struct Gfx {
     swap_rb: bool,
     /// Back buffer, tight width x height, native u32 pixels.
     back: *mut u32,
+    /// Physical address of the back buffer (from the memory map).
+    back_phys: u64,
     back_pages: usize,
 }
 
 impl Gfx {
     /// Validate the video configuration and allocate the back buffer from
     /// conventional physical memory (never a giant static array).
-    pub fn new(video: &VideoConfig, phys: &mut PhysAllocator) -> Result<Self, &'static str> {
+    ///
+    /// `fb` is the virtual framebuffer pointer (mapped WC via `vmem::map_mmio`
+    /// by the caller); the back buffer is reached through the kernel direct
+    /// map.
+    pub fn new(video: &VideoConfig, fb: u64, phys: &mut PhysAllocator) -> Result<Self, &'static str> {
         let format = PixelFormat::from_u32(video.format).ok_or("unknown pixel format value")?;
         let swap_rb = match format {
             PixelFormat::Bgr => false,
@@ -61,17 +68,21 @@ impl Gfx {
             .and_then(|v| v.checked_mul(4))
             .ok_or("back buffer size overflow")?;
         let pages = bytes.div_ceil(0x1000);
+        if fb == 0 {
+            return Err("framebuffer virtual base is null");
+        }
         let back = phys
             .allocate(pages)
             .ok_or("not enough conventional memory for the back buffer")?;
 
         Ok(Self {
-            fb: video.framebuffer as *mut u32,
+            fb: fb as *mut u32,
             stride,
             width: w,
             height: h,
             swap_rb,
-            back: back as *mut u32,
+            back: phys_to_virt(back) as *mut u32,
+            back_phys: back,
             back_pages: pages,
         })
     }
@@ -93,7 +104,7 @@ impl Gfx {
 
     #[inline]
     pub fn back_buffer_addr(&self) -> u64 {
-        self.back as u64
+        self.back_phys
     }
 
     #[inline]

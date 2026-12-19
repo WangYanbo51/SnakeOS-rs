@@ -33,6 +33,7 @@ mod mem;
 mod paging;
 mod serial;
 mod time;
+mod vmem;
 
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -176,6 +177,25 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         mstats.max_phys_end
     );
 
+    // Virtual memory wrapper self-test: double mapping through the direct map
+    // and two vmem aliases, PAT attributes, RO/NX faults, SMEP/SMAP probes and
+    // a 2 MiB split/merge round trip. Runs with IF=0 before interrupts exist.
+    if let Err(e) = vmem::selftest(&mut phys, paging.root) {
+        fatal(e);
+    }
+    let feat = cpu::features();
+    kprintln!(
+        "[kernel] cpu: features pat supported={} wc={}, pcid supported={} enabled={}, smep supported={} enabled={}, smap supported={} enabled={}",
+        u8::from(feat.pat_supported),
+        u8::from(feat.pat_enabled),
+        u8::from(feat.pcid_supported),
+        u8::from(feat.pcid_enabled),
+        u8::from(feat.smep_supported),
+        u8::from(feat.smep_enabled),
+        u8::from(feat.smap_supported),
+        u8::from(feat.smap_enabled)
+    );
+
     // ACPI tables (RSDP -> RSDT/XSDT -> MADT/FADT/MCFG/HPET + DSDT _S5_).
     // Maps table pages and the LAPIC/IOAPIC/HPET MMIO windows UC on demand.
     let acpi = acpi::init(&mut phys, cfg.acpi_rsdp, paging.root);
@@ -192,7 +212,40 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         video.framebuffer_size >> 10
     );
 
-    let mut gfx = match Gfx::new(&video, &mut phys) {
+    // Framebuffer through the vmem MMIO window: write-combining when PAT
+    // entry 4 is active, strong-uncacheable as a fallback.
+    let fb_len = (video.stride as u64) * (video.height as u64) * 4;
+    let (fb_va, fb_mem) = match vmem::map_mmio(
+        &mut phys,
+        paging.root,
+        video.framebuffer,
+        fb_len,
+        vmem::MapFlags::new(vmem::MemType::Wc).write(true),
+    ) {
+        Ok(va) => (va, vmem::MemType::Wc),
+        Err(e) => {
+            kprintln!("[kernel] vmem: framebuffer WC mapping unavailable ({}), using UC", e);
+            match vmem::map_mmio(
+                &mut phys,
+                paging.root,
+                video.framebuffer,
+                fb_len,
+                vmem::MapFlags::new(vmem::MemType::Uc).write(true),
+            ) {
+                Ok(va) => (va, vmem::MemType::Uc),
+                Err(e) => fatal(e),
+            }
+        }
+    };
+    kprintln!(
+        "[kernel] vmem: framebuffer mapped at {:#x} (phys {:#x}, {} KiB, {}, RW, NX)",
+        fb_va,
+        video.framebuffer,
+        fb_len >> 10,
+        fb_mem.name()
+    );
+
+    let mut gfx = match Gfx::new(&video, fb_va, &mut phys) {
         Ok(g) => g,
         Err(e) => fatal(e),
     };

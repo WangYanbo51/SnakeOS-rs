@@ -1,9 +1,10 @@
 //! Minimal, defensive ELF64 loader for the SnakeOS kernel.
 //!
 //! Design contract (enforced here, not assumed):
-//! - The kernel must be a **fixed-address `ET_EXEC`** (`p_vaddr == p_paddr`),
-//!   linked at [`KERNEL_BASE`]. No PIE, no interpreter, no dynamic section,
-//!   hence **no runtime relocations**. This is what makes loading 30 lines
+//! - The kernel must be a **fixed-address `ET_EXEC`** in the higher half:
+//!   `p_vaddr == p_paddr + PHYS_MAP_BASE` with `p_paddr` starting at
+//!   [`KERNEL_BASE`]. No PIE, no interpreter, no dynamic section, hence
+//!   **no runtime relocations**. This is what makes loading 30 lines
 //!   instead of a relocation engine.
 //! - Every read is bounds-checked against the actual file length. Integer
 //!   arithmetic uses checked/wrapping ops so a corrupt file can only produce
@@ -13,7 +14,7 @@
 //!   `PT_LOAD` segment.
 
 use alloc::vec::Vec;
-use boot_abi::{KERNEL_BASE, KERNEL_MAX_SIZE, PAGE_SIZE};
+use boot_abi::{KERNEL_BASE, KERNEL_MAX_SIZE, PAGE_SIZE, PHYS_MAP_BASE};
 
 const EI_CLASS: usize = 4;
 const EI_DATA: usize = 5;
@@ -80,6 +81,7 @@ impl ElfError {
 
 /// One `PT_LOAD` segment: file bytes plus destination and zero-fill length.
 pub struct Segment<'a> {
+    pub vaddr: u64,
     pub paddr: u64,
     pub data: &'a [u8],
     /// Total in-memory size; bytes beyond `data.len()` must be zeroed.
@@ -89,7 +91,10 @@ pub struct Segment<'a> {
 
 /// Validated kernel image, still pointing into the file buffer.
 pub struct KernelImage<'a> {
+    /// Virtual (higher-half) entry point from the ELF header.
     pub entry: u64,
+    /// Physical entry point the loader jumps to (`entry - PHYS_MAP_BASE`).
+    pub phys_entry: u64,
     /// First byte of the allocation range (always [`KERNEL_BASE`]).
     pub alloc_start: u64,
     /// Exclusive end of the allocation range, rounded up to a page.
@@ -216,9 +221,9 @@ pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
         if p_align > PAGE_SIZE && p_vaddr % p_align != p_offset % p_align {
             return Err(ElfError::BadSegment("p_vaddr and p_offset not congruent"));
         }
-        if p_vaddr != p_paddr {
+        if p_vaddr != p_paddr.checked_add(PHYS_MAP_BASE).unwrap_or(0) {
             return Err(ElfError::BadSegment(
-                "p_vaddr != p_paddr; kernel must be identity mapped",
+                "kernel segments must satisfy p_vaddr == p_paddr + PHYS_MAP_BASE",
             ));
         }
         let file_start = usize::try_from(p_offset)
@@ -246,6 +251,7 @@ pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
             return Err(ElfError::TooLarge);
         }
         segments.push(Segment {
+            vaddr: p_vaddr,
             paddr: p_paddr,
             data: file,
             memsz: p_memsz,
@@ -277,13 +283,17 @@ pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
         if end > max_end {
             max_end = end;
         }
-        if e_entry >= seg.paddr && e_entry < end {
+        let vend = seg.vaddr.wrapping_add(seg.memsz);
+        if e_entry >= seg.vaddr && e_entry < vend {
             entry_ok = true;
         }
     }
     if !entry_ok {
         return Err(ElfError::EntryOutsideImage);
     }
+    let phys_entry = e_entry
+        .checked_sub(PHYS_MAP_BASE)
+        .ok_or(ElfError::EntryOutsideImage)?;
 
     let alloc_end = align_up(max_end, PAGE_SIZE).ok_or(ElfError::TooLarge)?;
     if alloc_end > limit {
@@ -292,6 +302,7 @@ pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
 
     Ok(KernelImage {
         entry: e_entry,
+        phys_entry,
         alloc_start: KERNEL_BASE,
         alloc_end,
         segments,

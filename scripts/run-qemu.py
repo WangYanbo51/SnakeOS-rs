@@ -172,8 +172,10 @@ def main():
         "-smp", "1",
         "-no-reboot",
     ]
+    cpu = "qemu64,+smep,+smap"
     if args.x2apic:
-        cmd += ["-cpu", "qemu64,+x2apic"]
+        cpu += ",+x2apic"
+    cmd += ["-cpu", cpu]
     if args.irq != "auto":
         cmd += ["-fw_cfg", f"name=opt/snakeos/mode,string={args.irq}"]
     if args.action:
