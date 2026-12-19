@@ -163,6 +163,24 @@ try {
         }
         [void]$checks.Add(@{ Name = "kernel GDT/IDT installed"; Pass = (Test-Marker $text "\[kernel\] own GDT and IDT installed") })
         [void]$checks.Add(@{
+            Name = "own page tables active (NX=1 WP=1)"
+            Pass = (Test-Marker $text "\[kernel\] paging: own page tables active, cr3 0x[0-9a-f]+, pml4 0x[0-9a-f]+, \d+ table pages, \d+ x 2MiB \+ \d+ x 4KiB mappings, NX=1 WP=1")
+        })
+        $probes = @(
+            @{ Name = "page protection: .text not writable";   Pattern = "paging: probe \.text write\s+ok \(err=0x3 cr2=0x[0-9a-f]+\)" },
+            @{ Name = "page protection: .rodata not writable"; Pattern = "paging: probe \.rodata write\s+ok \(err=0x3 cr2=0x[0-9a-f]+\)" },
+            @{ Name = "page protection: .data not executable"; Pattern = "paging: probe \.data execute\s+ok \(err=0x11 cr2=0x[0-9a-f]+\)" },
+            @{ Name = "page protection: NULL page fault";      Pattern = "paging: probe NULL write\s+ok \(err=0x2 cr2=0x0\)" },
+            @{ Name = "page protection: stack guard fault";    Pattern = "paging: probe stack guard write\s+ok \(err=0x2 cr2=0x[0-9a-f]+\)" }
+        )
+        foreach ($p in $probes) {
+            [void]$checks.Add(@{ Name = $p.Name; Pass = (Test-Marker $text $p.Pattern) })
+        }
+        [void]$checks.Add(@{
+            Name = "protection self-test 5/5"
+            Pass = (Test-Marker $text "\[kernel\] paging: protection self-test ok \(5/5 faults caught\)")
+        })
+        [void]$checks.Add(@{
             Name = "boot source = $($mode.Source)"
             Pass = (Test-Marker $text ("\[kernel\] boot source: " + $mode.Source))
         })

@@ -158,7 +158,10 @@ impl PhysAllocator {
             descriptors += 1;
             match d.ty {
                 EFI_CONVENTIONAL_MEMORY => {
-                    let start = (d.phys_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                    // Never hand out physical page 0: it is left unmapped as a
+                    // null-pointer guard and is not a nice place for page
+                    // tables / back buffers anyway.
+                    let start = ((d.phys_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
                     let end = d.end() & !(PAGE_SIZE - 1);
                     if end <= start {
                         continue;

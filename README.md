@@ -2,7 +2,7 @@
 
 一个从零写起的 x86-64 玩具操作系统：**Rust 编写的 uefi-rs 引导器 + 无依赖的裸机 Rust 内核**，在 QEMU + OVMF 上一键构建、打包、启动并做自动化验证。同一个 ISO 镜像同时支持 **UEFI 引导** 和 **传统 BIOS 引导**（双引导）：UEFI 走 `uefi-rs` Loader，BIOS 走 `bios/` 里手写的 16→32→64 位 stage1/stage2 引导器，两条路径加载同一份 `kernel.elf`、传入同一份 `BootConfig`，内核一行不用改。
 
-这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、16 MiB 静态 back buffer 等问题，并把整个工程放进一个 Cargo workspace。
+这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、没有自己的页表与保护、16 MiB 静态 back buffer 等问题，并把整个工程放进一个 Cargo workspace。
 
 ```
 SnakeOS-rs
@@ -74,7 +74,7 @@ python scripts\run-qemu.py --keys
 
 - 先编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none`）；
 - 依次跑三条链路并逐项断言：`uefi-disk`（`build/esp.img` + OVMF）、`uefi-iso`（`build/SnakeOS.iso` + OVMF CD-ROM）、`bios-iso`（`build/SnakeOS.iso` + SeaBIOS El Torito 软盘仿真）；
-- 每条链路检查 runner 退出码、loader/BIOS stage2 横幅、`ExitBootServices` 或长模式跳转、内核 GDT/IDT、`boot source`、视频模式与 back buffer、demo loop、4 个方向键，以及前后截图像素差 > 500；
+- 每条链路检查 runner 退出码、loader/BIOS stage2 横幅、`ExitBootServices` 或长模式跳转、内核 GDT/IDT、自有页表（`own page tables active ... NX=1 WP=1`）、5 项页保护自测（`.text` 不可写、`.rodata` 不可写、`.data` 不可执行、NULL 页 #PF、栈 guard 页 #PF）与 `protection self-test ok (5/5 faults caught)`、`boot source`、视频模式与 back buffer、demo loop、4 个方向键，以及前后截图像素差 > 500；
 - 日志、串口日志和两张截图保存在 `build\baseline\`（`summary.txt` 记录 commit 与结果）；任何一项失败脚本以非 0 退出。
 
 ## 双引导 ISO（`build/SnakeOS.iso`）
@@ -123,8 +123,10 @@ build/SnakeOS.iso  (ISO-9660, 3624 × 2048 字节)
    - 退出后不再调用任何固件服务，只把内存映射缓冲区指针写回 `BootConfig`，`cli; xor ebp,ebp; call entry`，`rdi = &BootConfig`。
 3. **Kernel**
    - `_start`（`kernel/src/entry.rs`）：`cli; cld`，把 `rsp` 切到 `.bss` 里自带的 64 KiB 内核栈，然后 `call kmain`——从此不再使用固件栈；
-   - `cpu::init()`：安装自己的平坦 GDT（刷新 CS/DS/ES/FS/GS/SS）和 256 项 IDT，向量 0–31 全部有 stub，异常会打印 vector / error code / RIP / CS / RFLAGS / CR2 后停机；
-   - `PhysAllocator::init()`：只把 `Conventional` 内存当可用区；loader 申请的 `LoaderCode`/`LoaderData`（loader 自身、内核镜像、`BootConfig`、内存映射缓冲区）天然保持保留；
+   - `cpu::init()`：安装自己的平坦 GDT（0x08 内核代码 / 0x10 内核数据 / 0x18 为 64 位 TSS，含 IST1 独立栈 8 KiB，供 #DF 与 #PF 使用，避免栈溢出/guard 页故障升级为三重故障）、刷新段寄存器并 `ltr`，安装 256 项 IDT（向量 0–31 全部有 stub，保存 15 个通用寄存器 + vector/error/rip/cs/rflags 到 `ExceptionFrame`；异常打印向量、错误码、`CR2` 与 P/W/U/RSVD/I-D 解码、RIP/CS/RFLAGS 后停机；#PF 在 probe 激活时可改写保存的 RIP 恢复执行）；
+   - `paging::init()`（`kernel/src/paging.rs`，**内核自建页表**）：4 级页表（PML4→PDPT→PD→PT），页表页从 `PhysAllocator` 申请；恒等映射全部 RAM 为 `WB/RW/NX`（大范围用 2 MiB 大页，内核段与特殊区域拆成 4 KiB 页）；`.text` 映射 `R-X`，`.rodata` 映射 `R-- NX`，`.data/.bss`/内核栈映射 `RW- NX`；栈底保留 1 页 guard 不映射、页 0 不映射（NULL guard）；`BootConfig`、内存映射缓冲区映射 `RW- NX`；帧缓冲映射 `UC`（`PWT|PCD`，`RW- NX`）；开启 `IA32_EFER.NXE` 与 `CR0.WP`，写 `CR3` 切到新 PML4（清 `CR4.PGE` 后写以刷新全部 TLB）；
+   - `paging::selftest()`（保护自测）：用内联汇编 probe 主动触发 5 次 #PF（写 `.text`、写 `.rodata`、执行 `.data`、写 NULL、写栈 guard 页），在 #PF 处理器里核对错误码与 `CR2` 后跳到恢复标签继续执行，全部捕获打印 `protection self-test ok (5/5 faults caught)`，否则停机；从此内核不再是"所有内存都可读可写可执行"；
+   - `PhysAllocator::init()`：只把 `Conventional` 内存当可用区，且起始页从 `PAGE_SIZE`（4 KiB）起算，永不分配物理页 0；loader 申请的 `LoaderCode`/`LoaderData`（loader 自身、内核镜像、`BootConfig`、内存映射缓冲区）天然保持保留；
    - `Gfx::new()`：按 `width × height × 4` 从 `PhysAllocator` 申请 back buffer（1280×1024 时 1280 页 = 5 MiB，不再有 16 MiB 静态数组），按 `stride` 行拷贝 `present()`；
    - `kmain` 之后进入演示循环：轮询 PS/2 键盘（有界等待 + 16 项环形队列 + 每帧最多排空 16 字节），方向键/WASD 移动方框，方框同时自动反弹。
 
@@ -137,7 +139,7 @@ build/SnakeOS.iso  (ISO-9660, 3624 × 2048 字节)
 - 每个 `PT_LOAD`：`p_filesz ≤ p_memsz`、`p_align` 为 2 的幂、`p_vaddr == p_paddr`（恒等映射）、`p_offset + p_filesz` 不越界、段不重叠、`KERNEL_BASE ≤ p_paddr`、整段位于 `[KERNEL_BASE, KERNEL_BASE + 32 MiB)`；
 - 入口点落在某个 `PT_LOAD` 段内。
 
-对应到内核侧就是 `kernel/linker.ld`：`KERNEL_BASE = 0x04000000`，`.text.entry` 放最前面（`_start` 正好在基址），段按页对齐；`kernel/build.rs` 把链接脚本和 `-z max-page-size=4096` 传给 `rust-lld`。Cargo 配置里 `relocation-model=static`、`code-model=small`、`panic=abort`。
+对应到内核侧就是 `kernel/linker.ld`：`KERNEL_BASE = 0x04000000`，`.text.entry` 放最前面（`_start` 正好在基址），`.text`/`.rodata`/`.data`/`.bss` 各自按 4 KiB 对齐并导出 `__text_start/__text_end`、`__rodata_start/__rodata_end`、`__data_start/__data_end`、`__bss_start/__bss_end`，内核栈是 `.bss` 里独立的 `.stack` 段（64 KiB，4 KiB 对齐），其下方保留一页 `__stack_guard_start..__stack_guard_end`；页表建立时正是按这些符号给各段赋精确权限并取消映射 guard 页。`kernel/build.rs` 把链接脚本和 `-z max-page-size=4096` 传给 `rust-lld`。Cargo 配置里 `relocation-model=static`、`code-model=small`、`panic=abort`。
 
 ## Boot ABI（`boot-abi`）
 
@@ -163,21 +165,25 @@ BIOS 引导器在汇编里按固定偏移填写这个结构，`boot-abi` 里用 
 `scripts\run.ps1 -Keys` 在本机（Windows 11 / QEMU 11.1.1 / OVMF edk2-stable202611 / rustc stable）实际运行结果：
 
 - OVMF 从 `UEFI Misc Device`（virtio-blk-pci）启动 `BOOTX64.EFI`；
-- Loader 选中 1280×1024 BGRX 模式（`fb 0x80000000`），校验并加载 4 个段的内核，`[0x4000000, 0x4018000)` 共 24 页，RSDP 为 `0x1fe6b014`；
-- `ExitBootServices` 后内核完成 GDT/IDT 安装，读到 100 个内存描述符、462 MiB 常规内存；
+- Loader 选中 1280×1024 BGRX 模式（`fb 0x80000000`），加载 140816 字节、4 个段（`seg0 .text 0x7000` / `seg1 .rodata 0x2000` / `seg2 .data 0x1000` / `seg3 .bss+stack 0x15000`）的内核，`[0x4000000, 0x401f000)` 共 31 页，RSDP 为 `0x1fe6b014`；
+- `ExitBootServices` 后内核安装自有 GDT/TSS/IDT，读到 100 个内存描述符、462 MiB 常规内存；
+- `paging::init()` 建好自有页表：`cr3 0x1000, pml4 0x1000, 21 table pages, 242 x 2MiB + 8258 x 4KiB mappings, NX=1 WP=1`；保护自测 5 项全部命中预期 #PF：写 `.text` 得 `err=0x3 cr2=0x4000000`（P|W）、写 `.rodata` 得 `err=0x3 cr2=0x4007020`、执行 `.data` 得 `err=0x11 cr2=0x4009000`（P|I/D）、写 NULL 得 `err=0x2 cr2=0x0`、写栈 guard 页 `0x400e000` 得 `err=0x2`，随后 `protection self-test ok (5/5 faults caught)`；
 - back buffer 1280 页（5120 KiB）分配在 `0x100000`；
 - 演示循环满速运行（约 1900 帧/秒），monitor 注入的 Left/Up/Down/Right 全部被内核 PS/2 驱动解码并通过串口打印。
-- 同一套 loader/kernel 打包成 `build/SnakeOS.iso` 后，用 `scripts\run.ps1 -Iso -Keys` 从 QEMU 的 CD-ROM（`UEFI QEMU DVD-ROM`）启动同样通过：2.0 秒进入 demo loop，四个方向键全部解码，前后截图像素差约 7470。
-- 同一个 ISO 用 `scripts\run.ps1 -Bios -Keys`（SeaBIOS，无 OVMF）启动也通过：stage1/stage2 依次打印 `e820 map collected` / `vbe linear framebuffer set` / `kernel.elf staged` / `entering 32-bit protected mode` / `long mode, boot config ready`，0.5 秒进入 demo loop；内核报告 `boot source: BIOS`、`memory map: 8 descriptors, 510 MiB conventional, 96 KiB loader-owned`、`video: 1280x1024 stride 1280 fmt BGRX fb 0xfd000000`（VBE LFB），back buffer 仍分配在 `0x100000`，四个方向键全部解码，前后截图像素差约 7417，界面副标题显示 `BIOS boot / Rust kernel`。
+- 同一套 loader/kernel 打包成 `build/SnakeOS.iso` 后，用 `scripts\run.ps1 -Iso -Keys` 从 QEMU 的 CD-ROM（`UEFI QEMU DVD-ROM`）启动同样通过：页表与自测输出与磁盘路径一致（`cr3 0x1000, 21 table pages, 242 x 2MiB + 8258 x 4KiB`，5/5），四个方向键全部解码，前后截图像素差约 7404。
+- 同一个 ISO 用 `scripts\run.ps1 -Bios -Keys`（SeaBIOS，无 OVMF）启动也通过：stage1/stage2 依次打印 `e820 map collected` / `vbe linear framebuffer set` / `kernel.elf staged` / `entering 32-bit protected mode` / `long mode, boot config ready`，0.5 秒进入 demo loop；内核报告 `boot source: BIOS`、`memory map: 8 descriptors, 510 MiB conventional, 124 KiB loader-owned`、`video: 1280x1024 stride 1280 fmt BGRX fb 0xfd000000`（VBE LFB），随后内核丢弃 stage2 的页表重建自己的：`cr3 0x100000, pml4 0x100000, 10 table pages, 253 x 2MiB + 2560 x 4KiB mappings, NX=1 WP=1`，5 项保护自测同样 5/5（`cr2` 与 UEFI 路径一致），back buffer 分配在 `0x10a000`，四个方向键全部解码，前后截图像素差约 7481。
+- `scripts\check.ps1` 对上述三条链路逐项断言共 25 项（含页表与 5 项 probe），全部 PASS。
 
 ## 已知边界 / 下一步
 
-- 内核仍然是单线程、关中断、轮询键盘；没有定时器中断、调度器、用户态、分页和系统调用。
-- 没有开分页：所有代码按 4 KiB 页身份映射运行，内核栈、back buffer、MMIO 没有页表属性区分；帧缓冲也未设置 WC/PAT。
+- 内核仍然是单线程、关中断、轮询键盘；没有定时器中断、调度器、用户态和系统调用。
+- 页表是**内核自己的**（在退出 Boot Services / 进入长模式后重建，不再借用 loader/BIOS stage2 留下的页表），但仍是**恒等映射**且仅覆盖低 4 GiB 规范地址半区：未迁高半区、未做 KASLR、不支持 4 GiB 以上物理内存；帧缓冲用 `UC`（PWT|PCD）而非 WC/PAT。
+- 所有代码仍运行在 ring 0，没有用户态隔离；`.text` 是 `R-X`（页表只读但可读，x86-64 不借助 PKU 无法做真正的 execute-only），页表页本身位于普通 `RW` 内存中，只有内核能碰到它们。
+- 页保护自测只覆盖 5 个代表性场景（写 `.text`/`.rodata`、执行 `.data`、NULL、栈 guard），不是形式化验证；自测在启动时执行一次。
 - PS/2 驱动只翻译方向键/WASD 的 make code，不做扫描码集合探测，也不支持键盘中断。
 - 字体为 Spleen 8x16（BSD-2-Clause，原生 8×16 像素字体，非缩放轮廓字），源码在 `tools/fonts/spleen-8x16.bdf`，由 `tools/gen_font.py` 生成 `kernel/src/font_data.rs`（ASCII 32–126）；范围之外显示 `?`。
 - 没有文件系统驱动、没有多核（AP）支持；`no_std`，没有 `alloc`。
-- BIOS 引导器是为 **El Torito 软盘仿真（1.44 MB）** 设计的：`BIOSBOOT.IMG` 固定 2880 扇区，内核暂存区上限 384 KiB（`kernel.elf` 目前 42 KiB）；`stage2` 只处理前 4 GiB 的 E820 区间（更大的物理内存会被截断，因为页表只恒等映射 4 GiB）。它假设 VBE 提供 32bpp direct-color 线性帧缓冲（QEMU std VGA / Bochs VBE 均满足），非标准 RGB 掩码会报错停机。
+- BIOS 引导器是为 **El Torito 软盘仿真（1.44 MB）** 设计的：`BIOSBOOT.IMG` 固定 2880 扇区，内核暂存区上限 384 KiB（`kernel.elf` 目前约 138 KiB）；`stage2` 只处理前 4 GiB 的 E820 区间（更大的物理内存会被截断，因为页表只恒等映射 4 GiB）。它假设 VBE 提供 32bpp direct-color 线性帧缓冲（QEMU std VGA / Bochs VBE 均满足），非标准 RGB 掩码会报错停机。
 - 双引导仅覆盖光盘启动路径（BIOS 走 El Torito 软盘仿真，UEFI 走 EFI section）；`build/esp.img` 仍是纯 FAT16 UEFI 磁盘镜像，没有 MBR 引导代码，不能直接被 BIOS 启动；把 ISO 直接 `dd` 到 U 盘时 BIOS 也无法从该布局启动（缺少 isohybrid MBR）。
 
-继续往上走的顺序：先在 loader 里建立页表（framebuffer 设 UC/WC、内核只读+可执行、栈加 guard page），再把 PIT/APIC 定时器和键盘中断接上，然后才是物理帧分配器之上的 `alloc`、调度器和用户态。
+继续往上走的顺序：把内核迁到高半区并为用户态/内核态拆分 PML4（继续用现有 `Mapper` 与 `PTE_USER`），再把 PIT/APIC 定时器和键盘中断接上（TSS 已就位，可加 IST 或特权级切换栈），然后是物理帧分配器之上的 `alloc`、调度器和用户态（SYSCALL/SYSRET）。

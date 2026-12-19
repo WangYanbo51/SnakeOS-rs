@@ -1,13 +1,16 @@
-//! Low-level x86-64 support: port I/O, our own GDT and IDT, exception handlers
-//! and the halt loop.
+//! Low-level x86-64 support: port I/O, control registers/MSRs, our own GDT
+//! (with a 64-bit TSS + IST stacks), IDT, exception handlers, recoverable
+//! fault probes and the halt loop.
 //!
 //! After `ExitBootServices` the firmware's GDT/IDT are still loaded but are
 //! firmware data we are about to treat as free or repurpose. We replace both
 //! before touching anything else, and install handlers for vectors 0..32 so a
 //! kernel bug produces a readable serial log (#GP/#PF RIP + CR2) instead of a
-//! silent reset.
+//! silent reset. Vectors 8 (#DF) and 14 (#PF) run on IST1 so a stack overflow
+//! or a fault while RSP is inside the unmapped stack guard is still reported.
 
 use core::arch::global_asm;
+use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::ptr;
 
@@ -32,11 +35,146 @@ pub unsafe fn outb(port: u16, value: u8) {
 }
 
 // ---------------------------------------------------------------------------
+// Control registers / MSRs / TLB
+// ---------------------------------------------------------------------------
+
+const MSR_IA32_EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const CR0_WP: u64 = 1 << 16;
+const CR4_PGE: u64 = 1 << 7;
+
+pub fn read_cr0() -> u64 {
+    let value: u64;
+    // SAFETY: CR0 is readable in ring 0.
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn write_cr0(value: u64) {
+    // SAFETY: called from ring 0 with interrupts disabled during kernel init.
+    unsafe {
+        core::arch::asm!("mov cr0, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+pub fn read_cr3() -> u64 {
+    let value: u64;
+    // SAFETY: CR3 is readable in ring 0.
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn write_cr3(value: u64) {
+    // SAFETY: `value` is a physical address of a fully populated PML4 page.
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: CR4 is readable in ring 0.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn write_cr4(value: u64) {
+    // SAFETY: called from ring 0 with interrupts disabled during kernel init.
+    unsafe {
+        core::arch::asm!("mov cr4, {}", in(reg) value, options(nostack, preserves_flags));
+    }
+}
+
+pub fn read_cr2() -> u64 {
+    let value: u64;
+    // SAFETY: CR2 is readable in ring 0.
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    core::arch::asm!(
+        "rdmsr",
+        in("ecx") msr,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack, preserves_flags)
+    );
+    ((hi as u64) << 32) | lo as u64
+}
+
+unsafe fn wrmsr(msr: u32, value: u64) {
+    core::arch::asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// Invalidate one 4 KiB translation.
+pub fn invlpg(vaddr: u64) {
+    // SAFETY: privileged instruction; only called with interrupts off.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+    }
+}
+
+/// Enable `IA32_EFER.NXE` and `CR0.WP` so NX bits and read-only pages are
+/// enforced even in ring 0. Must run before loading a page table that uses NX.
+pub fn enable_nx_and_wp() {
+    // SAFETY: EFER/CR0 writes are ring-0 only; interrupts are off and CR0.PG /
+    // EFER.LME already active from the boot hand-off.
+    unsafe {
+        let efer = rdmsr(MSR_IA32_EFER);
+        if efer & EFER_NXE == 0 {
+            wrmsr(MSR_IA32_EFER, efer | EFER_NXE);
+        }
+        let cr0 = read_cr0();
+        if cr0 & CR0_WP == 0 {
+            write_cr0(cr0 | CR0_WP);
+        }
+    }
+}
+
+pub fn nx_enabled() -> bool {
+    // SAFETY: rdmsr is ring-0 only.
+    unsafe { rdmsr(MSR_IA32_EFER) & EFER_NXE != 0 }
+}
+
+pub fn wp_enabled() -> bool {
+    read_cr0() & CR0_WP != 0
+}
+
+/// Load a fresh address space. Clearing CR4.PGE before writing CR3 makes the
+/// CR3 load flush *all* TLB entries, including firmware mappings that may
+/// have been marked global. PGE stays disabled until later milestones.
+pub fn switch_cr3(root: u64) {
+    // SAFETY: `root` is the physical PML4 of our fully built page table tree.
+    let cr4 = read_cr4();
+    if cr4 & CR4_PGE != 0 {
+        write_cr4(cr4 & !CR4_PGE);
+    }
+    write_cr3(root);
+}
+
+// ---------------------------------------------------------------------------
 // Halt loop
 // ---------------------------------------------------------------------------
 
-/// Stop the CPU in a state that still services interrupts? No: interrupts stay
-/// off and the machine is parked (useful for post-crash inspection in QEMU).
+/// Stop the CPU with interrupts disabled (useful for post-crash inspection in
+/// QEMU).
 pub fn halt_loop() -> ! {
     loop {
         // SAFETY: cli + hlt are always valid in ring 0.
@@ -47,7 +185,7 @@ pub fn halt_loop() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// GDT: flat 64-bit kernel code (0x08) and data (0x10) segments
+// GDT: kernel code (0x08), kernel data (0x10) and a 64-bit TSS (0x18)
 // ---------------------------------------------------------------------------
 
 #[repr(C, packed)]
@@ -56,22 +194,81 @@ struct DescriptorTablePointer {
     base: u64,
 }
 
-static GDT: [u64; 3] = [
+const GDT_LEN: usize = 5;
+
+struct GdtCell(UnsafeCell<[u64; GDT_LEN]>);
+// SAFETY: only written during single-threaded early init with interrupts off.
+unsafe impl Sync for GdtCell {}
+
+static GDT: GdtCell = GdtCell(UnsafeCell::new([
     0,
     // base=0 limit=0xFFFFF, access=0x9A (present, ring0, code, readable),
     // flags=0xA (granularity=4K, long mode)
     0x00AF_9A00_0000_FFFF,
     // access=0x92 (present, ring0, data, writable), flags=0xC (4K, 32-bit)
     0x00CF_9200_0000_FFFF,
-];
+    0,
+    0,
+]));
+
+// 64-bit TSS layout (104 bytes):
+//   0x00 reserved (4)
+//   0x04 RSP0, 0x0C RSP1, 0x14 RSP2
+//   0x1C reserved (8)
+//   0x24 IST1 .. IST7 (7 * 8)
+//   0x5C reserved (8), 0x64 reserved (2), 0x66 I/O map base (2)
+const TSS_SIZE: usize = 104;
+const TSS_IST1_OFFSET: usize = 0x24;
+const TSS_IOMAP_OFFSET: usize = 0x66;
+
+struct TssCell(UnsafeCell<[u8; TSS_SIZE]>);
+// SAFETY: single-threaded early init only.
+unsafe impl Sync for TssCell {}
+
+static TSS: TssCell = TssCell(UnsafeCell::new([0u8; TSS_SIZE]));
+
+#[repr(C, align(16))]
+struct IstStack([u8; 8192]);
+
+struct IstCell(UnsafeCell<IstStack>);
+// SAFETY: only accessed by the CPU on #DF/#PF and early init.
+unsafe impl Sync for IstCell {}
+
+static IST1_STACK: IstCell = IstCell(UnsafeCell::new(IstStack([0; 8192])));
+
+unsafe fn init_tss() {
+    let tss = TSS.0.get().cast::<u8>();
+    ptr::write_bytes(tss, 0, TSS_SIZE);
+    let ist1_top = (IST1_STACK.0.get().cast::<u8>() as u64 + 8192) & !0xF;
+    ptr::write_unaligned(tss.add(TSS_IST1_OFFSET).cast::<u64>(), ist1_top);
+    // Point the I/O permission bitmap past the TSS end: no bitmap present.
+    ptr::write_unaligned(tss.add(TSS_IOMAP_OFFSET).cast::<u16>(), TSS_SIZE as u16);
+}
 
 fn init_gdt() {
+    let tss_base = TSS.0.get().cast::<u8>() as u64;
+    let limit = (TSS_SIZE - 1) as u64;
+    // Available 64-bit TSS system descriptor: access 0x89, L=0, G=0.
+    let tss_low = (limit & 0xFFFF)
+        | ((tss_base & 0x00FF_FFFF) << 16)
+        | (0x89u64 << 40)
+        | (((limit >> 16) & 0xF) << 48)
+        | (((tss_base >> 24) & 0xFF) << 56);
+    let tss_high = (tss_base >> 32) & 0xFFFF_FFFF;
+
+    let gdt = GDT.0.get().cast::<u64>();
+    // SAFETY: GDT is ours; TSS descriptor occupies slots 3+4 (16 bytes).
+    unsafe {
+        ptr::write(gdt.add(3), tss_low);
+        ptr::write(gdt.add(4), tss_high);
+    }
+
     let gdtr = DescriptorTablePointer {
-        limit: (size_of::<[u64; 3]>() - 1) as u16,
-        base: GDT.as_ptr() as u64,
+        limit: (GDT_LEN * size_of::<u64>() - 1) as u16,
+        base: gdt as usize as u64,
     };
     // SAFETY: gdtr points at the static GDT above; selectors match its layout;
-    // the far return reloads CS with selector 0x08.
+    // the far return reloads CS with selector 0x08; ltr loads the TSS.
     unsafe {
         core::arch::asm!(
             "lgdt [{gdtr}]",
@@ -88,6 +285,12 @@ fn init_gdt() {
             "2:",
             gdtr = in(reg) &gdtr,
             out("rax") _,
+        );
+        core::arch::asm!(
+            "mov eax, 0x18",
+            "ltr ax",
+            out("eax") _,
+            options(preserves_flags),
         );
     }
 }
@@ -147,13 +350,75 @@ global_asm!(
     ISR_NOERR 31
 
 isr_common:
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
     mov rdi, rsp
+    mov r15, rsp
     and rsp, -16
     call exception_handler
-9:
-    cli
-    hlt
-    jmp 9b
+    mov rsp, r15
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+    "#
+);
+
+// Tiny fault-probe stubs used by the paging self-test. The recover labels are
+// entered via the exception handler redirecting the saved RIP, so the stack
+// and all other registers are exactly as they were before the faulting
+// instruction.
+global_asm!(
+    r#"
+    .section .text
+    .global probe_write_asm
+    probe_write_asm:
+        mov byte ptr [rdi], 0
+        xor eax, eax
+        ret
+
+    .global probe_write_recover
+    probe_write_recover:
+        mov eax, 1
+        ret
+
+    .global probe_exec_asm
+    probe_exec_asm:
+        call rdi
+        xor eax, eax
+        ret
+
+    .global probe_exec_recover
+    probe_exec_recover:
+        add rsp, 8
+        mov eax, 1
+        ret
     "#
 );
 
@@ -190,6 +455,11 @@ extern "C" {
     fn isr29();
     fn isr30();
     fn isr31();
+
+    fn probe_write_asm(addr: u64) -> u64;
+    fn probe_write_recover();
+    fn probe_exec_asm(addr: u64) -> u64;
+    fn probe_exec_recover();
 }
 
 static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
@@ -198,26 +468,163 @@ static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
     isr29, isr30, isr31,
 ];
 
-/// Stack layout built by `isr_common` on top of the CPU-pushed frame.
-/// (CPU pushes RIP, CS, RFLAGS; the stub pushes the vector and an error code.)
+/// Saved register state + CPU exception frame as laid out by `isr_common`.
+/// Push order: rax, rcx, rdx, rbx, rbp, rsi, rdi, r8..r15 (so r15 is at the
+/// lowest address), then the stub-pushed vector/error_code, then the
+/// CPU-pushed RIP/CS/RFLAGS.
 #[repr(C)]
+#[allow(dead_code)]
 pub struct ExceptionFrame {
-    pub vector: u64,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rdi: u64,
+    rsi: u64,
+    rbp: u64,
+    rbx: u64,
+    rdx: u64,
+    rcx: u64,
+    rax: u64,
+    vector: u64,
+    error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Recoverable fault probes (for the page-protection self-test)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct ProbeOutcome {
+    pub caught: bool,
     pub error_code: u64,
-    pub rip: u64,
-    pub cs: u64,
-    pub rflags: u64,
+    pub cr2: u64,
+}
+
+struct ProbeState {
+    active: bool,
+    recovery: u64,
+    caught: bool,
+    error_code: u64,
+    cr2: u64,
+}
+
+struct ProbeCell(UnsafeCell<ProbeState>);
+// SAFETY: single-threaded, interrupts stay disabled; only the exception
+// handler touches it while a probe is armed.
+unsafe impl Sync for ProbeCell {}
+
+static PROBE: ProbeCell = ProbeCell(UnsafeCell::new(ProbeState {
+    active: false,
+    recovery: 0,
+    caught: false,
+    error_code: 0,
+    cr2: 0,
+}));
+
+unsafe fn probe_arm(recovery: u64) {
+    let s = PROBE.0.get();
+    (*s).active = true;
+    (*s).recovery = recovery;
+    (*s).caught = false;
+    (*s).error_code = 0;
+    (*s).cr2 = 0;
+}
+
+unsafe fn probe_finish(ret: u64) -> ProbeOutcome {
+    let s = PROBE.0.get();
+    let outcome = ProbeOutcome {
+        caught: ret != 0 && (*s).caught,
+        error_code: (*s).error_code,
+        cr2: (*s).cr2,
+    };
+    (*s).active = false;
+    outcome
+}
+
+/// Write one byte to `addr`; if it causes #PF, catch it and return normally.
+pub fn probe_write_byte(addr: u64) -> ProbeOutcome {
+    let recover: unsafe extern "C" fn() = probe_write_recover;
+    unsafe {
+        probe_arm(recover as usize as u64);
+        let ret = probe_write_asm(addr);
+        probe_finish(ret)
+    }
+}
+
+/// Call `addr`; if instruction fetch faults (NX / non-present), catch it.
+pub fn probe_exec(addr: u64) -> ProbeOutcome {
+    let recover: unsafe extern "C" fn() = probe_exec_recover;
+    unsafe {
+        probe_arm(recover as usize as u64);
+        let ret = probe_exec_asm(addr);
+        probe_finish(ret)
+    }
+}
+
+/// If a probe is armed, record the fault and return the recovery RIP.
+unsafe fn probe_handle(cr2: u64, error_code: u64) -> Option<u64> {
+    let s = PROBE.0.get();
+    if !(*s).active {
+        return None;
+    }
+    (*s).caught = true;
+    (*s).error_code = error_code;
+    (*s).cr2 = cr2;
+    Some((*s).recovery)
 }
 
 #[no_mangle]
-pub extern "C" fn exception_handler(frame: *const ExceptionFrame) -> ! {
-    let f = unsafe { &*frame };
-    let cr2: u64;
-    // SAFETY: CR2 is readable in ring 0; it is only meaningful for #PF but
-    // harmless to read for every vector.
-    unsafe {
-        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+pub extern "C" fn exception_handler(frame: *mut ExceptionFrame) {
+    // SAFETY: `frame` points at our own stack layout built in `isr_common`.
+    let f = unsafe { &mut *frame };
+    let cr2 = read_cr2();
+
+    if f.vector == 14 {
+        if let Some(recovery) = unsafe { probe_handle(cr2, f.error_code) } {
+            f.rip = recovery;
+            return;
+        }
+        let err = f.error_code;
+        let p = err & 1 != 0;
+        let w = err & 2 != 0;
+        let u = err & 4 != 0;
+        let rsvd = err & 8 != 0;
+        let fetch = err & 0x10 != 0;
+        let access = if fetch {
+            "instruction fetch"
+        } else if w {
+            "write"
+        } else {
+            "read"
+        };
+        kprintln!();
+        kprintln!("[kernel] !!! PAGE FAULT !!!");
+        kprintln!(
+            "[kernel] #PF {} at cr2={:#x} ({}) rip={:#x} err={:#x} [P={} W={} U={} RSVD={} I/D={}] cs={:#x} rflags={:#x}",
+            access,
+            cr2,
+            if p { "protection violation" } else { "non-present page" },
+            f.rip,
+            err,
+            u8::from(p),
+            u8::from(w),
+            u8::from(u),
+            u8::from(rsvd),
+            u8::from(fetch),
+            f.cs,
+            f.rflags
+        );
+        halt_loop();
     }
+
     kprintln!();
     kprintln!("[kernel] !!! CPU EXCEPTION !!!");
     kprintln!(
@@ -255,12 +662,12 @@ impl IdtEntry {
         zero: 0,
     };
 
-    /// 64-bit interrupt gate, DPL 0, IST 0 (dedicated exception stack unused).
-    fn interrupt_gate(handler: u64) -> Self {
+    /// 64-bit interrupt gate, DPL 0, optional IST index (0 = none, 1 = IST1).
+    fn interrupt_gate(handler: u64, ist: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector: 0x08,
-            ist: 0,
+            ist: ist & 0x7,
             type_attr: 0x8E,
             offset_mid: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
@@ -272,11 +679,11 @@ impl IdtEntry {
 #[repr(C, align(16))]
 struct Idt([IdtEntry; 256]);
 
-struct IdtCell(core::cell::UnsafeCell<Idt>);
+struct IdtCell(UnsafeCell<Idt>);
 // SAFETY: single-threaded kernel, interrupts remain disabled while we install it.
 unsafe impl Sync for IdtCell {}
 
-static IDT: IdtCell = IdtCell(core::cell::UnsafeCell::new(Idt([IdtEntry::NULL; 256])));
+static IDT: IdtCell = IdtCell(UnsafeCell::new(Idt([IdtEntry::NULL; 256])));
 
 fn init_idt() {
     let base = IDT.0.get().cast::<IdtEntry>();
@@ -284,18 +691,24 @@ fn init_idt() {
     unsafe {
         ptr::write_bytes(base.cast::<u8>(), 0, 256 * size_of::<IdtEntry>());
         for (i, stub) in ISR_STUBS.iter().enumerate() {
-            ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as u64));
+            // #DF and #PF get their own IST stack so stack faults are still
+            // reported instead of escalating to a triple fault.
+            let ist = if i == 8 || i == 14 { 1 } else { 0 };
+            ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as u64, ist));
         }
         let idtr = DescriptorTablePointer {
             limit: (256 * size_of::<IdtEntry>() - 1) as u16,
             base: base as u64,
         };
-        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack, preserves_flags));
     }
 }
 
-/// Install our GDT and IDT. Call once, early, with interrupts disabled.
+/// Install our GDT (with TSS) and IDT. Call once, early, with interrupts off.
 pub fn init() {
+    unsafe {
+        init_tss();
+    }
     init_gdt();
     init_idt();
 }

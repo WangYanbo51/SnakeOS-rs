@@ -1,14 +1,16 @@
 //! Kernel entry: reached from the loader with `rdi = &BootConfig`, interrupts
 //! off, still on the firmware's boot-services stack. The first instructions
-//! switch to the kernel's own 64 KiB stack (in .bss, part of the image and
-//! therefore reported as LoaderCode to the kernel's memory-map consumer).
+//! switch to the kernel's own 64 KiB stack, which lives in its own page-aligned
+//! `.stack` section inside the kernel image. `kernel/linker.ld` leaves one
+//! unmapped guard page immediately below it (see `paging.rs`).
 
 use core::arch::global_asm;
 
-#[repr(C, align(16))]
+#[repr(C, align(4096))]
 pub struct Stack([u8; 64 * 1024]);
 
 #[no_mangle]
+#[link_section = ".stack"]
 static mut KERNEL_STACK: Stack = Stack([0; 64 * 1024]);
 
 global_asm!(

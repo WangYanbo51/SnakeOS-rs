@@ -19,6 +19,7 @@ mod font_data;
 mod gfx;
 mod input;
 mod mem;
+mod paging;
 mod serial;
 mod time;
 
@@ -132,6 +133,24 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         summary.conventional_bytes >> 20,
         summary.loader_bytes >> 10
     );
+
+    let paging = match paging::init(&mut phys, cfg, boot as usize as u64) {
+        Ok(info) => info,
+        Err(e) => fatal(e),
+    };
+    kprintln!(
+        "[kernel] paging: own page tables active, cr3 {:#x}, pml4 {:#x}, {} table pages, {} x 2MiB + {} x 4KiB mappings, NX={} WP={}",
+        paging.cr3,
+        paging.root,
+        paging.table_pages,
+        paging.mapped_2m,
+        paging.mapped_4k,
+        u8::from(paging.nx),
+        u8::from(paging.wp)
+    );
+    if let Err(e) = paging::selftest() {
+        fatal(e);
+    }
 
     let video = cfg.video;
     let fmt_name = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
