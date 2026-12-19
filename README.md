@@ -10,7 +10,7 @@ SnakeOS-rs
 ├─ loader/       UEFI 引导器，编译为 BOOTX64.EFI（uefi 0.42，uefi-rs）
 ├─ bios/         传统 BIOS 引导器：stage1.rs（512 字节 MBR 引导扇区）+ stage2.rs（VBE/E820/ELF/长模式跳板）+ 链接脚本
 ├─ kernel/       裸机内核，固定地址 0x0400_0000 的 ET_EXEC（x86_64-unknown-none）
-├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（构建 + 生成 ISO）、run-qemu.py（打包 + 启动 + 截图 + 断言）
+├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（构建 + 生成 ISO）、check.ps1（一键回归基线）、run-qemu.py（打包 + 启动 + 截图 + 断言）
 ├─ tools/        mkfat.py（纯 Python FAT12/FAT16 镜像生成）、mkbios.py（组装 BIOS 引导镜像）、mkiso.py（纯 Python ISO-9660 + El Torito 双平台启动）、ppm2png.py、gen_font.py（Spleen 8x16 → font_data.rs）、fetch_qemu.py
 ├─ .toolchain/   项目内 Rust 工具链（rustup/cargo，不写 C 盘用户目录）
 └─ .tools/       项目内 QEMU 与 OVMF 固件
@@ -19,6 +19,9 @@ SnakeOS-rs
 ## 快速开始
 
 ```powershell
+# 一键回归基线：编译 loader/kernel，依次验证 磁盘 UEFI / ISO UEFI / ISO BIOS 三条链路
+scripts\check.ps1
+
 # 一键：编译 loader/kernel → 生成 FAT16 磁盘镜像 → QEMU+OVMF 启动 → 截图 + 键盘验证
 scripts\run.ps1 -Keys
 
@@ -64,6 +67,15 @@ python scripts\run-qemu.py --keys
 | `build/screen-1.png` / `screen-2.png` | QEMU `screendump` 抓到的两帧画面 |
 
 `scripts/run-qemu.py --keys` 会等内核打印 `entering demo loop`，然后通过 QEMU monitor 注入 `left/up/down/right` 四个按键，检查串口日志里是否出现内核解码出的事件（`[kernel] key event: ...`），并对比前后截图。全部通过才返回 0。
+
+## 回归基线（`scripts\check.ps1`）
+
+`scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 可跳过 cargo，`-Timeout 45` 可调超时）：
+
+- 先编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none`）；
+- 依次跑三条链路并逐项断言：`uefi-disk`（`build/esp.img` + OVMF）、`uefi-iso`（`build/SnakeOS.iso` + OVMF CD-ROM）、`bios-iso`（`build/SnakeOS.iso` + SeaBIOS El Torito 软盘仿真）；
+- 每条链路检查 runner 退出码、loader/BIOS stage2 横幅、`ExitBootServices` 或长模式跳转、内核 GDT/IDT、`boot source`、视频模式与 back buffer、demo loop、4 个方向键，以及前后截图像素差 > 500；
+- 日志、串口日志和两张截图保存在 `build\baseline\`（`summary.txt` 记录 commit 与结果）；任何一项失败脚本以非 0 退出。
 
 ## 双引导 ISO（`build/SnakeOS.iso`）
 
