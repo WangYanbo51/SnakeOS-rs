@@ -1,6 +1,6 @@
 //! Low-level x86-64 support: port I/O, control registers/MSRs, our own GDT
 //! (with a 64-bit TSS + IST stacks), IDT, exception handlers, recoverable
-//! fault probes and the halt loop.
+//! fault probes, the IRQ entry stubs (vectors 32..47) and the halt loop.
 //!
 //! After `ExitBootServices` the firmware's GDT/IDT are still loaded but are
 //! firmware data we are about to treat as free or repurpose. We replace both
@@ -8,6 +8,12 @@
 //! kernel bug produces a readable serial log (#GP/#PF RIP + CR2) instead of a
 //! silent reset. Vectors 8 (#DF) and 14 (#PF) run on IST1 so a stack overflow
 //! or a fault while RSP is inside the unmapped stack guard is still reported.
+//!
+//! Vectors 32..47 are the legacy 8259 PIC IRQ lines (see `interrupts.rs`).
+//! Their stubs save the FPU/SSE state (`fxsave`) and every general-purpose
+//! register before calling `irq_dispatch`, then restore both and `iretq`. The
+//! kernel is also built with `-C no-redzone=y` (`.cargo/config.toml`), so the
+//! CPU-pushed interrupt frame can never clobber live locals below RSP.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -40,8 +46,13 @@ pub unsafe fn outb(port: u16, value: u8) {
 
 const MSR_IA32_EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
+const CR0_MP: u64 = 1 << 1;
+const CR0_EM: u64 = 1 << 2;
+const CR0_TS: u64 = 1 << 3;
 const CR0_WP: u64 = 1 << 16;
 const CR4_PGE: u64 = 1 << 7;
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
 
 pub fn read_cr0() -> u64 {
     let value: u64;
@@ -167,6 +178,67 @@ pub fn switch_cr3(root: u64) {
         write_cr4(cr4 & !CR4_PGE);
     }
     write_cr3(root);
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt flag control
+// ---------------------------------------------------------------------------
+
+/// Enable maskable interrupts. Only call once all IF=0-only init is done.
+#[inline]
+pub fn sti() {
+    // SAFETY: ring-0 instruction; no `nomem` so the compiler treats it as a
+    // barrier and does not move memory accesses across the enable.
+    unsafe {
+        core::arch::asm!("sti", options(nostack));
+    }
+}
+
+#[inline]
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: pushfq/popfq are unprivileged and net-zero on the stack.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nostack));
+    }
+    flags & (1 << 9) != 0
+}
+
+/// Disable interrupts and report whether they were enabled beforehand.
+/// Kept in a single asm block so no compiler-generated code can run between
+/// reading RFLAGS and clearing IF.
+#[inline]
+pub fn irq_save() -> bool {
+    let flags: u64;
+    // SAFETY: as above; `cli` is ring-0.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags, options(nostack));
+    }
+    flags & (1 << 9) != 0
+}
+
+/// Re-enable interrupts if `irq_save` found them enabled.
+#[inline]
+pub fn irq_restore(was_enabled: bool) {
+    if was_enabled {
+        sti();
+    }
+}
+
+/// Make sure the FPU/SSE state is usable by `fxsave`/`fxrstor` in the IRQ
+/// stubs: CR0.EM=0, CR0.MP=1, CR0.TS=0, CR4.OSFXSR=1, CR4.OSXMMEXCPT=1.
+fn init_fpu() {
+    // SAFETY: ring-0 CR0/CR4 writes during early single-threaded init.
+    let cr0 = read_cr0();
+    let want0 = (cr0 & !(CR0_EM | CR0_TS)) | CR0_MP;
+    if want0 != cr0 {
+        write_cr0(want0);
+    }
+    let cr4 = read_cr4();
+    let want4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT;
+    if want4 != cr4 {
+        write_cr4(want4);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +422,7 @@ global_asm!(
     ISR_NOERR 31
 
 isr_common:
+    fxsave [rip + isr_fx_area]
     push rax
     push rcx
     push rdx
@@ -385,8 +458,96 @@ isr_common:
     pop rdx
     pop rcx
     pop rax
+    fxrstor [rip + isr_fx_area]
     add rsp, 16
     iretq
+
+    .section .bss
+    .balign 16
+isr_fx_area:
+    .space 512
+    "#
+);
+
+// IRQ stubs for the legacy 8259 PIC: vectors 32..47. Each stub pushes a dummy
+// error code plus its vector number so the stack layout matches
+// `ExceptionFrame`, then `irq_common` saves the FPU/SSE state and all
+// general-purpose registers, calls `irq_dispatch(frame)` and restores
+// everything before `iretq`. Interrupt gates clear IF, so handlers never nest
+// and one static fxsave area is enough.
+global_asm!(
+    r#"
+    .section .text
+    .macro IRQ n
+    .global irq\n
+    irq\n:
+        push 0
+        push \n
+        jmp irq_common
+    .endm
+
+    IRQ 32
+    IRQ 33
+    IRQ 34
+    IRQ 35
+    IRQ 36
+    IRQ 37
+    IRQ 38
+    IRQ 39
+    IRQ 40
+    IRQ 41
+    IRQ 42
+    IRQ 43
+    IRQ 44
+    IRQ 45
+    IRQ 46
+    IRQ 47
+
+irq_common:
+    fxsave [rip + irq_fx_area]
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    mov r15, rsp
+    and rsp, -16
+    call irq_dispatch
+    mov rsp, r15
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    fxrstor [rip + irq_fx_area]
+    add rsp, 16
+    iretq
+
+    .section .bss
+    .balign 16
+irq_fx_area:
+    .space 512
     "#
 );
 
@@ -460,7 +621,30 @@ extern "C" {
     fn probe_write_recover();
     fn probe_exec_asm(addr: u64) -> u64;
     fn probe_exec_recover();
+
+    fn irq32();
+    fn irq33();
+    fn irq34();
+    fn irq35();
+    fn irq36();
+    fn irq37();
+    fn irq38();
+    fn irq39();
+    fn irq40();
+    fn irq41();
+    fn irq42();
+    fn irq43();
+    fn irq44();
+    fn irq45();
+    fn irq46();
+    fn irq47();
 }
+
+/// IRQ stub table indexed by `vector - 32` (master PIC IRQ0..7, slave 8..15).
+static IRQ_STUBS: [unsafe extern "C" fn(); 16] = [
+    irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39, irq40, irq41, irq42, irq43, irq44, irq45,
+    irq46, irq47,
+];
 
 static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
     isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7, isr8, isr9, isr10, isr11, isr12, isr13, isr14,
@@ -475,26 +659,26 @@ static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
 #[repr(C)]
 #[allow(dead_code)]
 pub struct ExceptionFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rdi: u64,
-    rsi: u64,
-    rbp: u64,
-    rbx: u64,
-    rdx: u64,
-    rcx: u64,
-    rax: u64,
-    vector: u64,
-    error_code: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +880,11 @@ fn init_idt() {
             let ist = if i == 8 || i == 14 { 1 } else { 0 };
             ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as u64, ist));
         }
+        // Vectors 32..47: external IRQ lines from the 8259 PIC (IRQ0..15).
+        // Interrupt gates (0x8E: present, DPL 0, clears IF), IST 0.
+        for (i, stub) in IRQ_STUBS.iter().enumerate() {
+            ptr::write(base.add(32 + i), IdtEntry::interrupt_gate(*stub as u64, 0));
+        }
         let idtr = DescriptorTablePointer {
             limit: (256 * size_of::<IdtEntry>() - 1) as u16,
             base: base as u64,
@@ -706,6 +895,7 @@ fn init_idt() {
 
 /// Install our GDT (with TSS) and IDT. Call once, early, with interrupts off.
 pub fn init() {
+    init_fpu();
     unsafe {
         init_tss();
     }

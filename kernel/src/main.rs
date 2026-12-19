@@ -7,7 +7,9 @@
 //! Ground rules kept throughout:
 //! - never touch the firmware's IDT/GDT/stack; build our own first,
 //! - no printing or service calls after hand-off (serial + our framebuffer),
-//! - interrupts stay disabled; input is polled with bounded waits,
+//! - interrupts stay disabled until all IF=0-only init (GDT/IDT, page tables,
+//!   self-test) is done; then the 8259 PIC + PIT + PS/2 IRQ1 take over,
+//! - interrupt handlers never draw, print normal logs or allocate,
 //! - no static multi-megabyte buffers: memory comes from the UEFI map.
 
 #![no_std]
@@ -18,6 +20,7 @@ mod entry;
 mod font_data;
 mod gfx;
 mod input;
+mod interrupts;
 mod mem;
 mod paging;
 mod serial;
@@ -29,7 +32,7 @@ use core::panic::PanicInfo;
 use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC};
 
 use gfx::{Gfx, TextWriter};
-use input::{Key, Keyboard};
+use input::Key;
 use mem::PhysAllocator;
 
 // ---------------------------------------------------------------------------
@@ -174,7 +177,12 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         gfx.back_buffer_pages(),
         gfx.back_buffer_addr()
     );
-    kprintln!("[kernel] entering demo loop (polling keyboard; interrupts off)");
+
+    // Interrupt path: everything above ran with IF=0 (paging self-test relies
+    // on it). Now bring up PIC -> PIT -> 8042, log readiness, then enable
+    // interrupts and enter the 60 fps loop.
+    interrupts::init();
+    kprintln!("[kernel] entering demo loop (60 fps PIT timer, PS/2 IRQ1 keyboard, interrupts on)");
 
     let info = Info {
         descriptors: summary.descriptors,
@@ -183,8 +191,8 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         back_buffer_addr: gfx.back_buffer_addr(),
     };
 
-    let mut kb = Keyboard::new();
-    run_demo(&mut gfx, &mut kb, cfg, &info)
+    cpu::sti();
+    run_demo(&mut gfx, cfg, &info)
 }
 
 /// Screen geometry derived from the actual framebuffer size.
@@ -234,7 +242,7 @@ impl Layout {
     }
 }
 
-fn run_demo(gfx: &mut Gfx, kb: &mut Keyboard, cfg: &BootConfig, info: &Info) -> ! {
+fn run_demo(gfx: &mut Gfx, cfg: &BootConfig, info: &Info) -> ! {
     let l = Layout::new(gfx.width() as i32, gfx.height() as i32);
     let inner_w = l.pf_w - 4;
     let inner_h = l.pf_h - 4;
@@ -244,11 +252,11 @@ fn run_demo(gfx: &mut Gfx, kb: &mut Keyboard, cfg: &BootConfig, info: &Info) -> 
     let mut vx = 3i32;
     let mut vy = 2i32;
     let mut frames: u64 = 0;
+    let mut ticks_logged = false;
 
     loop {
-        // Input: drain everything that arrived since the last frame.
-        kb.poll();
-        while let Some(key) = kb.pop() {
+        // Input: drain everything IRQ1 queued since the last frame.
+        while let Some(key) = input::pop() {
             let step = 28;
             match key {
                 Key::Left => bx = (bx - step).max(0),
@@ -259,7 +267,7 @@ fn run_demo(gfx: &mut Gfx, kb: &mut Keyboard, cfg: &BootConfig, info: &Info) -> 
             kprintln!("[kernel] key event: {:?} -> box {},{}", key, bx, by);
         }
 
-        // Autonomous bounce inside the play field.
+        // Autonomous bounce inside the play field (one step per 60 Hz frame).
         bx += vx;
         by += vy;
         if bx <= 0 {
@@ -281,7 +289,14 @@ fn run_demo(gfx: &mut Gfx, kb: &mut Keyboard, cfg: &BootConfig, info: &Info) -> 
         gfx.present();
 
         frames = frames.wrapping_add(1);
-        time::delay_cycles(1_500_000);
+        // One-time proof that IRQ0 is really ticking (never per-tick logging).
+        if !ticks_logged && time::ticks() >= 60 {
+            kprintln!("[kernel] timer: ticks alive (tick={})", time::ticks());
+            ticks_logged = true;
+        }
+        // Fixed 60 fps cadence: sleep (`sti; hlt`) until this frame's absolute
+        // deadline. Deadlines come from the frame index, so they never drift.
+        time::wait_until_us(time::frame_deadline_us(frames));
     }
 }
 

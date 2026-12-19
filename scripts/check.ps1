@@ -187,6 +187,22 @@ try {
         [void]$checks.Add(@{ Name = "video mode reported"; Pass = (Test-Marker $text "\[kernel\] video: \d+x\d+ stride \d+ fmt ") })
         [void]$checks.Add(@{ Name = "back buffer allocated"; Pass = (Test-Marker $text "\[kernel\] back buffer: \d+ KiB") })
         [void]$checks.Add(@{ Name = "demo loop reached"; Pass = (Test-Marker $text "\[kernel\] entering demo loop") })
+        [void]$checks.Add(@{
+            Name = "PIC remapped 0x20/0x28, PIT 1000 Hz, IRQ0/IRQ1 unmasked"
+            Pass = (Test-Marker $text "\[kernel\] irq: PIC remapped to 0x20/0x28, PIT 1000 Hz, unmask IRQ0/IRQ1")
+        })
+        [void]$checks.Add(@{
+            Name = "PS/2 keyboard on IRQ1 (8042 flushed)"
+            Pass = (Test-Marker $text "\[kernel\] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed")
+        })
+        [void]$checks.Add(@{
+            Name = "PIT ticks alive (tick > 0)"
+            Pass = (Test-Marker $text "\[kernel\] timer: ticks alive \(tick=[1-9]\d*\)")
+        })
+        [void]$checks.Add(@{
+            Name = "no exceptions / unexpected IRQs"
+            Pass = (-not (Test-Marker $text "!!! (CPU EXCEPTION|PAGE FAULT|PANIC) !!!|irq: unexpected vector"))
+        })
         [void]$checks.Add(@{ Name = "4 key events decoded"; Pass = (Test-Marker $text "kernel decoded 4 key event\(s\)") })
         foreach ($k in @("Left", "Up", "Down", "Right")) {
             [void]$checks.Add(@{

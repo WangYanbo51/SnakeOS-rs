@@ -1,2 +1,4 @@
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "panic=abort"]
+# no-redzone: an interrupt/exception frame is pushed below RSP by the CPU, so
+# the kernel must never keep live data in the SysV red zone (stage 1a).
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "panic=abort", "-C", "no-redzone=y"]
