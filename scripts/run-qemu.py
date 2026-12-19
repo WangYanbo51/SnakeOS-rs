@@ -122,6 +122,25 @@ def main():
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
+        "--irq",
+        choices=["auto", "legacy", "apic"],
+        default="auto",
+        help="IRQ/timer backend hint passed to the kernel via QEMU fw_cfg "
+             "(legacy = PIC/PIT only, apic = APIC-only, auto = kernel detects)",
+    )
+    ap.add_argument(
+        "--x2apic",
+        action="store_true",
+        help="expose x2APIC to the guest CPU (-cpu qemu64,+x2apic)",
+    )
+    ap.add_argument(
+        "--action",
+        choices=["poweroff", "reboot"],
+        default=None,
+        help="ask the kernel (via fw_cfg) to power off or reboot through ACPI "
+             "right after init, then check that QEMU exits cleanly",
+    )
+    ap.add_argument(
         "--interactive",
         action="store_true",
         help="keep QEMU running after the kernel reaches the demo loop; wait until the window is closed or Ctrl+C",
@@ -152,6 +171,12 @@ def main():
         "-smp", "1",
         "-no-reboot",
     ]
+    if args.x2apic:
+        cmd += ["-cpu", "qemu64,+x2apic"]
+    if args.irq != "auto":
+        cmd += ["-fw_cfg", f"name=opt/snakeos/mode,string={args.irq}"]
+    if args.action:
+        cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={args.action}"]
     if args.bios:
         print("[run] firmware: SeaBIOS (legacy BIOS boot, El Torito floppy emulation)")
     else:
@@ -189,6 +214,33 @@ def main():
     keys_ok = True
     mon = None
     expected_source = b"boot source: BIOS" if args.bios else b"boot source: UEFI"
+    if args.action:
+        # ACPI shutdown/reset test: the kernel powers off or resets right after
+        # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
+        try:
+            rc = proc.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            rc = None
+            proc.kill()
+            proc.wait()
+        data = ""
+        if os.path.exists(serial_log):
+            data = open(serial_log, "rb").read().decode("utf-8", "replace")
+        marker = f"[kernel] acpi: {args.action} requested via fw_cfg"
+        saw = marker in data
+        print(f"[run] ACPI {args.action}: qemu exit={rc}, marker={'yes' if saw else 'no'}")
+        if os.path.exists(serial_log):
+            print("---- serial.log ----")
+            print(data)
+            print("--------------------")
+        if proc.stderr is not None:
+            err = proc.stderr.read().decode("utf-8", "replace").strip()
+            if err:
+                print("[qemu stderr]", err[:2000])
+        if rc == 0 and saw:
+            return
+        print("[run] FAILED: ACPI action test")
+        sys.exit(1)
     try:
         deadline = time.time() + args.timeout
         ready_at = None

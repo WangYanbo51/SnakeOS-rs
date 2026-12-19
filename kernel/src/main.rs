@@ -8,17 +8,22 @@
 //! - never touch the firmware's IDT/GDT/stack; build our own first,
 //! - no printing or service calls after hand-off (serial + our framebuffer),
 //! - interrupts stay disabled until all IF=0-only init (GDT/IDT, page tables,
-//!   self-test) is done; then the 8259 PIC + PIT + PS/2 IRQ1 take over,
+//!   self-test, ACPI parsing) is done; then either the legacy 8259 PIC + PIT
+//!   or the modern LAPIC + IOAPIC + LAPIC timer take over,
 //! - interrupt handlers never draw, print normal logs or allocate,
 //! - no static multi-megabyte buffers: memory comes from the UEFI map.
 
 #![no_std]
 #![no_main]
 
+mod acpi;
+mod apic;
 mod cpu;
 mod entry;
 mod font_data;
+mod fwcfg;
 mod gfx;
+mod hpet;
 mod input;
 mod interrupts;
 mod mem;
@@ -155,6 +160,10 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         fatal(e);
     }
 
+    // ACPI tables (RSDP -> RSDT/XSDT -> MADT/FADT/MCFG/HPET + DSDT _S5_).
+    // Maps table pages and the LAPIC/IOAPIC/HPET MMIO windows UC on demand.
+    let acpi = acpi::init(&mut phys, cfg.acpi_rsdp, paging.root);
+
     let video = cfg.video;
     let fmt_name = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
     kprintln!(
@@ -179,10 +188,26 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     );
 
     // Interrupt path: everything above ran with IF=0 (paging self-test relies
-    // on it). Now bring up PIC -> PIT -> 8042, log readiness, then enable
-    // interrupts and enter the 60 fps loop.
-    interrupts::init();
-    kprintln!("[kernel] entering demo loop (60 fps PIT timer, PS/2 IRQ1 keyboard, interrupts on)");
+    // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
+    // legacy PIC/PIT backend, log readiness, then enable interrupts and enter
+    // the 60 fps loop.
+    interrupts::init(acpi);
+
+    // Optional test hook from the QEMU harness (fw_cfg): exercise the ACPI
+    // poweroff / reset paths right after the interrupt path is ready.
+    if let Some(action) = fwcfg::action() {
+        kprintln!("[kernel] acpi: {} requested via fw_cfg", action.as_str());
+        match action {
+            fwcfg::Action::Poweroff => acpi::poweroff(),
+            fwcfg::Action::Reboot => acpi::reboot(),
+        }
+    }
+
+    let loop_note = match interrupts::backend() {
+        interrupts::Backend::Apic => "60 fps LAPIC timer, PS/2 via IOAPIC GSI1, interrupts on",
+        interrupts::Backend::Pic => "60 fps PIT timer, PS/2 IRQ1 keyboard, interrupts on",
+    };
+    kprintln!("[kernel] entering demo loop ({})", loop_note);
 
     let info = Info {
         descriptors: summary.descriptors,
@@ -402,6 +427,14 @@ fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: 
             "not published by firmware"
         );
     }
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "irq");
+    let irq_desc = match interrupts::backend() {
+        interrupts::Backend::Apic => "APIC: LAPIC timer + IOAPIC GSI1 (PIC/PIT unused)",
+        interrupts::Backend::Pic => "PIC 8259 + PIT 1000 Hz (compatibility backend)",
+    };
+    gfx.draw_text(value_x, y as usize, 1, TEXT, irq_desc);
 
     // ---- play field -------------------------------------------------------
     gfx.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);

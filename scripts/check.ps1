@@ -3,10 +3,12 @@ param(
     [switch]$SkipBuild
 )
 # One-command baseline regression for SnakeOS-rs.
-# Builds loader + kernel, then boots and asserts three paths:
-#   1. uefi-disk : build/esp.img under OVMF
-#   2. uefi-iso  : build/SnakeOS.iso under OVMF (CD-ROM)
-#   3. bios-iso  : build/SnakeOS.iso under SeaBIOS (El Torito floppy emulation)
+# Builds loader + kernel, then boots and asserts both interrupt backends:
+#   1. uefi-disk : build/esp.img under OVMF (legacy PIC/PIT backend)
+#   2. uefi-iso  : build/SnakeOS.iso under OVMF CD-ROM (APIC-only + x2APIC)
+#   3. bios-iso  : build/SnakeOS.iso under SeaBIOS El Torito (legacy PIC/PIT)
+#   4. bios-apic : same BIOS ISO, no fw_cfg hint (auto -> APIC/xAPIC)
+#   5. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 # Logs and screenshots are kept in build\baseline\.
 # Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
 $ErrorActionPreference = "Continue"  # cargo writes progress to stderr
@@ -98,23 +100,42 @@ try {
     $modes = @(
         @{
             Name = "uefi-disk"
-            Label = "UEFI disk image (OVMF + virtio-blk)"
+            Label = "UEFI disk image (OVMF + virtio-blk, legacy PIC/PIT)"
             Source = "UEFI"
             Kind = "UEFI"
-            RunArgs = @("--keys", "--timeout", $timeoutText)
+            Backend = "legacy"
+            Hint = "legacy"
+            X2Apic = $false
+            RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "legacy")
         },
         @{
             Name = "uefi-iso"
-            Label = "UEFI ISO (OVMF + CD-ROM)"
+            Label = "UEFI ISO (OVMF + CD-ROM, APIC-only, x2APIC)"
             Source = "UEFI"
             Kind = "UEFI"
-            RunArgs = @("--iso", "--keys", "--timeout", $timeoutText)
+            Backend = "apic"
+            Hint = "apic"
+            X2Apic = $true
+            RunArgs = @("--iso", "--keys", "--timeout", $timeoutText, "--irq", "apic", "--x2apic")
         },
         @{
             Name = "bios-iso"
-            Label = "BIOS ISO (SeaBIOS + El Torito floppy emulation)"
+            Label = "BIOS ISO (SeaBIOS + El Torito floppy, legacy PIC/PIT)"
             Source = "BIOS"
             Kind = "BIOS"
+            Backend = "legacy"
+            Hint = "legacy"
+            X2Apic = $false
+            RunArgs = @("--bios", "--keys", "--timeout", $timeoutText, "--irq", "legacy")
+        },
+        @{
+            Name = "bios-apic"
+            Label = "BIOS ISO (SeaBIOS + El Torito floppy, auto -> APIC)"
+            Source = "BIOS"
+            Kind = "BIOS"
+            Backend = "apic"
+            Hint = $null
+            X2Apic = $false
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText)
         }
     )
@@ -187,16 +208,83 @@ try {
         [void]$checks.Add(@{ Name = "video mode reported"; Pass = (Test-Marker $text "\[kernel\] video: \d+x\d+ stride \d+ fmt ") })
         [void]$checks.Add(@{ Name = "back buffer allocated"; Pass = (Test-Marker $text "\[kernel\] back buffer: \d+ KiB") })
         [void]$checks.Add(@{ Name = "demo loop reached"; Pass = (Test-Marker $text "\[kernel\] entering demo loop") })
+
+        # ---- ACPI tables (both backends parse them) --------------------------
         [void]$checks.Add(@{
-            Name = "PIC remapped 0x20/0x28, PIT 1000 Hz, IRQ0/IRQ1 unmasked"
-            Pass = (Test-Marker $text "\[kernel\] irq: PIC remapped to 0x20/0x28, PIT 1000 Hz, unmask IRQ0/IRQ1")
+            Name = "ACPI RSDP -> XSDT/RSDT parsed"
+            Pass = (Test-Marker $text "\[kernel\] acpi: rsdp 0x[0-9a-f]+ rev \d+, (xsdt|rsdt) 0x[0-9a-f]+ \(\d+ tables\)")
         })
+        [void]$checks.Add(@{
+            Name = "ACPI MADT: LAPIC + IOAPIC + ISO count"
+            Pass = (Test-Marker $text "\[kernel\] acpi: MADT lapic 0xfee00000, \d+ cpu\(s\), \d+ ioapic\(s\) @ 0xfec00000 gsi_base 0, \d+ iso\(s\)")
+        })
+        [void]$checks.Add(@{
+            Name = "ACPI MADT ISO: ISA IRQ0 -> GSI2"
+            Pass = (Test-Marker $text "\[kernel\] acpi: MADT ISO isa0 -> gsi2 flags 0x0")
+        })
+        [void]$checks.Add(@{
+            Name = "ACPI FADT: PM1a_CNT/PM timer/reset/_S5 parsed"
+            Pass = (Test-Marker $text "\[kernel\] acpi: FADT pm1a_cnt 0x604 len 2, pm_tmr 0x608, reset 0xcf9=0x[0-9a-f]+, s5 slp_typ=0")
+        })
+        [void]$checks.Add(@{
+            Name = "ACPI MCFG: ECAM base parsed"
+            Pass = (Test-Marker $text "\[kernel\] acpi: MCFG base 0x[0-9a-f]+ \(1 segment\(s\)\)")
+        })
+        [void]$checks.Add(@{
+            Name = "ACPI HPET: MMIO mapped UC, counter enabled"
+            Pass = (Test-Marker $text "\[kernel\] acpi: HPET base 0xfed00000, period \d+ ns \(\d+ MHz\), 3 timers, counter enabled")
+        })
+
+        # ---- IRQ/timer backend specific -------------------------------------
+        if ($mode.Backend -eq "legacy") {
+            [void]$checks.Add(@{
+                Name = "fw_cfg hint = legacy (PIC/PIT)"
+                Pass = (Test-Marker $text "\[kernel\] fw_cfg: irq mode hint `"legacy`"")
+            })
+            [void]$checks.Add(@{
+                Name = "PIC remapped 0x20/0x28, PIT 1000 Hz, IRQ0/IRQ1 unmasked"
+                Pass = (Test-Marker $text "\[kernel\] irq: PIC remapped to 0x20/0x28, PIT 1000 Hz, unmask IRQ0/IRQ1")
+            })
+            [void]$checks.Add(@{
+                Name = "legacy backend: no APIC/LAPIC timer initialised"
+                Pass = (-not (Test-Marker $text "irq: backend=apic|LAPIC timer calibrated|LAPIC timer \+ IOAPIC"))
+            })
+        } else {
+            if ($mode.Hint) {
+                [void]$checks.Add(@{
+                    Name = "fw_cfg hint = apic (APIC-only)"
+                    Pass = (Test-Marker $text "\[kernel\] fw_cfg: irq mode hint `"apic`"")
+                })
+            } else {
+                [void]$checks.Add(@{
+                    Name = "fw_cfg: no hint, auto-selected APIC"
+                    Pass = (Test-Marker $text "\[kernel\] fw_cfg: no irq mode hint \(auto\)")
+                })
+            }
+            $x2 = if ($mode.X2Apic) { "1" } else { "0" }
+            [void]$checks.Add(@{
+                Name = "APIC backend active (x2apic=$x2), 8259 masked"
+                Pass = (Test-Marker $text ("\[kernel\] irq: backend=apic \(x2apic=" + $x2 + "\), LAPIC 0xfee00000 id \d+, SVR 0x12f spurious vec 47, 8259 masked"))
+            })
+            [void]$checks.Add(@{
+                Name = "IOAPIC: GSI1 -> vector 33 (edge, high)"
+                Pass = (Test-Marker $text "\[kernel\] apic: IOAPIC at 0xfec00000, \d+ redir entries, GSI1 -> vector 33 \(edge, high, dest \d+\)")
+            })
+            [void]$checks.Add(@{
+                Name = "LAPIC timer calibrated via HPET/PM timer @ 1000 Hz"
+                Pass = (Test-Marker $text "\[kernel\] apic: LAPIC timer calibrated [1-9]\d* counts/ms via (HPET|PM timer), divider 16, periodic 1000 Hz on vector 32")
+            })
+            [void]$checks.Add(@{
+                Name = "APIC-only: PIC/PIT never initialised"
+                Pass = (-not (Test-Marker $text "PIC remapped to 0x20/0x28|PIT 1000 Hz|60 fps PIT timer"))
+            })
+        }
         [void]$checks.Add(@{
             Name = "PS/2 keyboard on IRQ1 (8042 flushed)"
             Pass = (Test-Marker $text "\[kernel\] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed")
         })
         [void]$checks.Add(@{
-            Name = "PIT ticks alive (tick > 0)"
+            Name = "timer ticks alive (tick > 0)"
             Pass = (Test-Marker $text "\[kernel\] timer: ticks alive \(tick=[1-9]\d*\)")
         })
         [void]$checks.Add(@{
@@ -243,6 +331,62 @@ try {
         $status = "FAIL"
         if ($modePass) { $status = "PASS" }
         [void]$summary.Add(("{0,-9} {1}  (pixels changed: {2})" -f $name, $status, $diffVal))
+    }
+
+    # ---- ACPI poweroff / reboot through fw_cfg action hooks ----------------
+    $actionModes = @(
+        @{ Name = "acpi-poweroff"; Action = "poweroff" },
+        @{ Name = "acpi-reboot"; Action = "reboot" }
+    )
+    foreach ($am in $actionModes) {
+        $name = $am.Name
+        $action = $am.Action
+        Write-Host ""
+        Write-Host "[baseline] running $name (ACPI $action on APIC-only backend, UEFI disk)"
+        $logPath = Join-Path $baseline "$name.log"
+        $runArgs = @($runner, "--irq", "apic", "--action", $action, "--timeout", $timeoutText)
+        $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
+        $text = $r.Text
+        $serial = Join-Path $buildDir "serial.log"
+        if (Test-Path $serial) {
+            Copy-Item $serial (Join-Path $baseline "$name.serial.log") -Force
+        }
+
+        $checks = New-Object System.Collections.ArrayList
+        [void]$checks.Add(@{ Name = "QEMU runner exit 0"; Pass = ($r.ExitCode -eq 0) })
+        [void]$checks.Add(@{
+            Name = "QEMU exited cleanly on ACPI $action"
+            Pass = (Test-Marker $text ("\[run\] ACPI " + $action + ": qemu exit=0, marker=yes"))
+        })
+        [void]$checks.Add(@{
+            Name = "kernel reached ACPI $action hook"
+            Pass = (Test-Marker $text ("\[kernel\] acpi: " + $action + " requested via fw_cfg"))
+        })
+        [void]$checks.Add(@{
+            Name = "ACPI $action ran on APIC-only backend"
+            Pass = (Test-Marker $text "\[kernel\] irq: backend=apic \(x2apic=0\)")
+        })
+
+        $actionPass = $true
+        foreach ($c in $checks) {
+            if ($c.Pass) {
+                Write-Host ("  [PASS] " + $c.Name)
+            } else {
+                Write-Host ("  [FAIL] " + $c.Name)
+                $actionPass = $false
+            }
+        }
+        if (-not $actionPass) {
+            $failed = $true
+            Write-Host "  --- tail of $logPath ---"
+            ($text -split "`n" | Select-Object -Last 20) | ForEach-Object { Write-Host ("  " + $_) }
+        } else {
+            Write-Host "  [OK] $name"
+        }
+
+        $status = "FAIL"
+        if ($actionPass) { $status = "PASS" }
+        [void]$summary.Add(("{0,-13} {1}  (QEMU exited 0)" -f $name, $status))
     }
 
     $resultWord = "FAIL"

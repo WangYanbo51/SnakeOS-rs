@@ -1,20 +1,28 @@
-//! Compatibility interrupt path: 8259 PIC remap + IRQ dispatch.
+//! Unified interrupt path with two interchangeable backends:
 //!
-//! Vectors 32..47 are wired to the legacy 8259A PIC pair (master 0x20/0x21,
-//! slave 0xA0/0xA1) remapped away from the CPU exception vectors:
+//! - **Legacy (`Backend::Pic`)**: 8259A PIC pair remapped to vectors 32..47
+//!   (master 0x20/0x21, slave 0xA0/0xA1). IRQ0 -> vector 32 (PIT tick),
+//!   IRQ1 -> vector 33 (PS/2 keyboard); the rest stay masked.
+//! - **Modern (`Backend::Apic`)**: LAPIC + IOAPIC. The 8259 lines are masked
+//!   (never remapped), the LAPIC timer runs on vector 32 and the PS/2
+//!   keyboard arrives from IOAPIC GSI1 (resolved through the MADT ISO table)
+//!   on vector 33. Vector 47 is the LAPIC spurious vector and needs no EOI.
 //!
-//!   master: IRQ0..7  -> vectors 32..39   (PIT on IRQ0, PS/2 keyboard on IRQ1)
-//!   slave : IRQ8..15 -> vectors 40..47   (masked for now)
+//! Selection order in `init()`: an optional fw_cfg hint (`legacy` / `apic` /
+//! `auto`) from the regression harness; without a hint the kernel picks APIC
+//! when CPUID and ACPI MADT advertise a usable LAPIC + IOAPIC, otherwise it
+//! stays on the PIC/PIT compatibility path.
 //!
-//! Only IRQ0 and IRQ1 are unmasked. The stubs in `cpu.rs` save the full
-//! register + FPU state and call `irq_dispatch(frame)`; handlers must not
-//! draw, print normal logs or allocate. An unexpected vector is logged once,
-//! masked on the PIC and acknowledged so the machine keeps running.
-//!
-//! The modern APIC/IOAPIC backend (stage 1b) will feed the same
-//! `irq_dispatch` entry point.
+//! Both backends share the IDT gates 32..47 and the `irq_dispatch` entry
+//! point; the stubs in `cpu.rs` save the full register + FPU state and
+//! handlers must not draw, print normal logs or allocate.
 
-use crate::cpu::{inb, outb, ExceptionFrame};
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use crate::acpi::AcpiInfo;
+use crate::apic;
+use crate::cpu::{self, inb, outb, ExceptionFrame};
+use crate::fwcfg::{self, ModeHint};
 use crate::input;
 use crate::time;
 use crate::kprintln;
@@ -33,11 +41,39 @@ const IRQ_BASE: u64 = 32;
 const PIC1_OFFSET: u8 = 0x20;
 const PIC2_OFFSET: u8 = 0x28;
 
+/// Vectors shared by both backends.
+const VECTOR_TIMER: u64 = 32;
+const VECTOR_KEYBOARD: u64 = 33;
+const VECTOR_SPURIOUS: u64 = apic::SPURIOUS_VECTOR as u64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Pic,
+    Apic,
+}
+
+const BACKEND_PIC: u8 = 0;
+const BACKEND_APIC: u8 = 1;
+static BACKEND: AtomicU8 = AtomicU8::new(BACKEND_PIC);
+
+/// Active interrupt backend.
+pub fn backend() -> Backend {
+    if BACKEND.load(Ordering::Relaxed) == BACKEND_APIC {
+        Backend::Apic
+    } else {
+        Backend::Pic
+    }
+}
+
 #[inline]
 unsafe fn io_wait() {
     // Port 0x80 (POST) is a classic short delay between PIC ICW writes.
     outb(0x80, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Legacy 8259 PIC backend
+// ---------------------------------------------------------------------------
 
 /// Full ICW1..ICW4 re-initialisation of both PICs with every line masked.
 fn remap_pic() {
@@ -70,6 +106,17 @@ fn remap_pic() {
     }
 }
 
+/// Mask every 8259 line without remapping it (APIC backend: the PIC must
+/// never deliver anything, and its reset vectors 0x08..0x0F overlap the CPU
+/// exception vectors).
+fn mask_pic_all() {
+    // SAFETY: port I/O in ring 0 during single-threaded init.
+    unsafe {
+        outb(PIC1_DATA, 0xFF);
+        outb(PIC2_DATA, 0xFF);
+    }
+}
+
 /// Clear the mask bit for `irq` (0..15).
 fn unmask(irq: u64) {
     // SAFETY: port I/O in ring 0 during init.
@@ -96,8 +143,8 @@ fn mask(irq: u64) {
     }
 }
 
-/// End-of-interrupt: slave first, then master.
-fn eoi(irq: u64) {
+/// Legacy end-of-interrupt: slave first, then master.
+fn pic_eoi(irq: u64) {
     // SAFETY: port I/O in ring 0.
     unsafe {
         if irq >= 8 {
@@ -107,19 +154,106 @@ fn eoi(irq: u64) {
     }
 }
 
-/// Initialise the compatibility interrupt path. Call after `cpu::init` (IDT
-/// gates 32..47 installed) and `Gfx::new`, with interrupts still disabled.
-/// Order: PIC remap -> PIT -> 8042 keyboard flush -> unmask IRQ0/IRQ1.
-pub fn init() {
+/// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask IRQ0/IRQ1.
+fn init_legacy() {
     remap_pic();
     time::init_pit();
     input::init();
     unmask(0); // IRQ0: 8254 PIT
     unmask(1); // IRQ1: PS/2 keyboard
+    BACKEND.store(BACKEND_PIC, Ordering::Relaxed);
     kprintln!(
         "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1",
         time::TICK_HZ
     );
+}
+
+/// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1 -> LAPIC
+/// timer -> 8042 keyboard. Returns an error without touching the PIC remap
+/// state so the caller can fall back to the legacy backend.
+fn try_init_apic(acpi: &AcpiInfo) -> Result<(), &'static str> {
+    mask_pic_all();
+    let ai = match apic::init(acpi) {
+        Ok(ai) => ai,
+        Err(e) => {
+            apic::shutdown();
+            return Err(e);
+        }
+    };
+    // ISA IRQ1 (PS/2 keyboard) -> GSI via MADT ISO (QEMU: GSI1) -> vector 33.
+    let gsi = match apic::route_isa_irq(1, VECTOR_KEYBOARD as u8) {
+        Ok(gsi) => gsi,
+        Err(e) => {
+            apic::shutdown();
+            return Err(e);
+        }
+    };
+    let timer = match time::init_lapic_timer() {
+        Ok(t) => t,
+        Err(e) => {
+            apic::shutdown();
+            return Err(e);
+        }
+    };
+    input::init();
+    BACKEND.store(BACKEND_APIC, Ordering::Relaxed);
+
+    kprintln!(
+        "[kernel] irq: backend=apic (x2apic={}), LAPIC {:#x} id {}, SVR {:#x} spurious vec {}, 8259 masked",
+        u8::from(ai.x2apic),
+        ai.lapic_base,
+        ai.lapic_id,
+        0x100 | ai.spurious_vector as u32,
+        ai.spurious_vector
+    );
+    kprintln!(
+        "[kernel] apic: IOAPIC at {:#x}, {} redir entries, GSI{} -> vector 33 (edge, high, dest {})",
+        ai.ioapic_addr,
+        ai.ioapic_entries,
+        gsi,
+        ai.lapic_id
+    );
+    kprintln!(
+        "[kernel] apic: LAPIC timer calibrated {} counts/ms via {}, divider 16, periodic {} Hz on vector {}",
+        timer.counts_per_ms,
+        timer.source,
+        time::TICK_HZ,
+        apic::TIMER_VECTOR
+    );
+    Ok(())
+}
+
+/// Initialise the interrupt path. Call after `cpu::init` (IDT gates 32..47
+/// installed), `acpi::init` (LAPIC/IOAPIC/HPET MMIO mapped, MADT parsed) and
+/// `Gfx::new`, with interrupts still disabled.
+pub fn init(acpi: &AcpiInfo) {
+    let hint = fwcfg::mode_hint();
+    match hint {
+        Some(h) => kprintln!("[kernel] fw_cfg: irq mode hint \"{}\"", h.as_str()),
+        None => kprintln!("[kernel] fw_cfg: no irq mode hint (auto)"),
+    }
+
+    let want_apic = match hint {
+        Some(ModeHint::Apic) => true,
+        Some(ModeHint::Legacy) => false,
+        Some(ModeHint::Auto) | None => acpi.can_apic() && cpu::apic_supported(),
+    };
+
+    if want_apic {
+        match try_init_apic(acpi) {
+            Ok(()) => return,
+            Err(e) => {
+                kprintln!("[kernel] irq: APIC backend unavailable: {}", e);
+                if hint == Some(ModeHint::Apic) {
+                    // Explicitly requested APIC-only mode: do not silently
+                    // fall back to PIC/PIT, the configuration is invalid.
+                    cpu::halt_loop();
+                }
+                // Automatic selection: fall through to the legacy backend.
+            }
+        }
+    }
+    init_legacy();
 }
 
 /// C entry point called by `irq_common` (vectors 32..47). The frame layout is
@@ -129,6 +263,38 @@ pub fn init() {
 pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
     // SAFETY: `frame` points at the layout built on the interrupted stack.
     let vector = unsafe { (*frame).vector };
+    match backend() {
+        Backend::Apic => dispatch_apic(vector),
+        Backend::Pic => dispatch_pic(vector),
+    }
+}
+
+/// APIC backend dispatch: the vector identifies the source directly.
+fn dispatch_apic(vector: u64) {
+    match vector {
+        VECTOR_TIMER => {
+            time::on_tick();
+            apic::eoi();
+        }
+        VECTOR_KEYBOARD => {
+            input::on_irq();
+            apic::eoi();
+        }
+        VECTOR_SPURIOUS => {
+            // Spurious LAPIC interrupt: no EOI may be sent.
+        }
+        _ => {
+            kprintln!(
+                "[kernel] irq: unexpected vector {} (APIC), ignoring",
+                vector
+            );
+            apic::eoi();
+        }
+    }
+}
+
+/// Legacy PIC backend dispatch: vector = 32 + IRQ number.
+fn dispatch_pic(vector: u64) {
     if vector < IRQ_BASE || vector >= IRQ_BASE + 16 {
         return;
     }
@@ -136,11 +302,11 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
     match irq {
         0 => {
             time::on_tick();
-            eoi(0);
+            pic_eoi(0);
         }
         1 => {
             input::on_irq();
-            eoi(1);
+            pic_eoi(1);
         }
         7 => {
             // IRQ7 can be a spurious raise: only acknowledge when the line is
@@ -149,7 +315,7 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
             unsafe {
                 outb(PIC1_CMD, PIC_READ_ISR);
                 if inb(PIC1_CMD) & 0x80 != 0 {
-                    eoi(7);
+                    pic_eoi(7);
                 }
             }
         }
@@ -159,7 +325,7 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
             unsafe {
                 outb(PIC2_CMD, PIC_READ_ISR);
                 if inb(PIC2_CMD) & 0x80 != 0 {
-                    eoi(15);
+                    pic_eoi(15);
                 } else {
                     outb(PIC1_CMD, PIC_EOI);
                 }
@@ -174,7 +340,7 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
                 irq
             );
             mask(irq);
-            eoi(irq);
+            pic_eoi(irq);
         }
     }
 }

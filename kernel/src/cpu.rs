@@ -40,6 +40,20 @@ pub unsafe fn outb(port: u16, value: u8) {
         options(nomem, nostack, preserves_flags));
 }
 
+#[inline]
+pub unsafe fn outw(port: u16, value: u16) {
+    core::arch::asm!("out dx, ax", in("dx") port, in("ax") value,
+        options(nomem, nostack, preserves_flags));
+}
+
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    core::arch::asm!("in eax, dx", in("dx") port, out("eax") value,
+        options(nomem, nostack, preserves_flags));
+    value
+}
+
 // ---------------------------------------------------------------------------
 // Control registers / MSRs / TLB
 // ---------------------------------------------------------------------------
@@ -111,7 +125,7 @@ pub fn read_cr2() -> u64 {
     value
 }
 
-unsafe fn rdmsr(msr: u32) -> u64 {
+pub unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
     core::arch::asm!(
@@ -124,7 +138,7 @@ unsafe fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-unsafe fn wrmsr(msr: u32, value: u64) {
+pub unsafe fn wrmsr(msr: u32, value: u64) {
     core::arch::asm!(
         "wrmsr",
         in("ecx") msr,
@@ -132,6 +146,39 @@ unsafe fn wrmsr(msr: u32, value: u64) {
         in("edx") (value >> 32) as u32,
         options(nostack, preserves_flags)
     );
+}
+
+/// Execute `CPUID` and return `(eax, ebx, ecx, edx)`. `rbx` is saved and
+/// restored around the instruction because LLVM reserves it as a register.
+pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: cpuid is available on every x86-64 CPU.
+    unsafe {
+        core::arch::asm!(
+            "mov {tmp:r}, rbx",
+            "cpuid",
+            "xchg {tmp:r}, rbx",
+            tmp = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            options(nostack, preserves_flags),
+        );
+    }
+    (eax, ebx, ecx, edx)
+}
+
+/// CPUID.01H:EDX[9] — a local APIC is present on this CPU.
+pub fn apic_supported() -> bool {
+    cpuid(1, 0).3 & (1 << 9) != 0
+}
+
+/// CPUID.01H:ECX[21] — x2APIC mode (MSR-based APIC access) is supported.
+pub fn x2apic_supported() -> bool {
+    cpuid(1, 0).2 & (1 << 21) != 0
 }
 
 /// Invalidate one 4 KiB translation.

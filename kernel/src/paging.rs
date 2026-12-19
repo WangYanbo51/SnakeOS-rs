@@ -410,6 +410,54 @@ pub fn init(
 }
 
 // ---------------------------------------------------------------------------
+// Extra mappings after `init` (ACPI tables and device MMIO)
+// ---------------------------------------------------------------------------
+
+/// Map an additional identity-mapped range into the live address space as
+/// 4 KiB pages. Used after `init` for:
+/// - ACPI tables that live outside the RAM descriptors the kernel mapped
+///   initially (firmware ROM, reserved regions): ordinary WB, RW, NX;
+/// - device MMIO windows (LAPIC 0xFEE0_0000, IOAPIC 0xFEC0_0000, HPET
+///   0xFED0_0000): UC, RW, NX.
+///
+/// Missing intermediate tables are allocated from `phys`; an existing 2 MiB
+/// leaf is split when a smaller range inside it must be remapped. Affected
+/// pages are invalidated in the TLB afterwards. Returns the number of 4 KiB
+/// leaves written.
+pub fn map_extra(
+    phys: &mut PhysAllocator,
+    root: u64,
+    start: u64,
+    end: u64,
+    mmio_uc: bool,
+) -> Result<usize, &'static str> {
+    if end <= start {
+        return Ok(0);
+    }
+    let mut m = Mapper {
+        alloc: phys,
+        root,
+        table_pages: 0,
+        mapped_2m: 0,
+        mapped_4k: 0,
+    };
+    let flags = if mmio_uc { F_FRAMEBUFFER } else { F_RW_NX };
+    // SAFETY: `root` is our live PML4; `phys` hands out free conventional pages.
+    m.map_identity(start, end, flags, false)?;
+    let mapped = m.mapped_4k;
+    let end_aligned = end
+        .checked_add(PAGE_SIZE - 1)
+        .ok_or("mapping end overflow")?
+        & PAGE_MASK;
+    let mut addr = start & PAGE_MASK;
+    while addr < end_aligned {
+        cpu::invlpg(addr);
+        addr += PAGE_SIZE;
+    }
+    Ok(mapped)
+}
+
+// ---------------------------------------------------------------------------
 // Protection self-test
 // ---------------------------------------------------------------------------
 
