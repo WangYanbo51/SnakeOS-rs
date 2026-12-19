@@ -16,6 +16,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod acpi;
 mod apic;
 mod cpu;
@@ -23,6 +25,7 @@ mod entry;
 mod font_data;
 mod fwcfg;
 mod gfx;
+mod heap;
 mod hpet;
 mod input;
 mod interrupts;
@@ -34,7 +37,7 @@ mod time;
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
 
-use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC};
+use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC, PAGE_SIZE};
 
 use gfx::{Gfx, TextWriter};
 use input::Key;
@@ -159,6 +162,19 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     if let Err(e) = paging::selftest() {
         fatal(e);
     }
+    if let Err(e) = mem::selftest(&mut phys) {
+        fatal(e);
+    }
+    let mstats = phys.stats();
+    kprintln!(
+        "[kernel] mem: bitmap allocator ready, {} region(s), {} MiB usable ({} low / {} high pages), {} free pages, max phys {:#x}",
+        mstats.regions,
+        (mstats.total_pages as u64 * PAGE_SIZE) >> 20,
+        mstats.low_pages,
+        mstats.high_pages,
+        mstats.free_pages,
+        mstats.max_phys_end
+    );
 
     // ACPI tables (RSDP -> RSDT/XSDT -> MADT/FADT/MCFG/HPET + DSDT _S5_).
     // Maps table pages and the LAPIC/IOAPIC/HPET MMIO windows UC on demand.
@@ -186,6 +202,13 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         gfx.back_buffer_pages(),
         gfx.back_buffer_addr()
     );
+
+    // Hand the physical allocator over to the kernel heap and prove the
+    // `alloc` crate path works end to end (Box/Vec/String/alignment/leaks).
+    heap::init(phys);
+    if let Err(e) = heap::selftest() {
+        fatal(e);
+    }
 
     // Interrupt path: everything above ran with IF=0 (paging self-test relies
     // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
@@ -241,7 +264,7 @@ impl Layout {
         let top_h = 42;
         let panel_x = 20;
         let panel_y = top_h + 12;
-        let panel_h = 170;
+        let panel_h = 190;
         let footer_h = 34;
         let pf_x = 20;
         let pf_y = panel_y + panel_h + 12;
@@ -411,6 +434,18 @@ fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: 
         "{} KiB at {:#010x} (from memory map)",
         info.back_buffer_kib,
         info.back_buffer_addr
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "heap");
+    let hs = heap::stats();
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} KiB used / {} KiB reserved, {} live alloc(s), {} segment(s)",
+        hs.used_bytes >> 10,
+        hs.total_bytes >> 10,
+        hs.alloc_count,
+        hs.segments
     );
     y += row_step;
 

@@ -1,15 +1,25 @@
 //! Bare-metal memory support:
 //! - freestanding `memcpy`/`memset`/`memmove`/`memcmp` (rustc may emit calls
 //!   to these even in `no_std` code),
-//! - a bump-page allocator over `EfiConventionalMemory` regions taken from the
-//!   UEFI memory map handed over by the loader.
+//! - a multi-region bitmap physical page allocator over the
+//!   `EfiConventionalMemory` ranges handed over by the loader.
 //!
 //! Why this exists: the kernel no longer statically reserves a 16 MiB back
 //! buffer inside its own `.bss` (that inflated the image by 16 MiB and had to
-//! be zeroed by the loader on every boot). Instead the back buffer is
-//! allocated lazily, in pages, from memory the firmware actually reported as
-//! free. Everything the loader/kernel occupies is marked `LoaderCode` /
-//! `LoaderData` in the map and is therefore never handed out here.
+//! be zeroed by the loader on every boot). Instead pages are handed out lazily
+//! from memory the firmware actually reported as free. Everything the
+//! loader/kernel occupies is marked `LoaderCode` / `LoaderData` in the map and
+//! is therefore never handed out here.
+//!
+//! Allocator design (stage 2):
+//! - every usable region gets a bitmap stored inside conventional RAM itself
+//!   (allocated with a tiny internal bump cursor before any public
+//!   allocation, then marked used in the bitmap);
+//! - `allocate(pages)` finds the first free run of `pages` contiguous pages;
+//! - `allocate_below` / `allocate_above` constrain the result to a physical
+//!   address window (used by the self-test to prove both low and high RAM
+//!   work);
+//! - `deallocate` validates alignment/ownership and rejects double frees.
 
 use boot_abi::{MemoryMapInfo, EFI_CONVENTIONAL_MEMORY, PAGE_SIZE};
 
@@ -114,22 +124,157 @@ pub unsafe extern "C" fn bcmp(
 }
 
 // ---------------------------------------------------------------------------
-// Physical page allocator
+// Physical page allocator (multi-region bitmap)
 // ---------------------------------------------------------------------------
 
-const MAX_REGIONS: usize = 32;
+use crate::kprintln;
+
+const MAX_REGIONS: usize = 64;
+/// First physical address considered "high memory" (above the 4 GiB hole).
+pub const HIGH_MEM_BASE: u64 = 0x1_0000_0000;
+const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
 
 #[derive(Clone, Copy)]
 struct Region {
     start: u64,
     end: u64,
+    /// Bitmap storage: one bit per page, 1 = used. Lives inside conventional
+    /// RAM itself and is marked used after init.
+    bitmap: *mut u64,
+    words: usize,
+    total_pages: usize,
+    free_pages: usize,
+    /// Rotating hint for single-page allocations (word index).
+    next_word: usize,
+}
+
+impl Region {
+    const EMPTY: Region = Region {
+        start: 0,
+        end: 0,
+        bitmap: core::ptr::null_mut(),
+        words: 0,
+        total_pages: 0,
+        free_pages: 0,
+        next_word: 0,
+    };
+}
+
+#[inline]
+fn is_used(region: &Region, idx: usize) -> bool {
+    // SAFETY: `idx` is always < total_pages and the bitmap has `words` words.
+    unsafe { (*region.bitmap.add(idx >> 6) >> (idx & 63)) & 1 != 0 }
+}
+
+/// Mark `pages` bits starting at `first` as used/free. Does not adjust
+/// `free_pages`; callers keep the accounting.
+fn mark_bits(region: &mut Region, first: usize, pages: usize, used: bool) {
+    let end = first + pages;
+    let mut i = first;
+    while i < end {
+        let wi = i >> 6;
+        let bit = i & 63;
+        let take = (64 - bit).min(end - i);
+        let mask = if take == 64 {
+            !0u64
+        } else {
+            ((1u64 << take) - 1) << bit
+        };
+        // SAFETY: `wi < words` because `i < total_pages <= words * 64`.
+        unsafe {
+            let w = region.bitmap.add(wi);
+            if used {
+                *w |= mask;
+            } else {
+                *w &= !mask;
+            }
+        }
+        i += take;
+    }
+}
+
+/// Find a free run of `pages` pages whose start index lies in `[lo, hi)`.
+/// For a single page this scans word-at-a-time with `trailing_zeros`; for
+/// larger runs it walks page-at-a-time (large requests are rare).
+fn scan_range(region: &Region, lo: usize, hi: usize, pages: usize) -> Option<usize> {
+    let hi = hi.min(region.total_pages);
+    if pages == 0 || lo >= hi || pages > hi - lo {
+        return None;
+    }
+    if pages == 1 {
+        let mut i = lo;
+        while i < hi {
+            let wi = i >> 6;
+            let word = unsafe { *region.bitmap.add(wi) };
+            let bit_lo = i & 63;
+            let bit_hi = (hi - wi * 64).min(64);
+            let mask_lo = if bit_lo == 0 { !0u64 } else { !0u64 << bit_lo };
+            let mask_hi = if bit_hi == 64 {
+                !0u64
+            } else {
+                (1u64 << bit_hi) - 1
+            };
+            let free = !word & mask_lo & mask_hi;
+            if free != 0 {
+                return Some(wi * 64 + free.trailing_zeros() as usize);
+            }
+            i = (wi + 1) * 64;
+        }
+        None
+    } else {
+        let mut run = 0usize;
+        let mut i = lo;
+        while i < hi {
+            if is_used(region, i) {
+                run = 0;
+            } else {
+                run += 1;
+                if run == pages {
+                    return Some(i + 1 - pages);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Single-page search starting at the rotating hint so repeated alloc/free
+/// cycles reuse pages in the same bitmap word instead of rescanning.
+fn scan_single_rotating(region: &Region) -> Option<usize> {
+    let words = region.words;
+    if words == 0 {
+        return None;
+    }
+    let start = region.next_word % words;
+    for k in 0..words {
+        let wi = (start + k) % words;
+        let word = unsafe { *region.bitmap.add(wi) };
+        let mut free = !word;
+        if wi == words - 1 {
+            let rem = region.total_pages & 63;
+            if rem != 0 {
+                free &= (1u64 << rem) - 1;
+            }
+        }
+        if free != 0 {
+            let idx = wi * 64 + free.trailing_zeros() as usize;
+            if idx < region.total_pages {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 pub struct PhysAllocator {
     regions: [Region; MAX_REGIONS],
     count: usize,
-    cur: usize,
-    next: u64,
+    total_pages: usize,
+    free_pages: usize,
+    low_pages: usize,
+    high_pages: usize,
+    max_phys_end: u64,
 }
 
 /// Result of walking the memory map once, for diagnostics.
@@ -139,13 +284,25 @@ pub struct MapSummary {
     pub loader_bytes: u64,
 }
 
+/// Snapshot of allocator state for logging / the status screen.
+#[derive(Clone, Copy)]
+pub struct PhysStats {
+    pub regions: usize,
+    pub total_pages: usize,
+    pub free_pages: usize,
+    pub used_pages: usize,
+    pub low_pages: usize,
+    pub high_pages: usize,
+    pub max_phys_end: u64,
+}
+
 impl PhysAllocator {
     /// Build the allocator from the UEFI memory map. Only
     /// `EfiConventionalMemory` becomes usable; `LoaderCode`/`LoaderData`
     /// (loader image, kernel image, boot config, memory map buffer) stay
     /// reserved, exactly as the loader requested them.
     pub fn init(mm: &MemoryMapInfo) -> (Self, MapSummary) {
-        let mut regions = [Region { start: 0, end: 0 }; MAX_REGIONS];
+        let mut ranges = [(0u64, 0u64); MAX_REGIONS];
         let mut count = 0usize;
         let mut conventional_bytes = 0u64;
         let mut loader_bytes = 0u64;
@@ -161,14 +318,14 @@ impl PhysAllocator {
                     // Never hand out physical page 0: it is left unmapped as a
                     // null-pointer guard and is not a nice place for page
                     // tables / back buffers anyway.
-                    let start = ((d.phys_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
-                    let end = d.end() & !(PAGE_SIZE - 1);
+                    let start = ((d.phys_start + PAGE_SIZE - 1) & PAGE_MASK).max(PAGE_SIZE);
+                    let end = d.end() & PAGE_MASK;
                     if end <= start {
                         continue;
                     }
                     conventional_bytes += end - start;
                     if count < MAX_REGIONS {
-                        regions[count] = Region { start, end };
+                        ranges[count] = (start, end);
                         count += 1;
                     }
                 }
@@ -183,49 +340,433 @@ impl PhysAllocator {
         // sorted, but the spec does not promise it.
         for i in 1..count {
             let mut j = i;
-            while j > 0 && regions[j - 1].start > regions[j].start {
-                regions.swap(j - 1, j);
+            while j > 0 && ranges[j - 1].0 > ranges[j].0 {
+                ranges.swap(j - 1, j);
                 j -= 1;
             }
         }
 
-        let next = regions.first().map_or(0, |r| r.start);
+        // Merge adjacent/overlapping ranges into Region entries.
+        let mut regions = [Region::EMPTY; MAX_REGIONS];
+        let mut merged = 0usize;
+        for i in 0..count {
+            let (s, e) = ranges[i];
+            if merged > 0 && s <= regions[merged - 1].end {
+                if e > regions[merged - 1].end {
+                    regions[merged - 1].end = e;
+                }
+            } else {
+                regions[merged].start = s;
+                regions[merged].end = e;
+                merged += 1;
+            }
+        }
+
         let summary = MapSummary {
             descriptors,
             conventional_bytes,
             loader_bytes,
         };
+        if merged == 0 {
+            return (
+                Self {
+                    regions,
+                    count: 0,
+                    total_pages: 0,
+                    free_pages: 0,
+                    low_pages: 0,
+                    high_pages: 0,
+                    max_phys_end: 0,
+                },
+                summary,
+            );
+        }
+
+        // Place one bitmap per region using a tiny internal bump cursor over
+        // the merged conventional ranges (before any public allocation).
+        let mut meta_addrs = [0u64; MAX_REGIONS];
+        let mut meta_pages = [0usize; MAX_REGIONS];
+        let mut meta_region = 0usize;
+        let mut meta_next = regions[0].start;
+        let mut placed_all = true;
+
+        for i in 0..merged {
+            let total_pages = ((regions[i].end - regions[i].start) / PAGE_SIZE) as usize;
+            let words = (total_pages + 63) / 64;
+            let bytes = words * 8;
+            let pages = (bytes + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
+            let need = pages as u64 * PAGE_SIZE;
+
+            let mut placed = None;
+            while meta_region < merged {
+                let rs = regions[meta_region].start;
+                let re = regions[meta_region].end;
+                let cur = meta_next.max(rs);
+                if let Some(end) = cur.checked_add(need) {
+                    if end <= re {
+                        placed = Some(cur);
+                        meta_next = end;
+                        break;
+                    }
+                }
+                meta_region += 1;
+                if meta_region < merged {
+                    meta_next = regions[meta_region].start;
+                }
+            }
+
+            let Some(addr) = placed else {
+                placed_all = false;
+                break;
+            };
+            meta_addrs[i] = addr;
+            meta_pages[i] = pages;
+            regions[i].bitmap = addr as *mut u64;
+            regions[i].words = words;
+            regions[i].total_pages = total_pages;
+            regions[i].free_pages = total_pages;
+        }
+
+        if !placed_all {
+            // Metadata itself did not fit: fail safe with zero usable regions.
+            return (
+                Self {
+                    regions: [Region::EMPTY; MAX_REGIONS],
+                    count: 0,
+                    total_pages: 0,
+                    free_pages: 0,
+                    low_pages: 0,
+                    high_pages: 0,
+                    max_phys_end: 0,
+                },
+                summary,
+            );
+        }
+
+        // Zero every bitmap and mark tail bits (past total_pages) as used so
+        // scans can never return them.
+        for i in 0..merged {
+            let r = &mut regions[i];
+            for w in 0..r.words {
+                // SAFETY: bitmap storage is live conventional RAM.
+                unsafe {
+                    *r.bitmap.add(w) = 0;
+                }
+            }
+            let rem = r.total_pages & 63;
+            if rem != 0 {
+                unsafe {
+                    *r.bitmap.add(r.words - 1) = !((1u64 << rem) - 1);
+                }
+            }
+        }
+
+        // Mark the bitmap storage pages themselves as used in whichever
+        // region owns them.
+        for i in 0..merged {
+            let addr = meta_addrs[i];
+            let pages = meta_pages[i];
+            for ri in 0..merged {
+                let r = &mut regions[ri];
+                if addr >= r.start && addr < r.end {
+                    let first = ((addr - r.start) / PAGE_SIZE) as usize;
+                    mark_bits(r, first, pages, true);
+                    r.free_pages -= pages;
+                    break;
+                }
+            }
+        }
+
+        let mut total_pages = 0usize;
+        let mut free_pages = 0usize;
+        let mut low_pages = 0usize;
+        let mut high_pages = 0usize;
+        let mut max_phys_end = 0u64;
+        for i in 0..merged {
+            let r = &regions[i];
+            total_pages += r.total_pages;
+            free_pages += r.free_pages;
+            if r.end > max_phys_end {
+                max_phys_end = r.end;
+            }
+            let low_end = r.end.min(HIGH_MEM_BASE);
+            if low_end > r.start {
+                low_pages += ((low_end - r.start) / PAGE_SIZE) as usize;
+            }
+            if r.end > HIGH_MEM_BASE {
+                let hs = r.start.max(HIGH_MEM_BASE);
+                high_pages += ((r.end - hs) / PAGE_SIZE) as usize;
+            }
+        }
+
         let alloc = Self {
             regions,
-            count,
-            cur: 0,
-            next,
+            count: merged,
+            total_pages,
+            free_pages,
+            low_pages,
+            high_pages,
+            max_phys_end,
         };
         (alloc, summary)
     }
 
-    /// Allocate `pages` contiguous, zeroed pages. They are *not* zeroed here;
-    /// callers that need zeroed memory must clear it (the framebuffer back
-    /// buffer is fully overwritten every frame).
+    /// Allocate `pages` contiguous pages (not zeroed). Prefers low regions
+    /// and uses a rotating hint for single-page requests.
     pub fn allocate(&mut self, pages: usize) -> Option<u64> {
-        let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
-        while self.cur < self.count {
-            let region = self.regions[self.cur];
-            if self.next < region.start {
-                self.next = region.start;
+        if pages == 0 {
+            return None;
+        }
+        for ri in 0..self.count {
+            let region = &mut self.regions[ri];
+            if pages > region.free_pages {
+                continue;
             }
-            if let Some(end) = self.next.checked_add(bytes) {
-                if end <= region.end {
-                    let addr = self.next;
-                    self.next = end;
-                    return Some(addr);
-                }
-            }
-            self.cur += 1;
-            if self.cur < self.count {
-                self.next = self.regions[self.cur].start;
+            let idx = if pages == 1 {
+                scan_single_rotating(region)
+            } else {
+                scan_range(region, 0, region.total_pages, pages)
+            };
+            if let Some(idx) = idx {
+                mark_bits(region, idx, pages, true);
+                region.free_pages -= pages;
+                region.next_word = (idx + pages) >> 6;
+                let addr = region.start + (idx as u64) * PAGE_SIZE;
+                self.free_pages -= pages;
+                return Some(addr);
             }
         }
         None
     }
+
+    /// Allocate `pages` contiguous pages whose end stays below `max_end`.
+    pub fn allocate_below(&mut self, pages: usize, max_end: u64) -> Option<u64> {
+        if pages == 0 {
+            return None;
+        }
+        for ri in 0..self.count {
+            let region = &mut self.regions[ri];
+            if pages > region.free_pages || region.start >= max_end {
+                continue;
+            }
+            let limit = max_end.min(region.end);
+            if limit <= region.start {
+                continue;
+            }
+            let hi = ((limit - region.start) / PAGE_SIZE) as usize;
+            if let Some(idx) = scan_range(region, 0, hi, pages) {
+                mark_bits(region, idx, pages, true);
+                region.free_pages -= pages;
+                region.next_word = (idx + pages) >> 6;
+                let addr = region.start + (idx as u64) * PAGE_SIZE;
+                self.free_pages -= pages;
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    /// Allocate `pages` contiguous pages whose start is at or above
+    /// `min_start`.
+    pub fn allocate_above(&mut self, pages: usize, min_start: u64) -> Option<u64> {
+        if pages == 0 {
+            return None;
+        }
+        for ri in 0..self.count {
+            let region = &mut self.regions[ri];
+            if pages > region.free_pages || region.end <= min_start {
+                continue;
+            }
+            let lo = if min_start <= region.start {
+                0
+            } else {
+                ((min_start - region.start + PAGE_SIZE - 1) / PAGE_SIZE) as usize
+            };
+            if lo >= region.total_pages {
+                continue;
+            }
+            if let Some(idx) = scan_range(region, lo, region.total_pages, pages) {
+                mark_bits(region, idx, pages, true);
+                region.free_pages -= pages;
+                region.next_word = (idx + pages) >> 6;
+                let addr = region.start + (idx as u64) * PAGE_SIZE;
+                self.free_pages -= pages;
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    /// Free `pages` contiguous pages starting at `addr`. Returns `false` for
+    /// misaligned addresses, unknown ranges, or pages that were not allocated
+    /// (double free / free of metadata or unmanaged memory).
+    pub fn deallocate(&mut self, addr: u64, pages: usize) -> bool {
+        if pages == 0 || (addr & !PAGE_MASK) != 0 {
+            return false;
+        }
+        let bytes = match (pages as u64).checked_mul(PAGE_SIZE) {
+            Some(b) => b,
+            None => return false,
+        };
+        let end = match addr.checked_add(bytes) {
+            Some(e) => e,
+            None => return false,
+        };
+        for ri in 0..self.count {
+            let region = &mut self.regions[ri];
+            if addr < region.start || end > region.end {
+                continue;
+            }
+            let first = ((addr - region.start) / PAGE_SIZE) as usize;
+            if first + pages > region.total_pages {
+                return false;
+            }
+            // Refuse if any page is already free (double free / bogus range).
+            for p in first..first + pages {
+                if !is_used(region, p) {
+                    return false;
+                }
+            }
+            mark_bits(region, first, pages, false);
+            region.free_pages += pages;
+            let word = first >> 6;
+            if word < region.next_word {
+                region.next_word = word;
+            }
+            self.free_pages += pages;
+            return true;
+        }
+        false
+    }
+
+    pub fn stats(&self) -> PhysStats {
+        PhysStats {
+            regions: self.count,
+            total_pages: self.total_pages,
+            free_pages: self.free_pages,
+            used_pages: self.total_pages.saturating_sub(self.free_pages),
+            low_pages: self.low_pages,
+            high_pages: self.high_pages,
+            max_phys_end: self.max_phys_end,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allocator self-test
+// ---------------------------------------------------------------------------
+
+/// Exercise the bitmap allocator: single page, contiguous multi-page,
+/// constrained low/high allocations, double-free rejection and accounting.
+/// Runs with paging already active (so pages above 4 GiB are accessible).
+pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
+    let before = alloc.stats();
+    if before.regions == 0 {
+        return Err("mem selftest: no usable memory regions");
+    }
+
+    // 1. Single page: alignment, page-zero guard, read/write, free, and
+    //    double-free rejection.
+    let p1 = alloc.allocate(1).ok_or("mem selftest: single page allocation failed")?;
+    if (p1 & !PAGE_MASK) != 0 {
+        return Err("mem selftest: single page not aligned");
+    }
+    if p1 < PAGE_SIZE {
+        return Err("mem selftest: page zero handed out");
+    }
+    // SAFETY: `p1` is a freshly allocated conventional RAM page.
+    unsafe {
+        let ptr = p1 as *mut u8;
+        core::ptr::write_volatile(ptr, 0xA5);
+        core::ptr::write_volatile(ptr.add(PAGE_SIZE as usize - 1), 0x5A);
+        if core::ptr::read_volatile(ptr) != 0xA5
+            || core::ptr::read_volatile(ptr.add(PAGE_SIZE as usize - 1)) != 0x5A
+        {
+            return Err("mem selftest: single page readback mismatch");
+        }
+    }
+    if !alloc.deallocate(p1, 1) {
+        return Err("mem selftest: free of single page failed");
+    }
+    if alloc.deallocate(p1, 1) {
+        return Err("mem selftest: double free was accepted");
+    }
+
+    // 2. Four contiguous pages: verify contiguity via per-page patterns and
+    //    release them as one run.
+    let p4 = alloc.allocate(4).ok_or("mem selftest: 4-page allocation failed")?;
+    for i in 0..4usize {
+        // SAFETY: `p4` covers 4 pages; write one marker per page.
+        unsafe {
+            core::ptr::write_volatile((p4 as *mut u64).add(i * 512), 0x51A7_0000_0000_0000 | i as u64);
+        }
+    }
+    for i in 0..4usize {
+        let v = unsafe { core::ptr::read_volatile((p4 as *mut u64).add(i * 512)) };
+        if v != 0x51A7_0000_0000_0000 | i as u64 {
+            return Err("mem selftest: contiguous 4-page readback mismatch");
+        }
+    }
+    if !alloc.deallocate(p4, 4) {
+        return Err("mem selftest: free of 4-page run failed");
+    }
+
+    // 3. Constrained allocation below 4 GiB.
+    let pb = alloc
+        .allocate_below(2, HIGH_MEM_BASE)
+        .ok_or("mem selftest: below-4G allocation failed")?;
+    if pb + 2 * PAGE_SIZE > HIGH_MEM_BASE {
+        return Err("mem selftest: below-4G allocation crossed 4 GiB");
+    }
+    // SAFETY: fresh pages below 4 GiB.
+    unsafe {
+        core::ptr::write_volatile(pb as *mut u64, 0xB010_0000_0000_0001);
+        if core::ptr::read_volatile(pb as *mut u64) != 0xB010_0000_0000_0001 {
+            return Err("mem selftest: below-4G readback mismatch");
+        }
+    }
+    if !alloc.deallocate(pb, 2) {
+        return Err("mem selftest: free of below-4G run failed");
+    }
+
+    // 4. Constrained allocation above 4 GiB (only when the machine has RAM
+    //    there, e.g. -m 5G).
+    if before.high_pages > 0 {
+        let pa = alloc
+            .allocate_above(1, HIGH_MEM_BASE)
+            .ok_or("mem selftest: above-4G allocation failed")?;
+        if pa < HIGH_MEM_BASE {
+            return Err("mem selftest: above-4G allocation returned low page");
+        }
+        // SAFETY: fresh page above 4 GiB, mapped identity by our page tables.
+        unsafe {
+            core::ptr::write_volatile(pa as *mut u64, 0xDEAD_BEEF_CAFE_F00D);
+            if core::ptr::read_volatile(pa as *mut u64) != 0xDEAD_BEEF_CAFE_F00D {
+                return Err("mem selftest: above-4G readback mismatch");
+            }
+        }
+        kprintln!("[kernel] mem: high memory ok (page at {:#x} above 4 GiB)", pa);
+        if !alloc.deallocate(pa, 1) {
+            return Err("mem selftest: free of above-4G page failed");
+        }
+    } else {
+        kprintln!("[kernel] mem: high memory test skipped (no RAM above 4 GiB in map)");
+    }
+
+    // 5. Bogus frees must be rejected, and accounting must balance exactly.
+    if alloc.deallocate(p1 + 1, 1) {
+        return Err("mem selftest: misaligned free was accepted");
+    }
+    if alloc.deallocate(0, 1) {
+        return Err("mem selftest: null free was accepted");
+    }
+    let after = alloc.stats();
+    if after.free_pages != before.free_pages || after.used_pages != before.used_pages {
+        return Err("mem selftest: page accounting mismatch after frees");
+    }
+
+    kprintln!(
+        "[kernel] mem: allocator self-test ok (single, contiguous 4p, below-4G, above-4G, double-free, accounting)"
+    );
+    Ok(())
 }

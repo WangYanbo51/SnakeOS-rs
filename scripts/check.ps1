@@ -8,7 +8,8 @@ param(
 #   2. uefi-iso  : build/SnakeOS.iso under OVMF CD-ROM (APIC-only + x2APIC)
 #   3. bios-iso  : build/SnakeOS.iso under SeaBIOS El Torito (legacy PIC/PIT)
 #   4. bios-apic : same BIOS ISO, no fw_cfg hint (auto -> APIC/xAPIC)
-#   5. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#   5. uefi-highmem : UEFI disk with 5 GiB RAM (allocator > 4 GiB page + heap)
+#   6. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 # Logs and screenshots are kept in build\baseline\.
 # Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
 $ErrorActionPreference = "Continue"  # cargo writes progress to stderr
@@ -106,6 +107,7 @@ try {
             Backend = "legacy"
             Hint = "legacy"
             X2Apic = $false
+            HighMem = $false
             RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "legacy")
         },
         @{
@@ -116,6 +118,7 @@ try {
             Backend = "apic"
             Hint = "apic"
             X2Apic = $true
+            HighMem = $false
             RunArgs = @("--iso", "--keys", "--timeout", $timeoutText, "--irq", "apic", "--x2apic")
         },
         @{
@@ -126,6 +129,7 @@ try {
             Backend = "legacy"
             Hint = "legacy"
             X2Apic = $false
+            HighMem = $false
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText, "--irq", "legacy")
         },
         @{
@@ -136,7 +140,19 @@ try {
             Backend = "apic"
             Hint = $null
             X2Apic = $false
+            HighMem = $false
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText)
+        },
+        @{
+            Name = "uefi-highmem"
+            Label = "UEFI disk (OVMF, 5 GiB RAM, bitmap allocator > 4 GiB + kernel heap)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "legacy"
+            Hint = "legacy"
+            X2Apic = $false
+            HighMem = $true
+            RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "legacy", "--mem", "5G")
         }
     )
 
@@ -200,6 +216,31 @@ try {
         [void]$checks.Add(@{
             Name = "protection self-test 5/5"
             Pass = (Test-Marker $text "\[kernel\] paging: protection self-test ok \(5/5 faults caught\)")
+        })
+
+        # ---- physical bitmap allocator + kernel heap -------------------------
+        [void]$checks.Add(@{
+            Name = "bitmap allocator self-test ok"
+            Pass = (Test-Marker $text "\[kernel\] mem: allocator self-test ok \(single, contiguous 4p, below-4G, above-4G, double-free, accounting\)")
+        })
+        [void]$checks.Add(@{
+            Name = "bitmap allocator ready (regions/pages/max phys)"
+            Pass = (Test-Marker $text "\[kernel\] mem: bitmap allocator ready, \d+ region\(s\), \d+ MiB usable \(\d+ low / \d+ high pages\), \d+ free pages, max phys 0x[0-9a-f]+")
+        })
+        if ($mode.HighMem) {
+            [void]$checks.Add(@{
+                Name = "high memory: page above 4 GiB allocated, written, freed"
+                Pass = (Test-Marker $text "\[kernel\] mem: high memory ok \(page at 0x[0-9a-f]+ above 4 GiB\)")
+            })
+        } else {
+            [void]$checks.Add(@{
+                Name = "high memory test skipped (no RAM above 4 GiB)"
+                Pass = (Test-Marker $text "\[kernel\] mem: high memory test skipped \(no RAM above 4 GiB in map\)")
+            })
+        }
+        [void]$checks.Add(@{
+            Name = "kernel heap self-test ok (Box/Vec/String/align/leak-free)"
+            Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, leak-free\); \d+ KiB reserved in \d+ segment\(s\), 0 live byte\(s\)")
         })
         [void]$checks.Add(@{
             Name = "boot source = $($mode.Source)"

@@ -116,6 +116,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gui", action="store_true", help="show the QEMU window (needs a desktop)")
     ap.add_argument("--timeout", type=float, default=40.0)
+    ap.add_argument("--mem", default="512M", help="guest RAM size passed to QEMU -m (e.g. 512M, 5G)")
     ap.add_argument("--qemu", default=DEFAULT_QEMU)
     ap.add_argument("--no-capture", action="store_true")
     ap.add_argument("--iso", action="store_true", help="pack build/SnakeOS.iso and boot from CD-ROM")
@@ -167,7 +168,7 @@ def main():
     cmd = [
         args.qemu,
         "-machine", "q35",
-        "-m", "512M",
+        "-m", args.mem,
         "-smp", "1",
         "-no-reboot",
     ]
