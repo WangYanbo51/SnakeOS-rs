@@ -58,11 +58,20 @@ pub struct KernelHost<'a> {
     gfx: &'a mut Gfx,
     cfg: &'a BootConfig,
     info: &'a Info,
+    /// Uptime when the demo started. Frame deadlines are anchored here so
+    /// boot/self-test time never turns into catch-up frames (the box would
+    /// otherwise jump forward for one frame per elapsed boot millisecond).
+    frame_origin_us: u64,
 }
 
 impl<'a> KernelHost<'a> {
     pub fn new(gfx: &'a mut Gfx, cfg: &'a BootConfig, info: &'a Info) -> Self {
-        Self { gfx, cfg, info }
+        Self {
+            gfx,
+            cfg,
+            info,
+            frame_origin_us: time::uptime_us(),
+        }
     }
 }
 
@@ -146,7 +155,10 @@ impl Host for KernelHost<'_> {
     }
 
     fn wait_frame(&mut self, frame: u64) {
-        thread::wait_until_us(time::frame_deadline_us(frame));
+        let deadline = self
+            .frame_origin_us
+            .saturating_add(time::frame_deadline_us(frame));
+        thread::wait_until_us(deadline);
     }
 
     fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32) {

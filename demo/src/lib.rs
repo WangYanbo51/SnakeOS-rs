@@ -108,7 +108,8 @@ pub trait Host {
     fn canvas(&mut self) -> &mut dyn Canvas;
     fn snapshot(&mut self) -> Snapshot;
     fn pop_event(&mut self) -> Option<Event>;
-    /// Sleep until the fixed 60 Hz frame `frame` (1-based) deadline.
+    /// Sleep until the fixed 60 Hz frame `frame` (1-based) deadline, measured
+    /// from the start of `run()`.
     fn wait_frame(&mut self, frame: u64);
     fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32);
     fn on_mouse(&mut self, ev: MouseInfo);
