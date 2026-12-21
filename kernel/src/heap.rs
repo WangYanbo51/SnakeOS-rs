@@ -21,6 +21,7 @@ use core::ptr;
 
 use boot_abi::PAGE_SIZE;
 
+use crate::cpu;
 use crate::kprintln;
 use crate::mem::PhysAllocator;
 use crate::paging::phys_to_virt;
@@ -220,28 +221,36 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: see the Sync impl above; no concurrent access exists.
+        // Preemption is active since stage 3b: interrupts are disabled across
+        // the free-list/bitmap mutation so another thread cannot observe (or
+        // modify) the heap half-way through an allocation.
+        let was = cpu::irq_save();
+        // SAFETY: see the Sync impl above; IF=0 gives exclusive access.
         let heap = &mut *self.inner.get();
         let p = try_alloc(heap, layout);
-        if !p.is_null() {
-            return p;
-        }
-        if !grow(heap, layout) {
-            return ptr::null_mut();
-        }
-        try_alloc(heap, layout)
+        let out = if !p.is_null() {
+            p
+        } else if !grow(heap, layout) {
+            ptr::null_mut()
+        } else {
+            try_alloc(heap, layout)
+        };
+        cpu::irq_restore(was);
+        out
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
         if ptr.is_null() {
             return;
         }
+        let was = cpu::irq_save();
         let heap = &mut *self.inner.get();
         let header = (ptr as usize - HEADER_SIZE) as *mut Block;
         let size = (*header).size;
         heap.used_bytes = heap.used_bytes.saturating_sub(size);
         heap.alloc_count = heap.alloc_count.saturating_sub(1);
         insert_free(heap, header, size);
+        cpu::irq_restore(was);
     }
 }
 
@@ -265,15 +274,18 @@ pub struct HeapStats {
 }
 
 pub fn stats() -> HeapStats {
-    // SAFETY: single-core; `stats` is only called outside allocator calls.
+    let was = cpu::irq_save();
+    // SAFETY: IF=0; snapshot is consistent with respect to other threads.
     let heap = unsafe { &*HEAP.inner.get() };
-    HeapStats {
+    let out = HeapStats {
         total_bytes: heap.total_bytes,
         used_bytes: heap.used_bytes,
         free_bytes: heap.total_bytes.saturating_sub(heap.used_bytes),
         alloc_count: heap.alloc_count,
         segments: heap.segments,
-    }
+    };
+    cpu::irq_restore(was);
+    out
 }
 
 /// Exercise the heap through the real `alloc` crate types: `Box`, `Vec`

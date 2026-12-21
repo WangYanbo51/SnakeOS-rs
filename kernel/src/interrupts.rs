@@ -267,6 +267,10 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
         Backend::Apic => dispatch_apic(vector),
         Backend::Pic => dispatch_pic(vector),
     }
+    // Preemption point: the EOI has been sent and IF is still 0 (interrupt
+    // gate). If the timer tick asked for a reschedule, switch threads here;
+    // the interrupted thread's IRQ frame stays on its own stack.
+    crate::thread::preempt_point();
 }
 
 /// APIC backend dispatch: the vector identifies the source directly.

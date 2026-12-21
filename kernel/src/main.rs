@@ -53,6 +53,7 @@ use mem::PhysAllocator;
 macro_rules! kprint {
     ($($arg:tt)*) => {{
         use core::fmt::Write as _;
+        let _serial_guard = $crate::serial::SerialGuard::acquire();
         let _ = core::write!($crate::serial::Serial, $($arg)*);
     }};
 }
@@ -62,6 +63,7 @@ macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
     ($($arg:tt)*) => {{
         use core::fmt::Write as _;
+        let _serial_guard = $crate::serial::SerialGuard::acquire();
         let _ = core::writeln!($crate::serial::Serial, $($arg)*);
     }};
 }
@@ -306,6 +308,12 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // of stacks/TCBs. Runs with interrupts enabled; the timer/keyboard IRQ
     // handlers do not touch the scheduler yet.
     if let Err(e) = thread::selftest() {
+        fatal(e);
+    }
+    // Preemptive scheduling self-test: busy-loop threads preempted by the
+    // timer tick, FPU/SSE state preserved per thread, blocking sleep with the
+    // idle thread running meanwhile.
+    if let Err(e) = thread::selftest_preempt() {
         fatal(e);
     }
     run_demo(&mut gfx, cfg, &info)

@@ -4,16 +4,18 @@
 //! - modern backend: LAPIC timer (periodic, 1000 Hz) on vector 32, calibrated
 //!   against the HPET main counter (or the ACPI PM timer as fallback).
 //!
-//! Both backends call `on_tick()` from their interrupt handler, which only
-//! bumps an `AtomicU64` (no printing, no allocation). The main loop reads
-//! `ticks()`/`uptime_us()` and idles with `sti; hlt` until the next tick
-//! instead of spinning on the TSC. The same tick counter backs
-//! `sleep_ticks`/`sleep_ms` for later milestones.
+//! Both backends call `on_tick()` from their interrupt handler, which bumps an
+//! `AtomicU64` and hands the new tick count to the scheduler (`thread::on_tick`
+//! wakes expired sleepers and accounts the running thread's time slice; no
+//! printing, no allocation). `sleep_ticks`/`sleep_ms`/`wait_until_us` block the
+//! calling thread on the scheduler's sleep list instead of busy-waiting, so
+//! other threads (or the idle thread) run while it waits.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apic::{self, TimerInfo};
-use crate::cpu::{self, outb};
+use crate::cpu::outb;
+use crate::thread;
 
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
 /// LAPIC timer calibrated to 1000 interrupts/s).
@@ -50,10 +52,11 @@ pub fn init_lapic_timer() -> Result<TimerInfo, &'static str> {
     apic::start_periodic_timer(TICK_HZ)
 }
 
-/// Called from IRQ0 once per tick.
+/// Called from the timer IRQ once per tick (IF=0).
 #[inline]
 pub fn on_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::on_tick(now);
 }
 
 /// Ticks elapsed since the PIT was started (1 tick = 1 ms).
@@ -75,51 +78,34 @@ pub fn uptime_us() -> u64 {
     ticks() * US_PER_TICK
 }
 
-/// Block until the next interrupt. Requires IF=1 (otherwise `hlt` would never
-/// wake up); callers go through `wait_until_us` which checks.
-#[inline]
-fn halt_once() {
-    // SAFETY: ring-0 instructions. No `nomem` so the compiler treats this as a
-    // barrier and re-reads the atomic tick counter on every iteration.
-    unsafe {
-        core::arch::asm!("sti", "hlt", options(nostack));
-    }
-}
-
-/// Sleep until the monotonic clock reaches `deadline_us`. Uses `sti; hlt` when
-/// interrupts are enabled; falls back to spinning if they are not (the clock
-/// would not advance anyway, so this only matters for misuse).
+/// Sleep until the monotonic clock reaches `deadline_us`. The calling thread
+/// blocks on the scheduler's sleep list (the timer IRQ wakes it) and yields
+/// the CPU to other threads or the idle thread meanwhile. Must be called from
+/// a thread context with interrupts enabled (after `thread::init`).
 pub fn wait_until_us(deadline_us: u64) {
     loop {
         if uptime_us() >= deadline_us {
             return;
         }
-        if cpu::interrupts_enabled() {
-            halt_once();
-        } else {
-            core::hint::spin_loop();
-        }
+        let wake_tick = (deadline_us + US_PER_TICK - 1) / US_PER_TICK;
+        thread::block_until_tick(wake_tick);
     }
 }
 
-/// Busy/idle wait for `n` timer ticks.
-#[allow(dead_code)]
+/// Block the calling thread for `n` timer ticks (1 tick = 1 ms). Other
+/// runnable threads and the idle thread run while it sleeps.
 pub fn sleep_ticks(n: u64) {
-    let start = ticks();
-    while ticks().wrapping_sub(start) < n {
-        if cpu::interrupts_enabled() {
-            halt_once();
-        } else {
-            core::hint::spin_loop();
-        }
+    if n == 0 {
+        return;
     }
+    let wake = ticks().saturating_add(n);
+    thread::block_until_tick(wake);
 }
 
-/// Busy/idle wait for `ms` milliseconds.
-#[allow(dead_code)]
+/// Block the calling thread for `ms` milliseconds.
 pub fn sleep_ms(ms: u64) {
-    let deadline = uptime_us().saturating_add(ms.saturating_mul(1_000));
-    wait_until_us(deadline);
+    let n = (ms + MS_PER_TICK - 1) / MS_PER_TICK;
+    sleep_ticks(n);
 }
 
 /// Deadline of frame `frame` (1-based) for a fixed 60 Hz cadence, in

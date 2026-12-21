@@ -3,7 +3,7 @@
 
 use core::fmt::{self, Write};
 
-use crate::cpu::{inb, outb};
+use crate::cpu::{self, inb, outb};
 
 const COM1: u16 = 0x3F8;
 
@@ -45,5 +45,27 @@ impl Write for Serial {
             write_byte(b);
         }
         Ok(())
+    }
+}
+
+/// RAII guard that keeps one formatted log line atomic with respect to other
+/// threads and interrupts: interrupts are disabled on acquire and the previous
+/// IF state is restored on drop. On a single core this is enough to prevent
+/// preemption or IRQ re-entry between the pieces of a `kprintln!` line.
+pub struct SerialGuard {
+    was_enabled: bool,
+}
+
+impl SerialGuard {
+    pub fn acquire() -> Self {
+        Self {
+            was_enabled: cpu::irq_save(),
+        }
+    }
+}
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        cpu::irq_restore(self.was_enabled);
     }
 }

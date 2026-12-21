@@ -252,6 +252,7 @@ pub fn sti() {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
     // SAFETY: pushfq/popfq are unprivileged and net-zero on the stack.
@@ -699,12 +700,19 @@ isr_fx_area:
     "#
 );
 
-// IRQ stubs for the legacy 8259 PIC: vectors 32..47. Each stub pushes a dummy
-// error code plus its vector number so the stack layout matches
+// IRQ stubs for the external interrupts: vectors 32..47. Each stub pushes a
+// dummy error code plus its vector number so the stack layout matches
 // `ExceptionFrame`, then `irq_common` saves the FPU/SSE state and all
 // general-purpose registers, calls `irq_dispatch(frame)` and restores
-// everything before `iretq`. Interrupt gates clear IF, so handlers never nest
-// and one static fxsave area is enough.
+// everything before `iretq`. Interrupt gates clear IF, so handlers never nest.
+//
+// FPU/SSE state is saved per thread: the stubs read `CURRENT_FX_PTR` (kept in
+// sync with the running thread by the scheduler in `thread.rs`) at entry and
+// again at exit. A thread preempted inside `irq_dispatch` therefore gets its
+// own area restored when it is resumed later, no matter which thread ran in
+// between. `fxsave` needs a register-indirect memory operand, so the entry
+// pushes rax, uses it as scratch and pops it again before the normal frame
+// build; the exit path restores XMM state right before popping the saved rax.
 global_asm!(
     r#"
     .section .text
@@ -734,7 +742,10 @@ global_asm!(
     IRQ 47
 
 irq_common:
-    fxsave [rip + irq_fx_area]
+    push rax
+    mov rax, [rip + CURRENT_FX_PTR]
+    fxsave [rax]
+    pop rax
     push rax
     push rcx
     push rdx
@@ -769,15 +780,11 @@ irq_common:
     pop rbx
     pop rdx
     pop rcx
+    mov rax, [rip + CURRENT_FX_PTR]
+    fxrstor [rax]
     pop rax
-    fxrstor [rip + irq_fx_area]
     add rsp, 16
     iretq
-
-    .section .bss
-    .balign 16
-irq_fx_area:
-    .space 512
     "#
 );
 

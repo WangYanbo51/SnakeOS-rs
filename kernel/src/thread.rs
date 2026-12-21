@@ -1,51 +1,68 @@
-//! Kernel threads and a cooperative round-robin scheduler (stage 3a).
+//! Kernel threads and a preemptive round-robin scheduler (stages 3a + 3b).
 //!
 //! - Every thread owns a 32 KiB kernel stack allocated from the kernel heap
 //!   (which itself grows from the physical bitmap allocator, accessed through
-//!   the high-half direct map) and a `Thread` control block (TCB).
+//!   the high-half direct map), a `Thread` control block (TCB) and a 512-byte
+//!   16-aligned `fxsave` area for its FPU/SSE state.
 //! - `snake_context_switch` saves/restores the callee-saved registers
 //!   (`rbp`, `rbx`, `r12`..`r15`) plus `rsp`; a freshly created thread starts
 //!   on a hand-built frame that returns into `thread_trampoline`, which enables
 //!   interrupts, calls the thread entry and exits into the scheduler.
-//! - Scheduling is cooperative for now: `yield_now()` rotates the run queue,
-//!   `exit()` marks the thread `Exited` and switches away for good, `join()`
-//!   yields until the target exited and then frees its stack and TCB. The idle
-//!   thread is never queued; it is picked only when nothing else is runnable
-//!   and sleeps in `hlt` between interrupts.
-//! - Interrupts stay disabled while scheduler state is touched (`irq_save` /
-//!   `irq_restore`); the switch itself runs with IF=0 and the resumed thread
-//!   re-enables interrupts in its own frame (or the trampoline does for a new
-//!   thread). Tick preemption arrives in stage 3b: the timer IRQ will only set
-//!   `need_resched` and the switch will happen on the IRQ return path, with a
-//!   per-thread `fxsave` area. Cooperative switching needs no FPU save because
-//!   `yield_now` is an ordinary function call and all XMM registers are
-//!   caller-saved under the SysV ABI.
-//! - The boot thread (`kmain`) is registered as tid 1 so the demo loop keeps
-//!   running on the original 64 KiB stack; the idle thread is tid 2.
+//! - Scheduling is preemptive round-robin: the timer IRQ calls `on_tick`,
+//!   which only wakes expired sleepers, decrements the running thread's slice
+//!   and sets `need_resched` (no printing, no allocation, no switching in the
+//!   IRQ handler). After the handler returns and the EOI is sent,
+//!   `preempt_point` runs inside the IRQ exit path and switches threads if
+//!   requested. The interrupted thread's IRQ frame stays on its own stack and
+//!   is resumed later through `context_switch` -> `irq_dispatch` -> `iretq`.
+//! - The ready queue and the sleep list are intrusive singly linked lists
+//!   threaded through the TCB (`ready_next` / `sleep_next`), so the IRQ path
+//!   never allocates. Threads that are not runnable (`Blocked`, `Exited`) are
+//!   never on the ready list; the idle thread is never queued either and is
+//!   picked only when the ready list is empty.
+//! - FPU/SSE state: the IRQ stubs save into / restore from the area pointed to
+//!   by `CURRENT_FX_PTR` (kept in sync with `current` on every switch). A
+//!   thread that is preempted inside its IRQ frame therefore gets its own XMM
+//!   state restored when it is resumed, regardless of which thread switched
+//!   back to it. Cooperative switches from normal code need no FPU restore
+//!   (XMM registers are caller-saved in the SysV ABI and `yield_now` is an
+//!   ordinary call), and fresh threads start with a `fninit` + `fxsave` state.
+//! - Scheduler state is only touched with interrupts disabled (`irq_save` /
+//!   `irq_restore`), and no `&mut` reference is held across `context_switch`
+//!   (raw pointers only). The boot thread (`kmain`) is tid 1; the idle thread
+//!   is tid 2; `spawn()` hands out tid 3, 4, ...
 
 use core::alloc::Layout;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::cpu;
 use crate::kprintln;
+use crate::time;
 
 /// Kernel stack size per thread (heap-backed, direct-map contiguous).
 pub const STACK_SIZE: usize = 32 * 1024;
 const STACK_ALIGN: usize = 16;
+/// Round-robin time slice in timer ticks (1 tick = 1 ms at `TICK_HZ`).
+pub const TIME_SLICE_TICKS: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Ready,
     Running,
+    Blocked,
     Exited,
 }
+
+/// 512-byte legacy FXSAVE area (x87 + SSE), 16-byte aligned as `fxsave`
+/// requires.
+#[repr(C, align(16))]
+struct FxArea([u8; 512]);
 
 #[repr(C)]
 pub struct Thread {
@@ -59,13 +76,23 @@ pub struct Thread {
     stack_layout: Option<Layout>,
     entry: Option<fn()>,
     is_idle: bool,
+    /// Intrusive ready-queue link.
+    ready_next: *mut Thread,
+    /// Intrusive sleep-list link.
+    sleep_next: *mut Thread,
+    /// Tick count at which a `Blocked` thread becomes runnable again.
+    wake_tick: u64,
+    /// Per-thread FPU/SSE state saved by the IRQ stubs.
+    fx: FxArea,
 }
 
 struct Scheduler {
     /// Every live TCB (boot thread, idle, runnable threads and exited threads
     /// that have not been joined yet).
     threads: Vec<*mut Thread>,
-    ready: VecDeque<*mut Thread>,
+    ready_head: *mut Thread,
+    ready_tail: *mut Thread,
+    sleep_head: *mut Thread,
     current: *mut Thread,
     idle: *mut Thread,
     next_tid: u64,
@@ -74,13 +101,20 @@ struct Scheduler {
     exited: u64,
     switches: u64,
     stack_bytes_live: usize,
+    /// Remaining ticks in the running thread's time slice.
+    slice_left: u32,
+    /// Set by `on_tick` (timer IRQ) and consumed by `preempt_point` on the
+    /// IRQ return path.
+    need_resched: bool,
 }
 
 impl Scheduler {
     const fn new() -> Self {
         Self {
             threads: Vec::new(),
-            ready: VecDeque::new(),
+            ready_head: ptr::null_mut(),
+            ready_tail: ptr::null_mut(),
+            sleep_head: ptr::null_mut(),
             current: ptr::null_mut(),
             idle: ptr::null_mut(),
             next_tid: 1,
@@ -89,6 +123,8 @@ impl Scheduler {
             exited: 0,
             switches: 0,
             stack_bytes_live: 0,
+            slice_left: TIME_SLICE_TICKS,
+            need_resched: false,
         }
     }
 }
@@ -99,6 +135,16 @@ struct SchedCell(UnsafeCell<Scheduler>);
 unsafe impl Sync for SchedCell {}
 
 static SCHED: SchedCell = SchedCell(UnsafeCell::new(Scheduler::new()));
+
+/// Pointer to the FPU/SSE save area of the currently running thread. Read by
+/// the IRQ stubs in `cpu.rs` (`fxsave` on entry, `fxrstor` on exit) and
+/// updated under IF=0 whenever `current` changes.
+#[no_mangle]
+pub static CURRENT_FX_PTR: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+
+/// Number of times the idle thread woke from `hlt` (used by the self-test to
+/// prove the idle thread ran while the boot thread was blocked).
+static IDLE_LOOPS: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(
     r#"
@@ -134,6 +180,24 @@ extern "C" {
     fn snake_context_switch(old_rsp: *mut u64, new_rsp: u64);
 }
 
+#[inline]
+fn fx_ptr(t: *mut Thread) -> *mut u8 {
+    // SAFETY: `t` points at a live TCB; `addr_of_mut!` creates no reference.
+    unsafe { ptr::addr_of_mut!((*t).fx.0).cast::<u8>() }
+}
+
+/// Initialise a thread's FX area with a clean x87/SSE state.
+///
+/// SAFETY: `area` must be 16-byte aligned and point at 512 writable bytes.
+unsafe fn init_fx(area: *mut u8) {
+    core::arch::asm!(
+        "fninit",
+        "fxsave [{}]",
+        in(reg) area,
+        options(nostack, preserves_flags)
+    );
+}
+
 /// First code a new thread runs. Entered with IF=0 (the switch runs with
 /// interrupts disabled) and a standard SysV stack alignment (rsp % 16 == 8).
 extern "C" fn thread_trampoline() -> ! {
@@ -148,13 +212,14 @@ extern "C" fn thread_trampoline() -> ! {
     exit()
 }
 
-/// Idle thread: never queued; runs only when the ready queue is empty.
+/// Idle thread: never queued; runs only when the ready list is empty.
 fn idle_entry() {
     loop {
         // SAFETY: ring-0; IF=1 so the next interrupt (timer tick) wakes us.
         unsafe {
             core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
         }
+        IDLE_LOOPS.fetch_add(1, Ordering::Relaxed);
         yield_now();
     }
 }
@@ -182,7 +247,7 @@ unsafe fn make_tcb(tid: u64, stack: *mut u8, layout: Layout, entry: fn(), is_idl
         ptr::write(frame.add(i), 0);
     }
     ptr::write(frame.add(6), thread_trampoline as *const () as usize as u64);
-    Box::into_raw(Box::new(Thread {
+    let tcb = Box::into_raw(Box::new(Thread {
         tid,
         state: State::Ready,
         rsp: sp,
@@ -190,7 +255,13 @@ unsafe fn make_tcb(tid: u64, stack: *mut u8, layout: Layout, entry: fn(), is_idl
         stack_layout: Some(layout),
         entry: Some(entry),
         is_idle,
-    }))
+        ready_next: ptr::null_mut(),
+        sleep_next: ptr::null_mut(),
+        wake_tick: 0,
+        fx: FxArea([0; 512]),
+    }));
+    init_fx(fx_ptr(tcb));
+    tcb
 }
 
 /// Register the boot thread (tid 1) and create the idle thread (tid 2).
@@ -204,7 +275,15 @@ pub fn init() -> Result<(), &'static str> {
         stack_layout: None,
         entry: None,
         is_idle: false,
+        ready_next: ptr::null_mut(),
+        sleep_next: ptr::null_mut(),
+        wake_tick: 0,
+        fx: FxArea([0; 512]),
     }));
+    // SAFETY: fresh TCB owned by us, interrupts are off during boot.
+    unsafe {
+        init_fx(fx_ptr(main_tcb));
+    }
     let (stack, layout) = alloc_stack().ok_or("thread: out of memory for idle stack")?;
     // SAFETY: fresh stack + TCB, interrupts are off during boot.
     let idle_tcb = unsafe { make_tcb(2, stack, layout, idle_entry, true) };
@@ -220,11 +299,73 @@ pub fn init() -> Result<(), &'static str> {
         (*s).live = 2;
         (*s).stack_bytes_live = STACK_SIZE;
     }
+    CURRENT_FX_PTR.store(fx_ptr(main_tcb), Ordering::Relaxed);
     kprintln!(
         "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks)",
         STACK_SIZE >> 10
     );
     Ok(())
+}
+
+/// Append `t` to the intrusive ready queue. No allocation; safe in IRQ context.
+///
+/// SAFETY: caller holds IF=0 and `t` is not on any queue.
+unsafe fn ready_push_back(s: *mut Scheduler, t: *mut Thread) {
+    (*t).ready_next = ptr::null_mut();
+    let tail = (*s).ready_tail;
+    if tail.is_null() {
+        (*s).ready_head = t;
+    } else {
+        (*tail).ready_next = t;
+    }
+    (*s).ready_tail = t;
+}
+
+/// Pop the front of the intrusive ready queue (null when empty).
+///
+/// SAFETY: caller holds IF=0.
+unsafe fn ready_pop_front(s: *mut Scheduler) -> *mut Thread {
+    let t = (*s).ready_head;
+    if t.is_null() {
+        return ptr::null_mut();
+    }
+    let next = (*t).ready_next;
+    (*s).ready_head = next;
+    if next.is_null() {
+        (*s).ready_tail = ptr::null_mut();
+    }
+    (*t).ready_next = ptr::null_mut();
+    t
+}
+
+/// Core scheduling step, called with IF=0. Requeues the current thread if it
+/// is still `Running` (and not idle), then switches to the next ready thread
+/// (or the idle thread). A `Blocked` or `Exited` current thread is not
+/// requeued. Returns immediately when the current thread is picked again.
+///
+/// SAFETY: caller holds IF=0 and `s` is the scheduler; no `&mut` to scheduler
+/// state may be alive across the switch.
+unsafe fn schedule_locked(s: *mut Scheduler) {
+    let cur = (*s).current;
+    if (*cur).state == State::Running && !(*cur).is_idle {
+        (*cur).state = State::Ready;
+        ready_push_back(s, cur);
+    }
+    let next = ready_pop_front(s);
+    let next = if next.is_null() { (*s).idle } else { next };
+    (*s).need_resched = false;
+    (*s).slice_left = TIME_SLICE_TICKS;
+    if next == cur {
+        (*cur).state = State::Running;
+        return;
+    }
+    (*next).state = State::Running;
+    (*s).current = next;
+    (*s).switches += 1;
+    // The IRQ stubs restore XMM state from this pointer on their exit path,
+    // so a resumed thread finds its own state regardless of who switched in.
+    CURRENT_FX_PTR.store(fx_ptr(next), Ordering::Relaxed);
+    snake_context_switch(&mut (*cur).rsp, (*next).rsp);
 }
 
 /// Create a new runnable thread. The entry function runs with interrupts
@@ -240,7 +381,7 @@ pub fn spawn(entry: fn()) -> Result<u64, &'static str> {
         (*s).next_tid += 1;
         let tcb = make_tcb(tid, stack, layout, entry, false);
         (*s).threads.push(tcb);
-        (*s).ready.push_back(tcb);
+        ready_push_back(s, tcb);
         (*s).live += 1;
         (*s).spawned += 1;
         (*s).stack_bytes_live += STACK_SIZE;
@@ -259,27 +400,100 @@ pub fn yield_now() {
     // scheduler fields are only touched with IF=0.
     unsafe {
         let s = SCHED.0.get();
-        let cur = (*s).current;
-        if !(*cur).is_idle {
-            (*cur).state = State::Ready;
-            (*s).ready.push_back(cur);
-        }
-        let next = match (*s).ready.pop_front() {
-            Some(t) => t,
-            None => (*s).idle,
-        };
-        if next != cur {
-            (*next).state = State::Running;
-            (*s).current = next;
-            (*s).switches += 1;
-            snake_context_switch(&mut (*cur).rsp, (*next).rsp);
-            // Resumed later: the thread that picked us set our state back to
-            // Running and our stack holds this frame (including `was`).
-        } else {
-            (*cur).state = State::Running;
+        if !(*s).current.is_null() {
+            schedule_locked(s);
         }
     }
     cpu::irq_restore(was);
+}
+
+/// Block the calling thread until the monotonic tick counter reaches
+/// `wake_tick`. Used by `time::sleep_ticks` / `sleep_ms` / `wait_until_us`;
+/// the timer IRQ moves the thread back to the ready queue (`on_tick`).
+pub fn block_until_tick(wake_tick: u64) {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is touched with IF=0; the thread is not linked
+    // anywhere else while running.
+    unsafe {
+        let s = SCHED.0.get();
+        if (*s).current.is_null() {
+            cpu::irq_restore(was);
+            return;
+        }
+        if wake_tick <= time::ticks() {
+            cpu::irq_restore(was);
+            return;
+        }
+        let cur = (*s).current;
+        (*cur).state = State::Blocked;
+        (*cur).wake_tick = wake_tick;
+        (*cur).sleep_next = (*s).sleep_head;
+        (*s).sleep_head = cur;
+        schedule_locked(s);
+    }
+    cpu::irq_restore(was);
+}
+
+/// Called from the timer IRQ (IF=0) once per tick with the new tick count.
+/// Wakes expired sleepers and accounts the running thread's time slice; never
+/// allocates, prints or switches (the switch happens in `preempt_point`).
+pub fn on_tick(now: u64) {
+    // SAFETY: called from the timer IRQ handler with IF=0; all list
+    // operations are intrusive (no allocation).
+    unsafe {
+        let s = SCHED.0.get();
+        if (*s).current.is_null() {
+            return;
+        }
+        // Move every sleeper whose deadline arrived to the ready queue.
+        let mut prev: *mut Thread = ptr::null_mut();
+        let mut t = (*s).sleep_head;
+        while !t.is_null() {
+            let next = (*t).sleep_next;
+            if (*t).wake_tick <= now {
+                if prev.is_null() {
+                    (*s).sleep_head = next;
+                } else {
+                    (*prev).sleep_next = next;
+                }
+                (*t).sleep_next = ptr::null_mut();
+                (*t).state = State::Ready;
+                ready_push_back(s, t);
+            } else {
+                prev = t;
+            }
+            t = next;
+        }
+        let cur = (*s).current;
+        if (*cur).is_idle {
+            // The idle thread only runs while nothing is ready; a woken
+            // sleeper (or freshly spawned thread) needs an immediate switch.
+            if !(*s).ready_head.is_null() {
+                (*s).need_resched = true;
+            }
+        } else {
+            if (*s).slice_left > 0 {
+                (*s).slice_left -= 1;
+            }
+            if (*s).slice_left == 0 {
+                (*s).need_resched = true;
+            }
+        }
+    }
+}
+
+/// Preemption point on the IRQ return path (after the EOI was sent, still
+/// with IF=0). Switches threads when `on_tick` asked for a reschedule; the
+/// interrupted thread's IRQ frame stays on its own stack.
+pub fn preempt_point() {
+    // SAFETY: called from `irq_dispatch` with IF=0.
+    unsafe {
+        let s = SCHED.0.get();
+        if (*s).current.is_null() || !(*s).need_resched {
+            return;
+        }
+        schedule_locked(s);
+    }
 }
 
 /// Terminate the calling thread. Never returns; the TCB and stack stay
@@ -292,14 +506,7 @@ pub fn exit() -> ! {
         let cur = (*s).current;
         (*cur).state = State::Exited;
         (*s).exited += 1;
-        let next = match (*s).ready.pop_front() {
-            Some(t) => t,
-            None => (*s).idle,
-        };
-        (*next).state = State::Running;
-        (*s).current = next;
-        (*s).switches += 1;
-        snake_context_switch(&mut (*cur).rsp, (*next).rsp);
+        schedule_locked(s);
     }
     cpu::halt_loop();
 }
@@ -380,6 +587,11 @@ pub fn current_stack_range() -> Option<(u64, u64)> {
     range
 }
 
+/// How many times the idle thread has woken from `hlt`.
+pub fn idle_loops() -> u64 {
+    IDLE_LOOPS.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy)]
 pub struct ThreadStats {
     pub live: usize,
@@ -405,8 +617,9 @@ pub fn stats() -> ThreadStats {
 }
 
 // ---------------------------------------------------------------------------
-// Self-test: cooperative concurrency, stack isolation, nested create/join,
-// join reclamation and accounting. Runs from the boot thread with IF=1.
+// Self-test 3a: cooperative concurrency, stack isolation, nested create/join,
+// join reclamation and accounting. Runs from the boot thread with IF=1 (and
+// with tick preemption already active).
 // ---------------------------------------------------------------------------
 
 const WORKER_COUNT: usize = 4;
@@ -586,6 +799,179 @@ pub fn selftest() -> Result<(), &'static str> {
         expected_reclaimed,
         expected_reclaimed,
         after.switches - base.switches
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Self-test 3b: tick preemption between non-yielding busy threads, FPU/SSE
+// state preservation across preemption, blocking sleep + idle thread.
+// ---------------------------------------------------------------------------
+
+const PREEMPT_SLEEP_TICKS: u64 = 50;
+const FPU_SLEEP_TICKS: u64 = 40;
+const SLEEP_TEST_TICKS: u64 = 50;
+
+static SPIN_STOP: AtomicU64 = AtomicU64::new(0);
+static SPIN_STARTED: AtomicU64 = AtomicU64::new(0);
+static SPIN_COUNTERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FPU_STOP: AtomicU64 = AtomicU64::new(0);
+static FPU_FAILS: AtomicU64 = AtomicU64::new(0);
+static FPU_CHECKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn spin_worker_a() {
+    spin_worker(0);
+}
+
+fn spin_worker_b() {
+    spin_worker(1);
+}
+
+/// Tight busy loop that never yields: only the timer tick can preempt it.
+fn spin_worker(slot: usize) {
+    SPIN_STARTED.fetch_add(1, Ordering::Relaxed);
+    let mut n = 0u64;
+    while SPIN_STOP.load(Ordering::Relaxed) == 0 {
+        n = n.wrapping_add(1);
+        if (n & 0xFF) == 0 {
+            SPIN_COUNTERS[slot].store(n, Ordering::Relaxed);
+        }
+    }
+    SPIN_COUNTERS[slot].store(n, Ordering::Relaxed);
+}
+
+fn fpu_worker_a() {
+    fpu_worker(1.0, 0);
+}
+
+fn fpu_worker_b() {
+    fpu_worker(1000.0, 1);
+}
+
+/// Busy loop keeping a live f64 accumulator in an XMM register across
+/// preemption. `acc += 1.0` on exact integers is exact, so `acc` must always
+/// equal `seed + i`; any clobbering of the register by another thread shows
+/// up as a bit mismatch on the next check.
+fn fpu_worker(seed: f64, slot: usize) {
+    let mut acc = seed;
+    let mut i = 0u64;
+    while FPU_STOP.load(Ordering::Relaxed) == 0 {
+        acc += 1.0;
+        i += 1;
+        if (i & 0xFFF) == 0 {
+            let expect = seed + i as f64;
+            if acc.to_bits() != expect.to_bits() {
+                FPU_FAILS.fetch_add(1, Ordering::Relaxed);
+                acc = expect;
+            }
+            FPU_CHECKS[slot].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    FPU_CHECKS[slot].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn selftest_preempt() -> Result<(), &'static str> {
+    let base = stats();
+    if base.live != 2 {
+        return Err("preempt selftest: expected 2 threads before test");
+    }
+
+    // ---- 1. tick preemption between two non-yielding busy threads ---------
+    SPIN_STOP.store(0, Ordering::Relaxed);
+    SPIN_STARTED.store(0, Ordering::Relaxed);
+    SPIN_COUNTERS[0].store(0, Ordering::Relaxed);
+    SPIN_COUNTERS[1].store(0, Ordering::Relaxed);
+    let sw_before = stats().switches;
+    let a = spawn(spin_worker_a).map_err(|_| "preempt selftest: spawn a failed")?;
+    let b = spawn(spin_worker_b).map_err(|_| "preempt selftest: spawn b failed")?;
+    while SPIN_STARTED.load(Ordering::Relaxed) < 2 {
+        yield_now();
+    }
+    time::sleep_ticks(PREEMPT_SLEEP_TICKS);
+    SPIN_STOP.store(1, Ordering::Relaxed);
+    join(a).map_err(|_| "preempt selftest: join a failed")?;
+    join(b).map_err(|_| "preempt selftest: join b failed")?;
+    let sw_after = stats().switches;
+    let ca = SPIN_COUNTERS[0].load(Ordering::Relaxed);
+    let cb = SPIN_COUNTERS[1].load(Ordering::Relaxed);
+    if ca < 1000 || cb < 1000 {
+        return Err("preempt selftest: busy threads made no progress");
+    }
+    let lo = ca.min(cb);
+    let hi = ca.max(cb);
+    if hi > lo.saturating_mul(8) {
+        return Err("preempt selftest: busy threads not fairly scheduled");
+    }
+    let switches = sw_after.saturating_sub(sw_before);
+    if switches < 4 {
+        return Err("preempt selftest: too few tick switches");
+    }
+    kprintln!(
+        "[kernel] thread: preemption ok (2 busy threads, counters {}/{}, {} switches, {} ticks)",
+        ca,
+        cb,
+        switches,
+        PREEMPT_SLEEP_TICKS
+    );
+
+    // ---- 2. FPU/SSE state preserved across preemption ---------------------
+    FPU_STOP.store(0, Ordering::Relaxed);
+    FPU_FAILS.store(0, Ordering::Relaxed);
+    FPU_CHECKS[0].store(0, Ordering::Relaxed);
+    FPU_CHECKS[1].store(0, Ordering::Relaxed);
+    let sw_before = stats().switches;
+    let fa = spawn(fpu_worker_a).map_err(|_| "preempt selftest: spawn fpu a failed")?;
+    let fb = spawn(fpu_worker_b).map_err(|_| "preempt selftest: spawn fpu b failed")?;
+    time::sleep_ticks(FPU_SLEEP_TICKS);
+    FPU_STOP.store(1, Ordering::Relaxed);
+    join(fa).map_err(|_| "preempt selftest: join fpu a failed")?;
+    join(fb).map_err(|_| "preempt selftest: join fpu b failed")?;
+    let sw_after = stats().switches;
+    let c0 = FPU_CHECKS[0].load(Ordering::Relaxed);
+    let c1 = FPU_CHECKS[1].load(Ordering::Relaxed);
+    let fails = FPU_FAILS.load(Ordering::Relaxed);
+    if fails != 0 {
+        return Err("preempt selftest: FPU/SSE state corrupted across preemption");
+    }
+    if c0 == 0 || c1 == 0 {
+        return Err("preempt selftest: FPU threads made no progress");
+    }
+    if sw_after.saturating_sub(sw_before) < 4 {
+        return Err("preempt selftest: no tick switches during FPU test");
+    }
+    kprintln!(
+        "[kernel] thread: fpu state ok (2 f64 threads, {}/{} checks, 0 mismatches)",
+        c0,
+        c1
+    );
+
+    // ---- 3. blocking sleep + idle thread ----------------------------------
+    let idle0 = idle_loops();
+    let t0 = time::ticks();
+    time::sleep_ms(SLEEP_TEST_TICKS);
+    let t1 = time::ticks();
+    let idle1 = idle_loops();
+    let delta = t1.wrapping_sub(t0);
+    if delta < SLEEP_TEST_TICKS || delta > SLEEP_TEST_TICKS + 2 {
+        return Err("preempt selftest: sleep/wake timing off");
+    }
+    if idle1 <= idle0 {
+        return Err("preempt selftest: idle thread did not run while main slept");
+    }
+    kprintln!(
+        "[kernel] thread: sleep/wake ok (slept {} ticks, woke after {} ticks, idle loops {})",
+        SLEEP_TEST_TICKS,
+        delta,
+        idle1 - idle0
+    );
+
+    let after = stats();
+    if after.live != base.live || after.stack_bytes_live != base.stack_bytes_live {
+        return Err("preempt selftest: threads leaked");
+    }
+    kprintln!(
+        "[kernel] thread: preemptive scheduler active (slice {} ms, per-thread fxsave, blocking sleep)",
+        TIME_SLICE_TICKS
     );
     Ok(())
 }

@@ -264,6 +264,22 @@ try {
             Name = "thread: self-test ok (stacks/TCBs reclaimed, double join rejected)"
             Pass = (Test-Marker $text "\[kernel\] thread: self-test ok \(live threads 2, stacks reclaimed 163840/163840 bytes, [1-9]\d* switches, double join rejected\)")
         })
+        [void]$checks.Add(@{
+            Name = "thread: tick preemption between non-yielding busy threads"
+            Pass = (Test-Marker $text "\[kernel\] thread: preemption ok \(2 busy threads, counters [1-9]\d*/[1-9]\d*, [1-9]\d* switches, 50 ticks\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: FPU/SSE state preserved across preemption"
+            Pass = (Test-Marker $text "\[kernel\] thread: fpu state ok \(2 f64 threads, [1-9]\d*/[1-9]\d* checks, 0 mismatches\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: blocking sleep wakes on time, idle thread runs meanwhile"
+            Pass = (Test-Marker $text "\[kernel\] thread: sleep/wake ok \(slept 50 ticks, woke after 5[0-2] ticks, idle loops [1-9]\d*\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: preemptive scheduler active (slice 5 ms, fxsave, blocking sleep)"
+            Pass = (Test-Marker $text "\[kernel\] thread: preemptive scheduler active \(slice 5 ms, per-thread fxsave, blocking sleep\)")
+        })
 
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
