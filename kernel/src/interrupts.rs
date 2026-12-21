@@ -13,11 +13,11 @@
 //! when CPUID and ACPI MADT advertise a usable LAPIC + IOAPIC, otherwise it
 //! stays on the PIC/PIT compatibility path.
 //!
-//! Both backends share the IDT gates 32..47 and the `irq_dispatch` entry
+//! Both backends share the IDT gates 32..63 and the `irq_dispatch` entry
 //! point; the stubs in `cpu.rs` save the full register + FPU state and
 //! handlers must not draw, print normal logs or allocate. Vectors 48..=63 form
-//! the device/MSI pool: drivers register handlers with `register_vector` (the
-//! IDT stubs for 48..63 are installed together with MSI support).
+//! the device/MSI pool: drivers register handlers with `register_vector` and
+//! the IDT gates 48..63 are installed by `cpu::init` next to the legacy lines.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -273,7 +273,7 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Initialise the interrupt path. Call after `cpu::init` (IDT gates 32..47
+/// Initialise the interrupt path. Call after `cpu::init` (IDT gates 32..63
 /// installed), `acpi::init` (LAPIC/IOAPIC/HPET MMIO mapped, MADT parsed) and
 /// `Gfx::new`, with interrupts still disabled.
 pub fn init(acpi: &AcpiInfo) {

@@ -205,6 +205,9 @@ def main():
         ]
     cmd += [
         "-vga", "std",
+        # QEMU edu device: MSI self-test target (1234:11e8, BAR0 1 MiB MMIO,
+        # IRQ raise/ack registers); also used by the stage 4d DMA self-test.
+        "-device", "edu",
         "-net", "none",
         "-chardev", f"file,id=com1,path={serial_log}",
         "-serial", "chardev:com1",

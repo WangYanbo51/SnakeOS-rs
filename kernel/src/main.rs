@@ -22,6 +22,7 @@ mod acpi;
 mod apic;
 mod cpu;
 mod device;
+mod drivers;
 mod entry;
 mod font_data;
 mod fwcfg;
@@ -284,6 +285,9 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     // Device model: map every MMIO BAR (UC/RW/NX), record I/O port ranges,
     // then match registered drivers and run their probes. Still IF=0.
+    if let Err(e) = drivers::register_all() {
+        fatal(e);
+    }
     if let Err(e) = device::init(paging.root, acpi) {
         fatal(e);
     }
@@ -351,6 +355,11 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // Device model: vector pool, driver match rules, probe binding, timeout
     // helpers, interrupt-vector registry and BAR mapping sanity.
     if let Err(e) = device::selftest() {
+        fatal(e);
+    }
+    // Device interrupts: MSI delivery through QEMU edu (vector 48) and MSI-X
+    // table programming on the first MSI-X capable device. PIC backend skips.
+    if let Err(e) = drivers::selftest() {
         fatal(e);
     }
     // Logged only once every self-test has finished, so test harnesses that

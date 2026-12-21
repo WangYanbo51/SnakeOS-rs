@@ -428,6 +428,10 @@ try {
                 Name = "legacy backend: no APIC/LAPIC timer initialised"
                 Pass = (-not (Test-Marker $text "irq: backend=apic|LAPIC timer calibrated|LAPIC timer \+ IOAPIC"))
             })
+            [void]$checks.Add(@{
+                Name = "irq: MSI skipped on legacy PIC backend"
+                Pass = (Test-Marker $text "\[kernel\] irq: msi skipped \(legacy PIC backend\)")
+            })
         } else {
             if ($mode.Hint) {
                 [void]$checks.Add(@{
@@ -456,6 +460,10 @@ try {
             [void]$checks.Add(@{
                 Name = "APIC-only: PIC/PIT never initialised"
                 Pass = (-not (Test-Marker $text "PIC remapped to 0x20/0x28|PIT 1000 Hz|60 fps PIT timer"))
+            })
+            [void]$checks.Add(@{
+                Name = "irq: MSI delivered via QEMU edu (vector 48, 2 interrupts)"
+                Pass = (Test-Marker $text "\[kernel\] irq: msi ok \(edu 1234:11e8 vector 48, 2 interrupts, msi-x (table ok|skipped \(no MSI-X device\))\)")
             })
         }
         [void]$checks.Add(@{

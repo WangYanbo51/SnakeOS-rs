@@ -62,6 +62,12 @@ fn is_x2() -> bool {
     X2APIC.load(Ordering::Relaxed)
 }
 
+/// Local APIC ID of the running CPU (valid once `init` has succeeded). Used as
+/// the destination in MSI address/data pairs.
+pub fn lapic_id() -> u8 {
+    LAPIC_ID.load(Ordering::Relaxed) as u8
+}
+
 fn lapic_read(offset: u32) -> u32 {
     if is_x2() {
         // SAFETY: x2APIC mode maps APIC registers at MSR 0x800 + (offset >> 4).

@@ -1,6 +1,6 @@
 //! Low-level x86-64 support: port I/O, control registers/MSRs, our own GDT
 //! (with a 64-bit TSS + IST stacks), IDT, exception handlers, recoverable
-//! fault probes, the IRQ entry stubs (vectors 32..47) and the halt loop.
+//! fault probes, the IRQ entry stubs (vectors 32..63) and the halt loop.
 //!
 //! After `ExitBootServices` the firmware's GDT/IDT are still loaded but are
 //! firmware data we are about to treat as free or repurpose. We replace both
@@ -9,7 +9,9 @@
 //! silent reset. Vectors 8 (#DF) and 14 (#PF) run on IST1 so a stack overflow
 //! or a fault while RSP is inside the unmapped stack guard is still reported.
 //!
-//! Vectors 32..47 are the legacy 8259 PIC IRQ lines (see `interrupts.rs`).
+//! Vectors 32..47 are the legacy 8259 PIC IRQ lines and the shared LAPIC
+//! timer/keyboard/spurious vectors; vectors 48..63 are the device/MSI pool
+//! registered through `interrupts::register_vector` (see `interrupts.rs`).
 //! Their stubs save the FPU/SSE state (`fxsave`) and every general-purpose
 //! register before calling `irq_dispatch`, then restore both and `iretq`. The
 //! kernel is also built with `-C no-redzone=y` (`.cargo/config.toml`), so the
@@ -706,7 +708,7 @@ isr_fx_area:
     "#
 );
 
-// IRQ stubs for the external interrupts: vectors 32..47. Each stub pushes a
+// IRQ stubs for the external interrupts: vectors 32..63. Each stub pushes a
 // dummy error code plus its vector number so the stack layout matches
 // `ExceptionFrame`, then `irq_common` saves the FPU/SSE state and all
 // general-purpose registers, calls `irq_dispatch(frame)` and restores
@@ -746,6 +748,22 @@ global_asm!(
     IRQ 45
     IRQ 46
     IRQ 47
+    IRQ 48
+    IRQ 49
+    IRQ 50
+    IRQ 51
+    IRQ 52
+    IRQ 53
+    IRQ 54
+    IRQ 55
+    IRQ 56
+    IRQ 57
+    IRQ 58
+    IRQ 59
+    IRQ 60
+    IRQ 61
+    IRQ 62
+    IRQ 63
 
 irq_common:
     push rax
@@ -881,12 +899,30 @@ extern "C" {
     fn irq45();
     fn irq46();
     fn irq47();
+    fn irq48();
+    fn irq49();
+    fn irq50();
+    fn irq51();
+    fn irq52();
+    fn irq53();
+    fn irq54();
+    fn irq55();
+    fn irq56();
+    fn irq57();
+    fn irq58();
+    fn irq59();
+    fn irq60();
+    fn irq61();
+    fn irq62();
+    fn irq63();
 }
 
-/// IRQ stub table indexed by `vector - 32` (master PIC IRQ0..7, slave 8..15).
-static IRQ_STUBS: [unsafe extern "C" fn(); 16] = [
+/// IRQ stub table indexed by `vector - 32`: 32..47 are the PIC/LAPIC
+/// timer/keyboard lines, 48..63 the device/MSI pool.
+static IRQ_STUBS: [unsafe extern "C" fn(); 32] = [
     irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39, irq40, irq41, irq42, irq43, irq44, irq45,
-    irq46, irq47,
+    irq46, irq47, irq48, irq49, irq50, irq51, irq52, irq53, irq54, irq55, irq56, irq57, irq58, irq59,
+    irq60, irq61, irq62, irq63,
 ];
 
 static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
@@ -1123,7 +1159,8 @@ fn init_idt() {
             let ist = if i == 8 || i == 14 { 1 } else { 0 };
             ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as u64, ist));
         }
-        // Vectors 32..47: external IRQ lines from the 8259 PIC (IRQ0..15).
+        // Vectors 32..63: 32..47 are the legacy PIC lines / LAPIC timer,
+        // keyboard and spurious vectors; 48..63 are the device/MSI pool.
         // Interrupt gates (0x8E: present, DPL 0, clears IF), IST 0.
         for (i, stub) in IRQ_STUBS.iter().enumerate() {
             ptr::write(base.add(32 + i), IdtEntry::interrupt_gate(*stub as u64, 0));

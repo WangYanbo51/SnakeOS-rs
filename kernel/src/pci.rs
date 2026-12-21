@@ -220,6 +220,176 @@ pub fn write8(addr: PciAddr, off: u8, value: u8) {
 }
 
 // ---------------------------------------------------------------------------
+// Command register and MSI / MSI-X programming
+// ---------------------------------------------------------------------------
+
+const CMD_MEM: u16 = 1 << 1;
+const CMD_BUS_MASTER: u16 = 1 << 2;
+const CMD_INTX_DISABLE: u16 = 1 << 10;
+
+/// Base of the LAPIC MSI interrupt-message window. The destination APIC ID
+/// goes into bits 19:12; the low two bits stay zero (4-byte aligned).
+pub const MSI_ADDR_BASE: u32 = 0xFEE0_0000;
+
+/// Current PCI command register of `addr`.
+pub fn command(addr: PciAddr) -> u16 {
+    read16(addr, 0x04)
+}
+
+fn update_command(addr: PciAddr, set: u16, clear: u16) {
+    let cur = command(addr);
+    write16(addr, 0x04, (cur & !clear) | set);
+}
+
+/// Enable memory-space decoding (command bit 1).
+pub fn enable_mem(addr: PciAddr) {
+    update_command(addr, CMD_MEM, 0);
+}
+
+/// Enable bus-master (DMA) capability (command bit 2). QEMU also gates MSI
+/// writes on this bit (they travel through the bus-master address space).
+pub fn enable_bus_master(addr: PciAddr) {
+    update_command(addr, CMD_BUS_MASTER, 0);
+}
+
+/// Disable legacy INTx (command bit 10); required when MSI/MSI-X is used.
+pub fn disable_intx(addr: PciAddr) {
+    update_command(addr, CMD_INTX_DISABLE, 0);
+}
+
+/// Capability offset for `id` on the enumerated function at `addr`.
+pub fn cap_offset(addr: PciAddr, id: u8) -> Option<u8> {
+    DEVICES
+        .lock()
+        .iter()
+        .find(|d| d.addr == addr)
+        .and_then(|d| d.find_cap(id))
+}
+
+/// Program the MSI capability of `addr` to deliver `vector` to the local APIC
+/// with ID `dest_apic_id`, enable MSI (single message) and disable INTx.
+pub fn enable_msi(addr: PciAddr, dest_apic_id: u8, vector: u8) -> Result<(), &'static str> {
+    let off = cap_offset(addr, CAP_MSI).ok_or("pci: no MSI capability")?;
+    let ctrl = read16(addr, off + 0x2);
+    let addr64 = ctrl & (1 << 7) != 0;
+    let maskable = ctrl & (1 << 8) != 0;
+    let msg_addr = MSI_ADDR_BASE | ((dest_apic_id as u32) << 12);
+    write32(addr, off + 0x4, msg_addr);
+    if addr64 {
+        write32(addr, off + 0x8, 0);
+        write16(addr, off + 0xC, vector as u16);
+    } else {
+        write16(addr, off + 0x8, vector as u16);
+    }
+    if maskable {
+        // Per-vector mask register: unmask everything.
+        let mask_off = if addr64 { off + 0x10 } else { off + 0xC };
+        write32(addr, mask_off, 0);
+    }
+    // Multiple-message enable (bits 6:4) = 0, MSI enable (bit 0) = 1.
+    write16(addr, off + 0x2, (ctrl & !0x70) | 0x1);
+    disable_intx(addr);
+    Ok(())
+}
+
+/// Disable MSI on `addr` (programmed address/data stay in place).
+pub fn disable_msi(addr: PciAddr) -> Result<(), &'static str> {
+    let off = cap_offset(addr, CAP_MSI).ok_or("pci: no MSI capability")?;
+    let ctrl = read16(addr, off + 0x2);
+    write16(addr, off + 0x2, ctrl & !0x1);
+    Ok(())
+}
+
+/// Decoded MSI-X capability.
+pub struct MsixInfo {
+    pub cap: u8,
+    pub entries: u16,
+    pub table_bar: u8,
+    pub table_offset: u32,
+    #[allow(dead_code)]
+    pub pba_bar: u8,
+    #[allow(dead_code)]
+    pub pba_offset: u32,
+}
+
+/// One MSI-X table entry read back from the mapped table.
+#[derive(Clone, Copy)]
+pub struct MsixEntry {
+    pub addr_lo: u32,
+    pub addr_hi: u32,
+    pub data: u32,
+    pub vector_ctrl: u32,
+}
+
+/// Decode the MSI-X capability of `addr`.
+pub fn msix_info(addr: PciAddr) -> Option<MsixInfo> {
+    let off = cap_offset(addr, CAP_MSIX)?;
+    let ctrl = read16(addr, off + 0x2);
+    let table = read32(addr, off + 0x4);
+    let pba = read32(addr, off + 0x8);
+    Some(MsixInfo {
+        cap: off,
+        entries: ((ctrl & 0x7FF) as u16) + 1,
+        table_bar: (table & 0x7) as u8,
+        table_offset: table & !0x7,
+        pba_bar: (pba & 0x7) as u8,
+        pba_offset: pba & !0x7,
+    })
+}
+
+/// Program MSI-X table entry `entry` (table mapped at `table_va`), unmask it,
+/// enable MSI-X and clear the function mask; INTx is disabled.
+pub fn enable_msix(
+    addr: PciAddr,
+    table_va: u64,
+    entry: u16,
+    dest_apic_id: u8,
+    vector: u8,
+) -> Result<(), &'static str> {
+    let info = msix_info(addr).ok_or("pci: no MSI-X capability")?;
+    if entry >= info.entries {
+        return Err("pci: MSI-X entry out of range");
+    }
+    let base = table_va + (entry as u64) * 16;
+    let msg_addr = MSI_ADDR_BASE | ((dest_apic_id as u32) << 12);
+    // SAFETY: `base` points into the UC-mapped MSI-X table BAR window.
+    unsafe {
+        core::ptr::write_volatile(base as *mut u32, msg_addr);
+        core::ptr::write_volatile((base + 4) as *mut u32, 0);
+        core::ptr::write_volatile((base + 8) as *mut u32, vector as u32);
+        let vc = core::ptr::read_volatile((base + 12) as *mut u32);
+        core::ptr::write_volatile((base + 12) as *mut u32, vc & !0x1);
+    }
+    let ctrl = read16(addr, info.cap + 0x2);
+    // Enable (bit 15), clear function mask (bit 14).
+    write16(addr, info.cap + 0x2, (ctrl | (1 << 15)) & !(1 << 14));
+    disable_intx(addr);
+    Ok(())
+}
+
+/// Disable MSI-X on `addr` (table contents stay untouched).
+pub fn disable_msix(addr: PciAddr) -> Result<(), &'static str> {
+    let info = msix_info(addr).ok_or("pci: no MSI-X capability")?;
+    let ctrl = read16(addr, info.cap + 0x2);
+    write16(addr, info.cap + 0x2, ctrl & !(1 << 15));
+    Ok(())
+}
+
+/// Read back one MSI-X table entry from the mapped table.
+pub fn read_msix_entry(table_va: u64, entry: u16) -> MsixEntry {
+    let base = table_va + (entry as u64) * 16;
+    // SAFETY: `base` points into the UC-mapped MSI-X table BAR window.
+    unsafe {
+        MsixEntry {
+            addr_lo: core::ptr::read_volatile(base as *const u32),
+            addr_hi: core::ptr::read_volatile((base + 4) as *const u32),
+            data: core::ptr::read_volatile((base + 8) as *const u32),
+            vector_ctrl: core::ptr::read_volatile((base + 12) as *const u32),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Enumeration
 // ---------------------------------------------------------------------------
 
