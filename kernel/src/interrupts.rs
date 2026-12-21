@@ -2,11 +2,13 @@
 //!
 //! - **Legacy (`Backend::Pic`)**: 8259A PIC pair remapped to vectors 32..47
 //!   (master 0x20/0x21, slave 0xA0/0xA1). IRQ0 -> vector 32 (PIT tick),
-//!   IRQ1 -> vector 33 (PS/2 keyboard); the rest stay masked.
+//!   IRQ1 -> vector 33 (PS/2 keyboard), IRQ12 -> vector 44 (PS/2 mouse); the
+//!   rest stay masked.
 //! - **Modern (`Backend::Apic`)**: LAPIC + IOAPIC. The 8259 lines are masked
-//!   (never remapped), the LAPIC timer runs on vector 32 and the PS/2
-//!   keyboard arrives from IOAPIC GSI1 (resolved through the MADT ISO table)
-//!   on vector 33. Vector 47 is the LAPIC spurious vector and needs no EOI.
+//!   (never remapped), the LAPIC timer runs on vector 32, the PS/2 keyboard
+//!   arrives from IOAPIC GSI1 (resolved through the MADT ISO table) on
+//!   vector 33 and the PS/2 mouse from GSI12 on vector 34. Vector 47 is the
+//!   LAPIC spurious vector and needs no EOI.
 //!
 //! Selection order in `init()`: the explicit `BootConfig::irq_mode` field
 //! (`IRQ_MODE_LEGACY` / `IRQ_MODE_APIC` / `IRQ_MODE_AUTO`). In automatic mode
@@ -52,10 +54,11 @@ const PIC2_OFFSET: u8 = 0x28;
 /// Vectors shared by both backends.
 const VECTOR_TIMER: u64 = 32;
 const VECTOR_KEYBOARD: u64 = 33;
+const VECTOR_MOUSE: u64 = 34;
 const VECTOR_SPURIOUS: u64 = apic::SPURIOUS_VECTOR as u64;
 
-/// First vector of the device/MSI pool (48..=63). Vectors 32/33 belong to the
-/// timer and keyboard, 47 is the LAPIC spurious vector.
+/// First vector of the device/MSI pool (48..=63). Vectors 32/33/34 belong to
+/// the timer, keyboard and mouse, 47 is the LAPIC spurious vector.
 pub const VECTOR_BASE: u8 = 48;
 /// Number of vectors in the device/MSI pool (48..=63).
 pub const VECTOR_COUNT: u8 = 16;
@@ -291,16 +294,18 @@ fn on_timer_irq() {
     crate::thread::on_tick(now);
 }
 
-/// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask IRQ0/IRQ1.
+/// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask
+/// IRQ0/IRQ1/IRQ12.
 fn init_legacy() {
     remap_pic();
     time::init_pit();
     input::init();
     unmask(0); // IRQ0: 8254 PIT
     unmask(1); // IRQ1: PS/2 keyboard
+    unmask(12); // IRQ12: PS/2 mouse
     BACKEND.store(BACKEND_PIC, Ordering::Relaxed);
     kprintln!(
-        "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1",
+        "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1/IRQ12",
         time::TICK_HZ
     );
     crate::report!("irq.backend", "pic");
@@ -328,6 +333,14 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
             return Err(e);
         }
     };
+    // ISA IRQ12 (PS/2 mouse) -> GSI12 -> vector 34.
+    let gsi_mouse = match apic::route_isa_irq(12, VECTOR_MOUSE as u8) {
+        Ok(gsi) => gsi,
+        Err(e) => {
+            apic::shutdown();
+            return Err(e);
+        }
+    };
     let timer = match time::init_lapic_timer() {
         Ok(t) => t,
         Err(e) => {
@@ -347,11 +360,12 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
         ai.spurious_vector
     );
     kprintln!(
-        "[kernel] apic: IOAPIC at {:#x}, {} redir entries, GSI{} -> vector 33 (edge, high, dest {})",
+        "[kernel] apic: IOAPIC at {:#x}, {} redir entries, GSI{} -> vector 33 (edge, high, dest {}), GSI{} -> vector 34 (mouse)",
         ai.ioapic_addr,
         ai.ioapic_entries,
         gsi,
-        ai.lapic_id
+        ai.lapic_id,
+        gsi_mouse
     );
     kprintln!(
         "[kernel] apic: LAPIC timer calibrated {} counts/ms via {}, divider 16, periodic {} Hz on vector {}",
@@ -368,6 +382,7 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
     crate::report!("irq.ioapic_entries", "{}", ai.ioapic_entries);
     crate::report!("irq.spurious_vec", "{}", ai.spurious_vector);
     crate::report!("irq.gsi_kbd", "{}", gsi);
+    crate::report!("irq.gsi_mouse", "{}", gsi_mouse);
     crate::report!("irq.timer_counts_per_ms", "{}", timer.counts_per_ms);
     crate::report!("irq.timer_source", "{}", timer.source);
     crate::report!("irq.timer_hz", "{}", time::TICK_HZ);
@@ -432,6 +447,10 @@ fn dispatch_apic(vector: u64) {
             input::on_irq();
             apic::eoi();
         }
+        VECTOR_MOUSE => {
+            input::on_mouse_irq();
+            apic::eoi();
+        }
         VECTOR_SPURIOUS => {
             // Spurious LAPIC interrupt: no EOI may be sent.
         }
@@ -473,6 +492,10 @@ fn dispatch_pic(vector: u64) {
         1 => {
             input::on_irq();
             pic_eoi(1);
+        }
+        12 => {
+            input::on_mouse_irq();
+            pic_eoi(12);
         }
         7 => {
             // IRQ7 can be a spurious raise: only acknowledge when the line is

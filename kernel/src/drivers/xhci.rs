@@ -24,11 +24,16 @@
 //!    then GET_DESCRIPTOR over EP0 control transfers (Device 8 -> 18 bytes,
 //!    Configuration 9 -> wTotalLength) and parse the HID boot interface plus
 //!    its Interrupt IN endpoint (stage 5c),
-//! 7. bring each HID boot interface up (stage 5d): SET_CONFIGURATION once per
+//! 7. bring each HID interface up (stage 5d): SET_CONFIGURATION once per
 //!    device, HID SET_IDLE(0) + SET_PROTOCOL(boot) to its interface,
 //!    Configure Endpoint (Slot Context Context Entries = DCI, Interrupt IN
 //!    endpoint context), then arm 16 Normal TRBs pointing at 16 report slots
-//!    and ring the endpoint doorbell.
+//!    and ring the endpoint doorbell. Generic HID interfaces (class 0x03
+//!    subclass 0, e.g. VMware's virtual USB mouse) skip SET_PROTOCOL(boot):
+//!    their report descriptor is fetched (GET_DESCRIPTOR type 0x22) and
+//!    parsed into a relative pointer layout (`HidPointerLayout`), which the
+//!    endpoint's `HidPointerDecoder` uses to turn 8-byte reports into
+//!    `MouseEvent`s. Absolute-only pointers are skipped.
 //!
 //! The ISR only acknowledges `USBSTS.EINT` / `IMAN` and raises
 //! `EVENT_PENDING`; `poll()` (thread context, called by the main loop) consumes
@@ -59,7 +64,8 @@ use crate::device::{self, Device, DeviceState, Driver, MatchRule};
 use crate::dma::DmaBuffer;
 use crate::error::{Error, Result};
 use crate::input::{
-    self, HidKeyboardDecoder, HidMouseDecoder, InputEvent, Key, KeyEvent, HID_MAX_KEY_EVENTS,
+    self, HidKeyboardDecoder, HidMouseDecoder, HidPointerDecoder, HidPointerLayout, InputEvent,
+    Key, KeyEvent, HID_MAX_KEY_EVENTS,
 };
 use crate::interrupts;
 use crate::kprintln;
@@ -84,7 +90,9 @@ const OP_PORTSC: u64 = 0x400;
 // PORTSC bits (xHCI spec 5.4.8, one 32-bit register per port, 0x10 apart).
 const PORTSC_CCS: u32 = 1 << 0; // current connect status (RO)
 const PORTSC_PED: u32 = 1 << 1; // port enabled/disabled
-const PORTSC_PR: u32 = 1 << 3; // port reset (RW1S)
+// Bit 3 is OCA (over-current active, RO); PR is bit 4 (RW1S, self-clears
+// when the reset completes).
+const PORTSC_PR: u32 = 1 << 4;
 const PORTSC_PLS_SHIFT: u32 = 5; // port link state (4 bits)
 const PORTSC_PP: u32 = 1 << 9; // port power (RW1S)
 const PORTSC_SPEED_SHIFT: u32 = 10; // port speed (4 bits, ROS)
@@ -183,6 +191,8 @@ const DESC_DEVICE: u8 = 0x01;
 const DESC_CONFIG: u8 = 0x02;
 const DESC_INTERFACE: u8 = 0x04;
 const DESC_ENDPOINT: u8 = 0x05;
+const DESC_HID: u8 = 0x21;
+const DESC_REPORT: u8 = 0x22;
 const HID_CLASS: u8 = 0x03;
 const HID_SUBCLASS_BOOT: u8 = 0x01;
 const HID_PROTOCOL_KEYBOARD: u8 = 0x01;
@@ -191,6 +201,7 @@ const HID_PROTOCOL_MOUSE: u8 = 0x02;
 /// Largest configuration descriptor we read over EP0 (one page scratch is
 /// bigger; 512 bytes covers every HID boot device seen so far).
 const CONFIG_BUF_MAX: usize = 512;
+const REPORT_DESC_MAX: usize = 256;
 
 pub const DRIVER: Driver = Driver {
     name: "xhci",
@@ -305,26 +316,39 @@ struct UsbDevice {
     configured: bool,
 }
 
-/// A HID boot interface found while parsing a configuration descriptor
-/// (stage 5c). Stage 5d turns each one into a `HidEndpoint`.
+/// A HID interface found while parsing a configuration descriptor: either a
+/// boot interface (stage 5c) or a generic HID pointer whose layout comes from
+/// its report descriptor (e.g. VMware's virtual USB mouse, subclass 0).
 #[derive(Clone, Copy)]
 struct HidInterface {
     slot_id: u8,
     config_value: u8,
     interface: u8,
-    /// HID protocol: 1 = keyboard, 2 = mouse.
+    /// HID protocol after classification: 1 = keyboard, 2 = mouse.
     protocol: u8,
+    /// True when the interface uses a report descriptor instead of the boot
+    /// protocol (no SET_PROTOCOL(boot) request is sent).
+    generic: bool,
     /// Endpoint address (bit 7 = IN), e.g. 0x81.
     ep_addr: u8,
     /// Endpoint context index (DCI): 2*ep_num + 1 for IN endpoints.
     ep_dci: u8,
     mps: u16,
     interval: u8,
+    /// HID report descriptor length from the HID descriptor (generic only).
+    report_len: u16,
 }
 
-/// A configured HID boot interface (stage 5d): its interrupt-IN ring, report
-/// slots and decoder state. Reports are decoded in `poll()` (thread context)
-/// and pushed into the unified input ring as `Source::Usb` events.
+/// Per-endpoint report decoder.
+enum HidDecoder {
+    Keyboard(HidKeyboardDecoder),
+    BootMouse(HidMouseDecoder),
+    Pointer(HidPointerDecoder),
+}
+
+/// A configured HID interface (stage 5d): its interrupt-IN ring, report slots
+/// and decoder state. Reports are decoded in `poll()` (thread context) and
+/// pushed into the unified input ring as `Source::Usb` events.
 struct HidEndpoint {
     slot_id: u8,
     interface: u8,
@@ -337,8 +361,7 @@ struct HidEndpoint {
     ring: TrbRing,
     /// Report slots: `HID_EP_TRBS` slots of `HID_REPORT_SLOT` bytes each.
     report_buf: DmaBuffer,
-    kbd: HidKeyboardDecoder,
-    mouse: HidMouseDecoder,
+    decoder: HidDecoder,
     /// Reports decoded from this endpoint.
     report_count: u32,
     /// Transfer completions with an error code.
@@ -889,16 +912,26 @@ fn enumerate_ports() -> (usize, usize, usize, usize, u8, u16, u8, u16) {
             kprintln!("[xhci] port {} reset timeout", port_num);
             continue;
         }
-        // Wait briefly for the port to be enabled and the speed to settle.
-        let _ = device::wait_until(50_000, || read32(op, off) & PORTSC_PED != 0);
+        // Wait for the port to be enabled and the speed to settle. VMware's
+        // virtual USB mouse only comes up after a real PR write and may take
+        // longer than a few milliseconds to finish link training.
+        let _ = device::wait_until(200_000, || {
+            let sc = read32(op, off);
+            sc & PORTSC_PED != 0 && (sc >> PORTSC_SPEED_SHIFT) & 0xF != 0
+        });
         let sc = read32(op, off);
         let speed = (sc >> PORTSC_SPEED_SHIFT) & 0xF;
         let pls = (sc >> PORTSC_PLS_SHIFT) & 0xF;
         // Clear the change bits left by connect/reset.
         write32(op, off, PORTSC_PP | PORTSC_CHANGE_BITS);
         kprintln!("[xhci] port {} connect ({})", port_num, speed_name(speed));
-        if speed == 0 {
-            kprintln!("[xhci] port {} reset failed (no speed, pls {})", port_num, pls);
+        if speed == 0 || sc & PORTSC_PED == 0 {
+            kprintln!(
+                "[xhci] port {} reset failed (no speed, pls {}, portsc {:#010x})",
+                port_num,
+                pls,
+                sc
+            );
             continue;
         }
         match enumerate_device(port_num as u8, speed) {
@@ -1089,27 +1122,32 @@ impl Controller {
                 let src = ep.report_buf.virt_ptr().add(index * HID_REPORT_SLOT);
                 core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), actual);
             }
-            match ep.protocol {
-                HID_PROTOCOL_KEYBOARD => {
+            match &mut ep.decoder {
+                HidDecoder::Keyboard(kbd) => {
                     let blank = KeyEvent {
                         key: Key::Up,
                         pressed: false,
                         source: input::Source::Usb,
                     };
                     let mut out = [blank; HID_MAX_KEY_EVENTS];
-                    let n = ep.kbd.feed(&buf[..actual], &mut out);
+                    let n = kbd.feed(&buf[..actual], &mut out);
                     for ev in &out[..n] {
                         input::push_event(InputEvent::Key(*ev));
                     }
                     ep.report_count += 1;
                 }
-                HID_PROTOCOL_MOUSE => {
-                    if let Some(ev) = ep.mouse.feed(&buf[..actual]) {
+                HidDecoder::BootMouse(mouse) => {
+                    if let Some(ev) = mouse.feed(&buf[..actual]) {
                         input::push_event(InputEvent::Mouse(ev));
                     }
                     ep.report_count += 1;
                 }
-                _ => {}
+                HidDecoder::Pointer(ptr) => {
+                    if let Some(ev) = ptr.feed(&buf[..actual]) {
+                        input::push_event(InputEvent::Mouse(ev));
+                    }
+                    ep.report_count += 1;
+                }
             }
         }
         // Re-arm: push the next TRB pointing at the report slot this
@@ -1514,7 +1552,10 @@ fn arm_hid_ring(ep: &mut HidEndpoint, db: u64) {
 /// per device, HID SET_IDLE(0) + SET_PROTOCOL(boot), Configure Endpoint, then
 /// arm the interrupt-IN ring. Any failure is returned to the caller, which
 /// logs it and keeps the other interfaces working.
-fn setup_hid_endpoint(info: &HidInterface) -> Result<HidEndpoint> {
+fn setup_hid_endpoint(
+    info: &HidInterface,
+    pointer: Option<HidPointerLayout>,
+) -> Result<HidEndpoint> {
     let slot_id = info.slot_id;
 
     // 1. Put the device in the Configured state (once per device).
@@ -1538,17 +1579,28 @@ fn setup_hid_endpoint(info: &HidInterface) -> Result<HidEndpoint> {
         }
     }
 
-    // 2. HID class requests: boot protocol, idle 0 (report only on change).
-    control_no_data(
-        slot_id,
-        hid_class_setup(HID_REQ_SET_IDLE, info.interface),
-        500_000,
-    )?;
-    control_no_data(
-        slot_id,
-        hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
-        500_000,
-    )?;
+    // 2. HID class requests. Idle 0 = report only on change (boot devices
+    //    require it; generic HID devices get it best-effort). Boot interfaces
+    //    also switch to the boot report format; generic interfaces keep
+    //    their report-descriptor format.
+    if info.generic {
+        let _ = control_no_data(
+            slot_id,
+            hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+            500_000,
+        );
+    } else {
+        control_no_data(
+            slot_id,
+            hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+            500_000,
+        )?;
+        control_no_data(
+            slot_id,
+            hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
+            500_000,
+        )?;
+    }
 
     // 3. Interrupt-IN ring, report slots and the endpoint context.
     let ring = TrbRing::new(HID_EP_TRBS)?;
@@ -1563,6 +1615,13 @@ fn setup_hid_endpoint(info: &HidInterface) -> Result<HidEndpoint> {
             .map(|c| c.db)
             .ok_or(Error::internal("xhci: controller vanished"))?
     };
+    let decoder = match pointer {
+        Some(layout) => HidDecoder::Pointer(HidPointerDecoder::new(layout)),
+        None if info.protocol == HID_PROTOCOL_KEYBOARD => {
+            HidDecoder::Keyboard(HidKeyboardDecoder::new())
+        }
+        None => HidDecoder::BootMouse(HidMouseDecoder::new()),
+    };
     let mut ep = HidEndpoint {
         slot_id,
         interface: info.interface,
@@ -1573,8 +1632,7 @@ fn setup_hid_endpoint(info: &HidInterface) -> Result<HidEndpoint> {
         interval: info.interval,
         ring,
         report_buf,
-        kbd: HidKeyboardDecoder::new(),
-        mouse: HidMouseDecoder::new(),
+        decoder,
         report_count: 0,
         errors: 0,
         needs_reset: false,
@@ -1742,8 +1800,9 @@ fn update_ep0_mps(slot_id: u8, mps: u16) -> Result<()> {
 fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
     let mut hids = Vec::new();
     let mut config_value = 0u8;
-    // (interface number, protocol) of the boot HID interface currently open.
-    let mut current: Option<(u8, u8)> = None;
+    // Interface currently open: (number, boot protocol or 0, generic flag,
+    // report descriptor length from the HID descriptor).
+    let mut current: Option<(u8, u8, bool, u16)> = None;
     let mut off = 0usize;
     while off + 2 <= buf.len() {
         let blen = buf[off] as usize;
@@ -1763,20 +1822,33 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
                     let class = buf[off + 5];
                     let subclass = buf[off + 6];
                     let protocol = buf[off + 7];
-                    let is_boot_hid = class == HID_CLASS
-                        && (subclass == HID_SUBCLASS_BOOT || subclass == 0x02)
+                    let boot = class == HID_CLASS
+                        && subclass == HID_SUBCLASS_BOOT
                         && (protocol == HID_PROTOCOL_KEYBOARD
                             || protocol == HID_PROTOCOL_MOUSE);
-                    current = if is_boot_hid {
-                        Some((iface, protocol))
+                    current = if boot {
+                        Some((iface, protocol, false, 0))
+                    } else if class == HID_CLASS {
+                        // Generic HID (subclass 0): layout comes from its
+                        // report descriptor (e.g. VMware's virtual mouse).
+                        Some((iface, 0, true, 0))
                     } else {
                         None
                     };
                 }
             }
+            DESC_HID => {
+                if blen >= 9 {
+                    if let Some(cur) = current.as_mut() {
+                        if cur.2 {
+                            cur.3 = (buf[off + 7] as u16) | ((buf[off + 8] as u16) << 8);
+                        }
+                    }
+                }
+            }
             DESC_ENDPOINT => {
                 if blen >= 7 {
-                    if let Some((iface, protocol)) = current {
+                    if let Some((iface, protocol, generic, report_len)) = current {
                         let addr = buf[off + 2];
                         let attr = buf[off + 3];
                         let mps =
@@ -1789,10 +1861,12 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
                                 config_value,
                                 interface: iface,
                                 protocol,
+                                generic,
                                 ep_addr: addr,
                                 ep_dci: ep_num * 2 + 1,
                                 mps,
                                 interval,
+                                report_len,
                             });
                             // Only the first Interrupt IN endpoint per interface.
                             current = None;
@@ -1897,7 +1971,101 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
         return Err(Error::corrupt("xhci: short configuration descriptor"));
     }
     let hids = parse_config(slot_id, &cfg[..n]);
+    let mut usable = Vec::new();
     for h in &hids {
+        if h.generic {
+            // Generic HID (no boot protocol): fetch the report descriptor
+            // and accept the interface only when it is a relative pointer
+            // that fits one report slot.
+            if h.report_len == 0 {
+                kprintln!(
+                    "[usb] HID generic iface {} skipped (no report descriptor)",
+                    h.interface
+                );
+                continue;
+            }
+            let want = (h.report_len as usize).min(REPORT_DESC_MAX);
+            let setup = [
+                0x81,
+                0x06,
+                0x00,
+                DESC_REPORT,
+                h.interface,
+                0x00,
+                (h.report_len & 0xFF) as u8,
+                (h.report_len >> 8) as u8,
+            ];
+            let mut rb = [0u8; REPORT_DESC_MAX];
+            let m = match control_in(slot_id, setup, &mut rb[..want], 500_000) {
+                Ok(m) => m,
+                Err(e) => {
+                    kprintln!(
+                        "[usb] HID generic iface {} report descriptor read failed: {}",
+                        h.interface,
+                        e
+                    );
+                    continue;
+                }
+            };
+            let Some(layout) = HidPointerLayout::parse(&rb[..m]) else {
+                kprintln!(
+                    "[usb] HID generic iface {} ep {:#04x} skipped (not a relative pointer)",
+                    h.interface,
+                    h.ep_addr
+                );
+                continue;
+            };
+            if layout.report_len() > HID_REPORT_SLOT {
+                kprintln!(
+                    "[usb] HID generic iface {} skipped (report {} bytes > slot)",
+                    h.interface,
+                    layout.report_len()
+                );
+                continue;
+            }
+            let mut info = *h;
+            info.protocol = HID_PROTOCOL_MOUSE;
+            kprintln!(
+                "[usb] HID generic pointer iface {} ep {:#04x} mps {} interval {} report {} bytes ({} buttons, X {} bits @{}, Y {} bits @{})",
+                info.interface,
+                info.ep_addr,
+                info.mps,
+                info.interval,
+                layout.report_len(),
+                layout.buttons_count,
+                layout.x_bits,
+                layout.x_bit,
+                layout.y_bits,
+                layout.y_bit
+            );
+            match setup_hid_endpoint(&info, Some(layout)) {
+                Ok(ep) => {
+                    kprintln!(
+                        "[usb] HID generic pointer configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
+                        ep.interface,
+                        ep.ep_addr,
+                        ep.ep_dci,
+                        ep.mps,
+                        ep.interval,
+                        HID_EP_TRBS
+                    );
+                    let mut guard = CONTROLLER.lock();
+                    if let Some(c) = guard.as_mut() {
+                        c.endpoints.push(ep);
+                    }
+                    usable.push(info);
+                }
+                Err(e) => {
+                    kprintln!(
+                        "[usb] HID generic pointer iface {} setup failed: {}",
+                        info.interface,
+                        e
+                    );
+                }
+            }
+            continue;
+        }
+        // Boot HID interface (keyboard / mouse).
         let kind = if h.protocol == HID_PROTOCOL_KEYBOARD {
             "keyboard"
         } else {
@@ -1910,43 +2078,35 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
             h.mps,
             h.interval
         );
-    }
-    if !hids.is_empty() {
-        for h in &hids {
-            let kind = if h.protocol == HID_PROTOCOL_KEYBOARD {
-                "keyboard"
-            } else {
-                "mouse"
-            };
-            match setup_hid_endpoint(h) {
-                Ok(ep) => {
-                    kprintln!(
-                        "[usb] HID boot {} configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
-                        kind,
-                        ep.interface,
-                        ep.ep_addr,
-                        ep.ep_dci,
-                        ep.mps,
-                        ep.interval,
-                        HID_EP_TRBS
-                    );
-                    let mut guard = CONTROLLER.lock();
-                    if let Some(c) = guard.as_mut() {
-                        c.endpoints.push(ep);
-                    }
-                }
-                Err(e) => {
-                    kprintln!(
-                        "[usb] HID boot {} iface {} setup failed: {}",
-                        kind,
-                        h.interface,
-                        e
-                    );
+        match setup_hid_endpoint(h, None) {
+            Ok(ep) => {
+                kprintln!(
+                    "[usb] HID boot {} configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
+                    kind,
+                    ep.interface,
+                    ep.ep_addr,
+                    ep.ep_dci,
+                    ep.mps,
+                    ep.interval,
+                    HID_EP_TRBS
+                );
+                let mut guard = CONTROLLER.lock();
+                if let Some(c) = guard.as_mut() {
+                    c.endpoints.push(ep);
                 }
             }
+            Err(e) => {
+                kprintln!(
+                    "[usb] HID boot {} iface {} setup failed: {}",
+                    kind,
+                    h.interface,
+                    e
+                );
+            }
         }
+        usable.push(*h);
     }
-    Ok(hids)
+    Ok(usable)
 }
 
 /// Consume pending events from the event ring (thread context, IF=1): HID

@@ -351,8 +351,8 @@ try {
             $x2 = if ($mode.X2Apic) { "1" } else { "0" }
             Add-Check $checks "irq: hint $expectedHint -> APIC backend, x2apic=$x2" `
                 ((Rep $rep "irq.mode") -eq $expectedHint -and (Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "irq.x2apic") -eq $x2)
-            Add-Check $checks "irq: LAPIC/IOAPIC mapped, spurious vector 47, keyboard GSI1" `
-                ((Rep $rep "irq.lapic_base") -eq "0xfee00000" -and (RepNum $rep "irq.ioapic_entries") -gt 0 -and (Rep $rep "irq.spurious_vec") -eq "47" -and (Rep $rep "irq.gsi_kbd") -eq "1")
+            Add-Check $checks "irq: LAPIC/IOAPIC mapped, spurious vector 47, keyboard GSI1, mouse GSI12" `
+                ((Rep $rep "irq.lapic_base") -eq "0xfee00000" -and (RepNum $rep "irq.ioapic_entries") -gt 0 -and (Rep $rep "irq.spurious_vec") -eq "47" -and (Rep $rep "irq.gsi_kbd") -eq "1" -and (Rep $rep "irq.gsi_mouse") -eq "12")
             Add-Check $checks "irq: timer calibrated from HPET/PM timer at 1000 Hz" `
                 ((RepNum $rep "irq.timer_counts_per_ms") -gt 0 -and (Rep $rep "irq.timer_hz") -eq "1000" -and ((Rep $rep "irq.timer_source") -eq "HPET" -or (Rep $rep "irq.timer_source") -eq "PM timer"))
             Add-Check $checks "irq: MSI delivery via edu (vector 48, 2 interrupts)" `
@@ -380,10 +380,11 @@ try {
             ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0 -and (Rep $rep "usb.configured") -eq "0" -and (Rep $rep "usb.kbd_ready") -eq "0" -and (Rep $rep "usb.mouse_ready") -eq "0" -and (RepNum $rep "usb.ep_trbs") -eq 0)
 
         # ---- input / timer / keys -------------------------------------------
-        Add-Check $checks "input: PS/2 keyboard on IRQ1 initialised" ((Rep $rep "input.ps2_irq") -eq "1")
+        Add-Check $checks "input: PS/2 keyboard on IRQ1 and PS/2 mouse on IRQ12 initialised" `
+            ((Rep $rep "input.ps2_irq") -eq "1" -and (Rep $rep "input.ps2_mouse") -eq "1")
         Add-Check $checks "input: event queue self-test (FIFO/capacity/sources)" `
             ((Rep $rep "input.selftest") -eq "ok" -and (Rep $rep "input.queue_capacity") -eq "63")
-        Add-Check $checks "input: USB HID boot report decoders self-test (kbd diff, mouse deltas)" `
+        Add-Check $checks "input: USB HID boot report decoders self-test (kbd diff, mouse deltas, generic pointer)" `
             ((Rep $rep "input.hid") -eq "ok")
         Add-Check $checks "timer: ticks alive (report timer.alive > 0)" ((RepNum $rep "timer.alive") -gt 0)
 

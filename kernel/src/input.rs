@@ -214,6 +214,322 @@ fn map_hid_key(usage: u8) -> Option<Key> {
     }
 }
 
+/// Layout of a relative pointer input report parsed from a HID report
+/// descriptor. Generic HID mice (e.g. VMware's virtual USB mouse, which
+/// reports as HID class 0x03 subclass 0) do not implement the boot protocol,
+/// so their report fields have to be located from the descriptor: button
+/// bits, relative X and Y fields with their size and logical minimum.
+/// Bit offsets are counted from the start of the input report; report IDs are
+/// not supported (the parser rejects descriptors that declare one).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HidPointerLayout {
+    /// Total size of one input report in bits (rounded up to bytes).
+    pub report_bits: u16,
+    pub buttons_bit: u8,
+    pub buttons_count: u8,
+    pub x_bit: u8,
+    pub x_bits: u8,
+    pub x_min: i32,
+    pub y_bit: u8,
+    pub y_bits: u8,
+    pub y_min: i32,
+}
+
+impl HidPointerLayout {
+    /// Parse a HID report descriptor (HID 1.11 section 6.2.2). Returns the
+    /// layout only for a pointer whose X and Y are both relative fields
+    /// (absolute tablets are rejected: the input ring carries deltas).
+    pub fn parse(desc: &[u8]) -> Option<Self> {
+        let mut i = 0usize;
+        let mut usage_page: u16 = 0;
+        let mut logical_min: i32 = 0;
+        let mut report_size: u32 = 0;
+        let mut report_count: u32 = 0;
+        let mut report_id: u32 = 0;
+        // Local items, reset after every Main item.
+        let mut usages = [(0u16, 0u16); 16];
+        let mut n_usages = 0usize;
+        let mut usage_min: (u16, u16) = (0, 0);
+        let mut has_range = false;
+        let mut bit_pos: u32 = 0;
+        let mut buttons_bit: u8 = 0;
+        let mut buttons_count: u8 = 0;
+        let mut have_buttons = false;
+        let mut x: Option<(u8, u8, i32, bool)> = None;
+        let mut y: Option<(u8, u8, i32, bool)> = None;
+
+        while i < desc.len() {
+            let b = desc[i];
+            if b == 0xFE {
+                return None; // long item
+            }
+            let nbytes = match b & 0x03 {
+                0 => 0usize,
+                1 => 1,
+                2 => 2,
+                _ => 4,
+            };
+            if i + 1 + nbytes > desc.len() {
+                return None;
+            }
+            let mut raw: u32 = 0;
+            for k in 0..nbytes {
+                raw |= (desc[i + 1 + k] as u32) << (8 * k);
+            }
+            let sval: i32 = match nbytes {
+                0 => 0,
+                1 => raw as u8 as i8 as i32,
+                2 => raw as u16 as i16 as i32,
+                _ => raw as i32,
+            };
+            let btype = (b >> 2) & 0x03;
+            let btag = b >> 4;
+            i += 1 + nbytes;
+            match btype {
+                0 => {
+                    // Main item
+                    if btag == 0x08 {
+                        // Input: bit 0 = constant, bit 1 = variable,
+                        // bit 2 = relative.
+                        let data = raw & 1 == 0;
+                        let variable = raw & 2 != 0;
+                        let relative = raw & 4 != 0;
+                        for k in 0..report_count {
+                            let (page, usage) = if has_range {
+                                (usage_min.0, usage_min.1.wrapping_add(k as u16))
+                            } else if (k as usize) < n_usages {
+                                usages[k as usize]
+                            } else if n_usages > 0 {
+                                usages[n_usages - 1]
+                            } else {
+                                (usage_page, 0)
+                            };
+                            let bits = report_size;
+                            if data && variable && bits > 0 {
+                                if page == 0x09 && (1..=16).contains(&usage) {
+                                    if !have_buttons {
+                                        if bit_pos > 255 {
+                                            return None;
+                                        }
+                                        buttons_bit = bit_pos as u8;
+                                        have_buttons = true;
+                                    }
+                                    buttons_count =
+                                        buttons_count.saturating_add(bits as u8).min(16);
+                                } else if page == 0x01
+                                    && usage == 0x30
+                                    && x.is_none()
+                                    && bits <= 16
+                                    && bit_pos <= 255
+                                {
+                                    x = Some((bit_pos as u8, bits as u8, logical_min, relative));
+                                } else if page == 0x01
+                                    && usage == 0x31
+                                    && y.is_none()
+                                    && bits <= 16
+                                    && bit_pos <= 255
+                                {
+                                    y = Some((bit_pos as u8, bits as u8, logical_min, relative));
+                                }
+                            }
+                            bit_pos = bit_pos.checked_add(bits)?;
+                        }
+                    }
+                    // Collection, End Collection, Output and Feature do not
+                    // contribute to the input report layout.
+                    n_usages = 0;
+                    has_range = false;
+                    usage_min = (0, 0);
+                }
+                1 => match btag {
+                    0x00 => usage_page = raw as u16,
+                    0x01 => logical_min = sval,
+                    0x02 => {}
+                    0x07 => report_size = raw,
+                    0x08 => report_id = raw,
+                    0x09 => report_count = raw,
+                    0x0A | 0x0B => return None, // Push/Pop
+                    _ => {}
+                },
+                2 => match btag {
+                    0x00 => {
+                        let entry = if raw > 0xFFFF {
+                            ((raw >> 16) as u16, (raw & 0xFFFF) as u16)
+                        } else {
+                            (usage_page, raw as u16)
+                        };
+                        if n_usages < usages.len() {
+                            usages[n_usages] = entry;
+                            n_usages += 1;
+                        }
+                    }
+                    0x01 => {
+                        usage_min = (usage_page, raw as u16);
+                        has_range = true;
+                    }
+                    0x02 => {}
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if report_id != 0 || bit_pos == 0 || bit_pos > 128 {
+            return None;
+        }
+        let (x_bit, x_bits, x_min, x_rel) = x?;
+        let (y_bit, y_bits, y_min, y_rel) = y?;
+        if !x_rel || !y_rel || x_bits == 0 || y_bits == 0 {
+            return None;
+        }
+        Some(Self {
+            report_bits: bit_pos as u16,
+            buttons_bit,
+            buttons_count,
+            x_bit,
+            x_bits,
+            x_min,
+            y_bit,
+            y_bits,
+            y_min,
+        })
+    }
+
+    pub fn report_len(&self) -> usize {
+        (self.report_bits as usize + 7) / 8
+    }
+}
+
+/// Read `bits` bits (<= 32) starting at bit offset `bit` of a report.
+fn read_report_bits(report: &[u8], bit: usize, bits: usize) -> u32 {
+    let mut v = 0u32;
+    for k in 0..bits.min(32) {
+        let p = bit + k;
+        let byte = report.get(p / 8).copied().unwrap_or(0);
+        if byte & (1 << (p % 8)) != 0 {
+            v |= 1 << k;
+        }
+    }
+    v
+}
+
+/// Sign-extend a field when its logical minimum is negative.
+fn read_report_field(report: &[u8], bit: usize, bits: usize, signed: bool) -> i32 {
+    let raw = read_report_bits(report, bit, bits);
+    if signed && bits > 0 && bits < 32 && raw & (1 << (bits - 1)) != 0 {
+        (raw | (!0u32 << bits)) as i32
+    } else {
+        raw as i32
+    }
+}
+
+/// Decoder for a generic HID relative pointer report (see
+/// `HidPointerLayout`). Turns the descriptor-derived fields into the same
+/// `MouseEvent` as the boot mouse decoder.
+#[derive(Clone, Copy)]
+pub struct HidPointerDecoder {
+    layout: HidPointerLayout,
+    prev_buttons: u8,
+}
+
+impl HidPointerDecoder {
+    pub const fn new(layout: HidPointerLayout) -> Self {
+        Self {
+            layout,
+            prev_buttons: 0,
+        }
+    }
+
+    pub fn feed(&mut self, report: &[u8]) -> Option<MouseEvent> {
+        if report.len() < self.layout.report_len() {
+            return None;
+        }
+        let buttons = (read_report_bits(
+            report,
+            self.layout.buttons_bit as usize,
+            self.layout.buttons_count as usize,
+        ) as u8)
+            & 0x07;
+        let x = read_report_field(
+            report,
+            self.layout.x_bit as usize,
+            self.layout.x_bits as usize,
+            self.layout.x_min < 0,
+        );
+        let y = read_report_field(
+            report,
+            self.layout.y_bit as usize,
+            self.layout.y_bits as usize,
+            self.layout.y_min < 0,
+        );
+        let dx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let dy = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        if dx == 0 && dy == 0 && buttons == self.prev_buttons {
+            return None;
+        }
+        self.prev_buttons = buttons;
+        Some(MouseEvent {
+            dx,
+            dy,
+            buttons,
+            source: Source::Usb,
+        })
+    }
+}
+
+/// PS/2 mouse three-byte packet decoder (8042 aux port, stream mode).
+///
+/// A packet is `[flags, dx, dy]`: flags bit 3 is always 1 (used to resync
+/// after a lost byte), bits 0..2 are left/right/middle, bits 4/5 are the
+/// sign bits of the 9-bit two's-complement dx/dy, bits 6/7 are overflow
+/// flags. PS/2 Y grows upward while `MouseEvent` uses screen coordinates, so
+/// dy is negated.
+#[derive(Clone, Copy)]
+pub struct Ps2MouseDecoder {
+    buf: [u8; 3],
+    len: u8,
+    prev_buttons: u8,
+}
+
+impl Ps2MouseDecoder {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; 3],
+            len: 0,
+            prev_buttons: 0,
+        }
+    }
+
+    pub fn feed(&mut self, byte: u8) -> Option<MouseEvent> {
+        if self.len == 0 && byte & 0x08 == 0 {
+            return None; // not a packet start; drop until resync
+        }
+        self.buf[self.len as usize] = byte;
+        self.len += 1;
+        if self.len < 3 {
+            return None;
+        }
+        self.len = 0;
+        let flags = self.buf[0];
+        if flags & 0xC0 != 0 {
+            return None; // X/Y overflow: packet unusable
+        }
+        let buttons = flags & 0x07;
+        let dx = self.buf[1] as i16 - if flags & 0x10 != 0 { 256 } else { 0 };
+        let dy = self.buf[2] as i16 - if flags & 0x20 != 0 { 256 } else { 0 };
+        let dy = -dy;
+        if dx == 0 && dy == 0 && buttons == self.prev_buttons {
+            return None;
+        }
+        self.prev_buttons = buttons;
+        Some(MouseEvent {
+            dx,
+            dy,
+            buttons,
+            source: Source::Ps2,
+        })
+    }
+}
+
 /// PS/2 set-1 scancode decoder (one instance per 8042 port).
 ///
 /// Keeps the `0xE0` prefix state across calls because the prefix and the
@@ -253,6 +569,7 @@ struct Ring {
     head: usize,
     tail: usize,
     ps2: Ps2Decoder,
+    ps2_mouse: Ps2MouseDecoder,
     /// Events dropped because the ring was full (newest dropped).
     dropped: u32,
 }
@@ -269,6 +586,7 @@ static RING: RingCell = RingCell(UnsafeCell::new(Ring {
     head: 0,
     tail: 0,
     ps2: Ps2Decoder::new(),
+    ps2_mouse: Ps2MouseDecoder::new(),
     dropped: 0,
 }));
 
@@ -324,6 +642,7 @@ fn reset_ring() {
     r.head = 0;
     r.tail = 0;
     r.ps2 = Ps2Decoder::new();
+    r.ps2_mouse = Ps2MouseDecoder::new();
     r.dropped = 0;
 }
 
@@ -360,37 +679,79 @@ fn drain_output() {
     }
 }
 
-/// Prepare the 8042 and the event ring before IRQ1 is unmasked. Called with
-/// interrupts still disabled.
+/// Write one command byte to the 8042 command port (bounded wait).
+fn kbd_write_cmd(cmd: u8) -> bool {
+    if !wait_input_empty() {
+        return false;
+    }
+    // SAFETY: port I/O in ring 0 during single-threaded init.
+    unsafe { outb(KB_CMD, cmd) };
+    true
+}
+
+/// Write one data byte to the 8042 data port (bounded wait).
+fn kbd_write_data(byte: u8) -> bool {
+    if !wait_input_empty() {
+        return false;
+    }
+    // SAFETY: port I/O in ring 0 during single-threaded init.
+    unsafe { outb(KB_DATA, byte) };
+    true
+}
+
+/// Send one command byte to the auxiliary (mouse) device through the 8042
+/// (`0xD4` prefix) and check for its ACK (`0xFA`). Every wait is bounded, so
+/// a missing mouse or wedged controller cannot hang boot.
+fn mouse_command(cmd: u8) -> bool {
+    if !kbd_write_cmd(0xD4) || !kbd_write_data(cmd) {
+        return false;
+    }
+    if !wait_output_full() {
+        return false;
+    }
+    let resp = unsafe { inb(KB_DATA) };
+    resp == 0xFA
+}
+
+/// Prepare the 8042 (keyboard + mouse) and the event ring before IRQ1/IRQ12
+/// are unmasked. Called with interrupts still disabled.
 pub fn init() {
     drain_output();
 
     // Read-modify-write the 8042 command byte:
-    //   bit 0 = enable IRQ1 (first PS/2 port interrupt)
-    //   bit 4 = disable keyboard clock -> clear it
-    //   bit 6 = translate scancodes to set 1 -> set it
+    //   bit 0 = enable IRQ1 (first PS/2 port interrupt) -> set
+    //   bit 1 = enable IRQ12 (second PS/2 port interrupt) -> set
+    //   bit 4 = disable keyboard clock -> clear
+    //   bit 5 = disable aux (mouse) clock -> clear
+    //   bit 6 = translate scancodes to set 1 -> set
     // Every step is bounded; if the controller does not answer we simply move
-    // on (no PS/2 keyboard on this machine).
-    if wait_input_empty() {
-        // SAFETY: port I/O in ring 0 during single-threaded init.
-        unsafe { outb(KB_CMD, 0x20) }; // read command byte
-        if wait_output_full() {
-            let cmd = unsafe { inb(KB_DATA) };
-            let new = (cmd | 0x41) & !0x10;
-            if wait_input_empty() {
-                unsafe { outb(KB_CMD, 0x60) }; // write command byte
-                if wait_input_empty() {
-                    unsafe { outb(KB_DATA, new) };
-                }
-            }
+    // on (no PS/2 devices on this machine).
+    let mut cmd_ok = false;
+    if kbd_write_cmd(0x20) && wait_output_full() {
+        let cmd = unsafe { inb(KB_DATA) };
+        let new = (cmd | 0x43) & !0x30;
+        if kbd_write_cmd(0x60) && kbd_write_data(new) {
+            cmd_ok = true;
         }
     }
     drain_output();
 
+    // Enable the aux port and start mouse data reporting (0xF4). Defaults
+    // (100 Hz, 4 counts/mm, 1:1 scaling) are fine for the demo.
+    let mouse_ok = cmd_ok && kbd_write_cmd(0xA8) && mouse_command(0xF4);
+    drain_output();
+
     reset_ring();
 
-    kprintln!("[kernel] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed");
+    if mouse_ok {
+        kprintln!(
+            "[kernel] input: PS/2 keyboard on IRQ1, PS/2 mouse on IRQ12 (8042 aux, 3-byte stream)"
+        );
+    } else {
+        kprintln!("[kernel] input: PS/2 keyboard on IRQ1, no PS/2 mouse answered");
+    }
     crate::report!("input.ps2_irq", "1");
+    crate::report!("input.ps2_mouse", "{}", u8::from(mouse_ok));
 }
 
 /// IRQ1 handler: read one byte from the controller and decode make/break into
@@ -402,7 +763,7 @@ pub fn on_irq() {
     }
     let byte = unsafe { inb(KB_DATA) };
     if status & ST_AUX != 0 {
-        // Mouse data on the AUX port; the PS/2 mouse is not enabled.
+        // Aux byte: handled by IRQ12 (`on_mouse_irq`); drop it here.
         return;
     }
 
@@ -415,6 +776,24 @@ pub fn on_irq() {
     };
     if let Some((key, pressed)) = decoded {
         push_key(key, pressed, Source::Ps2);
+    }
+}
+
+/// IRQ12 handler: read one aux (mouse) byte and feed the 3-byte packet
+/// decoder. Allocation-free, print-free, fast.
+pub fn on_mouse_irq() {
+    let status = unsafe { inb(KB_STATUS) };
+    if status & ST_OBF == 0 || status & ST_AUX == 0 {
+        return;
+    }
+    let byte = unsafe { inb(KB_DATA) };
+    let decoded = {
+        // SAFETY: runs inside IRQ12, IF=0.
+        let r = unsafe { &mut *RING.0.get() };
+        r.ps2_mouse.feed(byte)
+    };
+    if let Some(ev) = decoded {
+        push_event(InputEvent::Mouse(ev));
     }
 }
 
@@ -454,7 +833,10 @@ pub fn selftest() -> Result<()> {
         "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
     );
     kprintln!(
-        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons)"
+        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative pointer layout)"
+    );
+    kprintln!(
+        "[kernel] input: PS/2 mouse decoder ok (3-byte packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
     );
     crate::report!("input.selftest", "ok");
     crate::report!("input.hid", "ok");
@@ -653,6 +1035,131 @@ fn selftest_inner() -> Result<()> {
     }
     if mouse.feed(&[0x00]).is_some() {
         return Err(Error::corrupt("input selftest: HID short mouse report accepted"));
+    }
+
+    // 5. Generic HID relative pointer (report-descriptor layout): the two
+    //    interfaces of VMware's virtual USB mouse (0e0f:0003). Interface 1 is
+    //    the relative mouse (16 buttons, 16-bit signed X/Y, wheel, pan);
+    //    interface 0 is the absolute pointer and must be rejected.
+    let abs_desc: [u8; 66] = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
+        0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
+        0x09, 0x31, 0x15, 0x00, 0x27, 0xff, 0x7f, 0x00, 0x00, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+        0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c, 0x0a,
+        0x38, 0x02, 0x81, 0x06, 0xc0, 0xc0,
+    ];
+    let rel_desc: [u8; 65] = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
+        0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
+        0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09,
+        0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38,
+        0x02, 0x81, 0x06, 0xc0, 0xc0,
+    ];
+    if HidPointerLayout::parse(&abs_desc).is_some() {
+        return Err(Error::corrupt(
+            "input selftest: absolute HID pointer descriptor accepted",
+        ));
+    }
+    let layout = match HidPointerLayout::parse(&rel_desc) {
+        Some(l) => l,
+        None => return Err(Error::corrupt("input selftest: relative pointer descriptor rejected")),
+    };
+    if layout.report_len() != 8
+        || layout.buttons_bit != 0
+        || layout.buttons_count != 16
+        || layout.x_bit != 16
+        || layout.x_bits != 16
+        || layout.x_min != -32767
+        || layout.y_bit != 32
+        || layout.y_bits != 16
+        || layout.y_min != -32767
+    {
+        return Err(Error::corrupt("input selftest: pointer layout mismatch"));
+    }
+    let mut ptr = HidPointerDecoder::new(layout);
+    // buttons = 0x0001, dx = +5, dy = -5, wheel = 0, pan = 0
+    let want = MouseEvent {
+        dx: 5,
+        dy: -5,
+        buttons: 0x1,
+        source: Source::Usb,
+    };
+    if ptr.feed(&[0x01, 0x00, 0x05, 0x00, 0xfb, 0xff, 0x00, 0x00]) != Some(want) {
+        return Err(Error::corrupt("input selftest: pointer report decode mismatch"));
+    }
+    // No motion and no button change -> no event.
+    if ptr.feed(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).is_some() {
+        return Err(Error::corrupt("input selftest: pointer no-op report produced an event"));
+    }
+    // 16-bit extremes: dx = -32767, dy = +32767, left button released,
+    // right button (bit 1) pressed.
+    let want = MouseEvent {
+        dx: -32767,
+        dy: 32767,
+        buttons: 0x2,
+        source: Source::Usb,
+    };
+    if ptr.feed(&[0x02, 0x00, 0x01, 0x80, 0xff, 0x7f, 0x00, 0x00]) != Some(want) {
+        return Err(Error::corrupt("input selftest: pointer 16-bit delta mismatch"));
+    }
+    if ptr.feed(&[0x00, 0x00, 0x01, 0x80, 0xff, 0x7f]).is_some() {
+        return Err(Error::corrupt("input selftest: short pointer report accepted"));
+    }
+
+    // 6. PS/2 mouse 3-byte packets: 9-bit signed deltas, Y inverted to
+    //    screen coordinates, buttons, resync on a missing bit-3 marker and
+    //    overflow packets dropped.
+    let mut ps2m = Ps2MouseDecoder::new();
+    if ps2m.feed(0x08).is_some() || ps2m.feed(0x05).is_some() {
+        return Err(Error::corrupt("input selftest: PS/2 mouse packet ended early"));
+    }
+    let want = MouseEvent {
+        dx: 5,
+        dy: -3,
+        buttons: 0,
+        source: Source::Ps2,
+    };
+    if ps2m.feed(0x03) != Some(want) {
+        return Err(Error::corrupt("input selftest: PS/2 mouse delta decode mismatch"));
+    }
+    // Left button + negative dx/dy (sign bits 0x10/0x20): dx = -5, dy = +5.
+    let want = MouseEvent {
+        dx: -5,
+        dy: 5,
+        buttons: 0x1,
+        source: Source::Ps2,
+    };
+    if ps2m.feed(0x39).is_some()
+        || ps2m.feed(0xFB).is_some()
+        || ps2m.feed(0xFB) != Some(want)
+    {
+        return Err(Error::corrupt("input selftest: PS/2 mouse signed/button mismatch"));
+    }
+    // Same position and buttons again -> no event.
+    if ps2m.feed(0x09).is_some() || ps2m.feed(0x00).is_some() || ps2m.feed(0x00).is_some() {
+        return Err(Error::corrupt("input selftest: PS/2 mouse no-op produced an event"));
+    }
+    // Stray byte without the bit-3 marker is dropped; the next packet parses.
+    let mut resync = Ps2MouseDecoder::new();
+    if resync.feed(0x00).is_some()
+        || resync.feed(0x08).is_some()
+        || resync.feed(0x04).is_some()
+    {
+        return Err(Error::corrupt("input selftest: PS/2 mouse resync state wrong"));
+    }
+    let want = MouseEvent {
+        dx: 4,
+        dy: -2,
+        buttons: 0,
+        source: Source::Ps2,
+    };
+    if resync.feed(0x02) != Some(want) {
+        return Err(Error::corrupt("input selftest: PS/2 mouse resync decode mismatch"));
+    }
+    // Overflow packet (flags bit 6) is dropped.
+    let mut ovf = Ps2MouseDecoder::new();
+    if ovf.feed(0x48).is_some() || ovf.feed(0x05).is_some() || ovf.feed(0x05).is_some() {
+        return Err(Error::corrupt("input selftest: PS/2 mouse overflow accepted"));
     }
     Ok(())
 }
