@@ -376,6 +376,8 @@ try {
                 (((Rep $rep "xhci.irq") -eq "msix" -or (Rep $rep "xhci.irq") -eq "msi") -and (RepNum $rep "xhci.vector") -ge 48 -and (RepNum $rep "xhci.vector") -le 63 -and (RepNum $rep "xhci.irq_hits") -gt 0)
         }
         Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
+        Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces" `
+            ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0)
 
         # ---- input / timer / keys -------------------------------------------
         Add-Check $checks "input: PS/2 keyboard on IRQ1 initialised" ((Rep $rep "input.ps2_irq") -eq "1")
