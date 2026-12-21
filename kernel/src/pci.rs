@@ -7,8 +7,9 @@
 //!   missing or ECAM does not respond, and as the cross-check in `selftest`.
 //!
 //! Enumeration walks every bus/device/function, records identity and class,
-//! probes each BAR size (writing all-ones and restoring the original value)
-//! and walks the capability list (PM / MSI / PCIe / MSI-X).
+//! probes each BAR size (writing all-ones and restoring the original value,
+//! with I/O, memory and bus-master decode disabled while probing) and walks
+//! the capability list (PM / MSI / PCIe / MSI-X).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -223,6 +224,7 @@ pub fn write8(addr: PciAddr, off: u8, value: u8) {
 // Command register and MSI / MSI-X programming
 // ---------------------------------------------------------------------------
 
+const CMD_IO: u16 = 1 << 0;
 const CMD_MEM: u16 = 1 << 1;
 const CMD_BUS_MASTER: u16 = 1 << 2;
 const CMD_INTX_DISABLE: u16 = 1 << 10;
@@ -234,6 +236,11 @@ pub const MSI_ADDR_BASE: u32 = 0xFEE0_0000;
 /// Current PCI command register of `addr`.
 pub fn command(addr: PciAddr) -> u16 {
     read16(addr, 0x04)
+}
+
+/// Restore a previously saved PCI command register (0x04).
+pub fn set_command(addr: PciAddr, value: u16) {
+    write16(addr, 0x04, value);
 }
 
 fn update_command(addr: PciAddr, set: u16, clear: u16) {
@@ -375,6 +382,19 @@ pub fn disable_msix(addr: PciAddr) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Write all four fields of MSI-X table entry `entry` (used to restore a
+/// previously saved entry; the caller controls the MSI-X enable bit).
+pub fn write_msix_entry(table_va: u64, entry: u16, saved: &MsixEntry) {
+    let base = table_va + (entry as u64) * 16;
+    // SAFETY: `base` points into the UC-mapped MSI-X table BAR window.
+    unsafe {
+        core::ptr::write_volatile(base as *mut u32, saved.addr_lo);
+        core::ptr::write_volatile((base + 4) as *mut u32, saved.addr_hi);
+        core::ptr::write_volatile((base + 8) as *mut u32, saved.data);
+        core::ptr::write_volatile((base + 12) as *mut u32, saved.vector_ctrl);
+    }
+}
+
 /// Read back one MSI-X table entry from the mapped table.
 pub fn read_msix_entry(table_va: u64, entry: u16) -> MsixEntry {
     let base = table_va + (entry as u64) * 16;
@@ -399,6 +419,14 @@ fn probe_bars(addr: PciAddr, header_type: u8, bars: &mut [u64; 6], sizes: &mut [
     if kind != 0 && kind != 1 {
         return;
     }
+    // Standard BAR-sizing procedure: while a BAR holds the all-ones probe
+    // value the device would decode that whole range at the top of the
+    // address space (and a bridge would forward it). Disable I/O, memory and
+    // bus-master decoding first so the function stays invisible to every
+    // other master for the duration of the probe; restore the saved command
+    // register once every BAR is back at its original value.
+    let saved_cmd = read16(addr, 0x04);
+    write16(addr, 0x04, saved_cmd & !(CMD_IO | CMD_MEM | CMD_BUS_MASTER));
     let mut i = 0usize;
     while i < 6 {
         let off = 0x10 + (i as u8) * 4;
@@ -453,6 +481,7 @@ fn probe_bars(addr: PciAddr, header_type: u8, bars: &mut [u64; 6], sizes: &mut [
         }
         i += 1;
     }
+    write16(addr, 0x04, saved_cmd);
 }
 
 /// Walk the capability linked list, guarding against loops and bad pointers.

@@ -62,6 +62,24 @@ fn msi_handler() {
 
 fn msix_handler() {}
 
+/// Restore the MSI-X state the firmware left on a device after the table
+/// self-test: disable MSI-X, write table entry 0 back, restore the capability
+/// control register and finally the PCI command register (which carries the
+/// decode, bus-master and INTx-disable bits).
+fn restore_msix_state(
+    addr: pci::PciAddr,
+    cap: u8,
+    table_va: u64,
+    orig_entry: &pci::MsixEntry,
+    orig_ctrl: u16,
+    orig_cmd: u16,
+) {
+    pci::disable_msix(addr).ok();
+    pci::write_msix_entry(table_va, 0, orig_entry);
+    pci::write16(addr, cap + 0x2, orig_ctrl);
+    pci::set_command(addr, orig_cmd);
+}
+
 fn read32(va: u64, off: u64) -> u32 {
     // SAFETY: BAR0 is mapped UC; the edu device requires 4-byte accesses.
     unsafe { core::ptr::read_volatile((va + off) as *const u32) }
@@ -124,6 +142,14 @@ pub fn selftest() -> Result<(), &'static str> {
 
     let msix_note: &'static str;
     if let Some((maddr, vendor, dev_id, table_va, entries)) = msix_target {
+        // Save the firmware state of everything the probe touches (table
+        // entry 0, MSI-X capability control, PCI command register) so it can
+        // be put back verbatim after the readback checks.
+        let info = pci::msix_info(maddr).ok_or("edu selftest: MSI-X capability vanished")?;
+        let orig_entry = pci::read_msix_entry(table_va, 0);
+        let orig_ctrl = pci::read16(maddr, info.cap + 0x2);
+        let orig_cmd = pci::command(maddr);
+
         let v2 = device::alloc_vector()?;
         interrupts::register_vector(v2, msix_handler)?;
         pci::enable_mem(maddr);
@@ -137,22 +163,39 @@ pub fn selftest() -> Result<(), &'static str> {
             || entry.data != v2 as u32
             || entry.vector_ctrl & 0x1 != 0
         {
-            pci::disable_msix(maddr).ok();
+            restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
             interrupts::unregister_vector(v2);
             device::free_vector(v2).ok();
             return Err("edu selftest: MSI-X table entry readback mismatch");
         }
-        let cap = pci::msix_info(maddr).map(|i| i.cap).unwrap_or(0);
-        let ctrl = pci::read16(maddr, cap + 0x2);
+        let ctrl = pci::read16(maddr, info.cap + 0x2);
         if ctrl & (1 << 15) == 0 || ctrl & (1 << 14) != 0 {
-            pci::disable_msix(maddr).ok();
+            restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
             interrupts::unregister_vector(v2);
             device::free_vector(v2).ok();
             return Err("edu selftest: MSI-X enable/function-mask bits wrong");
         }
         pci::disable_msix(maddr)?;
-        if pci::read16(maddr, cap + 0x2) & (1 << 15) != 0 {
+        if pci::read16(maddr, info.cap + 0x2) & (1 << 15) != 0 {
+            restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
+            interrupts::unregister_vector(v2);
+            device::free_vector(v2).ok();
             return Err("edu selftest: MSI-X still enabled after disable");
+        }
+        // Put entry 0, the capability control register and the command
+        // register back exactly as firmware had them, then verify.
+        restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
+        let back = pci::read_msix_entry(table_va, 0);
+        if back.addr_lo != orig_entry.addr_lo
+            || back.addr_hi != orig_entry.addr_hi
+            || back.data != orig_entry.data
+            || back.vector_ctrl != orig_entry.vector_ctrl
+            || pci::read16(maddr, info.cap + 0x2) != orig_ctrl
+            || pci::command(maddr) != orig_cmd
+        {
+            interrupts::unregister_vector(v2);
+            device::free_vector(v2).ok();
+            return Err("edu selftest: MSI-X state not restored");
         }
         interrupts::unregister_vector(v2);
         device::free_vector(v2)?;
@@ -198,6 +241,9 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
         return Err("edu selftest: edu device not bound");
     }
     let msi_off = pci::cap_offset(addr, pci::CAP_MSI).ok_or("edu selftest: edu has no MSI capability")?;
+    // Save the firmware state we are about to change so it can be restored.
+    let orig_msi_ctrl = pci::read16(addr, msi_off + 0x2);
+    let orig_cmd = pci::command(addr);
 
     let vector = device::alloc_vector()?;
     if vector != interrupts::VECTOR_BASE {
@@ -247,6 +293,8 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     if pci::read16(addr, msi_off + 0x2) & 0x1 != 0 {
         return Err("edu selftest: MSI still enabled after disable");
     }
+    pci::write16(addr, msi_off + 0x2, orig_msi_ctrl);
+    pci::set_command(addr, orig_cmd);
     interrupts::unregister_vector(vector);
     device::free_vector(vector)?;
     Ok(Some(hits))
