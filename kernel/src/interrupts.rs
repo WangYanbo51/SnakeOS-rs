@@ -8,23 +8,27 @@
 //!   keyboard arrives from IOAPIC GSI1 (resolved through the MADT ISO table)
 //!   on vector 33. Vector 47 is the LAPIC spurious vector and needs no EOI.
 //!
-//! Selection order in `init()`: an optional fw_cfg hint (`legacy` / `apic` /
-//! `auto`) from the regression harness; without a hint the kernel picks APIC
-//! when CPUID and ACPI MADT advertise a usable LAPIC + IOAPIC, otherwise it
-//! stays on the PIC/PIT compatibility path.
+//! Selection order in `init()`: the explicit `BootConfig::irq_mode` field
+//! (`IRQ_MODE_LEGACY` / `IRQ_MODE_APIC` / `IRQ_MODE_AUTO`). In automatic mode
+//! the kernel picks APIC when CPUID and ACPI MADT advertise a usable mapped
+//! LAPIC + IOAPIC, otherwise it stays on the PIC/PIT compatibility path.
 //!
 //! Both backends share the IDT gates 32..63 and the `irq_dispatch` entry
 //! point; the stubs in `cpu.rs` save the full register + FPU state and
 //! handlers must not draw, print normal logs or allocate. Vectors 48..=63 form
-//! the device/MSI pool: drivers register handlers with `register_vector` and
-//! the IDT gates 48..63 are installed by `cpu::init` next to the legacy lines.
+//! the device/MSI pool: this module owns both the allocation bitmap and the
+//! handler table, and drivers take a vector with `alloc_vector_with_handler`
+//! / give it back with `free_vector_with_handler`. The IDT gates 48..63 are
+//! installed by `cpu::init` next to the legacy lines.
+//!
+//! The timer IRQ advances `time::advance_tick()` and then calls
+//! `thread::on_tick(now)` from here, so `time` never depends on `thread`.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::acpi::AcpiInfo;
 use crate::apic;
 use crate::cpu::{self, inb, outb, ExceptionFrame};
-use crate::fwcfg::{self, ModeHint};
 use crate::input;
 use crate::sync::SpinLock;
 use crate::time;
@@ -57,6 +61,67 @@ pub const VECTOR_COUNT: u8 = 16;
 
 /// Device handlers indexed by vector number; only 48..=63 are ever populated.
 static VECTOR_HANDLERS: SpinLock<[Option<fn()>; 64]> = SpinLock::new([None; 64]);
+/// Bit `i` set = vector `VECTOR_BASE + i` is allocated (owned by `interrupts`,
+/// never by drivers or the device model).
+static VECTOR_BITS: SpinLock<u16> = SpinLock::new(0);
+
+/// Requested interrupt backend, carried in `BootConfig::irq_mode`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModeHint {
+    Auto,
+    Legacy,
+    Apic,
+}
+
+impl ModeHint {
+    pub fn from_boot(value: u32) -> Self {
+        match value {
+            boot_abi::IRQ_MODE_LEGACY => Self::Legacy,
+            boot_abi::IRQ_MODE_APIC => Self::Apic,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Legacy => "legacy",
+            Self::Apic => "apic",
+        }
+    }
+}
+
+/// Allocate one vector from the shared device/MSI pool (48..=63).
+pub fn alloc_vector() -> Result<u8, &'static str> {
+    let mut bits = VECTOR_BITS.lock();
+    for i in 0..VECTOR_COUNT {
+        let mask = 1u16 << i;
+        if *bits & mask == 0 {
+            *bits |= mask;
+            return Ok(VECTOR_BASE + i);
+        }
+    }
+    Err("irq: vector pool exhausted (48..63 all in use)")
+}
+
+/// Return a vector to the pool.
+pub fn free_vector(vector: u8) -> Result<(), &'static str> {
+    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+        return Err("irq: vector outside device pool 48..63");
+    }
+    let mut bits = VECTOR_BITS.lock();
+    let mask = 1u16 << (vector - VECTOR_BASE);
+    if *bits & mask == 0 {
+        return Err("irq: vector was not allocated");
+    }
+    *bits &= !mask;
+    Ok(())
+}
+
+/// Number of vectors currently allocated from the pool.
+pub fn vectors_in_use() -> u32 {
+    VECTOR_BITS.lock().count_ones()
+}
 
 /// Register a device interrupt handler for `vector` (48..=63).
 pub fn register_vector(vector: u8, handler: fn()) -> Result<(), &'static str> {
@@ -89,11 +154,24 @@ pub fn vector_registered(vector: u8) -> bool {
     table[vector as usize].is_some()
 }
 
-/// Number of registered device handlers (48..=63).
-#[allow(dead_code)]
-pub fn registered_vector_count() -> usize {
-    let table = VECTOR_HANDLERS.lock();
-    table.iter().filter(|h| h.is_some()).count()
+/// Allocate a vector and register its handler as one atomic ownership step.
+pub fn alloc_vector_with_handler(handler: fn()) -> Result<u8, &'static str> {
+    let vector = alloc_vector()?;
+    if let Err(e) = register_vector(vector, handler) {
+        let _ = free_vector(vector);
+        return Err(e);
+    }
+    Ok(vector)
+}
+
+/// Unregister the handler and return the vector to the pool.
+pub fn free_vector_with_handler(vector: u8) -> Result<(), &'static str> {
+    let had_handler = unregister_vector(vector);
+    free_vector(vector)?;
+    if !had_handler {
+        return Err("irq: vector had no registered handler");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +282,14 @@ fn pic_eoi(irq: u64) {
     }
 }
 
+/// One timer interrupt: advance the monotonic clock, then hand the new tick
+/// to the scheduler (`on_tick` wakes sleepers and accounts time slices).
+#[inline]
+fn on_timer_irq() {
+    let now = time::advance_tick();
+    crate::thread::on_tick(now);
+}
+
 /// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask IRQ0/IRQ1.
 fn init_legacy() {
     remap_pic();
@@ -216,6 +302,9 @@ fn init_legacy() {
         "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1",
         time::TICK_HZ
     );
+    crate::report!("irq.backend", "pic");
+    crate::report!("irq.pic_remap", "1");
+    crate::report!("irq.pit_hz", "{}", time::TICK_HZ);
 }
 
 /// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1 -> LAPIC
@@ -270,23 +359,31 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<(), &'static str> {
         time::TICK_HZ,
         apic::TIMER_VECTOR
     );
+    crate::report!("irq.backend", "apic");
+    crate::report!("irq.x2apic", "{}", u8::from(ai.x2apic));
+    crate::report!("irq.lapic_base", "{:#x}", ai.lapic_base);
+    crate::report!("irq.lapic_id", "{}", ai.lapic_id);
+    crate::report!("irq.ioapic_addr", "{:#x}", ai.ioapic_addr);
+    crate::report!("irq.ioapic_entries", "{}", ai.ioapic_entries);
+    crate::report!("irq.spurious_vec", "{}", ai.spurious_vector);
+    crate::report!("irq.gsi_kbd", "{}", gsi);
+    crate::report!("irq.timer_counts_per_ms", "{}", timer.counts_per_ms);
+    crate::report!("irq.timer_source", "{}", timer.source);
+    crate::report!("irq.timer_hz", "{}", time::TICK_HZ);
     Ok(())
 }
 
 /// Initialise the interrupt path. Call after `cpu::init` (IDT gates 32..63
 /// installed), `acpi::init` (LAPIC/IOAPIC/HPET MMIO mapped, MADT parsed) and
 /// `Gfx::new`, with interrupts still disabled.
-pub fn init(acpi: &AcpiInfo) {
-    let hint = fwcfg::mode_hint();
-    match hint {
-        Some(h) => kprintln!("[kernel] fw_cfg: irq mode hint \"{}\"", h.as_str()),
-        None => kprintln!("[kernel] fw_cfg: no irq mode hint (auto)"),
-    }
+pub fn init(acpi: &AcpiInfo, hint: ModeHint) {
+    kprintln!("[kernel] irq: requested backend hint \"{}\"", hint.as_str());
+    crate::report!("irq.mode", "{}", hint.as_str());
 
     let want_apic = match hint {
-        Some(ModeHint::Apic) => true,
-        Some(ModeHint::Legacy) => false,
-        Some(ModeHint::Auto) | None => acpi.can_apic() && cpu::apic_supported(),
+        ModeHint::Apic => true,
+        ModeHint::Legacy => false,
+        ModeHint::Auto => acpi.can_apic() && cpu::apic_supported(),
     };
 
     if want_apic {
@@ -294,7 +391,7 @@ pub fn init(acpi: &AcpiInfo) {
             Ok(()) => return,
             Err(e) => {
                 kprintln!("[kernel] irq: APIC backend unavailable: {}", e);
-                if hint == Some(ModeHint::Apic) {
+                if hint == ModeHint::Apic {
                     // Explicitly requested APIC-only mode: do not silently
                     // fall back to PIC/PIT, the configuration is invalid.
                     cpu::halt_loop();
@@ -327,7 +424,7 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
 fn dispatch_apic(vector: u64) {
     match vector {
         VECTOR_TIMER => {
-            time::on_tick();
+            on_timer_irq();
             apic::eoi();
         }
         VECTOR_KEYBOARD => {
@@ -369,7 +466,7 @@ fn dispatch_pic(vector: u64) {
     let irq = vector - IRQ_BASE;
     match irq {
         0 => {
-            time::on_tick();
+            on_timer_irq();
             pic_eoi(0);
         }
         1 => {
@@ -411,4 +508,70 @@ fn dispatch_pic(vector: u64) {
             pic_eoi(irq);
         }
     }
+}
+
+
+/// Development-only invariants of the interrupt layer: the vector pool and
+/// handler registry are one ownership step (`alloc_vector_with_handler` /
+/// `free_vector_with_handler`), out-of-range and duplicate operations are
+/// rejected, and nothing leaks.
+pub fn selftest() -> Result<(), &'static str> {
+    fn selftest_handler() {}
+
+    let base = vectors_in_use();
+    if base != 0 {
+        return Err("irq selftest: vector pool not empty before selftest");
+    }
+    let mut got = [0u8; VECTOR_COUNT as usize];
+    for slot in got.iter_mut() {
+        *slot = alloc_vector_with_handler(selftest_handler)?;
+    }
+    if got[0] != VECTOR_BASE || got[got.len() - 1] != VECTOR_BASE + VECTOR_COUNT - 1 {
+        return Err("irq selftest: vector pool range wrong");
+    }
+    for w in got.windows(2) {
+        if w[1] != w[0] + 1 {
+            return Err("irq selftest: vector pool not sequential");
+        }
+    }
+    if alloc_vector_with_handler(selftest_handler).is_ok() {
+        return Err("irq selftest: exhausted pool still allocated");
+    }
+    for v in got.iter() {
+        if !vector_registered(*v) {
+            return Err("irq selftest: allocated vector has no handler");
+        }
+    }
+    if free_vector_with_handler(VECTOR_BASE - 1).is_ok()
+        || free_vector_with_handler(VECTOR_BASE + VECTOR_COUNT).is_ok()
+        || register_vector(VECTOR_BASE - 1, selftest_handler).is_ok()
+        || register_vector(VECTOR_BASE + VECTOR_COUNT, selftest_handler).is_ok()
+    {
+        return Err("irq selftest: out-of-range vector accepted");
+    }
+    if register_vector(got[0], selftest_handler).is_ok() {
+        return Err("irq selftest: duplicate registration accepted");
+    }
+    free_vector_with_handler(got[0])?;
+    if vectors_in_use() != VECTOR_COUNT as u32 - 1 {
+        return Err("irq selftest: free did not return the vector");
+    }
+    if vector_registered(got[0]) || free_vector_with_handler(got[0]).is_ok() {
+        return Err("irq selftest: double free accepted or handler left behind");
+    }
+    for v in got.iter().skip(1) {
+        free_vector_with_handler(*v)?;
+    }
+    if vectors_in_use() != base {
+        return Err("irq selftest: vector pool leaked");
+    }
+    if vector_registered(VECTOR_BASE) || unregister_vector(VECTOR_BASE) {
+        return Err("irq selftest: stray handler after free");
+    }
+
+    crate::report!("irq.selftest", "ok");
+    crate::report!("irq.vectors", "ok");
+    crate::report!("irq.vector_base", "{}", VECTOR_BASE);
+    crate::report!("irq.vector_count", "{}", VECTOR_COUNT);
+    Ok(())
 }

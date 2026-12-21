@@ -62,6 +62,8 @@ pub struct AcpiInfo {
     pub revision: u8,
     pub xsdt: bool,
     pub table_count: usize,
+    pub tables_parsed: usize,
+    pub apic_mmio_ready: bool,
 
     pub has_madt: bool,
     pub lapic_base: u64,
@@ -101,6 +103,8 @@ impl AcpiInfo {
         revision: 0,
         xsdt: false,
         table_count: 0,
+        tables_parsed: 0,
+        apic_mmio_ready: false,
         has_madt: false,
         lapic_base: 0,
         lapic_override: false,
@@ -131,7 +135,11 @@ impl AcpiInfo {
 
     /// True when the ACPI tables describe a usable LAPIC + IOAPIC pair.
     pub fn can_apic(&self) -> bool {
-        self.present && self.has_madt && self.lapic_base != 0 && self.ioapic_addr != 0
+        self.present
+            && self.has_madt
+            && self.apic_mmio_ready
+            && self.lapic_base != 0
+            && self.ioapic_addr != 0
     }
 
     /// Resolve an ISA IRQ to `(GSI, flags)` using the MADT Interrupt Source
@@ -420,7 +428,7 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
         return info;
     }
     // SAFETY: RSDP page(s) are mapped and firmware tables are stable.
-    let (revision, rsdp_len, xsdt_addr, rsdt_addr) = unsafe {
+    let (revision, xsdt_addr, rsdt_addr) = unsafe {
         if !sig_eq(rsdp_addr, b"RSD PTR ") {
             kprintln!("[kernel] acpi: bad RSDP signature at {:#x}", rsdp_addr);
             return info;
@@ -433,22 +441,26 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
         // revision(15), RSDT address(16), length(20), XSDT address(24).
         let revision = rd8(rsdp_addr, 15);
         let mut xsdt_addr = 0u64;
-        let mut rsdp_len = 20u64;
         if revision >= 2 {
             let len = rd32(rsdp_addr, 20) as u64;
-            if (36..=4096).contains(&len) && map_range(phys, root, rsdp_addr, len).is_ok() {
+            if (36..=4096).contains(&len) {
+                if map_range(phys, root, rsdp_addr, len).is_err() {
+                    kprintln!("[kernel] acpi: cannot map extended RSDP at {:#x}", rsdp_addr);
+                    return info;
+                }
                 if !checksum_ok(rsdp_addr, len as usize) {
                     kprintln!("[kernel] acpi: bad RSDP extended checksum at {:#x}", rsdp_addr);
                     return info;
                 }
-                rsdp_len = len;
                 xsdt_addr = rd64(rsdp_addr, 24);
+            } else {
+                kprintln!("[kernel] acpi: RSDP v{} has invalid length {}", revision, len);
+                return info;
             }
         }
         let rsdt_addr = rd32(rsdp_addr, 16) as u64;
-        (revision, rsdp_len, xsdt_addr, rsdt_addr)
+        (revision, xsdt_addr, rsdt_addr)
     };
-    let _ = rsdp_len;
 
     let (sdt_addr, use_xsdt) = if xsdt_addr != 0 {
         (xsdt_addr, true)
@@ -498,6 +510,8 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
 
     let mut dsdt_addr = 0u64;
     let mut dsdt_len = 0u64;
+    let mut parsed = 0usize;
+    let mut skipped = 0usize;
     for i in 0..count {
         // SAFETY: SDT body is mapped and length-checked.
         let ent_addr = unsafe {
@@ -508,18 +522,30 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
             }
         };
         if ent_addr == 0 || map_range(phys, root, ent_addr, 36).is_err() {
+            skipped += 1;
             continue;
         }
         // SAFETY: table header is mapped.
         let tlen = unsafe { rd32(ent_addr, 4) as u64 };
-        if !(36..=MAX_TABLE_LEN).contains(&tlen) || map_range(phys, root, ent_addr, tlen).is_err() {
+        if !(36..=MAX_TABLE_LEN).contains(&tlen) {
+            kprintln!("[kernel] acpi: table at {:#x} has invalid length {}, skipped", ent_addr, tlen);
+            skipped += 1;
             continue;
         }
-        // SAFETY: full table is mapped.
-        let ok = unsafe {
-            if !checksum_ok(ent_addr, tlen as usize) {
-                false
-            } else if sig_eq(ent_addr, b"APIC") {
+        if map_range(phys, root, ent_addr, tlen).is_err() {
+            kprintln!("[kernel] acpi: cannot map table body at {:#x} ({} bytes), skipped", ent_addr, tlen);
+            skipped += 1;
+            continue;
+        }
+        let checksum_ok_table = unsafe { checksum_ok(ent_addr, tlen as usize) };
+        if !checksum_ok_table {
+            kprintln!("[kernel] acpi: table at {:#x} bad checksum, skipped", ent_addr);
+            skipped += 1;
+            continue;
+        }
+        // SAFETY: the full table is mapped and checksum-verified.
+        let handled = unsafe {
+            if sig_eq(ent_addr, b"APIC") {
                 parse_madt(info, ent_addr, tlen);
                 true
             } else if sig_eq(ent_addr, b"FACP") {
@@ -535,7 +561,13 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
                 false
             }
         };
-        let _ = ok;
+        if handled {
+            parsed += 1;
+        }
+    }
+    info.tables_parsed = parsed;
+    if skipped != 0 {
+        kprintln!("[kernel] acpi: {} table entr(y/ies) skipped, {} parsed", skipped, parsed);
     }
 
     // DSDT is pointed to by FADT, not listed in the RSDT/XSDT.
@@ -603,35 +635,132 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
     }
 
     // ---- map device MMIO windows (UC) ------------------------------------
+    // A mapping failure is never ignored: `apic_mmio_ready` stays false and
+    // `can_apic()` reports the APIC backend unavailable (explicit failure on
+    // `irq_mode = apic`, automatic fallback otherwise).
+    let mut apic_mmio_ok = info.has_madt && info.lapic_base != 0 && info.ioapic_addr != 0;
     if info.has_madt {
         if info.lapic_base != 0 {
             let base = info.lapic_base;
-            let _ = paging::map_extra(phys, root, base, base + PAGE_SIZE, true);
+            if let Err(e) = paging::map_extra(phys, root, base, base + PAGE_SIZE, true) {
+                kprintln!("[kernel] acpi: cannot map LAPIC at {:#x}: {}", base, e);
+                apic_mmio_ok = false;
+            }
+        } else {
+            kprintln!("[kernel] acpi: MADT has no LAPIC base address");
         }
         if info.ioapic_addr != 0 {
             let base = info.ioapic_addr;
-            let _ = paging::map_extra(phys, root, base, base + PAGE_SIZE, true);
+            if let Err(e) = paging::map_extra(phys, root, base, base + PAGE_SIZE, true) {
+                kprintln!("[kernel] acpi: cannot map IOAPIC at {:#x}: {}", base, e);
+                apic_mmio_ok = false;
+            }
+        } else {
+            kprintln!("[kernel] acpi: MADT has no IOAPIC entry");
         }
     }
+    info.apic_mmio_ready = apic_mmio_ok;
+
     if info.has_hpet && info.hpet_base != 0 {
         let base = info.hpet_base;
-        if paging::map_extra(phys, root, base, base + PAGE_SIZE, true).is_ok() {
-            match hpet::init(base) {
-                Ok(hi) => kprintln!(
+        match paging::map_extra(phys, root, base, base + PAGE_SIZE, true) {
+            Ok(_) => match hpet::init(base) {
+                Ok(hi) => {
+                    crate::report!("acpi.hpet_ready", "1");
+                    crate::report!("acpi.hpet_period_ns", "{}", hi.period_ns);
+                    crate::report!("acpi.hpet_timers", "{}", hi.timers);
+                    kprintln!(
                     "[kernel] acpi: HPET base {:#x}, period {} ns ({} MHz), {} timers, counter enabled",
                     base,
                     hi.period_ns,
                     hi.counter_hz / 1_000_000,
                     hi.timers
-                ),
-                Err(e) => kprintln!("[kernel] acpi: HPET at {:#x} unusable: {}", base, e),
+                    );
+                }
+                Err(e) => {
+                    crate::report!("acpi.hpet_ready", "0");
+                    kprintln!("[kernel] acpi: HPET at {:#x} unusable: {}", base, e);
+                }
+            },
+            Err(e) => kprintln!("[kernel] acpi: cannot map HPET at {:#x}: {}", base, e),
+        }
+    }
+
+    // ---- structured status (stable contract for regression checks) --------
+    crate::report!("acpi.present", "{}", u8::from(info.present));
+    if info.present {
+        crate::report!("acpi.rev", "{}", info.revision);
+        crate::report!("acpi.sdt", "{}", if info.xsdt { "xsdt" } else { "rsdt" });
+        crate::report!("acpi.tables", "{}", info.table_count);
+        crate::report!("acpi.parsed", "{}", info.tables_parsed);
+        crate::report!("acpi.apic_mmio_ready", "{}", u8::from(info.apic_mmio_ready));
+        crate::report!("acpi.madt", "{}", u8::from(info.has_madt));
+        if info.has_madt {
+            crate::report!("acpi.cpus", "{}", info.cpu_count);
+            crate::report!("acpi.ioapics", "{}", info.ioapic_count);
+            crate::report!("acpi.lapic_base", "{:#x}", info.lapic_base);
+            crate::report!("acpi.ioapic_addr", "{:#x}", info.ioapic_addr);
+            crate::report!("acpi.iso_count", "{}", info.iso_count);
+            let isa0 = info.iso.iter().take(info.iso_count).find(|o| o.source == 0);
+            if let Some(o) = isa0 {
+                crate::report!("acpi.iso_isa0_gsi", "{}", o.gsi);
+                crate::report!("acpi.iso_isa0_flags", "{:#x}", o.flags);
             }
-        } else {
-            kprintln!("[kernel] acpi: cannot map HPET at {:#x}", base);
+        }
+        crate::report!("acpi.fadt", "{}", u8::from(info.has_fadt));
+        if info.has_fadt {
+            crate::report!("acpi.pm1a_cnt", "{:#x}", info.pm1a_cnt);
+            crate::report!("acpi.pm1a_cnt_len", "{}", info.pm1_cnt_len);
+            crate::report!("acpi.pm_tmr", "{:#x}", info.pm_tmr);
+            crate::report!("acpi.reset_reg", "{:#x}", info.reset_reg.address);
+            crate::report!("acpi.reset_value", "{:#x}", info.reset_value);
+            crate::report!("acpi.s5_typa", "{}", info.s5_typa);
+        }
+        crate::report!("acpi.mcfg", "{}", u8::from(info.has_mcfg));
+        if info.has_mcfg {
+            crate::report!("acpi.mcfg_base", "{:#x}", info.mcfg_base);
+            crate::report!("acpi.mcfg_segments", "{}", info.mcfg_segments);
+        }
+        crate::report!("acpi.hpet", "{}", u8::from(info.has_hpet));
+        if info.has_hpet {
+            crate::report!("acpi.hpet_base", "{:#x}", info.hpet_base);
         }
     }
 
     info
+}
+
+/// Development-only invariants of the parsed ACPI state.
+pub fn selftest() -> Result<(), &'static str> {
+    let i = info();
+    if !i.present {
+        return Ok(());
+    }
+    if i.table_count == 0 || i.tables_parsed == 0 {
+        return Err("acpi selftest: RSDP present but no table parsed");
+    }
+    if i.tables_parsed > i.table_count {
+        return Err("acpi selftest: parsed more tables than listed");
+    }
+    if i.has_madt {
+        if i.cpu_count == 0 {
+            return Err("acpi selftest: MADT lists no enabled CPUs");
+        }
+        if i.lapic_base == 0 || i.ioapic_addr == 0 {
+            return Err("acpi selftest: MADT missing LAPIC/IOAPIC address");
+        }
+        if !i.apic_mmio_ready {
+            return Err("acpi selftest: MADT present but APIC MMIO windows not ready");
+        }
+    }
+    if i.has_mcfg && i.mcfg_segments == 0 {
+        return Err("acpi selftest: MCFG lists no segments");
+    }
+    if i.has_hpet && (!hpet::available() || hpet::period_fs() == 0) {
+        return Err("acpi selftest: HPET table present but counter not initialized");
+    }
+    crate::report!("acpi.selftest", "ok");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

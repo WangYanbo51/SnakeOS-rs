@@ -100,6 +100,34 @@ def pack_image(iso=False):
     return img
 
 
+def parse_reports(text):
+    """Parse `[report] key=value` lines into (last-wins map, key-event list)."""
+    rep = {}
+    key_events = []
+    for line in text.splitlines():
+        if not line.startswith("[report] "):
+            continue
+        body = line[len("[report] "):]
+        if "=" not in body:
+            continue
+        key, value = body.split("=", 1)
+        rep[key] = value
+        if key == "input.key":
+            parts = value.split(",")
+            if len(parts) == 3:
+                key_events.append({"key": parts[0], "state": parts[1], "source": parts[2]})
+    return rep, key_events
+
+
+def write_summary(result):
+    path = os.path.join(BUILD, "report.json")
+    with open(path, "w", encoding="utf-8") as f:
+        import json
+        json.dump(result, f, indent=2, sort_keys=True)
+    print(f"[run] report: {path}")
+    return path
+
+
 def screen_diff(a, b):
     """Count differing pixels between two PPMs of the same size."""
     wa, ha, ra = ppm2png.read_ppm(a)
@@ -156,6 +184,20 @@ def main():
     args = ap.parse_args()
     if args.bios:
         args.iso = True
+    result = {
+        "firmware": "bios" if args.bios else "uefi",
+        "iso": bool(args.iso),
+        "action": args.action,
+        "irq_arg": args.irq,
+        "x2apic_arg": bool(args.x2apic),
+        "mem": args.mem,
+        "qemu_exit": None,
+        "ready": False,
+        "keys_ok": True,
+        "key_events": [],
+        "screen_diff": None,
+        "report": {},
+    }
 
     for path in (LOADER_EFI, KERNEL_ELF):
         if not os.path.isfile(path):
@@ -228,7 +270,7 @@ def main():
     ok = False
     keys_ok = True
     mon = None
-    expected_source = b"boot source: BIOS" if args.bios else b"boot source: UEFI"
+    expected_source = "BIOS" if args.bios else "UEFI"
     if args.action:
         # ACPI shutdown/reset test: the kernel powers off or resets right after
         # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
@@ -241,9 +283,11 @@ def main():
         data = ""
         if os.path.exists(serial_log):
             data = open(serial_log, "rb").read().decode("utf-8", "replace")
-        marker = f"[kernel] acpi: {args.action} requested via fw_cfg"
-        saw = marker in data
-        print(f"[run] ACPI {args.action}: qemu exit={rc}, marker={'yes' if saw else 'no'}")
+        rep, _ = parse_reports(data)
+        saw = rep.get("acpi.action") == args.action
+        result["qemu_exit"] = rc
+        result["report"] = rep
+        print(f"[run] ACPI {args.action}: qemu exit={rc}, reported={'yes' if saw else 'no'}")
         if os.path.exists(serial_log):
             print("---- serial.log ----")
             print(data)
@@ -252,6 +296,7 @@ def main():
             err = proc.stderr.read().decode("utf-8", "replace").strip()
             if err:
                 print("[qemu stderr]", err[:2000])
+        write_summary(result)
         if rc == 0 and saw:
             return
         print("[run] FAILED: ACPI action test")
@@ -265,17 +310,18 @@ def main():
                 print(f"[run] QEMU exited early with code {proc.returncode}")
                 break
             if os.path.exists(serial_log):
-                data = open(serial_log, "rb").read()
-                if READY_MARK in data and expected_source in data and ready_at is None:
+                data = open(serial_log, "rb").read().decode("utf-8", "replace")
+                rep, _ = parse_reports(data)
+                if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
                     ready_at = time.time()
                     ok = True
                     print(f"[run] kernel reached demo loop after {args.timeout - (deadline - ready_at):.1f}s")
                     break
-                if READY_MARK in data and expected_source not in data:
+                if rep.get("kernel.ready") == "1" and rep.get("boot.source") != expected_source:
                     saw_ready = True
             time.sleep(0.25)
         if saw_ready and not ok:
-            print(f"[run] kernel reached demo loop but did not report {expected_source.decode()!r}")
+            print(f"[run] kernel reached demo loop but reported boot.source={rep.get('boot.source')!r}, expected {expected_source!r}")
 
         if ok and not args.no_capture:
             time.sleep(1.5)
@@ -295,20 +341,30 @@ def main():
                 for k in ("left", "up", "down", "right"):
                     mon.cmd(f"sendkey {k}")
                     time.sleep(0.08)
-                time.sleep(1.0)
+                wanted = ("Left", "Up", "Down", "Right")
+                key_events = []
+                key_deadline = time.time() + 3.0
+                while time.time() < key_deadline:
+                    log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
+                    _, key_events = parse_reports(log_now)
+                    pressed_keys = {e["key"] for e in key_events if e["state"] == "down"}
+                    if all(k in pressed_keys for k in wanted):
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
-                events = [l.strip() for l in log_now.splitlines() if "key event:" in l]
-                presses = [e for e in events if "(down," in e]
-                releases = [e for e in events if "(up," in e]
-                other = len(events) - len(presses) - len(releases)
+                _, key_events = parse_reports(log_now)
+                presses = [e for e in key_events if e["state"] == "down"]
+                releases = [e for e in key_events if e["state"] == "up"]
+                other = len(key_events) - len(presses) - len(releases)
                 print(
                     f"[run] kernel decoded {len(presses)} key event(s) "
                     f"({len(releases)} release(s), {other} other):"
                 )
-                for line in events:
-                    print("   ", line)
-                wanted = ("Left", "Up", "Down", "Right")
-                missing = [k for k in wanted if not any(f"key event: {k} " in e for e in presses)]
+                for e in key_events:
+                    print(f"    {e['key']} {e['state']} ({e['source']})")
+                result["key_events"] = key_events
+                missing = [k for k in wanted if not any(e["key"] == k for e in presses)]
                 if missing:
                     keys_ok = False
                     print(f"[run] keys NOT decoded: {missing}")
@@ -321,6 +377,7 @@ def main():
                 if os.path.exists(ppm2):
                     ppm2png.convert(ppm2, os.path.join(BUILD, "screen-2.png"))
                     w2, h2, changed = screen_diff(ppm1, ppm2)
+                    result["screen_diff"] = changed
                     print(f"[run] screen-2.png {w2}x{h2}, pixels changed between shots: {changed}")
             if args.interactive:
                 print(
@@ -353,9 +410,18 @@ def main():
                 print("[qemu stderr]", err[:2000])
 
     if os.path.exists(serial_log):
+        data = open(serial_log, "rb").read().decode("utf-8", "replace")
+        rep, key_events = parse_reports(data)
+        result["report"] = rep
+        if not result["key_events"]:
+            result["key_events"] = key_events
         print("---- serial.log ----")
-        print(open(serial_log, "rb").read().decode("utf-8", "replace"))
+        print(data)
         print("--------------------")
+    result["qemu_exit"] = proc.returncode
+    result["ready"] = bool(ok)
+    result["keys_ok"] = bool(keys_ok)
+    write_summary(result)
     if not ok:
         print("[run] FAILED: kernel did not reach the demo loop")
         sys.exit(1)

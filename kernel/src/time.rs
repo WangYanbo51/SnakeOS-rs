@@ -15,7 +15,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apic::{self, TimerInfo};
 use crate::cpu::outb;
-use crate::thread;
 
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
 /// LAPIC timer calibrated to 1000 interrupts/s).
@@ -23,7 +22,6 @@ pub const TICK_HZ: u64 = 1_000;
 /// PIT input clock (14.31818 MHz / 12).
 const PIT_BASE_HZ: u64 = 1_193_182;
 const US_PER_TICK: u64 = 1_000_000 / TICK_HZ;
-const MS_PER_TICK: u64 = 1_000 / TICK_HZ;
 
 /// Main loop cadence: 60 frames per second.
 pub const FRAME_HZ: u64 = 60;
@@ -52,11 +50,12 @@ pub fn init_lapic_timer() -> Result<TimerInfo, &'static str> {
     apic::start_periodic_timer(TICK_HZ)
 }
 
-/// Called from the timer IRQ once per tick (IF=0).
+/// Advance the monotonic tick counter once (called from the timer IRQ with
+/// IF=0) and return the new tick count. The scheduler hook is invoked by the
+/// interrupt layer, keeping the clock free of scheduler dependencies.
 #[inline]
-pub fn on_tick() {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    thread::on_tick(now);
+pub fn advance_tick() -> u64 {
+    TICKS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Ticks elapsed since the PIT was started (1 tick = 1 ms).
@@ -65,47 +64,10 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
-/// Milliseconds since the PIT was started.
-#[inline]
-#[allow(dead_code)]
-pub fn millis() -> u64 {
-    ticks() * MS_PER_TICK
-}
-
-/// Microseconds since the PIT was started (1 ms resolution).
+/// Microseconds since the clock started (1 ms resolution).
 #[inline]
 pub fn uptime_us() -> u64 {
     ticks() * US_PER_TICK
-}
-
-/// Sleep until the monotonic clock reaches `deadline_us`. The calling thread
-/// blocks on the scheduler's sleep list (the timer IRQ wakes it) and yields
-/// the CPU to other threads or the idle thread meanwhile. Must be called from
-/// a thread context with interrupts enabled (after `thread::init`).
-pub fn wait_until_us(deadline_us: u64) {
-    loop {
-        if uptime_us() >= deadline_us {
-            return;
-        }
-        let wake_tick = (deadline_us + US_PER_TICK - 1) / US_PER_TICK;
-        thread::block_until_tick(wake_tick);
-    }
-}
-
-/// Block the calling thread for `n` timer ticks (1 tick = 1 ms). Other
-/// runnable threads and the idle thread run while it sleeps.
-pub fn sleep_ticks(n: u64) {
-    if n == 0 {
-        return;
-    }
-    let wake = ticks().saturating_add(n);
-    thread::block_until_tick(wake);
-}
-
-/// Block the calling thread for `ms` milliseconds.
-pub fn sleep_ms(ms: u64) {
-    let n = (ms + MS_PER_TICK - 1) / MS_PER_TICK;
-    sleep_ticks(n);
 }
 
 /// Deadline of frame `frame` (1-based) for a fixed 60 Hz cadence, in

@@ -809,6 +809,7 @@ pub fn selftest() -> Result<(), &'static str> {
         SPIN_ITERS,
         spin_total
     );
+    crate::report!("sync.spinlock", "ok");
 
     // ---- 2. mutex ---------------------------------------------------------
     {
@@ -860,6 +861,7 @@ pub fn selftest() -> Result<(), &'static str> {
         MUTEX_ITERS,
         mutex_total
     );
+    crate::report!("sync.mutex", "ok");
 
     // ---- 3. semaphore: basic counting + producer/consumer ------------------
     if !SEM_BASIC.try_acquire() || !SEM_BASIC.try_acquire() {
@@ -915,6 +917,7 @@ pub fn selftest() -> Result<(), &'static str> {
         total_items,
         RING_CAP
     );
+    crate::report!("sync.semaphore", "ok");
 
     // ---- 4. completion: timeout, signal, indefinite + timed waiters --------
     if COMP_TIMEOUT.wait_timeout(0) {
@@ -971,10 +974,13 @@ pub fn selftest() -> Result<(), &'static str> {
         "[kernel] sync: completion ok (timeout returned false after {} ticks, 2 waiters woken by complete)",
         waited
     );
+    crate::report!("sync.completion", "ok");
 
     kprintln!(
         "[kernel] sync: misuse guards ok (recursive spinlock, sleep-with-lock, mutex in IRQ context detected)"
     );
+    crate::report!("sync.misuse", "ok");
+    crate::report!("sync.selftest", "ok");
     let after = thread::stats();
     if after.live != base.live || after.stack_bytes_live != base.stack_bytes_live {
         return Err("sync selftest: threads leaked");

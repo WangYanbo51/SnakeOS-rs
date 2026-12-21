@@ -18,6 +18,7 @@
 extern crate alloc;
 
 mod elf;
+mod fwcfg;
 
 use alloc::vec::Vec;
 use boot_abi::{
@@ -155,6 +156,15 @@ fn run() -> Result<(), LoaderError> {
 
     let acpi_rsdp = find_acpi_rsdp();
     println!("[loader] acpi rsdp: {acpi_rsdp:#x}");
+    // Boot hints come from fw_cfg when the harness provides them; they are
+    // carried to the kernel through explicit BootConfig fields.
+    let irq_mode = fwcfg::irq_mode();
+    let post_action = fwcfg::post_action();
+    println!(
+        "[loader] hints: irq_mode={} post_action={}",
+        fwcfg::name_irq_mode(irq_mode),
+        fwcfg::name_post_action(post_action)
+    );
 
     // --- publish BootConfig (memory map field is filled after exit) -------
     // The kernel's bootstrap page tables only identity-map the first 4 GiB
@@ -186,6 +196,8 @@ fn run() -> Result<(), LoaderError> {
             acpi_rsdp,
             kernel_base: KERNEL_BASE,
             kernel_entry: entry,
+            irq_mode,
+            post_action,
         });
     }
 

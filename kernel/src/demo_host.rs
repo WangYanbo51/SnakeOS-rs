@@ -1,0 +1,192 @@
+//! In-process adapter between the `snake-demo` program and the kernel.
+//!
+//! `snake-demo` is an ordinary program that only knows about its `Host` and
+//! `Canvas` traits. This file is the *temporary* kernel-side host: it forwards
+//! drawing to `gfx`, drains the kernel input ring, reads kernel statistics for
+//! the status screen and implements frame pacing with `thread::wait_until_us`.
+//! When user mode lands (stage 7), this adapter is replaced by a syscall
+//! wrapper and the same `snake-demo` crate runs as a ring-3 binary.
+
+use boot_abi::{BootConfig, PixelFormat};
+
+use snake_demo::{Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
+
+use crate::gfx::Gfx;
+use crate::input;
+use crate::interrupts;
+use crate::{dma, device, heap, sync, thread, time};
+
+/// Facts gathered at boot that the status screen displays.
+pub struct Info {
+    pub descriptors: usize,
+    pub conventional_bytes: u64,
+    pub back_buffer_kib: u64,
+    pub back_buffer_addr: u64,
+}
+
+impl Canvas for Gfx {
+    fn width(&self) -> usize {
+        Gfx::width(self)
+    }
+
+    fn height(&self) -> usize {
+        Gfx::height(self)
+    }
+
+    fn clear(&mut self, rgb: u32) {
+        Gfx::clear(self, rgb);
+    }
+
+    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+        Gfx::fill_rect(self, x, y, w, h, rgb);
+    }
+
+    fn frame_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, rgb: u32) {
+        Gfx::frame_rect(self, x, y, w, h, t, rgb);
+    }
+
+    fn draw_text(&mut self, x: usize, y: usize, scale: usize, rgb: u32, text: &str) {
+        Gfx::draw_text(self, x, y, scale, rgb, text);
+    }
+
+    fn present(&mut self) {
+        Gfx::present(self);
+    }
+}
+
+pub struct KernelHost<'a> {
+    gfx: &'a mut Gfx,
+    cfg: &'a BootConfig,
+    info: &'a Info,
+}
+
+impl<'a> KernelHost<'a> {
+    pub fn new(gfx: &'a mut Gfx, cfg: &'a BootConfig, info: &'a Info) -> Self {
+        Self { gfx, cfg, info }
+    }
+}
+
+impl Host for KernelHost<'_> {
+    fn canvas(&mut self) -> &mut dyn Canvas {
+        self.gfx
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        let video = &self.cfg.video;
+        let fmt = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
+        let hs = heap::stats();
+        let ts = thread::stats();
+        let ss = sync::stats();
+        let ds = device::stats();
+        let irq_desc = match interrupts::backend() {
+            interrupts::Backend::Apic => "APIC: LAPIC timer + IOAPIC GSI1 (PIC/PIT unused)",
+            interrupts::Backend::Pic => "PIC 8259 + PIT 1000 Hz (compatibility backend)",
+        };
+        Snapshot {
+            boot_subtitle: match self.cfg.boot_source {
+                boot_abi::BOOT_SOURCE_BIOS => "BIOS boot / Rust kernel",
+                _ => "UEFI boot / Rust kernel",
+            },
+            kernel_base: self.cfg.kernel_base,
+            kernel_entry: self.cfg.kernel_entry,
+            abi_version: self.cfg.version,
+            video_width: video.width,
+            video_height: video.height,
+            video_stride: video.stride,
+            video_format: fmt,
+            video_fb: video.framebuffer,
+            descriptors: self.info.descriptors,
+            conventional_bytes: self.info.conventional_bytes,
+            back_buffer_kib: self.info.back_buffer_kib,
+            back_buffer_addr: self.info.back_buffer_addr,
+            heap_used_kib: (hs.used_bytes >> 10) as u64,
+            heap_total_kib: (hs.total_bytes >> 10) as u64,
+            heap_allocs: hs.alloc_count,
+            heap_segments: hs.segments,
+            threads_live: ts.live,
+            threads_spawned: ts.spawned,
+            threads_exited: ts.exited,
+            switches: ts.switches,
+            stack_kib: (ts.stack_bytes_live >> 10) as u64,
+            sync_spin_locks: ss.spin_locks,
+            sync_mutex_locks: ss.mutex_locks,
+            sync_sem_acquires: ss.sem_acquires,
+            sync_comp_waits: ss.comp_waits,
+            acpi_rsdp: self.cfg.acpi_rsdp,
+            irq_desc,
+            dev_total: ds.total,
+            dev_mmio: ds.mmio_regions,
+            dev_io: ds.io_regions,
+            dev_bound: ds.bound,
+            vectors_in_use: ds.vectors_in_use,
+            dma_buffers: dma::live_buffers(),
+            ticks: time::ticks(),
+        }
+    }
+
+    fn pop_event(&mut self) -> Option<Event> {
+        match input::pop()? {
+            input::InputEvent::Key(k) => Some(Event::Key(KeyInfo {
+                key: match k.key {
+                    input::Key::Up => snake_demo::Key::Up,
+                    input::Key::Down => snake_demo::Key::Down,
+                    input::Key::Left => snake_demo::Key::Left,
+                    input::Key::Right => snake_demo::Key::Right,
+                },
+                pressed: k.pressed,
+                source: k.source.as_str(),
+            })),
+            input::InputEvent::Mouse(m) => Some(Event::Mouse(MouseInfo {
+                dx: m.dx as i32,
+                dy: m.dy as i32,
+                buttons: m.buttons,
+                source: m.source.as_str(),
+            })),
+        }
+    }
+
+    fn wait_frame(&mut self, frame: u64) {
+        thread::wait_until_us(time::frame_deadline_us(frame));
+    }
+
+    fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32) {
+        crate::kprintln!(
+            "[kernel] key event: {:?} -> box {},{} ({}, {})",
+            ev.key,
+            box_x,
+            box_y,
+            if ev.pressed { "down" } else { "up" },
+            ev.source
+        );
+        crate::report!(
+            "input.key",
+            "{},{},{}",
+            ev.key.name(),
+            if ev.pressed { "down" } else { "up" },
+            ev.source
+        );
+    }
+
+    fn on_mouse(&mut self, ev: MouseInfo) {
+        crate::kprintln!(
+            "[kernel] mouse event: dx={} dy={} buttons={:#x} ({})",
+            ev.dx,
+            ev.dy,
+            ev.buttons,
+            ev.source
+        );
+        crate::report!(
+            "input.mouse",
+            "{},{},{:#x},{}",
+            ev.dx,
+            ev.dy,
+            ev.buttons,
+            ev.source
+        );
+    }
+
+    fn on_timer_alive(&mut self, ticks: u64) {
+        crate::kprintln!("[kernel] timer: ticks alive (tick={})", ticks);
+        crate::report!("timer.alive", "{}", ticks);
+    }
+}

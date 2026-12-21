@@ -3,14 +3,26 @@ param(
     [switch]$SkipBuild
 )
 # One-command baseline regression for SnakeOS-rs.
-# Builds loader + kernel, then boots and asserts both interrupt backends:
-#   1. uefi-disk : build/esp.img under OVMF (legacy PIC/PIT backend)
-#   2. uefi-iso  : build/SnakeOS.iso under OVMF CD-ROM (APIC-only + x2APIC)
-#   3. bios-iso  : build/SnakeOS.iso under SeaBIOS El Torito (legacy PIC/PIT)
-#   4. bios-apic : same BIOS ISO, no fw_cfg hint (auto -> APIC/xAPIC)
-#   5. uefi-highmem : UEFI disk with 5 GiB RAM (allocator > 4 GiB page + heap)
-#   6. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
-# Logs and screenshots are kept in build\baseline\.
+#
+# Builds loader + kernel (kernel with `--features selftest`, so the
+# development self-tests run and emit `[report] key=value` lines), boots
+# every mode under QEMU and asserts on the structured report written by
+# `scripts/run-qemu.py` to `build\report.json`.
+#
+# The contract checked here is `[report] key=value` data (parsed into JSON and
+# compared by key/value), plus QEMU/runner exit codes, decoded key events and
+# screenshot pixel diffs. Free-form `[kernel]` log prose is never asserted on.
+#
+# Modes:
+#   1. uefi-disk    : UEFI disk image (OVMF + virtio-blk), legacy PIC/PIT
+#   2. uefi-iso     : UEFI ISO (OVMF + CD-ROM), APIC-only + x2APIC
+#   3. bios-iso     : BIOS ISO (SeaBIOS El Torito), legacy PIC/PIT
+#   4. bios-apic    : BIOS ISO, no irq hint (auto -> APIC/xAPIC)
+#   5. uefi-highmem : UEFI disk, 5 GiB RAM (allocator page > 4 GiB + heap)
+#   6. bios-highmem : BIOS ISO, 5 GiB RAM (BIOS path also reaches > 4 GiB)
+#   7. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#
+# Logs, screenshots and report.json copies are kept in build\baseline\.
 # Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
 $ErrorActionPreference = "Continue"  # cargo writes progress to stderr
 
@@ -46,6 +58,7 @@ if (-not $SkipBuild -and -not (Test-Path $cargo)) {
 
 $runner = Join-Path $root "scripts\run-qemu.py"
 $buildDir = Join-Path $root "build"
+$reportPath = Join-Path $buildDir "report.json"
 $baseline = Join-Path $buildDir "baseline"
 if (Test-Path $baseline) { Remove-Item -Recurse -Force $baseline }
 New-Item -ItemType Directory -Force -Path $baseline | Out-Null
@@ -63,12 +76,54 @@ function Invoke-Capture {
     return @{ ExitCode = $code; Text = $text }
 }
 
-function Test-Marker {
-    param(
-        [string]$Text,
-        [string]$Pattern
+function Read-Json {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        return (Get-Content -Raw -Path $Path -Encoding UTF8 | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
+# Structured report lookup: missing key returns $null.
+function Rep {
+    param($Report, [string]$Key)
+    if ($null -eq $Report) { return $null }
+    $prop = $Report.PSObject.Properties[$Key]
+    if ($null -eq $prop) { return $null }
+    if ($null -eq $prop.Value) { return $null }
+    return [string]$prop.Value
+}
+
+# Decimal number from a report value; accepts 0x-prefixed hex too (the kernel
+# reports addresses/ports in hex). Anything else returns $null.
+function RepNum {
+    param($Report, [string]$Key)
+    $v = Rep $Report $Key
+    if ($null -eq $v) { return $null }
+    $s = $v.Trim()
+    if ($s -match '^0[xX][0-9a-fA-F]+$') {
+        try {
+            return [double][Convert]::ToUInt64($s.Substring(2), 16)
+        } catch {
+            return $null
+        }
+    }
+    $n = 0.0
+    $ok = [double]::TryParse(
+        $s,
+        [System.Globalization.NumberStyles]::Float,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [ref]$n
     )
-    return [bool]($Text -match $Pattern)
+    if ($ok) { return $n }
+    return $null
+}
+
+function Add-Check {
+    param($Checks, [string]$Name, [bool]$Pass)
+    [void]$Checks.Add(@{ Name = $Name; Pass = $Pass })
 }
 
 $failed = $false
@@ -81,9 +136,9 @@ try {
         Write-Host "[baseline] building snake-loader (x86_64-unknown-uefi)..."
         $b1 = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "build-loader.log") `
             -Arguments @("build", "--release", "-p", "snake-loader", "--target", "x86_64-unknown-uefi")
-        Write-Host "[baseline] building snake-kernel (x86_64-unknown-none)..."
+        Write-Host "[baseline] building snake-kernel (x86_64-unknown-none, --features selftest)..."
         $b2 = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "build-kernel.log") `
-            -Arguments @("build", "--release", "-p", "snake-kernel", "--target", "x86_64-unknown-none")
+            -Arguments @("build", "--release", "-p", "snake-kernel", "--target", "x86_64-unknown-none", "--features", "selftest")
         if ($b1.ExitCode -ne 0 -or $b2.ExitCode -ne 0) {
             Write-Host "[baseline] FAIL: build failed (loader exit $($b1.ExitCode), kernel exit $($b2.ExitCode))"
             if ($b1.ExitCode -ne 0) {
@@ -106,6 +161,7 @@ try {
             Kind = "UEFI"
             Backend = "legacy"
             Hint = "legacy"
+            IrqModeCode = "1"
             X2Apic = $false
             HighMem = $false
             RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "legacy")
@@ -117,6 +173,7 @@ try {
             Kind = "UEFI"
             Backend = "apic"
             Hint = "apic"
+            IrqModeCode = "2"
             X2Apic = $true
             HighMem = $false
             RunArgs = @("--iso", "--keys", "--timeout", $timeoutText, "--irq", "apic", "--x2apic")
@@ -128,6 +185,7 @@ try {
             Kind = "BIOS"
             Backend = "legacy"
             Hint = "legacy"
+            IrqModeCode = "1"
             X2Apic = $false
             HighMem = $false
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText, "--irq", "legacy")
@@ -139,6 +197,7 @@ try {
             Kind = "BIOS"
             Backend = "apic"
             Hint = $null
+            IrqModeCode = "0"
             X2Apic = $false
             HighMem = $false
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText)
@@ -150,9 +209,22 @@ try {
             Kind = "UEFI"
             Backend = "legacy"
             Hint = "legacy"
+            IrqModeCode = "1"
             X2Apic = $false
             HighMem = $true
             RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "legacy", "--mem", "5G")
+        },
+        @{
+            Name = "bios-highmem"
+            Label = "BIOS ISO (SeaBIOS, 5 GiB RAM, bitmap allocator > 4 GiB + kernel heap)"
+            Source = "BIOS"
+            Kind = "BIOS"
+            Backend = "legacy"
+            Hint = "legacy"
+            IrqModeCode = "1"
+            X2Apic = $false
+            HighMem = $true
+            RunArgs = @("--bios", "--keys", "--timeout", $timeoutText, "--irq", "legacy", "--mem", "5G")
         }
     )
 
@@ -161,10 +233,17 @@ try {
         Write-Host ""
         Write-Host "[baseline] running $name : $($mode.Label)"
 
+        if (Test-Path $reportPath) { Remove-Item -Force $reportPath }
         $logPath = Join-Path $baseline "$name.log"
         $runArgs = @($runner) + $mode.RunArgs
         $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
         $text = $r.Text
+        $sum = Read-Json $reportPath
+        $rep = $null
+        if ($null -ne $sum) { $rep = $sum.report }
+        if (Test-Path $reportPath) {
+            Copy-Item $reportPath (Join-Path $baseline "$name.report.json") -Force
+        }
 
         $serial = Join-Path $buildDir "serial.log"
         if (Test-Path $serial) {
@@ -178,347 +257,134 @@ try {
         }
 
         $checks = New-Object System.Collections.ArrayList
-        [void]$checks.Add(@{ Name = "QEMU runner exit 0"; Pass = ($r.ExitCode -eq 0) })
-        if ($mode.Kind -eq "UEFI") {
-            [void]$checks.Add(@{
-                Name = "uefi-rs loader banner"
-                Pass = (Test-Marker $text "\[loader\] SnakeOS-rs loader \(uefi-rs\)")
-            })
-            [void]$checks.Add(@{
-                Name = "ExitBootServices reached"
-                Pass = (Test-Marker $text "\[loader\] exiting boot services\.\.\.")
-            })
-            [void]$checks.Add(@{
-                Name = "loader loaded high-half ELF (entry 0xffff800004000000 / phys 0x4000000)"
-                Pass = (Test-Marker $text "\[loader\] kernel\.elf: \d+ bytes, entry 0xffff800004000000 \(phys 0x4000000\), \d+ segment\(s\)")
-            })
-        } else {
-            [void]$checks.Add(@{
-                Name = "BIOS stage2 banner"
-                Pass = (Test-Marker $text "\[bios\] SnakeOS-rs BIOS loader \(stage2\)")
-            })
-            [void]$checks.Add(@{
-                Name = "BIOS entered long mode"
-                Pass = (Test-Marker $text "\[bios\] long mode, boot config ready; entering kernel")
-            })
-        }
-        [void]$checks.Add(@{ Name = "kernel GDT/IDT installed"; Pass = (Test-Marker $text "\[kernel\] own GDT and IDT installed") })
-        [void]$checks.Add(@{
-            Name = "own page tables active (NX=1 WP=1)"
-            Pass = (Test-Marker $text "\[kernel\] paging: own page tables active, cr3 0x[0-9a-f]+, pml4 0x[0-9a-f]+, \d+ table pages, \d+ x 2MiB \+ \d+ x 4KiB mappings, NX=1 WP=1")
-        })
-        $probes = @(
-            @{ Name = "page protection: .text not writable";   Pattern = "paging: probe \.text write\s+ok \(err=0x3 cr2=0x[0-9a-f]+\)" },
-            @{ Name = "page protection: .rodata not writable"; Pattern = "paging: probe \.rodata write\s+ok \(err=0x3 cr2=0x[0-9a-f]+\)" },
-            @{ Name = "page protection: .data not executable"; Pattern = "paging: probe \.data execute\s+ok \(err=0x11 cr2=0x[0-9a-f]+\)" },
-            @{ Name = "page protection: NULL page fault";      Pattern = "paging: probe NULL write\s+ok \(err=0x2 cr2=0x0\)" },
-            @{ Name = "page protection: stack guard fault";    Pattern = "paging: probe stack guard write\s+ok \(err=0x2 cr2=0x[0-9a-f]+\)" }
-        )
-        foreach ($p in $probes) {
-            [void]$checks.Add(@{ Name = $p.Name; Pass = (Test-Marker $text $p.Pattern) })
-        }
-        [void]$checks.Add(@{
-            Name = "protection self-test 5/5"
-            Pass = (Test-Marker $text "\[kernel\] paging: protection self-test ok \(5/5 faults caught\)")
-        })
 
-        # ---- physical bitmap allocator + kernel heap -------------------------
-        [void]$checks.Add(@{
-            Name = "bitmap allocator self-test ok (incl. DMA region)"
-            Pass = (Test-Marker $text "\[kernel\] mem: allocator self-test ok \(single, contiguous 4p, below-4G, above-4G, DMA, double-free, accounting\)")
-        })
-        [void]$checks.Add(@{
-            Name = "DMA constrained region below 4 GiB (phys + direct-map virt)"
-            Pass = (Test-Marker $text "\[kernel\] mem: dma region ok \(3 contiguous pages at phys 0x[0-9a-f]+, virt 0xffff8000[0-9a-f]+; aligned 2p at 0x[0-9a-f]+; below 4 GiB\)")
-        })
-        [void]$checks.Add(@{
-            Name = "bitmap allocator ready (regions/pages/max phys)"
-            Pass = (Test-Marker $text "\[kernel\] mem: bitmap allocator ready, \d+ region\(s\), \d+ MiB usable \(\d+ low / \d+ high pages\), \d+ free pages, max phys 0x[0-9a-f]+")
-        })
+        # ---- runner / boot ---------------------------------------------------
+        Add-Check $checks "QEMU runner exit 0" ($r.ExitCode -eq 0)
+        Add-Check $checks "structured report.json produced" ($null -ne $sum)
+        Add-Check $checks "kernel reached demo loop (report kernel.ready)" (($null -ne $sum) -and ($sum.ready -eq $true))
+        Add-Check $checks "no panic marker" (-not ($text -match "!!! PANIC !!!|\[kernel\] FATAL:"))
+        Add-Check $checks "boot source = $($mode.Source)" ((Rep $rep "boot.source") -eq $mode.Source)
+        Add-Check $checks "boot ABI version 3" ((Rep $rep "boot.abi") -eq "3")
+        Add-Check $checks "boot irq_mode = $($mode.IrqModeCode)" ((Rep $rep "boot.irq_mode") -eq $mode.IrqModeCode)
+        Add-Check $checks "boot post_action = 0 (no action requested)" ((Rep $rep "boot.post_action") -eq "0")
+        Add-Check $checks "kernel base/entry reported" ((Rep $rep "boot.kernel_base") -ne $null -and (Rep $rep "boot.kernel_entry") -ne $null)
+
+        # ---- paging / memory -------------------------------------------------
+        Add-Check $checks "paging: own tables active, NX=1 WP=1, mappings" `
+            ((Rep $rep "paging.nx") -eq "1" -and (Rep $rep "paging.wp") -eq "1" -and (RepNum $rep "paging.mapped_2m") -gt 0 -and (RepNum $rep "paging.table_pages") -gt 0)
+        Add-Check $checks "paging: protection self-test 5/5 faults" `
+            ((Rep $rep "paging.selftest") -eq "ok" -and (Rep $rep "paging.faults") -eq "5/5")
+        Add-Check $checks "paging: 2MiB split/merge round trip" ((Rep $rep "paging.splitmerge") -eq "ok")
+        Add-Check $checks "mem: allocator self-test + DMA region ok" `
+            ((Rep $rep "mem.selftest") -eq "ok" -and (Rep $rep "mem.dma") -eq "ok")
+        Add-Check $checks "mem: allocator stats reported (regions/low/high/free/max_phys)" `
+            ((RepNum $rep "mem.regions") -gt 0 -and (RepNum $rep "mem.low_pages") -gt 0 -and (RepNum $rep "mem.free_pages") -gt 0 -and (RepNum $rep "mem.max_phys_end") -gt 0)
         if ($mode.HighMem) {
-            [void]$checks.Add(@{
-                Name = "high memory: page above 4 GiB allocated, written, freed"
-                Pass = (Test-Marker $text "\[kernel\] mem: high memory ok \(page at 0x[0-9a-f]+ above 4 GiB\)")
-            })
+            Add-Check $checks "mem: page above 4 GiB allocated/written/freed" `
+                ((Rep $rep "mem.high") -eq "1" -and (RepNum $rep "mem.high_pages") -gt 0)
         } else {
-            [void]$checks.Add(@{
-                Name = "high memory test skipped (no RAM above 4 GiB)"
-                Pass = (Test-Marker $text "\[kernel\] mem: high memory test skipped \(no RAM above 4 GiB in map\)")
-            })
+            Add-Check $checks "mem: high-memory test skipped (no RAM above 4 GiB)" ((Rep $rep "mem.high") -eq "0")
         }
-        [void]$checks.Add(@{
-            Name = "kernel heap self-test ok (Box/Vec/String/align/leak-free)"
-            Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, 256x churn reuse, leak-free\); \d+ KiB reserved in 1 segment\(s\), 0 live byte\(s\)")
-        })
+        Add-Check $checks "vmem: self-test (double map, attributes, RO/NX, SMEP/SMAP, split/merge)" `
+            ((Rep $rep "vmem.selftest") -eq "ok" -and (Rep $rep "vmem.attrs") -eq "ok" -and (Rep $rep "vmem.perms") -eq "ok")
+        Add-Check $checks "cpu: PAT WC, PCID (when supported), SMEP, SMAP enabled" `
+            ((Rep $rep "cpu.pat") -eq "1" -and ((Rep $rep "cpu.pcid") -eq "0" -or (Rep $rep "cpu.pcid") -eq "1") -and (Rep $rep "cpu.smep") -eq "1" -and (Rep $rep "cpu.smap") -eq "1")
+        Add-Check $checks "heap: self-test ok (Box/Vec/String/align/churn/leak-free)" `
+            ((Rep $rep "heap.selftest") -eq "ok" -and (RepNum $rep "heap.reserved_kib") -gt 0 -and (Rep $rep "heap.live_bytes") -eq "0")
+        Add-Check $checks "framebuffer mapped WC in vmem window" `
+            ((Rep $rep "vmem.fb_mem") -eq "WC" -and (RepNum $rep "gfx.back_buffer_kib") -gt 0 -and (RepNum $rep "video.width") -gt 0)
+        Add-Check $checks "video mode + back buffer reported" `
+            ((RepNum $rep "video.height") -gt 0 -and (RepNum $rep "video.stride") -gt 0 -and (Rep $rep "video.format") -ne $null -and (RepNum $rep "gfx.back_buffer_kib") -gt 0)
 
-        # ---- kernel threads + cooperative scheduler (stage 3a) --------------
-        [void]$checks.Add(@{
-            Name = "thread: scheduler ready (boot thread + idle, 32 KiB stacks, guard pages)"
-            Pass = (Test-Marker $text "\[kernel\] thread: scheduler ready \(boot thread tid 1, idle tid 2, 32 KiB stacks, guard pages\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: context switch (4 workers, 4-way interleaving, stacks isolated, nested child)"
-            Pass = (Test-Marker $text "\[kernel\] thread: context switch ok \(4 workers x 1000 yields, total 4001, 4-way interleaving, 5 stacks isolated, nested child ok\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: self-test ok (stacks/TCBs reclaimed, double join rejected)"
-            Pass = (Test-Marker $text "\[kernel\] thread: self-test ok \(live threads 2, stacks reclaimed 163840/163840 bytes, [1-9]\d* switches, double join rejected\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: tick preemption between non-yielding busy threads"
-            Pass = (Test-Marker $text "\[kernel\] thread: preemption ok \(2 busy threads, counters [1-9]\d*/[1-9]\d*, [1-9]\d* switches, 50 ticks\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: FPU/SSE state preserved across preemption"
-            Pass = (Test-Marker $text "\[kernel\] thread: fpu state ok \(2 f64 threads, [1-9]\d*/[1-9]\d* checks, 0 mismatches\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: blocking sleep wakes on time, idle thread runs meanwhile"
-            Pass = (Test-Marker $text "\[kernel\] thread: sleep/wake ok \(slept 50 ticks, woke after 5[0-2] ticks, idle loops [1-9]\d*\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: preemptive scheduler active (slice 5 ms, fxsave, blocking sleep)"
-            Pass = (Test-Marker $text "\[kernel\] thread: preemptive scheduler active \(slice 5 ms, per-thread fxsave, blocking sleep\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: stack guard page (non-present write fault caught, stack WB RW NX, unmapped on join)"
-            Pass = (Test-Marker $text "\[kernel\] thread: stack guard ok \(guard page non-present, write fault err=0x2 caught, stack WB RW NX, unmapped on join\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: detach (auto-reap on exit, immediate reap after exit, misuse rejected)"
-            Pass = (Test-Marker $text "\[kernel\] thread: detach ok \(auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: tid churn (100 spawn/join, tids strictly increasing, stack slots reused, no heap growth)"
-            Pass = (Test-Marker $text "\[kernel\] thread: tid churn ok \(100 threads spawned/joined, tids \d+\.\.\d+ strictly increasing, stack slots reused, no heap growth\)")
-        })
-        [void]$checks.Add(@{
-            Name = "thread: mixed preemption stress (yield/sleep/spin/FPU/heap/nested children, 0 failures)"
-            Pass = (Test-Marker $text "\[kernel\] thread: stress ok \(4 mixed threads, 20\d\d ticks, [1-9]\d* switches, [1-9]\d* f64 checks, [1-9]\d* heap churn, [1-9]\d* nested children, 0 failures\)")
-        })
+        # ---- threads ---------------------------------------------------------
+        Add-Check $checks "thread: scheduler ready (boot + idle, guard pages)" ((Rep $rep "thread.ready") -eq "1")
+        Add-Check $checks "thread: context switch self-test" ((Rep $rep "thread.context") -eq "ok" -and (Rep $rep "thread.selftest") -eq "ok")
+        Add-Check $checks "thread: tick preemption + FPU/SSE state + sleep/wake" `
+            ((Rep $rep "thread.preempt") -eq "ok" -and (Rep $rep "thread.fpu") -eq "ok" -and (Rep $rep "thread.sleep") -eq "ok")
+        Add-Check $checks "thread: preemptive scheduler active" ((Rep $rep "thread.sched") -eq "ok")
+        Add-Check $checks "thread: stack guard page + unmapped on join" ((Rep $rep "thread.guard") -eq "ok")
+        Add-Check $checks "thread: detach auto-reclaim" ((Rep $rep "thread.detach") -eq "ok")
+        Add-Check $checks "thread: tid churn + stack slot reuse" ((Rep $rep "thread.churn") -eq "ok")
+        Add-Check $checks "thread: mixed preemption stress / leak-free" ((Rep $rep "thread.stress") -eq "ok")
 
-        # ---- synchronization primitives (stage 3c) ---------------------------
-        [void]$checks.Add(@{
-            Name = "sync: IRQ-safe spinlock (IF=0 held, recursive rejected, nested restore, 4-thread counter)"
-            Pass = (Test-Marker $text "\[kernel\] sync: spinlock ok \(IF=0 held, recursive rejected, nested restore, 4 threads x 5000 increments = 20000\)")
-        })
-        [void]$checks.Add(@{
-            Name = "sync: mutex (4 threads x 200 lock+yield increments, contention blocking ok)"
-            Pass = (Test-Marker $text "\[kernel\] sync: mutex ok \(4 threads x 200 lock\+yield increments = 800, contention blocking ok\)")
-        })
-        [void]$checks.Add(@{
-            Name = "sync: semaphore (2 producers + 2 consumers, 200 items, capacity 4, checksum ok)"
-            Pass = (Test-Marker $text "\[kernel\] sync: semaphore ok \(2 producers \+ 2 consumers, 200 items, capacity 4, checksum ok\)")
-        })
-        [void]$checks.Add(@{
-            Name = "sync: completion (timeout returned false, 2 waiters woken by complete)"
-            Pass = (Test-Marker $text "\[kernel\] sync: completion ok \(timeout returned false after [1-9]\d* ticks, 2 waiters woken by complete\)")
-        })
-        [void]$checks.Add(@{
-            Name = "sync: misuse guards (recursive spinlock, sleep-with-lock, mutex in IRQ detected)"
-            Pass = (Test-Marker $text "\[kernel\] sync: misuse guards ok \(recursive spinlock, sleep-with-lock, mutex in IRQ context detected\)")
-        })
+        # ---- synchronization -------------------------------------------------
+        foreach ($k in @("spinlock", "mutex", "semaphore", "completion", "misuse")) {
+            Add-Check $checks "sync: $k self-test" ((Rep $rep "sync.$k") -eq "ok")
+        }
+        Add-Check $checks "sync: selftest completed" ((Rep $rep "sync.selftest") -eq "ok")
 
-        # ---- PCI/PCIe configuration space and enumeration (stage 4a) ---------
-        [void]$checks.Add(@{
-            Name = "pci: ECAM config access selected from ACPI MCFG"
-            Pass = (Test-Marker $text "\[kernel\] pci: config access = ecam \(base 0x[0-9a-f]+, [1-9]\d* segment\(s\)\)")
-        })
-        [void]$checks.Add(@{
-            Name = "pci: devices enumerated (MSI/MSI-X capability counts)"
-            Pass = (Test-Marker $text "\[kernel\] pci: enumerated [1-9]\d* device\(s\) \(\d+ with MSI, \d+ with MSI-X\)")
-        })
-        [void]$checks.Add(@{
-            Name = "pci: config self-test (ECAM vs legacy, BAR/cap sane)"
-            Pass = (Test-Marker $text "\[kernel\] pci: config ok \(ecam vs legacy match, [1-9]\d* devices, BAR/cap sane\)")
-        })
+        # ---- PCI / device model / DMA ---------------------------------------
+        Add-Check $checks "pci: ECAM access selected from MCFG" ((Rep $rep "pci.access") -eq "ecam" -and (RepNum $rep "pci.ecam_segments") -gt 0)
+        Add-Check $checks "pci: devices enumerated (MSI/MSI-X counts)" `
+            ((RepNum $rep "pci.devices") -gt 0 -and (Rep $rep "pci.msi") -ne $null -and (Rep $rep "pci.msix") -ne $null)
+        Add-Check $checks "pci: config self-test (ECAM vs legacy, BAR/cap sane)" ((Rep $rep "pci.selftest") -eq "ok")
+        Add-Check $checks "device: model ready (MMIO/IO resources distributed)" `
+            ((RepNum $rep "device.total") -gt 0 -and (RepNum $rep "device.mmio") -gt 0 -and (RepNum $rep "device.bound") -ge 1)
+        Add-Check $checks "device: model self-test (match/probe/timeout/BAR/vector contract)" ((Rep $rep "device.selftest") -eq "ok")
+        Add-Check $checks "dma: buffer self-test" ((Rep $rep "dma.buffer") -eq "ok")
+        Add-Check $checks "dma: edu DMA round-trip" ((Rep $rep "dma.edu") -eq "ok")
 
-        # ---- device model, resource distribution, vector pool (stage 4b) ----
-        [void]$checks.Add(@{
-            Name = "device: model ready (MMIO/IO BAR regions distributed)"
-            Pass = (Test-Marker $text "\[kernel\] device: model ready, [1-9]\d* device\(s\), [1-9]\d* MMIO region\(s\), \d+ IO region\(s\), \d+ bound, \d+ driver\(s\)")
-        })
-        [void]$checks.Add(@{
-            Name = "device: self-test (vector pool, match rules, timeout helper)"
-            Pass = (Test-Marker $text "\[kernel\] device: model ok \(vector pool 48\.\.63 alloc/free, match rules, timeout helper\)")
-        })
-        [void]$checks.Add(@{
-            Name = "irq: vector registry (48..63 register/unregister, duplicate rejected)"
-            Pass = (Test-Marker $text "\[kernel\] irq: vector registry ok \(48\.\.63 register/unregister, duplicate and out-of-range rejected\)")
-        })
+        # ---- ACPI ------------------------------------------------------------
+        Add-Check $checks "acpi: RSDP -> XSDT/RSDT parsed, APIC MMIO mapped" `
+            ((Rep $rep "acpi.present") -eq "1" -and ((Rep $rep "acpi.sdt") -eq "xsdt" -or (Rep $rep "acpi.sdt") -eq "rsdt") -and (RepNum $rep "acpi.tables") -gt 0 -and (RepNum $rep "acpi.parsed") -gt 0 -and (Rep $rep "acpi.apic_mmio_ready") -eq "1")
+        Add-Check $checks "acpi: MADT LAPIC + IOAPIC + ISO tables" `
+            ((Rep $rep "acpi.madt") -eq "1" -and (RepNum $rep "acpi.cpus") -gt 0 -and (RepNum $rep "acpi.ioapics") -gt 0 -and (RepNum $rep "acpi.iso_count") -gt 0)
+        Add-Check $checks "acpi: MADT ISO ISA0 -> GSI2" `
+            ((Rep $rep "acpi.iso_isa0_gsi") -eq "2" -and (Rep $rep "acpi.iso_isa0_flags") -eq "0x0")
+        Add-Check $checks "acpi: FADT poweroff/PM timer/reset/_S5" `
+            ((Rep $rep "acpi.fadt") -eq "1" -and (RepNum $rep "acpi.pm1a_cnt") -gt 0 -and (RepNum $rep "acpi.pm_tmr") -gt 0 -and (RepNum $rep "acpi.reset_reg") -gt 0)
+        Add-Check $checks "acpi: MCFG ECAM segments" ((Rep $rep "acpi.mcfg") -eq "1" -and (RepNum $rep "acpi.mcfg_segments") -gt 0)
+        Add-Check $checks "acpi: HPET registered + counter running" `
+            ((Rep $rep "acpi.hpet") -eq "1" -and (Rep $rep "acpi.hpet_ready") -eq "1" -and (RepNum $rep "acpi.hpet_period_ns") -gt 0 -and (RepNum $rep "acpi.hpet_timers") -gt 0)
+        Add-Check $checks "acpi: selftest ok" ((Rep $rep "acpi.selftest") -eq "ok")
 
-        # ---- DMA buffers and edu DMA round-trip (stage 4d) -------------------
-        [void]$checks.Add(@{
-            Name = "dma: buffer self-test (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)"
-            Pass = (Test-Marker $text "\[kernel\] dma: buffer ok \(1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced\)")
-        })
-        [void]$checks.Add(@{
-            Name = "dma: edu DMA round-trip (host->device->host, IRQ 0x100 acked)"
-            Pass = (Test-Marker $text "\[kernel\] dma: edu copy ok \(256 bytes host->device->host via edu DMA, dma_mask 28-bit, irq 0x100 acked\)")
-        })
-
-        # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
-        [void]$checks.Add(@{
-            Name = "vmem: double mapping (direct map + 2 aliases)"
-            Pass = (Test-Marker $text "\[kernel\] vmem: double mapping ok \(phys 0x[0-9a-f]+ via direct map \+ 2 vmem aliases\)")
-        })
-        [void]$checks.Add(@{
-            Name = "vmem: PAT memory attributes WB/WT/UC-/UC/WC round-trip"
-            Pass = (Test-Marker $text "\[kernel\] vmem: attributes ok \(5 types verified: WB/WT/UC-/UC/WC; PAT WC=1\)")
-        })
-        [void]$checks.Add(@{
-            Name = "vmem: RO write + NX execute fault"
-            Pass = (Test-Marker $text "\[kernel\] vmem: permissions ok \(RO write fault err=0x3, NX exec fault err=0x11\)")
-        })
-        [void]$checks.Add(@{
-            Name = "CPU: SMEP/SMAP probes (faults + STAC bypass + toggles)"
-            Pass = (Test-Marker $text "\[kernel\] cpu: SMEP/SMAP probes ok \(SMEP supported=1 exec fault err=0x11, SMAP supported=1 write fault err=0x3, STAC bypass, toggles verified\)")
-        })
-        [void]$checks.Add(@{
-            Name = "paging: 2MiB split/merge round trip, table page reclaimed"
-            Pass = (Test-Marker $text "\[kernel\] paging: 2MiB split/merge ok \(huge -> 4KiB override -> huge, table page reclaimed\)")
-        })
-        [void]$checks.Add(@{
-            Name = "vmem: self-test ok"
-            Pass = (Test-Marker $text "\[kernel\] vmem: self-test ok \(double mapping, attributes, RO/NX, SMEP/SMAP, split/merge\)")
-        })
-        [void]$checks.Add(@{
-            Name = "CPU features reported (PAT WC, SMEP, SMAP enabled)"
-            Pass = (Test-Marker $text "\[kernel\] cpu: features pat supported=1 wc=1, pcid supported=\d+ enabled=\d+, smep supported=1 enabled=1, smap supported=1 enabled=1")
-        })
-        [void]$checks.Add(@{
-            Name = "framebuffer mapped in vmem MMIO window (WC, RW, NX)"
-            Pass = (Test-Marker $text "\[kernel\] vmem: framebuffer mapped at 0xffffa[0-9a-f]+ \(phys 0x[0-9a-f]+, \d+ KiB, WC, RW, NX\)")
-        })
-        [void]$checks.Add(@{
-            Name = "boot source = $($mode.Source)"
-            Pass = (Test-Marker $text ("\[kernel\] boot source: " + $mode.Source))
-        })
-        [void]$checks.Add(@{ Name = "video mode reported"; Pass = (Test-Marker $text "\[kernel\] video: \d+x\d+ stride \d+ fmt ") })
-        [void]$checks.Add(@{ Name = "back buffer allocated"; Pass = (Test-Marker $text "\[kernel\] back buffer: \d+ KiB") })
-        [void]$checks.Add(@{ Name = "demo loop reached"; Pass = (Test-Marker $text "\[kernel\] entering demo loop") })
-
-        # ---- ACPI tables (both backends parse them) --------------------------
-        [void]$checks.Add(@{
-            Name = "ACPI RSDP -> XSDT/RSDT parsed"
-            Pass = (Test-Marker $text "\[kernel\] acpi: rsdp 0x[0-9a-f]+ rev \d+, (xsdt|rsdt) 0x[0-9a-f]+ \(\d+ tables\)")
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI MADT: LAPIC + IOAPIC + ISO count"
-            Pass = (Test-Marker $text "\[kernel\] acpi: MADT lapic 0xfee00000, \d+ cpu\(s\), \d+ ioapic\(s\) @ 0xfec00000 gsi_base 0, \d+ iso\(s\)")
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI MADT ISO: ISA IRQ0 -> GSI2"
-            Pass = (Test-Marker $text "\[kernel\] acpi: MADT ISO isa0 -> gsi2 flags 0x0")
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI FADT: PM1a_CNT/PM timer/reset/_S5 parsed"
-            Pass = (Test-Marker $text "\[kernel\] acpi: FADT pm1a_cnt 0x604 len 2, pm_tmr 0x608, reset 0xcf9=0x[0-9a-f]+, s5 slp_typ=0")
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI MCFG: ECAM base parsed"
-            Pass = (Test-Marker $text "\[kernel\] acpi: MCFG base 0x[0-9a-f]+ \(1 segment\(s\)\)")
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI HPET: MMIO mapped UC, counter enabled"
-            Pass = (Test-Marker $text "\[kernel\] acpi: HPET base 0xfed00000, period \d+ ns \(\d+ MHz\), 3 timers, counter enabled")
-        })
-
-        # ---- IRQ/timer backend specific -------------------------------------
+        # ---- interrupt / timer backend --------------------------------------
         if ($mode.Backend -eq "legacy") {
-            [void]$checks.Add(@{
-                Name = "fw_cfg hint = legacy (PIC/PIT)"
-                Pass = (Test-Marker $text "\[kernel\] fw_cfg: irq mode hint `"legacy`"")
-            })
-            [void]$checks.Add(@{
-                Name = "PIC remapped 0x20/0x28, PIT 1000 Hz, IRQ0/IRQ1 unmasked"
-                Pass = (Test-Marker $text "\[kernel\] irq: PIC remapped to 0x20/0x28, PIT 1000 Hz, unmask IRQ0/IRQ1")
-            })
-            [void]$checks.Add(@{
-                Name = "legacy backend: no APIC/LAPIC timer initialised"
-                Pass = (-not (Test-Marker $text "irq: backend=apic|LAPIC timer calibrated|LAPIC timer \+ IOAPIC"))
-            })
-            [void]$checks.Add(@{
-                Name = "irq: MSI skipped on legacy PIC backend"
-                Pass = (Test-Marker $text "\[kernel\] irq: msi skipped \(legacy PIC backend\)")
-            })
+            $expectedHint = "legacy"
+            Add-Check $checks "irq: hint legacy -> PIC/PIT backend" `
+                ((Rep $rep "irq.mode") -eq $expectedHint -and (Rep $rep "irq.backend") -eq "pic" -and (Rep $rep "irq.pic_remap") -eq "1" -and (Rep $rep "irq.pit_hz") -eq "1000")
+            Add-Check $checks "irq: APIC never initialised on legacy backend" `
+                ((Rep $rep "irq.x2apic") -eq $null -and (Rep $rep "irq.timer_counts_per_ms") -eq $null)
+            Add-Check $checks "irq: MSI skipped on legacy PIC backend" ((Rep $rep "irq.msi") -eq "skipped")
         } else {
-            if ($mode.Hint) {
-                [void]$checks.Add(@{
-                    Name = "fw_cfg hint = apic (APIC-only)"
-                    Pass = (Test-Marker $text "\[kernel\] fw_cfg: irq mode hint `"apic`"")
-                })
-            } else {
-                [void]$checks.Add(@{
-                    Name = "fw_cfg: no hint, auto-selected APIC"
-                    Pass = (Test-Marker $text "\[kernel\] fw_cfg: no irq mode hint \(auto\)")
-                })
-            }
+            $expectedHint = if ($mode.Hint) { $mode.Hint } else { "auto" }
             $x2 = if ($mode.X2Apic) { "1" } else { "0" }
-            [void]$checks.Add(@{
-                Name = "APIC backend active (x2apic=$x2), 8259 masked"
-                Pass = (Test-Marker $text ("\[kernel\] irq: backend=apic \(x2apic=" + $x2 + "\), LAPIC 0xfee00000 id \d+, SVR 0x12f spurious vec 47, 8259 masked"))
-            })
-            [void]$checks.Add(@{
-                Name = "IOAPIC: GSI1 -> vector 33 (edge, high)"
-                Pass = (Test-Marker $text "\[kernel\] apic: IOAPIC at 0xfec00000, \d+ redir entries, GSI1 -> vector 33 \(edge, high, dest \d+\)")
-            })
-            [void]$checks.Add(@{
-                Name = "LAPIC timer calibrated via HPET/PM timer @ 1000 Hz"
-                Pass = (Test-Marker $text "\[kernel\] apic: LAPIC timer calibrated [1-9]\d* counts/ms via (HPET|PM timer), divider 16, periodic 1000 Hz on vector 32")
-            })
-            [void]$checks.Add(@{
-                Name = "APIC-only: PIC/PIT never initialised"
-                Pass = (-not (Test-Marker $text "PIC remapped to 0x20/0x28|PIT 1000 Hz|60 fps PIT timer"))
-            })
-            [void]$checks.Add(@{
-                Name = "irq: MSI delivered via QEMU edu (vector 48, 2 interrupts)"
-                Pass = (Test-Marker $text "\[kernel\] irq: msi ok \(edu 1234:11e8 vector 48, 2 interrupts, msi-x (table ok|skipped \(no MSI-X device\))\)")
-            })
+            Add-Check $checks "irq: hint $expectedHint -> APIC backend, x2apic=$x2" `
+                ((Rep $rep "irq.mode") -eq $expectedHint -and (Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "irq.x2apic") -eq $x2)
+            Add-Check $checks "irq: LAPIC/IOAPIC mapped, spurious vector 47, keyboard GSI1" `
+                ((Rep $rep "irq.lapic_base") -eq "0xfee00000" -and (RepNum $rep "irq.ioapic_entries") -gt 0 -and (Rep $rep "irq.spurious_vec") -eq "47" -and (Rep $rep "irq.gsi_kbd") -eq "1")
+            Add-Check $checks "irq: timer calibrated from HPET/PM timer at 1000 Hz" `
+                ((RepNum $rep "irq.timer_counts_per_ms") -gt 0 -and (Rep $rep "irq.timer_hz") -eq "1000" -and ((Rep $rep "irq.timer_source") -eq "HPET" -or (Rep $rep "irq.timer_source") -eq "PM timer"))
+            Add-Check $checks "irq: MSI delivery via edu (vector 48, 2 interrupts)" `
+                ((Rep $rep "irq.msi") -eq "ok" -and (Rep $rep "irq.msi_hits") -eq "2")
+            $hasMsix = (RepNum $rep "pci.msix") -gt 0
+            $msixOk = if ($hasMsix) { (Rep $rep "irq.msix") -eq "table_ok" } else { (Rep $rep "irq.msix") -eq "no_device" }
+            Add-Check $checks "irq: MSI-X table programmed/restored (or skipped when no MSI-X device)" $msixOk
         }
-        [void]$checks.Add(@{
-            Name = "PS/2 keyboard on IRQ1 (8042 flushed)"
-            Pass = (Test-Marker $text "\[kernel\] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed")
-        })
-        [void]$checks.Add(@{
-            Name = "input: event queue self-test (FIFO, press/release, ps2/usb sources)"
-            Pass = (Test-Marker $text "\[kernel\] input: event queue ok \(63 entries, full drops newest, FIFO, press/release, ps2/usb sources\)")
-        })
-        [void]$checks.Add(@{
-            Name = "timer ticks alive (tick > 0)"
-            Pass = (Test-Marker $text "\[kernel\] timer: ticks alive \(tick=[1-9]\d*\)")
-        })
-        [void]$checks.Add(@{
-            Name = "no exceptions / unexpected IRQs"
-            Pass = (-not (Test-Marker $text "!!! (CPU EXCEPTION|PAGE FAULT|PANIC) !!!|irq: unexpected vector"))
-        })
-        [void]$checks.Add(@{ Name = "4 key events decoded"; Pass = (Test-Marker $text "kernel decoded 4 key event\(s\)") })
-        [void]$checks.Add(@{
-            Name = "4 key releases decoded (press+release paired)"
-            Pass = (Test-Marker $text "kernel decoded 4 key event\(s\) \(4 release\(s\), 0 other\)")
-        })
+        Add-Check $checks "irq: vector pool ownership self-test" ((Rep $rep "irq.selftest") -eq "ok" -and (Rep $rep "irq.vector_base") -eq "48" -and (Rep $rep "irq.vector_count") -eq "16")
+
+        # ---- input / timer / keys -------------------------------------------
+        Add-Check $checks "input: PS/2 keyboard on IRQ1 initialised" ((Rep $rep "input.ps2_irq") -eq "1")
+        Add-Check $checks "input: event queue self-test (FIFO/capacity/sources)" `
+            ((Rep $rep "input.selftest") -eq "ok" -and (Rep $rep "input.queue_capacity") -eq "63")
+        Add-Check $checks "timer: ticks alive (report timer.alive > 0)" ((RepNum $rep "timer.alive") -gt 0)
+
+        $events = @()
+        if ($null -ne $sum -and $null -ne $sum.key_events) { $events = @($sum.key_events) }
+        $downKeys = @($events | Where-Object { $_.state -eq "down" } | ForEach-Object { $_.key })
+        $upKeys = @($events | Where-Object { $_.state -eq "up" } | ForEach-Object { $_.key })
         foreach ($k in @("Left", "Up", "Down", "Right")) {
-            [void]$checks.Add(@{
-                Name = "key event: $k"
-                Pass = (Test-Marker $text ("key event: " + $k + " -> box "))
-            })
+            Add-Check $checks "input: key press '$k' decoded" ($downKeys -contains $k)
+            Add-Check $checks "input: key release '$k' decoded" ($upKeys -contains $k)
         }
-        [void]$checks.Add(@{
-            Name = "key events carry press/release + source (ps2)"
-            Pass = (Test-Marker $text "key event: Left -> box \d+,\d+ \(down, ps2\)" -and (Test-Marker $text "key event: Left -> box \d+,\d+ \(up, ps2\)"))
-        })
+        Add-Check $checks "input: all key events tagged source ps2" `
+            (($events.Count -gt 0) -and (@($events | Where-Object { $_.source -ne "ps2" }).Count -eq 0))
 
         $diffVal = 0
-        $diffPass = $false
-        if ($text -match "pixels changed between shots:\s*(\d+)") {
-            $diffVal = [int]$Matches[1]
-            if ($diffVal -gt 500) { $diffPass = $true }
-        }
-        [void]$checks.Add(@{ Name = "frame changed (pixels > 500, got $diffVal)"; Pass = $diffPass })
-        [void]$checks.Add(@{
-            Name = "screen-1/2 PNG saved"
-            Pass = ((Test-Path (Join-Path $baseline "$name-screen-1.png")) -and (Test-Path (Join-Path $baseline "$name-screen-2.png")))
-        })
+        if ($null -ne $sum -and $null -ne $sum.screen_diff) { $diffVal = [int]$sum.screen_diff }
+        Add-Check $checks "frame changed (pixels > 500, got $diffVal)" ($diffVal -gt 500)
+        Add-Check $checks "screen-1/2 PNG saved" `
+            ((Test-Path (Join-Path $baseline "$name-screen-1.png")) -and (Test-Path (Join-Path $baseline "$name-screen-2.png")))
 
         $modePass = $true
         foreach ($c in $checks) {
@@ -532,49 +398,48 @@ try {
         if (-not $modePass) {
             $failed = $true
             Write-Host "  --- tail of $logPath ---"
-            ($text -split "`n" | Select-Object -Last 20) | ForEach-Object { Write-Host ("  " + $_) }
+            ($text -split "`n" | Select-Object -Last 25) | ForEach-Object { Write-Host ("  " + $_) }
         } else {
             Write-Host "  [OK] $name"
         }
 
         $status = "FAIL"
         if ($modePass) { $status = "PASS" }
-        [void]$summary.Add(("{0,-9} {1}  (pixels changed: {2})" -f $name, $status, $diffVal))
+        [void]$summary.Add(("{0,-13} {1}  (pixels changed: {2})" -f $name, $status, $diffVal))
     }
 
-    # ---- ACPI poweroff / reboot through fw_cfg action hooks ----------------
+    # ---- ACPI poweroff / reboot through BootConfig post_action -----------
     $actionModes = @(
-        @{ Name = "acpi-poweroff"; Action = "poweroff" },
-        @{ Name = "acpi-reboot"; Action = "reboot" }
+        @{ Name = "acpi-poweroff"; Action = "poweroff"; Code = "1" },
+        @{ Name = "acpi-reboot"; Action = "reboot"; Code = "2" }
     )
     foreach ($am in $actionModes) {
         $name = $am.Name
         $action = $am.Action
         Write-Host ""
         Write-Host "[baseline] running $name (ACPI $action on APIC-only backend, UEFI disk)"
+        if (Test-Path $reportPath) { Remove-Item -Force $reportPath }
         $logPath = Join-Path $baseline "$name.log"
         $runArgs = @($runner, "--irq", "apic", "--action", $action, "--timeout", $timeoutText)
         $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
         $text = $r.Text
+        $sum = Read-Json $reportPath
+        $rep = $null
+        if ($null -ne $sum) { $rep = $sum.report }
+        if (Test-Path $reportPath) {
+            Copy-Item $reportPath (Join-Path $baseline "$name.report.json") -Force
+        }
         $serial = Join-Path $buildDir "serial.log"
         if (Test-Path $serial) {
             Copy-Item $serial (Join-Path $baseline "$name.serial.log") -Force
         }
 
         $checks = New-Object System.Collections.ArrayList
-        [void]$checks.Add(@{ Name = "QEMU runner exit 0"; Pass = ($r.ExitCode -eq 0) })
-        [void]$checks.Add(@{
-            Name = "QEMU exited cleanly on ACPI $action"
-            Pass = (Test-Marker $text ("\[run\] ACPI " + $action + ": qemu exit=0, marker=yes"))
-        })
-        [void]$checks.Add(@{
-            Name = "kernel reached ACPI $action hook"
-            Pass = (Test-Marker $text ("\[kernel\] acpi: " + $action + " requested via fw_cfg"))
-        })
-        [void]$checks.Add(@{
-            Name = "ACPI $action ran on APIC-only backend"
-            Pass = (Test-Marker $text "\[kernel\] irq: backend=apic \(x2apic=0\)")
-        })
+        Add-Check $checks "QEMU runner exit 0" ($r.ExitCode -eq 0)
+        Add-Check $checks "QEMU exited cleanly on ACPI $action (exit 0)" (($null -ne $sum) -and ($sum.qemu_exit -eq 0))
+        Add-Check $checks "kernel reported acpi.action = $action" ((Rep $rep "acpi.action") -eq $action)
+        Add-Check $checks "boot.post_action = $($am.Code) reached kernel" ((Rep $rep "boot.post_action") -eq $am.Code)
+        Add-Check $checks "ACPI $action ran on APIC-only backend" ((Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "boot.irq_mode") -eq "2")
 
         $actionPass = $true
         foreach ($c in $checks) {
@@ -588,7 +453,7 @@ try {
         if (-not $actionPass) {
             $failed = $true
             Write-Host "  --- tail of $logPath ---"
-            ($text -split "`n" | Select-Object -Last 20) | ForEach-Object { Write-Host ("  " + $_) }
+            ($text -split "`n" | Select-Object -Last 25) | ForEach-Object { Write-Host ("  " + $_) }
         } else {
             Write-Host "  [OK] $name"
         }

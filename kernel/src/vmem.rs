@@ -370,6 +370,7 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
             wc_ok = true;
         }
     }
+    crate::report!("vmem.attrs", "ok");
     kprintln!(
         "[kernel] vmem: attributes ok ({} types verified: WB/WT/UC-/UC/{}; PAT WC={})",
         tested,
@@ -401,6 +402,7 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
         return Err("vmem selftest: perm page free failed");
     }
     kprintln!("[kernel] vmem: permissions ok (RO write fault err=0x3, NX exec fault err=0x11)");
+    crate::report!("vmem.perms", "ok");
 
     // ---- 4. SMEP / SMAP toggles ------------------------------------------
     let pp = phys.allocate(1).ok_or("vmem selftest: user page alloc failed")?;
@@ -559,9 +561,11 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
         return Err("vmem selftest: 2 MiB free failed");
     }
     kprintln!("[kernel] paging: 2MiB split/merge ok (huge -> 4KiB override -> huge, table page reclaimed)");
+    crate::report!("paging.splitmerge", "ok");
 
     kprintln!(
         "[kernel] vmem: self-test ok (double mapping, attributes, RO/NX, SMEP/SMAP, split/merge)"
     );
+    crate::report!("vmem.selftest", "ok");
     Ok(())
 }

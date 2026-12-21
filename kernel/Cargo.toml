@@ -9,5 +9,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Development-only self-tests. Off in production builds: boot only initialises,
+# and `check.ps1` enables this feature to exercise the invariant checks.
+selftest = []
+
 [dependencies]
 boot-abi = { path = "../boot-abi" }
+snake-demo = { path = "../demo" }

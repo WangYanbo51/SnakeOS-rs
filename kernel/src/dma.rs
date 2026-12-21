@@ -348,6 +348,7 @@ pub fn selftest() -> Result<(), &'static str> {
     }
 
     kprintln!("[kernel] dma: buffer ok (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)");
+    crate::report!("dma.buffer", "ok");
 
     // ---- Real DMA round-trip through QEMU edu (skipped if absent) ---------
     crate::drivers::edu::dma_selftest()?;

@@ -26,6 +26,46 @@
 #![allow(dead_code)]
 
 use core::arch::global_asm;
+use core::mem::{offset_of, size_of};
+
+use boot_abi::{
+    BootConfig, BOOT_ABI_VERSION, BOOT_MAGIC, BOOT_SOURCE_BIOS, IRQ_MODE_AUTO, KERNEL_BASE,
+    PHYS_MAP_BASE, POST_ACTION_NONE,
+};
+
+// The asm below receives these as `const` operands, so changing boot-abi
+// without updating the stage2 layout fails to compile (no hand-synced drift).
+const BOOTCFG_QWORDS: u32 = (size_of::<BootConfig>() / 8) as u32;
+const ABI_MAGIC: u64 = BOOT_MAGIC;
+const ABI_VERSION: u32 = BOOT_ABI_VERSION;
+const SOURCE_BIOS: u32 = BOOT_SOURCE_BIOS;
+const OFF_MAGIC: u32 = offset_of!(BootConfig, magic) as u32;
+const OFF_VERSION: u32 = offset_of!(BootConfig, version) as u32;
+const OFF_SOURCE: u32 = offset_of!(BootConfig, boot_source) as u32;
+const OFF_VIDEO_FB: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer)) as u32;
+const OFF_VIDEO_SIZE: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer_size)) as u32;
+const OFF_VIDEO_STRIDE: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, stride)) as u32;
+const OFF_VIDEO_WIDTH: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, width)) as u32;
+const OFF_VIDEO_HEIGHT: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, height)) as u32;
+const OFF_VIDEO_FORMAT: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, format)) as u32;
+const OFF_MM_PTR: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, ptr)) as u32;
+const OFF_MM_DESC_SIZE: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_size)) as u32;
+const OFF_MM_DESC_VERSION: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_version)) as u32;
+const OFF_ACPI_RSDP: u32 = offset_of!(BootConfig, acpi_rsdp) as u32;
+const OFF_KERNEL_BASE: u32 = offset_of!(BootConfig, kernel_base) as u32;
+const OFF_KERNEL_ENTRY: u32 = offset_of!(BootConfig, kernel_entry) as u32;
+const OFF_IRQ_MODE: u32 = offset_of!(BootConfig, irq_mode) as u32;
+const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
+const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
+const ABI_PHYS_MAP_BASE: u64 = PHYS_MAP_BASE;
+// Sanity: the asm defaults above must stay in sync with the ABI constants.
+const _: () = {
+    assert!(IRQ_MODE_AUTO == 0);
+    assert!(POST_ACTION_NONE == 0);
+    assert!(OFF_IRQ_MODE == 104);
+    assert!(OFF_POST_ACTION == 108);
+    assert!(size_of::<BootConfig>() == 112);
+};
 
 global_asm!(
     r#"
@@ -52,6 +92,7 @@ stage2_entry:
     call puts
 
     call enable_a20
+    call read_fwcfg_hints
     call collect_e820
     mov si, offset msg_e820
     call puts
@@ -575,6 +616,186 @@ read_lba_phys:
     popad
     ret
 
+# ---------------------------------------------------------------------------
+# fw_cfg hints (QEMU only): opt/snakeos/mode, opt/snakeos/action.
+# The values are stored as BootConfig.irq_mode / post_action; the kernel never
+# touches fw_cfg itself.
+# ---------------------------------------------------------------------------
+read_fwcfg_hints:
+    pushad
+    mov byte ptr [boot_irq_mode], 0
+    mov byte ptr [boot_post_action], 0
+
+    mov dx, 0x510
+    xor ax, ax
+    out dx, ax
+    mov dx, 0x511
+    in al, dx
+    cmp al, 'Q'
+    jne .Lfc_done
+    in al, dx
+    cmp al, 'E'
+    jne .Lfc_done
+    in al, dx
+    cmp al, 'M'
+    jne .Lfc_done
+    in al, dx
+    cmp al, 'U'
+    jne .Lfc_done
+
+    mov si, offset str_fw_mode
+    mov cx, 17
+    call fc_find
+    test ax, ax
+    jz .Lfc_action
+    call fc_read_entry
+    mov al, byte ptr [0x5640]
+    cmp al, 'l'
+    je .Lfc_mode_legacy
+    cmp al, 'a'
+    jne .Lfc_action
+    cmp byte ptr [0x5641], 'p'
+    jne .Lfc_action
+    mov byte ptr [boot_irq_mode], 2
+    jmp .Lfc_action
+.Lfc_mode_legacy:
+    mov byte ptr [boot_irq_mode], 1
+.Lfc_action:
+    mov si, offset str_fw_action
+    mov cx, 19
+    call fc_find
+    test ax, ax
+    jz .Lfc_done
+    call fc_read_entry
+    mov al, byte ptr [0x5640]
+    cmp al, 'p'
+    jne .Lfc_chk_r
+    mov byte ptr [boot_post_action], 1
+    jmp .Lfc_done
+.Lfc_chk_r:
+    cmp al, 'r'
+    jne .Lfc_done
+    mov byte ptr [boot_post_action], 2
+.Lfc_done:
+    popad
+    ret
+
+# SI = name, CX = length including NUL. Returns AX = selector key or 0.
+fc_find:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    mov word ptr [fc_nameptr], si
+    mov word ptr [fc_namelen], cx
+    mov dx, 0x510
+    mov ax, 0x0019
+    out dx, ax
+    call fc_be32
+    cmp eax, 256
+    ja .Lff_none
+    mov word ptr [fc_count], ax
+    mov word ptr [fc_index], 0
+.Lff_loop:
+    mov ax, word ptr [fc_index]
+    cmp ax, word ptr [fc_count]
+    jae .Lff_none
+    call fc_be32
+    mov dword ptr [fc_size], eax
+    call fc_be16
+    mov word ptr [fc_key], ax
+    call fc_be16
+    mov dx, 0x511
+    mov di, 0x5600
+    mov cx, 56
+.Lff_name:
+    in al, dx
+    mov [di], al
+    inc di
+    loop .Lff_name
+    mov si, word ptr [fc_nameptr]
+    mov di, 0x5600
+    mov cx, word ptr [fc_namelen]
+.Lff_cmp:
+    mov al, [si]
+    cmp al, [di]
+    jne .Lff_next
+    inc si
+    inc di
+    loop .Lff_cmp
+    mov ax, word ptr [fc_key]
+    jmp .Lff_ret
+.Lff_next:
+    inc word ptr [fc_index]
+    jmp .Lff_loop
+.Lff_none:
+    xor ax, ax
+.Lff_ret:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    ret
+
+# AX = selector key, size in [fc_size]; read at most 31 bytes to 0x5640.
+fc_read_entry:
+    push cx
+    push dx
+    push di
+    mov dx, 0x510
+    out dx, ax
+    mov dx, 0x511
+    mov di, 0x5640
+    mov cx, word ptr [fc_size]
+    cmp cx, 31
+    jbe .Lfr_ok
+    mov cx, 31
+.Lfr_ok:
+    test cx, cx
+    jz .Lfr_done
+.Lfr_loop:
+    in al, dx
+    mov [di], al
+    inc di
+    dec cx
+    jnz .Lfr_loop
+.Lfr_done:
+    pop di
+    pop dx
+    pop cx
+    ret
+
+# Read big-endian fields from the selected fw_cfg stream (port 0x511).
+fc_be32:
+    push cx
+    push dx
+    mov dx, 0x511
+    xor eax, eax
+    mov cx, 4
+.Lfb32:
+    shl eax, 8
+    in al, dx
+    loop .Lfb32
+    pop dx
+    pop cx
+    ret
+
+fc_be16:
+    push cx
+    push dx
+    mov dx, 0x511
+    xor eax, eax
+    mov cx, 2
+.Lfb16:
+    shl ax, 8
+    in al, dx
+    loop .Lfb16
+    pop dx
+    pop cx
+    ret
+
 # ===========================================================================
 # 32-bit protected mode: load ELF, build page tables, enter long mode
 # ===========================================================================
@@ -683,43 +904,48 @@ lm64_entry:
     mov rsp, 0x9F000
     cld
 
-    # zero BootConfig (104 bytes at 0x6000)
+    # zero BootConfig (112 bytes at 0x6000)
     mov rdi, 0x6000
     xor eax, eax
-    mov ecx, 13
+    mov ecx, {BOOTCFG_QWORDS}
     rep stosq
 
-    # magic "SNKABI01", version 2, boot_source = 1 (BIOS)
-    mov rax, 0x31304942414B4E53
-    mov qword ptr [0x6000], rax
-    mov dword ptr [0x6008], 2
-    mov dword ptr [0x600C], 1
+    # All offsets and ABI constants are compile-time checked against boot-abi.
+    mov rax, {ABI_MAGIC}
+    mov qword ptr [0x6000 + {OFF_MAGIC}], rax
+    mov dword ptr [0x6000 + {OFF_VERSION}], {ABI_VERSION}
+    mov dword ptr [0x6000 + {OFF_SOURCE}], {SOURCE_BIOS}
 
     mov eax, dword ptr [rip + fb_phys]
-    mov qword ptr [0x6010], rax
+    mov qword ptr [0x6000 + {OFF_VIDEO_FB}], rax
     mov eax, dword ptr [rip + fb_size]
-    mov qword ptr [0x6018], rax
+    mov qword ptr [0x6000 + {OFF_VIDEO_SIZE}], rax
     mov eax, dword ptr [rip + fb_stride]
-    mov dword ptr [0x6020], eax
+    mov dword ptr [0x6000 + {OFF_VIDEO_STRIDE}], eax
     mov eax, dword ptr [rip + fb_width]
-    mov dword ptr [0x6024], eax
+    mov dword ptr [0x6000 + {OFF_VIDEO_WIDTH}], eax
     mov eax, dword ptr [rip + fb_height]
-    mov dword ptr [0x6028], eax
+    mov dword ptr [0x6000 + {OFF_VIDEO_HEIGHT}], eax
     mov eax, dword ptr [rip + fb_format]
-    mov dword ptr [0x602C], eax
+    mov dword ptr [0x6000 + {OFF_VIDEO_FORMAT}], eax
 
-    mov qword ptr [0x6038], 0x70000
-    mov dword ptr [0x6048], 40
-    mov dword ptr [0x604C], 1
+    mov qword ptr [0x6000 + {OFF_MM_PTR}], 0x70000
+    mov dword ptr [0x6000 + {OFF_MM_DESC_SIZE}], 40
+    mov dword ptr [0x6000 + {OFF_MM_DESC_VERSION}], 1
 
     mov eax, dword ptr [rip + acpi_rsdp]
-    mov qword ptr [0x6050], rax
-    mov qword ptr [0x6058], 0x04000000
+    mov qword ptr [0x6000 + {OFF_ACPI_RSDP}], rax
+    mov qword ptr [0x6000 + {OFF_KERNEL_BASE}], {ABI_KERNEL_BASE}
     # BootConfig.kernel_entry is the physical entry (high VMA - PHYS_MAP_BASE)
     mov rax, qword ptr [rip + kernel_entry]
-    mov rcx, 0xFFFF800000000000
+    mov rcx, {ABI_PHYS_MAP_BASE}
     sub rax, rcx
-    mov qword ptr [0x6060], rax
+    mov qword ptr [0x6000 + {OFF_KERNEL_ENTRY}], rax
+
+    movzx eax, byte ptr [rip + boot_irq_mode]
+    mov dword ptr [0x6000 + {OFF_IRQ_MODE}], eax
+    movzx eax, byte ptr [rip + boot_post_action]
+    mov dword ptr [0x6000 + {OFF_POST_ACTION}], eax
 
     # --- convert E820 at 0x5400 into UEFI descriptors at 0x70000 ---
     mov r8, 0x5400
@@ -746,13 +972,6 @@ lm64_entry:
     jnc .Lmap_noovf
     mov rbx, -1
 .Lmap_noovf:
-    mov rsi, 0x100000000
-    cmp rax, rsi
-    jae .Lmap_loop
-    cmp rbx, rsi
-    jbe .Lmap_noclamp
-    mov rbx, rsi
-.Lmap_noclamp:
     xor edi, edi
     cmp ecx, 1
     jne .Lmap_t3
@@ -904,6 +1123,17 @@ gdt_desc:
     .long gdt
 
 boot_drive: .byte 0
+boot_irq_mode: .byte 0
+boot_post_action: .byte 0
+fc_count: .word 0
+fc_index: .word 0
+fc_namelen: .word 0
+fc_key: .word 0
+fc_nameptr: .word 0
+.balign 4
+fc_size: .long 0
+str_fw_mode: .asciz "opt/snakeos/mode"
+str_fw_action: .asciz "opt/snakeos/action"
 e820_count: .word 0
 mode_ptr: .word 0
 mode_list_seg: .word 0
@@ -941,8 +1171,30 @@ msg_pm: .asciz "[bios] entering 32-bit protected mode\r\n"
 msg_lm: .asciz "[bios] long mode, boot config ready; entering kernel\r\n"
 msg_vbefail: .asciz "[bios] FATAL: no usable VBE 32-bpp linear mode\r\n"
 msg_elfbad: .asciz "[bios] FATAL: bad kernel.elf header\r\n"
-msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"
-    "#
+msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
+    BOOTCFG_QWORDS = const BOOTCFG_QWORDS,
+    ABI_MAGIC = const ABI_MAGIC,
+    ABI_VERSION = const ABI_VERSION,
+    SOURCE_BIOS = const SOURCE_BIOS,
+    OFF_MAGIC = const OFF_MAGIC,
+    OFF_VERSION = const OFF_VERSION,
+    OFF_SOURCE = const OFF_SOURCE,
+    OFF_VIDEO_FB = const OFF_VIDEO_FB,
+    OFF_VIDEO_SIZE = const OFF_VIDEO_SIZE,
+    OFF_VIDEO_STRIDE = const OFF_VIDEO_STRIDE,
+    OFF_VIDEO_WIDTH = const OFF_VIDEO_WIDTH,
+    OFF_VIDEO_HEIGHT = const OFF_VIDEO_HEIGHT,
+    OFF_VIDEO_FORMAT = const OFF_VIDEO_FORMAT,
+    OFF_MM_PTR = const OFF_MM_PTR,
+    OFF_MM_DESC_SIZE = const OFF_MM_DESC_SIZE,
+    OFF_MM_DESC_VERSION = const OFF_MM_DESC_VERSION,
+    OFF_ACPI_RSDP = const OFF_ACPI_RSDP,
+    OFF_KERNEL_BASE = const OFF_KERNEL_BASE,
+    OFF_KERNEL_ENTRY = const OFF_KERNEL_ENTRY,
+    OFF_IRQ_MODE = const OFF_IRQ_MODE,
+    OFF_POST_ACTION = const OFF_POST_ACTION,
+    ABI_KERNEL_BASE = const ABI_KERNEL_BASE,
+    ABI_PHYS_MAP_BASE = const ABI_PHYS_MAP_BASE,
 );
 
 #[panic_handler]

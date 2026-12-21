@@ -237,6 +237,9 @@ unsafe fn copy_row(dst: *mut u32, src: *const u32, words: usize) {
 }
 
 /// `fmt::Write` adapter: formats straight into the back buffer at a cursor.
+/// Not used by the kernel itself anymore (the demo formats through its own
+/// `Canvas`), kept as a small helper for in-kernel diagnostics.
+#[allow(dead_code)]
 pub struct TextWriter<'a> {
     gfx: &'a mut Gfx,
     x: usize,
@@ -245,6 +248,7 @@ pub struct TextWriter<'a> {
     rgb: u32,
 }
 
+#[allow(dead_code)]
 impl<'a> TextWriter<'a> {
     pub fn new(gfx: &'a mut Gfx, x: usize, y: usize, scale: usize, rgb: u32) -> Self {
         Self {

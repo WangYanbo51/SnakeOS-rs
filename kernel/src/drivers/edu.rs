@@ -16,7 +16,7 @@ use crate::interrupts;
 use crate::kprintln;
 use crate::pci;
 use crate::sync::Completion;
-use crate::time;
+use crate::thread;
 
 pub const VENDOR: u16 = 0x1234;
 pub const DEVICE: u16 = 0x11E8;
@@ -112,6 +112,7 @@ pub fn probe(dev: &mut Device) -> Result<(), &'static str> {
 pub fn selftest() -> Result<(), &'static str> {
     if interrupts::backend() != interrupts::Backend::Apic {
         kprintln!("[kernel] irq: msi skipped (legacy PIC backend)");
+        crate::report!("irq.msi", "skipped");
         return Ok(());
     }
 
@@ -150,8 +151,7 @@ pub fn selftest() -> Result<(), &'static str> {
         let orig_ctrl = pci::read16(maddr, info.cap + 0x2);
         let orig_cmd = pci::command(maddr);
 
-        let v2 = device::alloc_vector()?;
-        interrupts::register_vector(v2, msix_handler)?;
+        let v2 = interrupts::alloc_vector_with_handler(msix_handler)?;
         pci::enable_mem(maddr);
         pci::enable_bus_master(maddr);
         let dest = apic::lapic_id();
@@ -164,22 +164,19 @@ pub fn selftest() -> Result<(), &'static str> {
             || entry.vector_ctrl & 0x1 != 0
         {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            interrupts::unregister_vector(v2);
-            device::free_vector(v2).ok();
+            let _ = interrupts::free_vector_with_handler(v2);
             return Err("edu selftest: MSI-X table entry readback mismatch");
         }
         let ctrl = pci::read16(maddr, info.cap + 0x2);
         if ctrl & (1 << 15) == 0 || ctrl & (1 << 14) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            interrupts::unregister_vector(v2);
-            device::free_vector(v2).ok();
+            let _ = interrupts::free_vector_with_handler(v2);
             return Err("edu selftest: MSI-X enable/function-mask bits wrong");
         }
         pci::disable_msix(maddr)?;
         if pci::read16(maddr, info.cap + 0x2) & (1 << 15) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            interrupts::unregister_vector(v2);
-            device::free_vector(v2).ok();
+            let _ = interrupts::free_vector_with_handler(v2);
             return Err("edu selftest: MSI-X still enabled after disable");
         }
         // Put entry 0, the capability control register and the command
@@ -193,12 +190,10 @@ pub fn selftest() -> Result<(), &'static str> {
             || pci::read16(maddr, info.cap + 0x2) != orig_ctrl
             || pci::command(maddr) != orig_cmd
         {
-            interrupts::unregister_vector(v2);
-            device::free_vector(v2).ok();
+            let _ = interrupts::free_vector_with_handler(v2);
             return Err("edu selftest: MSI-X state not restored");
         }
-        interrupts::unregister_vector(v2);
-        device::free_vector(v2)?;
+        interrupts::free_vector_with_handler(v2)?;
         kprintln!(
             "[kernel] irq: msi-x table ok ({:04x}:{:04x} entry 0 of {} programmed, delivery not triggered)",
             vendor,
@@ -206,9 +201,11 @@ pub fn selftest() -> Result<(), &'static str> {
             entries
         );
         msix_note = "msi-x table ok";
+        crate::report!("irq.msix", "table_ok");
     } else {
         kprintln!("[kernel] irq: msi-x skipped (no MSI-X device)");
         msix_note = "msi-x skipped (no MSI-X device)";
+        crate::report!("irq.msix", "no_device");
     }
 
     if let Some(hits) = hits {
@@ -217,6 +214,10 @@ pub fn selftest() -> Result<(), &'static str> {
             hits,
             msix_note
         );
+        crate::report!("irq.msi_hits", "{}", hits);
+        crate::report!("irq.msi", "ok");
+    } else {
+        crate::report!("irq.msi", "skipped");
     }
     Ok(())
 }
@@ -245,12 +246,11 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     let orig_msi_ctrl = pci::read16(addr, msi_off + 0x2);
     let orig_cmd = pci::command(addr);
 
-    let vector = device::alloc_vector()?;
+    let vector = interrupts::alloc_vector_with_handler(msi_handler)?;
     if vector != interrupts::VECTOR_BASE {
-        let _ = device::free_vector(vector);
+        let _ = interrupts::free_vector_with_handler(vector);
         return Err("edu selftest: expected vector 48 from an empty pool");
     }
-    interrupts::register_vector(vector, msi_handler)?;
     let dest = apic::lapic_id();
     pci::enable_msi(addr, dest, vector)?;
 
@@ -263,7 +263,7 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
         return Err("edu selftest: interrupt status not set after raise");
     }
     write32(bar0_va, REG_IRQ_ACK, IRQ_FACT);
-    time::sleep_ms(20);
+    thread::sleep_ms(20);
     if MSI_HITS.load(Ordering::Relaxed) != 1 {
         return Err("edu selftest: unexpected interrupt count after first raise");
     }
@@ -274,7 +274,7 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
         return Err("edu selftest: second MSI not delivered within 500 ms");
     }
     write32(bar0_va, REG_IRQ_ACK, IRQ_FACT);
-    time::sleep_ms(20);
+    thread::sleep_ms(20);
     let hits = MSI_HITS.load(Ordering::Relaxed);
     if hits != 2 {
         return Err("edu selftest: unexpected interrupt count after second raise");
@@ -295,8 +295,7 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     }
     pci::write16(addr, msi_off + 0x2, orig_msi_ctrl);
     pci::set_command(addr, orig_cmd);
-    interrupts::unregister_vector(vector);
-    device::free_vector(vector)?;
+    interrupts::free_vector_with_handler(vector)?;
     Ok(Some(hits))
 }
 
@@ -349,6 +348,7 @@ pub fn dma_selftest() -> Result<(), &'static str> {
     });
     let Some((state, bar0)) = target else {
         kprintln!("[kernel] dma: edu copy skipped (no edu device enumerated)");
+        crate::report!("dma.edu", "no_device");
         return Ok(());
     };
     let Some(bar0_va) = bar0 else {
@@ -367,6 +367,7 @@ pub fn dma_selftest() -> Result<(), &'static str> {
             "[kernel] dma: edu copy skipped (buffer {:#x} outside 28-bit dma_mask)",
             phys
         );
+        crate::report!("dma.edu", "out_of_mask");
         return Ok(());
     }
 
@@ -411,5 +412,6 @@ pub fn dma_selftest() -> Result<(), &'static str> {
         "[kernel] dma: edu copy ok ({} bytes host->device->host via edu DMA, dma_mask 28-bit, irq 0x100 acked)",
         len
     );
+    crate::report!("dma.edu", "ok");
     Ok(())
 }

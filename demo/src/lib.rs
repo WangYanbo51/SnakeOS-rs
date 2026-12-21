@@ -1,0 +1,524 @@
+//! SnakeOS demo program.
+//!
+//! This crate is deliberately a *program*, not part of the kernel: it only
+//! talks to the outside world through the [`Host`] / [`Canvas`] traits. Today
+//! the kernel links it in-process and provides a thin adapter
+//! (`kernel/src/demo_host.rs`); once ring 3 and syscalls exist, the same crate
+//! becomes a user-mode binary whose host is a syscall wrapper. Nothing in this
+//! file may assume kernel privileges.
+
+#![no_std]
+
+use core::fmt::{self, Write};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Key {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyInfo {
+    pub key: Key,
+    pub pressed: bool,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub struct MouseInfo {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u8,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Key(KeyInfo),
+    Mouse(MouseInfo),
+}
+
+/// Read-only facts the host provides each frame (kernel stats today, a
+/// syscall-provided diagnostics snapshot later).
+pub struct Snapshot {
+    pub boot_subtitle: &'static str,
+    pub kernel_base: u64,
+    pub kernel_entry: u64,
+    pub abi_version: u32,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_stride: u32,
+    pub video_format: &'static str,
+    pub video_fb: u64,
+    pub descriptors: usize,
+    pub conventional_bytes: u64,
+    pub back_buffer_kib: u64,
+    pub back_buffer_addr: u64,
+    pub heap_used_kib: u64,
+    pub heap_total_kib: u64,
+    pub heap_allocs: usize,
+    pub heap_segments: usize,
+    pub threads_live: usize,
+    pub threads_spawned: u64,
+    pub threads_exited: u64,
+    pub switches: u64,
+    pub stack_kib: u64,
+    pub sync_spin_locks: u64,
+    pub sync_mutex_locks: u64,
+    pub sync_sem_acquires: u64,
+    pub sync_comp_waits: u64,
+    pub acpi_rsdp: u64,
+    pub irq_desc: &'static str,
+    pub dev_total: usize,
+    pub dev_mmio: usize,
+    pub dev_io: usize,
+    pub dev_bound: usize,
+    pub vectors_in_use: u32,
+    pub dma_buffers: usize,
+    pub ticks: u64,
+}
+
+/// Drawing surface. Mirrors the kernel's `Gfx` primitive set; a future user
+/// host implements it over a framebuffer syscall.
+pub trait Canvas {
+    fn width(&self) -> usize;
+    fn height(&self) -> usize;
+    fn clear(&mut self, rgb: u32);
+    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32);
+    fn frame_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, rgb: u32);
+    fn draw_text(&mut self, x: usize, y: usize, scale: usize, rgb: u32, text: &str);
+    fn present(&mut self);
+}
+
+/// Services the program needs from its environment.
+pub trait Host {
+    fn canvas(&mut self) -> &mut dyn Canvas;
+    fn snapshot(&mut self) -> Snapshot;
+    fn pop_event(&mut self) -> Option<Event>;
+    /// Sleep until the fixed 60 Hz frame `frame` (1-based) deadline.
+    fn wait_frame(&mut self, frame: u64);
+    fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32);
+    fn on_mouse(&mut self, ev: MouseInfo);
+    fn on_timer_alive(&mut self, ticks: u64);
+}
+
+// Palette (0x00RRGGBB)
+const BG: u32 = 0x0A0F1E;
+const PANEL: u32 = 0x121A2E;
+const FIELD: u32 = 0x0C1526;
+const BORDER: u32 = 0x263452;
+const ACCENT: u32 = 0x39C6FF;
+const CORAL: u32 = 0xFF7A59;
+const TEXT: u32 = 0xE6EDF7;
+const MUTED: u32 = 0x8194B3;
+const GOOD: u32 = 0x5EE6A8;
+
+struct Layout {
+    w: i32,
+    h: i32,
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    pf_x: i32,
+    pf_y: i32,
+    pf_w: i32,
+    pf_h: i32,
+    footer_h: i32,
+    box_size: i32,
+}
+
+impl Layout {
+    fn new(w: i32, h: i32) -> Self {
+        let top_h = 42;
+        let panel_x = 20;
+        let panel_y = top_h + 12;
+        let panel_h = 248;
+        let footer_h = 34;
+        let pf_x = 20;
+        let pf_y = panel_y + panel_h + 12;
+        let pf_w = w - 40;
+        let pf_h = (h - footer_h - pf_y).max(64);
+        let inner_w = pf_w - 4;
+        let inner_h = pf_h - 4;
+        let box_size = 96.min(inner_w).min(inner_h).max(16);
+        Self {
+            w,
+            h,
+            panel_x,
+            panel_y,
+            panel_w: w - 40,
+            panel_h,
+            pf_x,
+            pf_y,
+            pf_w,
+            pf_h,
+            footer_h,
+            box_size,
+        }
+    }
+}
+
+/// Fixed-size stack formatter so the program needs no allocation.
+struct Line {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Self {
+        Self {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("?")
+    }
+}
+
+impl fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! text {
+    ($canvas:expr, $x:expr, $y:expr, $scale:expr, $rgb:expr, $($arg:tt)*) => {{
+        let mut line = Line::new();
+        let _ = write!(line, $($arg)*);
+        $canvas.draw_text($x, $y, $scale, $rgb, line.as_str());
+    }};
+}
+
+/// Run the interactive demo forever.
+pub fn run(host: &mut dyn Host) -> ! {
+    let (w, h) = {
+        let c = host.canvas();
+        (c.width() as i32, c.height() as i32)
+    };
+    let l = Layout::new(w, h);
+    let inner_w = l.pf_w - 4;
+    let inner_h = l.pf_h - 4;
+
+    let mut bx = (inner_w - l.box_size) / 2;
+    let mut by = (inner_h - l.box_size) / 2;
+    let mut vx = 3i32;
+    let mut vy = 2i32;
+    let mut frames: u64 = 0;
+    let mut ticks_logged = false;
+
+    loop {
+        while let Some(ev) = host.pop_event() {
+            match ev {
+                Event::Key(k) => {
+                    if k.pressed {
+                        let step = 28;
+                        match k.key {
+                            Key::Left => bx = (bx - step).max(0),
+                            Key::Right => bx = (bx + step).min(inner_w - l.box_size),
+                            Key::Up => by = (by - step).max(0),
+                            Key::Down => by = (by + step).min(inner_h - l.box_size),
+                        }
+                    }
+                    host.on_key(k, bx, by);
+                }
+                Event::Mouse(m) => host.on_mouse(m),
+            }
+        }
+
+        // Autonomous bounce inside the play field (one step per frame).
+        bx += vx;
+        by += vy;
+        if bx <= 0 {
+            bx = 0;
+            vx = vx.abs();
+        } else if bx >= inner_w - l.box_size {
+            bx = inner_w - l.box_size;
+            vx = -vx.abs();
+        }
+        if by <= 0 {
+            by = 0;
+            vy = vy.abs();
+        } else if by >= inner_h - l.box_size {
+            by = inner_h - l.box_size;
+            vy = -vy.abs();
+        }
+
+        let snap = host.snapshot();
+        {
+            let canvas = host.canvas();
+            draw_scene(canvas, &snap, &l, frames, bx, by);
+            canvas.present();
+        }
+
+        frames = frames.wrapping_add(1);
+        if !ticks_logged && snap.ticks >= 60 {
+            host.on_timer_alive(snap.ticks);
+            ticks_logged = true;
+        }
+        host.wait_frame(frames);
+    }
+}
+
+fn draw_scene(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout, frames: u64, bx: i32, by: i32) {
+    let w = l.w;
+    let h = l.h;
+    canvas.clear(BG);
+
+    // ---- top bar ----------------------------------------------------------
+    canvas.fill_rect(0, 0, w, 40, PANEL);
+    canvas.fill_rect(0, 40, w, 2, ACCENT);
+    canvas.draw_text(20, 6, 2, TEXT, "SnakeOS-rs");
+    canvas.draw_text(20 + 10 * 16 + 14, 15, 1, MUTED, s.boot_subtitle);
+
+    let swatches: [u32; 8] = [
+        0xFF3B30, 0x34C759, 0x0A84FF, 0x00E5FF, 0xFF2D95, 0xFFD60A, 0xFFFFFF, 0x7A869A,
+    ];
+    let sw_total = swatches.len() as i32 * 18 - 6;
+    let sw_x0 = w - 20 - sw_total;
+    let _ = write!(
+        TextSink {
+            canvas,
+            x: (sw_x0 - 70).max(0) as usize,
+            y: 15,
+            scale: 1,
+            rgb: MUTED,
+        },
+        "pixel"
+    );
+    for (i, color) in swatches.iter().enumerate() {
+        canvas.fill_rect(sw_x0 + i as i32 * 18, 14, 12, 12, *color);
+    }
+
+    // ---- info panel -------------------------------------------------------
+    let px = l.panel_x;
+    let py = l.panel_y;
+    canvas.fill_rect(px, py, l.panel_w, l.panel_h, PANEL);
+    canvas.frame_rect(px, py, l.panel_w, l.panel_h, 1, BORDER);
+    canvas.fill_rect(px, py, 4, l.panel_h, CORAL);
+
+    let label_x = (px + 20) as usize;
+    let value_x = (px + 20 + 88) as usize;
+    let mut y = py + 12;
+    canvas.draw_text(label_x, y as usize, 1, ACCENT, "BOOT HANDOFF");
+    let tag_x = px + l.panel_w - 20 - 10 * 8;
+    canvas.draw_text(tag_x as usize, y as usize, 1, GOOD, "ABI OK");
+
+    y += 24;
+    let row_step = 19;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "kernel");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "base {:#010x}   entry {:#010x}   abi v{}",
+        s.kernel_base,
+        s.kernel_entry,
+        s.abi_version
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "video");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{}x{}   stride {}   {}   fb {:#010x}",
+        s.video_width,
+        s.video_height,
+        s.video_stride,
+        s.video_format,
+        s.video_fb
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "memory");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} descriptors   {} MiB conventional",
+        s.descriptors,
+        s.conventional_bytes >> 20
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "backbuf");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} KiB at {:#010x} (from memory map)",
+        s.back_buffer_kib,
+        s.back_buffer_addr
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "heap");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} KiB used / {} KiB reserved, {} live alloc(s), {} segment(s)",
+        s.heap_used_kib,
+        s.heap_total_kib,
+        s.heap_allocs,
+        s.heap_segments
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "threads");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} live ({} spawned, {} exited)   {} switches   {} KiB stacks",
+        s.threads_live,
+        s.threads_spawned,
+        s.threads_exited,
+        s.switches,
+        s.stack_kib
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "sync");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} spin locks, {} mutex locks, {} sem acquires, {} completion waits",
+        s.sync_spin_locks,
+        s.sync_mutex_locks,
+        s.sync_sem_acquires,
+        s.sync_comp_waits
+    );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "acpi");
+    if s.acpi_rsdp != 0 {
+        text!(canvas, value_x, y as usize, 1, TEXT, "rsdp {:#012x}", s.acpi_rsdp);
+    } else {
+        canvas.draw_text(value_x, y as usize, 1, TEXT, "not published by firmware");
+    }
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "irq");
+    canvas.draw_text(value_x, y as usize, 1, TEXT, s.irq_desc);
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "pci");
+    text!(
+        canvas,
+        value_x,
+        y as usize,
+        1,
+        TEXT,
+        "{} device(s)   {} MMIO / {} IO region(s)   {} bound   {} irq vectors   {} dma buf(s)",
+        s.dev_total,
+        s.dev_mmio,
+        s.dev_io,
+        s.dev_bound,
+        s.vectors_in_use,
+        s.dma_buffers
+    );
+
+    // ---- play field -------------------------------------------------------
+    canvas.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);
+    canvas.frame_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, 1, BORDER);
+
+    let cb = 14;
+    let c = ACCENT;
+    for &(cx, cy, sx, sy) in &[
+        (l.pf_x + 1, l.pf_y + 1, 1, 1),
+        (l.pf_x + l.pf_w - 2, l.pf_y + 1, -1, 1),
+        (l.pf_x + 1, l.pf_y + l.pf_h - 2, 1, -1),
+        (l.pf_x + l.pf_w - 2, l.pf_y + l.pf_h - 2, -1, -1),
+    ] {
+        canvas.fill_rect(cx, cy, cb * sx, 2 * sy, c);
+        canvas.fill_rect(cx, cy, 2 * sx, cb * sy, c);
+    }
+
+    let ax = l.pf_x + 2 + bx;
+    let ay = l.pf_y + 2 + by;
+    let b = l.box_size;
+    canvas.fill_rect(ax + 4, ay + 4, b, b, 0x050912);
+    canvas.fill_rect(ax, ay, b, b, CORAL);
+    canvas.fill_rect(ax + 5, ay + 5, b - 10, b - 10, FIELD);
+    let core = (b / 3).max(8);
+    canvas.fill_rect(ax + (b - core) / 2, ay + (b - core) / 2, core, core, ACCENT);
+
+    // ---- footer -----------------------------------------------------------
+    let fy = h - l.footer_h;
+    canvas.fill_rect(0, fy, w, l.footer_h, PANEL);
+    canvas.fill_rect(0, fy, w, 1, BORDER);
+    canvas.draw_text(20, (fy + 9) as usize, 1, MUTED, "ARROWS / WASD  move");
+    let _ = write!(
+        TextSink {
+            canvas,
+            x: (w - 20 - 25 * 8).max(20) as usize,
+            y: (fy + 9) as usize,
+            scale: 1,
+            rgb: MUTED,
+        },
+        "frame {:05}   box {:>3},{:>3}",
+        frames,
+        bx,
+        by
+    );
+}
+
+struct TextSink<'a> {
+    canvas: &'a mut dyn Canvas,
+    x: usize,
+    y: usize,
+    scale: usize,
+    rgb: u32,
+}
+
+impl fmt::Write for TextSink<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if s.is_empty() {
+            return Ok(());
+        }
+        let mut line = Line::new();
+        line.write_str(s)?;
+        self.canvas.draw_text(self.x, self.y, self.scale, self.rgb, line.as_str());
+        Ok(())
+    }
+}

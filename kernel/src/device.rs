@@ -4,7 +4,7 @@
 //! function into a `Device` that carries its distributed resources:
 //! - MMIO BARs are mapped into the vmem MMIO window as UC / RW / NX,
 //! - I/O BARs are recorded as port ranges (x86 port I/O needs no mapping),
-//! - MSI vectors come from a 16-entry pool (48..=63) shared with `interrupts`.
+//! - MSI vectors come from the 16-entry pool (48..=63) owned by `interrupts`.
 //!
 //! Drivers register a `MatchRule` (`vendor:device` exact or `class:subclass`)
 //! plus a `probe` callback. `init()` walks every device once and binds the
@@ -13,12 +13,12 @@
 
 use alloc::vec::Vec;
 
-use crate::acpi::AcpiInfo;
 use crate::heap;
 use crate::interrupts;
 use crate::kprintln;
 use crate::pci::{self, PciAddr, PciDevice};
 use crate::sync::SpinLock;
+use crate::thread;
 use crate::time;
 use crate::vmem::{self, MapFlags, MemType};
 
@@ -120,47 +120,8 @@ pub struct DeviceStats {
 
 static DEVICES: SpinLock<Vec<Device>> = SpinLock::new(Vec::new());
 static DRIVERS: SpinLock<Vec<Driver>> = SpinLock::new(Vec::new());
-/// Bit `i` set = vector `VECTOR_BASE + i` is allocated.
-static VECTOR_BITS: SpinLock<u16> = SpinLock::new(0);
 /// Page-table root used for BAR mappings (for the mapping sanity check).
 static ROOT: SpinLock<u64> = SpinLock::new(0);
-
-// ---------------------------------------------------------------------------
-// Vector pool (48..=63)
-// ---------------------------------------------------------------------------
-
-/// Allocate one MSI vector from the pool 48..=63.
-pub fn alloc_vector() -> Result<u8, &'static str> {
-    let mut bits = VECTOR_BITS.lock();
-    for i in 0..interrupts::VECTOR_COUNT {
-        let mask = 1u16 << i;
-        if *bits & mask == 0 {
-            *bits |= mask;
-            return Ok(interrupts::VECTOR_BASE + i);
-        }
-    }
-    Err("device: vector pool exhausted (48..63 all in use)")
-}
-
-/// Return a vector to the pool.
-pub fn free_vector(vector: u8) -> Result<(), &'static str> {
-    if vector < interrupts::VECTOR_BASE
-        || vector >= interrupts::VECTOR_BASE + interrupts::VECTOR_COUNT
-    {
-        return Err("device: vector outside pool 48..63");
-    }
-    let mut bits = VECTOR_BITS.lock();
-    let mask = 1u16 << (vector - interrupts::VECTOR_BASE);
-    if *bits & mask == 0 {
-        return Err("device: vector was not allocated");
-    }
-    *bits &= !mask;
-    Ok(())
-}
-
-pub fn vectors_in_use() -> u32 {
-    VECTOR_BITS.lock().count_ones()
-}
 
 // ---------------------------------------------------------------------------
 // Driver registry and matching
@@ -266,15 +227,14 @@ fn map_bar(root: u64, phys: u64, len: u64) -> Result<u64, &'static str> {
 /// BAR and record I/O port ranges, then bind registered drivers.
 ///
 /// Must run after `pci::init` (and `heap::init`); runs with IF=0.
-pub fn init(root: u64, _acpi: &AcpiInfo) -> Result<(), &'static str> {
+pub fn init(root: u64, pci_devs: &[PciDevice]) -> Result<(), &'static str> {
     *ROOT.lock() = root;
-    let pci_devs: Vec<PciDevice> = pci::with_devices(|d| d.to_vec());
 
     let mut out: Vec<Device> = Vec::new();
     let mut mmio_regions = 0usize;
     let mut io_regions = 0usize;
 
-    for pd in &pci_devs {
+    for pd in pci_devs {
         let mut dev = Device {
             pci: pd.addr,
             vendor: pd.vendor,
@@ -418,7 +378,7 @@ pub fn stats() -> DeviceStats {
         bound,
         mmio_regions,
         io_regions,
-        vectors_in_use: vectors_in_use(),
+        vectors_in_use: interrupts::vectors_in_use(),
     }
 }
 
@@ -440,7 +400,7 @@ pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if time::uptime_us() >= deadline {
             return false;
         }
-        time::sleep_ms(1);
+        thread::sleep_ms(1);
     }
 }
 
@@ -467,8 +427,6 @@ fn selftest_probe_fail(_dev: &mut Device) -> Result<(), &'static str> {
     Err("probe failed on purpose")
 }
 
-fn selftest_handler() {}
-
 fn fake_device(vendor: u16, device: u16, class: u8, subclass: u8) -> Device {
     Device {
         pci: PciAddr::new(0, 0, 0),
@@ -486,51 +444,13 @@ fn fake_device(vendor: u16, device: u16, class: u8, subclass: u8) -> Device {
     }
 }
 
-/// Self-test: vector pool, match rules, probe binding, timeout helpers,
-/// interrupt-vector registry and the sanity of distributed BAR resources.
+/// Self-test: match rules, probe binding, timeout helpers, the vector
+/// registry contract (via `interrupts`) and the sanity of distributed BAR
+/// resources. Only compiled when the `selftest` feature is enabled.
 pub fn selftest() -> Result<(), &'static str> {
-    let base_in_use = vectors_in_use();
+    let base_in_use = interrupts::vectors_in_use();
 
-    // ---- 1. vector pool: alloc all 16, reject the 17th, free and reuse -----
-    let mut got = [0u8; interrupts::VECTOR_COUNT as usize];
-    for slot in got.iter_mut() {
-        *slot = alloc_vector()?;
-    }
-    if got[0] != interrupts::VECTOR_BASE {
-        return Err("device selftest: vector pool base is not 48");
-    }
-    for i in 1..got.len() {
-        if got[i] != got[i - 1] + 1 {
-            return Err("device selftest: vector pool not sequential");
-        }
-    }
-    if got[got.len() - 1] != interrupts::VECTOR_BASE + interrupts::VECTOR_COUNT - 1 {
-        return Err("device selftest: vector pool top is not 63");
-    }
-    if alloc_vector().is_ok() {
-        return Err("device selftest: exhausted pool still allocated");
-    }
-    if free_vector(interrupts::VECTOR_BASE - 1).is_ok()
-        || free_vector(interrupts::VECTOR_BASE + interrupts::VECTOR_COUNT).is_ok()
-    {
-        return Err("device selftest: out-of-range vector freed");
-    }
-    for v in got.iter() {
-        free_vector(*v)?;
-    }
-    if free_vector(got[0]).is_ok() {
-        return Err("device selftest: double free accepted");
-    }
-    if vectors_in_use() != base_in_use {
-        return Err("device selftest: vector pool leak");
-    }
-    let reused = alloc_vector()?;
-    if reused != interrupts::VECTOR_BASE {
-        return Err("device selftest: pool did not wrap back to 48");
-    }
-    free_vector(reused)?;
-
-    // ---- 2. match rules and probe binding ---------------------------------
+    // ---- 1. match rules and probe binding ---------------------------------
     if !matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1001, 0x01, 0x00) {
         return Err("device selftest: exact match missed");
     }
@@ -616,42 +536,7 @@ pub fn selftest() -> Result<(), &'static str> {
         return Err("device selftest: poll_until returned before timeout");
     }
 
-    // ---- 4. interrupt vector registry ------------------------------------
-    let mut free_vec = None;
-    for v in interrupts::VECTOR_BASE..interrupts::VECTOR_BASE + interrupts::VECTOR_COUNT {
-        if !interrupts::vector_registered(v) {
-            free_vec = Some(v);
-            break;
-        }
-    }
-    let Some(v) = free_vec else {
-        return Err("irq selftest: no free vector in 48..63");
-    };
-    if interrupts::register_vector(interrupts::VECTOR_BASE - 1, selftest_handler).is_ok()
-        || interrupts::register_vector(
-            interrupts::VECTOR_BASE + interrupts::VECTOR_COUNT,
-            selftest_handler,
-        )
-        .is_ok()
-    {
-        return Err("irq selftest: out-of-range vector accepted");
-    }
-    interrupts::register_vector(v, selftest_handler)?;
-    if !interrupts::vector_registered(v) {
-        return Err("irq selftest: registered vector not reported");
-    }
-    if interrupts::register_vector(v, selftest_handler).is_ok() {
-        return Err("irq selftest: duplicate registration accepted");
-    }
-    if !interrupts::unregister_vector(v) {
-        return Err("irq selftest: unregister failed");
-    }
-    if interrupts::vector_registered(v) || interrupts::unregister_vector(v) {
-        return Err("irq selftest: vector still registered after unregister");
-    }
-    kprintln!("[kernel] irq: vector registry ok (48..63 register/unregister, duplicate and out-of-range rejected)");
-
-    // ---- 5. distributed resources are mapped as expected -----------------
+    // ---- 3. distributed resources are mapped as expected -----------------
     let root = *ROOT.lock();
     let devs = DEVICES.lock();
     let mut total_res = 0usize;
@@ -690,11 +575,30 @@ pub fn selftest() -> Result<(), &'static str> {
     if total_res == 0 {
         return Err("device selftest: no BAR resources distributed");
     }
-    if vectors_in_use() != base_in_use {
-        return Err("device selftest: vector pool changed during selftest");
+    if interrupts::vectors_in_use() != base_in_use {
+        return Err("device selftest: vector usage changed during selftest");
+    }
+    let mut total = 0usize;
+    let mut mmio = 0usize;
+    let mut io = 0usize;
+    let mut bound = 0usize;
+    for d in devs.iter() {
+        total += 1;
+        mmio += d.mmio.len();
+        io += d.io.len();
+        if d.state == DeviceState::Bound {
+            bound += 1;
+        }
     }
     drop(devs);
 
-    kprintln!("[kernel] device: model ok (vector pool 48..63 alloc/free, match rules, timeout helper)");
+    kprintln!(
+        "[kernel] device: model ok (match rules, probe binding, timeout helper, resources)"
+    );
+    crate::report!("device.total", "{}", total);
+    crate::report!("device.mmio", "{}", mmio);
+    crate::report!("device.io", "{}", io);
+    crate::report!("device.bound", "{}", bound);
+    crate::report!("device.selftest", "ok");
     Ok(())
 }

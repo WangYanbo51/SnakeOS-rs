@@ -872,11 +872,13 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
             }
         }
         kprintln!("[kernel] mem: high memory ok (page at {:#x} above 4 GiB)", pa);
+        crate::report!("mem.high", "1");
         if !alloc.deallocate(pa, 1) {
             return Err("mem selftest: free of above-4G page failed");
         }
     } else {
         kprintln!("[kernel] mem: high memory test skipped (no RAM above 4 GiB in map)");
+        crate::report!("mem.high", "0");
     }
 
     // 5. DMA constrained region: contiguous pages below 4 GiB + direct-map
@@ -950,5 +952,7 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     kprintln!(
         "[kernel] mem: allocator self-test ok (single, contiguous 4p, below-4G, above-4G, DMA, double-free, accounting)"
     );
+    crate::report!("mem.selftest", "ok");
+    crate::report!("mem.dma", "ok");
     Ok(())
 }

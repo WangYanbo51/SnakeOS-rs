@@ -911,6 +911,8 @@ pub fn selftest() -> Result<(), &'static str> {
             passed,
             TOTAL
         );
+        crate::report!("paging.selftest", "ok");
+        crate::report!("paging.faults", "{}/{}", passed, TOTAL);
         Ok(())
     } else {
         kprintln!(

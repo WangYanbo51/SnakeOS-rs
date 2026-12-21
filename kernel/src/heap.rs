@@ -419,5 +419,8 @@ pub fn selftest() -> Result<(), &'static str> {
         churned.used_bytes,
         churned.free_bytes >> 10
     );
+    crate::report!("heap.selftest", "ok");
+    crate::report!("heap.reserved_kib", "{}", churned.total_bytes >> 10);
+    crate::report!("heap.live_bytes", "{}", churned.used_bytes);
     Ok(())
 }

@@ -11,13 +11,32 @@
 /// Magic value at the start of [`BootConfig`] (`"SNKABI01"` little-endian).
 pub const BOOT_MAGIC: u64 = u64::from_le_bytes(*b"SNKABI01");
 /// ABI revision. Bump on any layout change.
-pub const BOOT_ABI_VERSION: u32 = 2;
+///
+/// v3: appended `irq_mode` and `post_action` (boot-time harness hints become
+/// explicit BootConfig fields instead of kernel I/O port probes).
+pub const BOOT_ABI_VERSION: u32 = 3;
 
 /// [`BootConfig::boot_source`] value: started through the UEFI loader.
 pub const BOOT_SOURCE_UEFI: u32 = 0;
 /// [`BootConfig::boot_source`] value: started through the legacy BIOS loader
 /// (VBE framebuffer + E820 memory map, converted to UEFI descriptors).
 pub const BOOT_SOURCE_BIOS: u32 = 1;
+
+/// [`BootConfig::irq_mode`] value: choose the interrupt backend automatically
+/// (APIC when CPUID + ACPI MADT advertise it, otherwise legacy PIC/PIT).
+pub const IRQ_MODE_AUTO: u32 = 0;
+/// [`BootConfig::irq_mode`] value: force the legacy PIC/PIT backend.
+pub const IRQ_MODE_LEGACY: u32 = 1;
+/// [`BootConfig::irq_mode`] value: force the APIC backend (boot fails if
+/// unavailable instead of silently falling back).
+pub const IRQ_MODE_APIC: u32 = 2;
+
+/// [`BootConfig::post_action`] value: no post-init action.
+pub const POST_ACTION_NONE: u32 = 0;
+/// [`BootConfig::post_action`] value: ACPI power off after init.
+pub const POST_ACTION_POWEROFF: u32 = 1;
+/// [`BootConfig::post_action`] value: ACPI reset after init.
+pub const POST_ACTION_REBOOT: u32 = 2;
 
 /// Physical address the kernel is linked at and loaded to (64 MiB).
 ///
@@ -127,6 +146,11 @@ pub struct BootConfig {
     pub kernel_base: u64,
     /// Physical address of the kernel's `_start` entry point.
     pub kernel_entry: u64,
+    /// One of [`IRQ_MODE_AUTO`] / [`IRQ_MODE_LEGACY`] / [`IRQ_MODE_APIC`].
+    pub irq_mode: u32,
+    /// One of [`POST_ACTION_NONE`] / [`POST_ACTION_POWEROFF`] /
+    /// [`POST_ACTION_REBOOT`].
+    pub post_action: u32,
 }
 
 /// Compile-time guard: the BIOS boot loader (`bios/stage2.rs`) writes this
@@ -138,7 +162,9 @@ const _: () = {
     assert!(core::mem::offset_of!(BootConfig, acpi_rsdp) == 80);
     assert!(core::mem::offset_of!(BootConfig, kernel_base) == 88);
     assert!(core::mem::offset_of!(BootConfig, kernel_entry) == 96);
-    assert!(core::mem::size_of::<BootConfig>() == 104);
+    assert!(core::mem::offset_of!(BootConfig, irq_mode) == 104);
+    assert!(core::mem::offset_of!(BootConfig, post_action) == 108);
+    assert!(core::mem::size_of::<BootConfig>() == 112);
 };
 
 /// UEFI `EFI_MEMORY_DESCRIPTOR` as returned by `GetMemoryMap`.

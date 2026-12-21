@@ -257,6 +257,7 @@ pub fn init() {
     reset_ring();
 
     kprintln!("[kernel] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed");
+    crate::report!("input.ps2_irq", "1");
 }
 
 /// IRQ1 handler: read one byte from the controller and decode make/break into
@@ -318,6 +319,8 @@ pub fn selftest() -> Result<(), &'static str> {
     kprintln!(
         "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
     );
+    crate::report!("input.selftest", "ok");
+    crate::report!("input.queue_capacity", "{}", QUEUE_CAPACITY);
     Ok(())
 }
 

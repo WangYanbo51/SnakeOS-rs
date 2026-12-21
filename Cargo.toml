@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["boot-abi", "loader", "kernel"]
+members = ["boot-abi", "loader", "kernel", "demo"]
 
 [workspace.package]
 version = "0.1.0"

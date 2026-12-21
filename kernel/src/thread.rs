@@ -576,8 +576,8 @@ pub fn yield_now() {
 }
 
 /// Block the current thread until the monotonic tick counter reaches
-/// `wake_tick`. Used by `time::sleep_ticks` / `sleep_ms` / `wait_until_us`;
-/// the timer IRQ moves the thread back to the ready queue (`on_tick`).
+/// `wake_tick`; the timer IRQ moves the thread back to the ready queue
+/// (`on_tick`).
 pub fn block_until_tick(wake_tick: u64) {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is touched with IF=0; the thread is not linked
@@ -589,6 +589,33 @@ pub fn block_until_tick(wake_tick: u64) {
         }
     }
     cpu::irq_restore(was);
+}
+
+/// Block the calling thread until the monotonic clock reaches
+/// `deadline_us`. Scheduler-side sleep primitive: other runnable threads and
+/// the idle thread run while it sleeps.
+pub fn wait_until_us(deadline_us: u64) {
+    loop {
+        if time::uptime_us() >= deadline_us {
+            return;
+        }
+        let wake_tick = deadline_us.saturating_add(999) / 1000;
+        block_until_tick(wake_tick);
+    }
+}
+
+/// Block the calling thread for `n` timer ticks (1 tick = 1 ms).
+pub fn sleep_ticks(n: u64) {
+    if n == 0 {
+        return;
+    }
+    let wake = time::ticks().saturating_add(n);
+    block_until_tick(wake);
+}
+
+/// Block the calling thread for `ms` milliseconds.
+pub fn sleep_ms(ms: u64) {
+    sleep_ticks(ms);
 }
 
 /// Block the current thread indefinitely until `wake(tid)` is called. Used
@@ -1191,6 +1218,8 @@ pub fn selftest() -> Result<(), &'static str> {
         expected_reclaimed,
         after.switches - base.switches
     );
+    crate::report!("thread.context", "ok");
+    crate::report!("thread.selftest", "ok");
     Ok(())
 }
 
@@ -1278,7 +1307,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     while SPIN_STARTED.load(Ordering::Relaxed) < 2 {
         yield_now();
     }
-    time::sleep_ticks(PREEMPT_SLEEP_TICKS);
+    sleep_ticks(PREEMPT_SLEEP_TICKS);
     SPIN_STOP.store(1, Ordering::Relaxed);
     join(a).map_err(|_| "preempt selftest: join a failed")?;
     join(b).map_err(|_| "preempt selftest: join b failed")?;
@@ -1304,6 +1333,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
         switches,
         PREEMPT_SLEEP_TICKS
     );
+    crate::report!("thread.preempt", "ok");
 
     // ---- 2. FPU/SSE state preserved across preemption ---------------------
     FPU_STOP.store(0, Ordering::Relaxed);
@@ -1313,7 +1343,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     let sw_before = stats().switches;
     let fa = spawn(fpu_worker_a).map_err(|_| "preempt selftest: spawn fpu a failed")?;
     let fb = spawn(fpu_worker_b).map_err(|_| "preempt selftest: spawn fpu b failed")?;
-    time::sleep_ticks(FPU_SLEEP_TICKS);
+    sleep_ticks(FPU_SLEEP_TICKS);
     FPU_STOP.store(1, Ordering::Relaxed);
     join(fa).map_err(|_| "preempt selftest: join fpu a failed")?;
     join(fb).map_err(|_| "preempt selftest: join fpu b failed")?;
@@ -1335,11 +1365,12 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
         c0,
         c1
     );
+    crate::report!("thread.fpu", "ok");
 
     // ---- 3. blocking sleep + idle thread ----------------------------------
     let idle0 = idle_loops();
     let t0 = time::ticks();
-    time::sleep_ms(SLEEP_TEST_TICKS);
+    sleep_ms(SLEEP_TEST_TICKS);
     let t1 = time::ticks();
     let idle1 = idle_loops();
     let delta = t1.wrapping_sub(t0);
@@ -1355,6 +1386,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
         delta,
         idle1 - idle0
     );
+    crate::report!("thread.sleep", "ok");
 
     let after = stats();
     if after.live != base.live || after.stack_bytes_live != base.stack_bytes_live {
@@ -1364,6 +1396,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
         "[kernel] thread: preemptive scheduler active (slice {} ms, per-thread fxsave, blocking sleep)",
         TIME_SLICE_TICKS
     );
+    crate::report!("thread.sched", "ok");
     Ok(())
 }
 
@@ -1471,6 +1504,7 @@ pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
     kprintln!(
         "[kernel] thread: stack guard ok (guard page non-present, write fault err=0x2 caught, stack WB RW NX, unmapped on join)"
     );
+    crate::report!("thread.guard", "ok");
 
     // ---- 2. detach --------------------------------------------------------
     DETACH_STARTED.store(0, Ordering::Relaxed);
@@ -1540,6 +1574,7 @@ pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
     kprintln!(
         "[kernel] thread: detach ok (auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed)"
     );
+    crate::report!("thread.detach", "ok");
     Ok(())
 }
 
@@ -1648,7 +1683,7 @@ fn stress_worker(slot: usize, seed: f64) {
             2 => yield_now(),
             3 => {
                 let n = 1 + ((rng >> 16) % 3);
-                time::sleep_ticks(n);
+                sleep_ticks(n);
             }
             4 => {
                 // Busy spin without yielding: only tick preemption can switch.
@@ -1760,6 +1795,7 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
         first_tid,
         last_tid
     );
+    crate::report!("thread.churn", "ok");
 
     // ---- 2. mixed random-ish preemption stress ----------------------------
     STRESS_STOP.store(0, Ordering::Relaxed);
@@ -1797,7 +1833,7 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
     }
     // Main sleeps in small slices while the workers run preemptively.
     while time::ticks().wrapping_sub(t0) < STRESS_TICKS {
-        time::sleep_ms(10);
+        sleep_ms(10);
     }
     let t1 = time::ticks();
     STRESS_STOP.store(1, Ordering::Relaxed);
@@ -1861,5 +1897,6 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
         heap_ops,
         children
     );
+    crate::report!("thread.stress", "ok");
     Ok(())
 }

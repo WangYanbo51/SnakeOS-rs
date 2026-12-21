@@ -18,7 +18,6 @@ use crate::acpi::AcpiInfo;
 use crate::cpu;
 use crate::heap;
 use crate::kprintln;
-use crate::sync::SpinLock;
 use crate::vmem::{self, MapFlags, MemType};
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
@@ -37,7 +36,6 @@ const ACCESS_ECAM: u8 = 2;
 static ACCESS: AtomicU8 = AtomicU8::new(ACCESS_NONE);
 /// ECAM virtual base per bus (0 = not mapped).
 static ECAM_BUS_VA: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-static DEVICES: SpinLock<Vec<PciDevice>> = SpinLock::new(Vec::new());
 
 pub const CAP_MSI: u8 = 0x05;
 #[allow(dead_code)]
@@ -264,13 +262,23 @@ pub fn disable_intx(addr: PciAddr) {
     update_command(addr, CMD_INTX_DISABLE, 0);
 }
 
-/// Capability offset for `id` on the enumerated function at `addr`.
+/// Capability offset for `id` on the function at `addr`, read straight from
+/// the config-space capability list (no device-model state involved).
 pub fn cap_offset(addr: PciAddr, id: u8) -> Option<u8> {
-    DEVICES
-        .lock()
-        .iter()
-        .find(|d| d.addr == addr)
-        .and_then(|d| d.find_cap(id))
+    if read16(addr, 0x06) & (1 << 4) == 0 {
+        return None;
+    }
+    let mut ptr = read8(addr, 0x34);
+    let mut guard = 0u32;
+    while ptr != 0 && guard < 48 {
+        let cap_id = read8(addr, ptr);
+        if cap_id == id {
+            return Some(ptr);
+        }
+        ptr = read8(addr, ptr + 1);
+        guard += 1;
+    }
+    None
 }
 
 /// Program the MSI capability of `addr` to deliver `vector` to the local APIC
@@ -514,7 +522,7 @@ fn scan_caps(addr: PciAddr, header_type: u8) -> Vec<Cap> {
 ///
 /// Must run after `heap::init` and `thread::init` (uses `heap::with_phys` to
 /// map ECAM and a `SpinLock` for the device table).
-pub fn init(root: u64, acpi: &AcpiInfo) -> Result<(), &'static str> {
+pub fn init(root: u64, acpi: &AcpiInfo) -> Result<Vec<PciDevice>, &'static str> {
     let mut ecam_ok = false;
     if acpi.has_mcfg && acpi.mcfg_base != 0 {
         if let Some(va) = map_ecam_bus(root, acpi.mcfg_base, 0) {
@@ -614,34 +622,29 @@ pub fn init(root: u64, acpi: &AcpiInfo) -> Result<(), &'static str> {
             msix += 1;
         }
     }
-    *DEVICES.lock() = devs;
     kprintln!(
         "[kernel] pci: enumerated {} device(s) ({} with MSI, {} with MSI-X)",
         n,
         msi,
         msix
     );
-    Ok(())
-}
-
-/// Run `f` with the enumerated device table (interrupts disabled inside).
-#[allow(dead_code)]
-pub fn with_devices<R>(f: impl FnOnce(&[PciDevice]) -> R) -> R {
-    let devs = DEVICES.lock();
-    f(&devs)
-}
-
-/// Number of enumerated PCI functions.
-#[allow(dead_code)]
-pub fn count() -> usize {
-    DEVICES.lock().len()
+    crate::report!("pci.access", "{}", if ecam_ok { "ecam" } else { "legacy" });
+    crate::report!("pci.devices", "{}", n);
+    crate::report!("pci.msi", "{}", msi);
+    crate::report!("pci.msix", "{}", msix);
+    if ecam_ok {
+        crate::report!("pci.ecam_base", "{:#x}", acpi.mcfg_base);
+        crate::report!("pci.ecam_segments", "{}", acpi.mcfg_segments);
+    }
+    // The enumerated table is handed to `device::init`, which becomes the
+    // single persistent owner of device state.
+    Ok(devs)
 }
 
 /// Self-test: ECAM and legacy config reads must agree, and the stored BAR and
 /// capability data must be internally consistent (restored values, power-of-two
 /// sizes, aligned bases, unique terminating capability chain).
-pub fn selftest() -> Result<(), &'static str> {
-    let devs = DEVICES.lock();
+pub fn selftest(devs: &[PciDevice]) -> Result<(), &'static str> {
     if devs.is_empty() {
         return Err("pci selftest: no devices enumerated");
     }
@@ -747,5 +750,6 @@ pub fn selftest() -> Result<(), &'static str> {
         "[kernel] pci: config ok (ecam vs legacy match, {} devices, BAR/cap sane)",
         devs.len()
     );
+    crate::report!("pci.selftest", "ok");
     Ok(())
 }
