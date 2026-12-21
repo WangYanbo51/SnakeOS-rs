@@ -358,10 +358,24 @@ try {
             Add-Check $checks "irq: MSI delivery via edu (vector 48, 2 interrupts)" `
                 ((Rep $rep "irq.msi") -eq "ok" -and (Rep $rep "irq.msi_hits") -eq "2")
             $hasMsix = (RepNum $rep "pci.msix") -gt 0
-            $msixOk = if ($hasMsix) { (Rep $rep "irq.msix") -eq "table_ok" } else { (Rep $rep "irq.msix") -eq "no_device" }
-            Add-Check $checks "irq: MSI-X table programmed/restored (or skipped when no MSI-X device)" $msixOk
+            $msixOk = if ($hasMsix) { (Rep $rep "irq.msix") -eq "table_ok" -or (Rep $rep "irq.msix") -eq "skipped_bound" } else { (Rep $rep "irq.msix") -eq "no_device" }
+            Add-Check $checks "irq: MSI-X table programmed/restored (or skipped when no unbound MSI-X device)" $msixOk
         }
         Add-Check $checks "irq: vector pool ownership self-test" ((Rep $rep "irq.selftest") -eq "ok" -and (Rep $rep "irq.vector_base") -eq "48" -and (Rep $rep "irq.vector_count") -eq "16")
+
+        # ---- xHCI (stage 5b) ------------------------------------------------
+        Add-Check $checks "xhci: controller present, reset/running, No-Op ok" `
+            ((Rep $rep "xhci.present") -eq "1" -and (Rep $rep "xhci.reset") -eq "ok" -and (Rep $rep "xhci.state") -eq "running" -and (Rep $rep "xhci.noop") -eq "ok" -and (Rep $rep "xhci.selftest") -eq "ok")
+        Add-Check $checks "xhci: capability registers sane (slots/ports/intrs/ctx)" `
+            ((RepNum $rep "xhci.slots") -gt 0 -and (RepNum $rep "xhci.ports") -gt 0 -and (RepNum $rep "xhci.intrs") -gt 0 -and ((Rep $rep "xhci.ctx_size") -eq "32" -or (Rep $rep "xhci.ctx_size") -eq "64") -and (Rep $rep "xhci.version") -ne $null)
+        if ($mode.Backend -eq "legacy") {
+            Add-Check $checks "xhci: polled mode on legacy PIC backend (no MSI/MSI-X)" `
+                ((Rep $rep "xhci.irq") -eq "none" -and (RepNum $rep "xhci.irq_hits") -eq 0)
+        } else {
+            Add-Check $checks "xhci: MSI-X/MSI vector delivered (vector in 48..63, irq hits > 0)" `
+                (((Rep $rep "xhci.irq") -eq "msix" -or (Rep $rep "xhci.irq") -eq "msi") -and (RepNum $rep "xhci.vector") -ge 48 -and (RepNum $rep "xhci.vector") -le 63 -and (RepNum $rep "xhci.irq_hits") -gt 0)
+        }
+        Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
 
         # ---- input / timer / keys -------------------------------------------
         Add-Check $checks "input: PS/2 keyboard on IRQ1 initialised" ((Rep $rep "input.ps2_irq") -eq "1")

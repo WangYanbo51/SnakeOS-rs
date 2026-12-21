@@ -120,26 +120,37 @@ pub fn selftest() -> Result<()> {
     let hits = edu_msi_selftest()?;
 
     // ---- MSI-X: program entry 0 on the first device that exposes MSI-X ----
-    let msix_target = device::with_devices(|devs| {
+    // Devices bound to a driver (e.g. xHCI) own their MSI-X table, so the
+    // self-test only touches unbound devices; `any_msix` distinguishes
+    // "no MSI-X hardware" from "every MSI-X device is owned by a driver".
+    let (msix_target, any_msix) = device::with_devices(|devs| {
+        let mut any = false;
         for d in devs.iter() {
             let Some(info) = pci::msix_info(d.pci) else {
                 continue;
             };
+            any = true;
+            if d.state == DeviceState::Bound {
+                continue;
+            }
             let Some(region) = d.find_mmio(info.table_bar) else {
                 continue;
             };
             let end = info.table_offset as u64 + (info.entries as u64) * 16;
             if end <= region.len {
-                return Some((
-                    d.pci,
-                    d.vendor,
-                    d.device,
-                    region.va + info.table_offset as u64,
-                    info.entries,
-                ));
+                return (
+                    Some((
+                        d.pci,
+                        d.vendor,
+                        d.device,
+                        region.va + info.table_offset as u64,
+                        info.entries,
+                    )),
+                    any,
+                );
             }
         }
-        None
+        (None, any)
     });
 
     let msix_note: &'static str;
@@ -203,6 +214,10 @@ pub fn selftest() -> Result<()> {
         );
         msix_note = "msi-x table ok";
         crate::report!("irq.msix", "table_ok");
+    } else if any_msix {
+        kprintln!("[kernel] irq: msi-x skipped (all MSI-X devices bound to drivers)");
+        msix_note = "msi-x skipped (all MSI-X devices bound to drivers)";
+        crate::report!("irq.msix", "skipped_bound");
     } else {
         kprintln!("[kernel] irq: msi-x skipped (no MSI-X device)");
         msix_note = "msi-x skipped (no MSI-X device)";

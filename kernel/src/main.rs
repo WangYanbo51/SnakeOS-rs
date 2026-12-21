@@ -389,6 +389,13 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     selftest!(drivers::selftest());
     selftest!(dma::selftest());
 
+    // Start probed drivers that need a thread context with interrupts enabled
+    // (xHCI controller reset/rings/MSI-X + No-Op). Runs after the self-tests
+    // because they expect an empty device vector pool and a balanced DMA pool.
+    if let Err(e) = drivers::init() {
+        fatal(e);
+    }
+
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
     let mut host = KernelHost::new(&mut gfx, cfg, &info);

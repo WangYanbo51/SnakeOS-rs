@@ -181,6 +181,11 @@ def main():
         metavar="SPEC",
         help="extra QEMU -device spec appended to the command line (repeatable), e.g. --extra-device nvme --extra-device qemu-xhci",
     )
+    ap.add_argument(
+        "--no-xhci",
+        action="store_true",
+        help="do not attach the qemu-xhci controller (tests the no-controller path)",
+    )
     args = ap.parse_args()
     if args.bios:
         args.iso = True
@@ -262,6 +267,10 @@ def main():
         "-serial", "chardev:com1",
         "-monitor", f"tcp:127.0.0.1:{MON_PORT},server,nowait",
     ]
+    if not args.no_xhci:
+        # xHCI controller for the stage 5b driver skeleton. No USB devices are
+        # attached by default; stages 5c/5d add usb-kbd/usb-mouse on xhci.0.
+        cmd += ["-device", "qemu-xhci,id=xhci"]
     for spec in args.extra_device:
         cmd += ["-device", spec]
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]

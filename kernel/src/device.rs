@@ -61,7 +61,6 @@ pub struct Device {
     pub device: u16,
     pub class: u8,
     pub subclass: u8,
-    #[allow(dead_code)]
     pub prog_if: u8,
     /// Human-readable class name (e.g. "ahci", "display", "host-bridge").
     pub name: &'static str,
@@ -98,6 +97,8 @@ pub enum MatchRule {
     VendorDevice(u16, u16),
     /// `class:subclass` wildcard: matches any vendor/device of that class.
     Class(u8, u8),
+    /// `class:subclass` plus programming interface (e.g. xHCI 0c:03:30).
+    ClassProgIf(u8, u8, u8),
 }
 
 /// A registered driver: match rule + probe callback.
@@ -140,10 +141,18 @@ pub fn register_driver(driver: Driver) -> Result<()> {
 }
 
 /// Pure match test for a rule against a device identity.
-pub fn matches(rule: MatchRule, vendor: u16, device: u16, class: u8, subclass: u8) -> bool {
+pub fn matches(
+    rule: MatchRule,
+    vendor: u16,
+    device: u16,
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
+) -> bool {
     match rule {
         MatchRule::VendorDevice(v, d) => vendor == v && device == d,
         MatchRule::Class(c, s) => class == c && subclass == s,
+        MatchRule::ClassProgIf(c, s, p) => class == c && subclass == s && prog_if == p,
     }
 }
 
@@ -153,7 +162,7 @@ pub fn matches(rule: MatchRule, vendor: u16, device: u16, class: u8, subclass: u
 /// probe and `Err(probe_error)` when the probe failed (state becomes `Failed`).
 fn bind_device(dev: &mut Device, drivers: &[Driver]) -> Result<Option<&'static str>> {
     for drv in drivers {
-        if matches(drv.rule, dev.vendor, dev.device, dev.class, dev.subclass) {
+        if matches(drv.rule, dev.vendor, dev.device, dev.class, dev.subclass, dev.prog_if) {
             dev.driver = Some(drv.name);
             match (drv.probe)(dev) {
                 Ok(()) => {
@@ -452,20 +461,26 @@ pub fn selftest() -> Result<()> {
     let base_in_use = interrupts::vectors_in_use();
 
     // ---- 1. match rules and probe binding ---------------------------------
-    if !matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1001, 0x01, 0x00) {
+    if !matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1001, 0x01, 0x00, 0x00) {
         return Err(Error::corrupt("device selftest: exact match missed"));
     }
-    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1002, 0x01, 0x00) {
+    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1002, 0x01, 0x00, 0x00) {
         return Err(Error::corrupt("device selftest: exact match accepted wrong device"));
     }
-    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x8086, 0x1001, 0x01, 0x00) {
+    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x8086, 0x1001, 0x01, 0x00, 0x00) {
         return Err(Error::corrupt("device selftest: exact match accepted wrong vendor"));
     }
-    if !matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x06) {
+    if !matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x06, 0x01) {
         return Err(Error::corrupt("device selftest: class wildcard missed"));
     }
-    if matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x05) {
+    if matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x05, 0x01) {
         return Err(Error::corrupt("device selftest: class wildcard accepted wrong subclass"));
+    }
+    if !matches(MatchRule::ClassProgIf(0x0C, 0x03, 0x30), 0x1B36, 0x000D, 0x0C, 0x03, 0x30) {
+        return Err(Error::corrupt("device selftest: class+prog_if rule missed"));
+    }
+    if matches(MatchRule::ClassProgIf(0x0C, 0x03, 0x30), 0x8086, 0x293A, 0x0C, 0x03, 0x20) {
+        return Err(Error::corrupt("device selftest: class+prog_if rule accepted wrong prog_if"));
     }
 
     let drivers = [
