@@ -396,7 +396,7 @@ impl Layout {
         let top_h = 42;
         let panel_x = 20;
         let panel_y = top_h + 12;
-        let panel_h = 229;
+        let panel_h = 248;
         let footer_h = 34;
         let pf_x = 20;
         let pf_y = panel_y + panel_h + 12;
@@ -627,6 +627,20 @@ fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: 
         interrupts::Backend::Pic => "PIC 8259 + PIT 1000 Hz (compatibility backend)",
     };
     gfx.draw_text(value_x, y as usize, 1, TEXT, irq_desc);
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "pci");
+    let ds = device::stats();
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} device(s)   {} MMIO / {} IO region(s)   {} bound   {} irq vectors   {} dma buf(s)",
+        ds.total,
+        ds.mmio_regions,
+        ds.io_regions,
+        ds.bound,
+        ds.vectors_in_use,
+        dma::live_buffers()
+    );
 
     // ---- play field -------------------------------------------------------
     gfx.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);

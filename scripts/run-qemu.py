@@ -146,6 +146,13 @@ def main():
         action="store_true",
         help="keep QEMU running after the kernel reaches the demo loop; wait until the window is closed or Ctrl+C",
     )
+    ap.add_argument(
+        "--extra-device",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="extra QEMU -device spec appended to the command line (repeatable), e.g. --extra-device nvme --extra-device qemu-xhci",
+    )
     args = ap.parse_args()
     if args.bios:
         args.iso = True
@@ -213,6 +220,8 @@ def main():
         "-serial", "chardev:com1",
         "-monitor", f"tcp:127.0.0.1:{MON_PORT},server,nowait",
     ]
+    for spec in args.extra_device:
+        cmd += ["-device", spec]
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
     print("[run] " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

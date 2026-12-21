@@ -16,6 +16,7 @@
 //! engine when that device is present.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
@@ -25,6 +26,15 @@ use crate::mem::DmaRegion;
 
 /// Highest physical address a 32-bit DMA device can reach (exclusive).
 const DMA32_LIMIT: u64 = 0x1_0000_0000;
+
+/// Number of `DmaBuffer`s currently alive (status screen).
+static LIVE_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live DMA buffers (allocated with `alloc`/`alloc_aligned`/`alloc_bytes` and
+/// not yet freed).
+pub fn live_buffers() -> usize {
+    LIVE_BUFFERS.load(Ordering::Relaxed)
+}
 
 /// A contiguous, page-aligned physical buffer below 4 GiB, owned by a driver
 /// and usable for device DMA.
@@ -38,6 +48,7 @@ impl DmaBuffer {
         let region = heap::with_phys(|phys| DmaRegion::alloc(phys, pages))
             .ok_or("dma: physical allocator unavailable")?
             .ok_or("dma: no contiguous pages below 4 GiB")?;
+        LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { region })
     }
 
@@ -47,6 +58,7 @@ impl DmaBuffer {
         let region = heap::with_phys(|phys| DmaRegion::alloc_aligned(phys, pages, align))
             .ok_or("dma: physical allocator unavailable")?
             .ok_or("dma: no aligned contiguous pages below 4 GiB")?;
+        LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { region })
     }
 
@@ -94,7 +106,10 @@ impl DmaBuffer {
     pub fn free(self) -> Result<(), &'static str> {
         let region = self.region;
         match heap::with_phys(move |phys| region.free(phys)) {
-            Some(true) => Ok(()),
+            Some(true) => {
+                LIVE_BUFFERS.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            }
             Some(false) => Err("dma: free rejected by allocator"),
             None => Err("dma: physical allocator unavailable"),
         }
@@ -195,6 +210,7 @@ fn free_pages() -> Result<usize, &'static str> {
 /// Runs with interrupts enabled (uses blocking waits); logs on success.
 pub fn selftest() -> Result<(), &'static str> {
     let baseline = free_pages()?;
+    let baseline_live = live_buffers();
 
     // ---- DmaBuffer: 1, 4 and 16 contiguous pages below 4 GiB -------------
     for pages in [1usize, 4, 16] {
@@ -316,6 +332,9 @@ pub fn selftest() -> Result<(), &'static str> {
     buf.free()?;
     if free_pages()? != baseline {
         return Err("dma: pool not balanced after scatter test");
+    }
+    if live_buffers() != baseline_live {
+        return Err("dma: live buffer count not balanced after frees");
     }
 
     for d in [
