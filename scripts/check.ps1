@@ -288,6 +288,14 @@ try {
             Name = "thread: detach (auto-reap on exit, immediate reap after exit, misuse rejected)"
             Pass = (Test-Marker $text "\[kernel\] thread: detach ok \(auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed\)")
         })
+        [void]$checks.Add(@{
+            Name = "thread: tid churn (100 spawn/join, tids strictly increasing, stack slots reused, no heap growth)"
+            Pass = (Test-Marker $text "\[kernel\] thread: tid churn ok \(100 threads spawned/joined, tids \d+\.\.\d+ strictly increasing, stack slots reused, no heap growth\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: mixed preemption stress (yield/sleep/spin/FPU/heap/nested children, 0 failures)"
+            Pass = (Test-Marker $text "\[kernel\] thread: stress ok \(4 mixed threads, 20\d\d ticks, [1-9]\d* switches, [1-9]\d* f64 checks, [1-9]\d* heap churn, [1-9]\d* nested children, 0 failures\)")
+        })
 
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{

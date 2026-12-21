@@ -293,7 +293,6 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         interrupts::Backend::Apic => "60 fps LAPIC timer, PS/2 via IOAPIC GSI1, interrupts on",
         interrupts::Backend::Pic => "60 fps PIT timer, PS/2 IRQ1 keyboard, interrupts on",
     };
-    kprintln!("[kernel] entering demo loop ({})", loop_note);
 
     let info = Info {
         descriptors: summary.descriptors,
@@ -321,6 +320,14 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     if let Err(e) = thread::selftest_stack_and_detach() {
         fatal(e);
     }
+    // Tid uniqueness / stack-slot reuse churn and mixed preemption stress.
+    if let Err(e) = thread::selftest_churn_and_stress() {
+        fatal(e);
+    }
+    // Logged only once every self-test has finished, so test harnesses that
+    // key off this marker (demo loop / screenshots / key injection) observe
+    // the running demo loop rather than the self-tests.
+    kprintln!("[kernel] entering demo loop ({})", loop_note);
     run_demo(&mut gfx, cfg, &info)
 }
 
