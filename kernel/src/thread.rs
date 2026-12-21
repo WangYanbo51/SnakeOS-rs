@@ -104,6 +104,16 @@ pub struct Thread {
     /// Set by `detach`: reclaim automatically on exit instead of waiting for
     /// `join`.
     detached: bool,
+    /// Number of IRQ-safe spinlocks currently held by this thread. Must be 0
+    /// whenever the thread blocks or switches away (a spinlock keeps IF=0,
+    /// which is CPU-wide state and would leak into the next thread).
+    lock_depth: u32,
+    /// True while this thread is linked into `Scheduler.sleep_head` (timed
+    /// waits); cleared by the timer expiry path and by `wake`.
+    in_sleep_list: bool,
+    /// Set by `wake` when a blocked thread is made runnable externally; a
+    /// timed wait uses this to distinguish a signal from a timeout.
+    woken_externally: bool,
     /// Intrusive ready-queue link.
     ready_next: *mut Thread,
     /// Intrusive sleep-list link.
@@ -387,6 +397,9 @@ unsafe fn make_tcb(
         entry: Some(entry),
         is_idle,
         detached: false,
+        lock_depth: 0,
+        in_sleep_list: false,
+        woken_externally: false,
         ready_next: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
         wake_tick: 0,
@@ -410,6 +423,9 @@ pub fn init(root: u64) -> Result<(), &'static str> {
         entry: None,
         is_idle: false,
         detached: false,
+        lock_depth: 0,
+        in_sleep_list: false,
+        woken_externally: false,
         ready_next: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
         wake_tick: 0,
@@ -486,10 +502,15 @@ unsafe fn ready_pop_front(s: *mut Scheduler) -> *mut Thread {
 /// SAFETY: caller holds IF=0 and `s` is the scheduler; no `&mut` to scheduler
 /// state may be alive across the switch.
 unsafe fn schedule_locked(s: *mut Scheduler) {
+    let cur = (*s).current;
+    // A spinlock keeps interrupts disabled; switching away while holding one
+    // would leak IF=0 into the next thread (and the lock would stay locked).
+    if !cur.is_null() && (*cur).lock_depth != 0 {
+        panic!("sync: context switch while holding a spinlock");
+    }
     // Reclaim detached threads that exited earlier; they are no longer on the
     // CPU, so their stacks and TCBs can be freed here. Allocation-free.
     reap_detached(s);
-    let cur = (*s).current;
     if (*cur).state == State::Running && !(*cur).is_idle {
         (*cur).state = State::Ready;
         ready_push_back(s, cur);
@@ -554,7 +575,7 @@ pub fn yield_now() {
     cpu::irq_restore(was);
 }
 
-/// Block the calling thread until the monotonic tick counter reaches
+/// Block the current thread until the monotonic tick counter reaches
 /// `wake_tick`. Used by `time::sleep_ticks` / `sleep_ms` / `wait_until_us`;
 /// the timer IRQ moves the thread back to the ready queue (`on_tick`).
 pub fn block_until_tick(wake_tick: u64) {
@@ -563,22 +584,166 @@ pub fn block_until_tick(wake_tick: u64) {
     // anywhere else while running.
     unsafe {
         let s = SCHED.0.get();
-        if (*s).current.is_null() {
-            cpu::irq_restore(was);
-            return;
+        if !(*s).current.is_null() {
+            let _ = block_locked(s, Some(wake_tick));
         }
-        if wake_tick <= time::ticks() {
-            cpu::irq_restore(was);
-            return;
-        }
-        let cur = (*s).current;
-        (*cur).state = State::Blocked;
-        (*cur).wake_tick = wake_tick;
-        (*cur).sleep_next = (*s).sleep_head;
-        (*s).sleep_head = cur;
-        schedule_locked(s);
     }
     cpu::irq_restore(was);
+}
+
+/// Block the current thread indefinitely until `wake(tid)` is called. Used
+/// by sleepable synchronization primitives (mutex, semaphore, completion).
+pub fn block_current() {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is touched with IF=0.
+    unsafe {
+        let s = SCHED.0.get();
+        if !(*s).current.is_null() {
+            let _ = block_locked(s, None);
+        }
+    }
+    cpu::irq_restore(was);
+}
+
+/// Block the current thread until `wake(tid)` is called (returns `true`) or
+/// until `wake_tick` is reached (returns `false`). Must be called with
+/// interrupts disabled (it is used inside synchronization critical sections);
+/// returns with interrupts still disabled. The caller's lock-free critical
+/// section remains atomic because no other thread can run before the switch.
+pub fn block_until_or_wake(wake_tick: u64) -> bool {
+    if cpu::interrupts_enabled() {
+        panic!("thread: block_until_or_wake requires interrupts disabled");
+    }
+    // SAFETY: called with IF=0; the current thread is running.
+    unsafe {
+        let s = SCHED.0.get();
+        block_locked(s, Some(wake_tick))
+    }
+}
+
+/// Core blocking step. `deadline = None` blocks indefinitely; `Some(tick)`
+/// wakes on `wake(tid)` or when `tick` arrives. Returns true when woken
+/// externally (signal), false on timeout or when the deadline already passed.
+/// Caller holds IF=0; returns with IF=0.
+///
+/// SAFETY: `s` is the scheduler and `s.current` is non-null.
+unsafe fn block_locked(s: *mut Scheduler, deadline: Option<u64>) -> bool {
+    let cur = (*s).current;
+    if let Some(t) = deadline {
+        if t <= time::ticks() {
+            return false;
+        }
+    }
+    (*cur).state = State::Blocked;
+    (*cur).wake_tick = deadline.unwrap_or(u64::MAX);
+    (*cur).woken_externally = false;
+    (*cur).in_sleep_list = false;
+    if deadline.is_some() {
+        (*cur).sleep_next = (*s).sleep_head;
+        (*s).sleep_head = cur;
+        (*cur).in_sleep_list = true;
+    }
+    schedule_locked(s);
+    (*cur).woken_externally
+}
+
+/// Make a `Blocked` thread runnable again, removing it from the sleep list if
+/// it was waiting with a deadline. Returns true when the thread was blocked.
+/// Performs no allocation and is safe from IRQ context.
+pub fn wake(tid: u64) -> bool {
+    let was = cpu::irq_save();
+    let woke = unsafe {
+        let s = SCHED.0.get();
+        let pos = {
+            let threads = &(*s).threads;
+            threads.iter().position(|&t| (*t).tid == tid)
+        };
+        match pos {
+            None => false,
+            Some(pos) => {
+                let t = (&(*s).threads)[pos];
+                if (*t).state != State::Blocked {
+                    false
+                } else {
+                    if (*t).in_sleep_list {
+                        let mut prev: *mut Thread = ptr::null_mut();
+                        let mut p = (*s).sleep_head;
+                        while !p.is_null() {
+                            if p == t {
+                                if prev.is_null() {
+                                    (*s).sleep_head = (*t).sleep_next;
+                                } else {
+                                    (*prev).sleep_next = (*t).sleep_next;
+                                }
+                                break;
+                            }
+                            prev = p;
+                            p = (*p).sleep_next;
+                        }
+                        (*t).sleep_next = ptr::null_mut();
+                        (*t).in_sleep_list = false;
+                    }
+                    (*t).state = State::Ready;
+                    (*t).woken_externally = true;
+                    ready_push_back(s, t);
+                    true
+                }
+            }
+        }
+    };
+    cpu::irq_restore(was);
+    woke
+}
+
+/// Increment the calling thread's held-spinlock count (used by `sync`).
+pub fn lock_depth_enter() {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is stable with IF=0.
+    unsafe {
+        let s = SCHED.0.get();
+        if !(*s).current.is_null() {
+            (*(*s).current).lock_depth += 1;
+        }
+    }
+    cpu::irq_restore(was);
+}
+
+/// Decrement the calling thread's held-spinlock count (used by `sync`).
+pub fn lock_depth_leave() {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is stable with IF=0.
+    unsafe {
+        let s = SCHED.0.get();
+        if !(*s).current.is_null() {
+            let cur = (*s).current;
+            if (*cur).lock_depth > 0 {
+                (*cur).lock_depth -= 1;
+            }
+        }
+    }
+    cpu::irq_restore(was);
+}
+
+/// Number of IRQ-safe spinlocks currently held by the calling thread.
+pub fn lock_depth() -> u32 {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is stable with IF=0.
+    let d = unsafe {
+        let s = SCHED.0.get();
+        if (*s).current.is_null() {
+            0
+        } else {
+            (*(*s).current).lock_depth
+        }
+    };
+    cpu::irq_restore(was);
+    d
+}
+
+/// True when the calling thread holds no spinlock and may therefore block
+/// (sleep, wait on a mutex/semaphore/completion) safely.
+pub fn can_block() -> bool {
+    lock_depth() == 0
 }
 
 /// Called from the timer IRQ (IF=0) once per tick with the new tick count.
@@ -604,6 +769,8 @@ pub fn on_tick(now: u64) {
                     (*prev).sleep_next = next;
                 }
                 (*t).sleep_next = ptr::null_mut();
+                (*t).in_sleep_list = false;
+                (*t).woken_externally = false;
                 (*t).state = State::Ready;
                 ready_push_back(s, t);
             } else {

@@ -297,6 +297,28 @@ try {
             Pass = (Test-Marker $text "\[kernel\] thread: stress ok \(4 mixed threads, 20\d\d ticks, [1-9]\d* switches, [1-9]\d* f64 checks, [1-9]\d* heap churn, [1-9]\d* nested children, 0 failures\)")
         })
 
+        # ---- synchronization primitives (stage 3c) ---------------------------
+        [void]$checks.Add(@{
+            Name = "sync: IRQ-safe spinlock (IF=0 held, recursive rejected, nested restore, 4-thread counter)"
+            Pass = (Test-Marker $text "\[kernel\] sync: spinlock ok \(IF=0 held, recursive rejected, nested restore, 4 threads x 5000 increments = 20000\)")
+        })
+        [void]$checks.Add(@{
+            Name = "sync: mutex (4 threads x 200 lock+yield increments, contention blocking ok)"
+            Pass = (Test-Marker $text "\[kernel\] sync: mutex ok \(4 threads x 200 lock\+yield increments = 800, contention blocking ok\)")
+        })
+        [void]$checks.Add(@{
+            Name = "sync: semaphore (2 producers + 2 consumers, 200 items, capacity 4, checksum ok)"
+            Pass = (Test-Marker $text "\[kernel\] sync: semaphore ok \(2 producers \+ 2 consumers, 200 items, capacity 4, checksum ok\)")
+        })
+        [void]$checks.Add(@{
+            Name = "sync: completion (timeout returned false, 2 waiters woken by complete)"
+            Pass = (Test-Marker $text "\[kernel\] sync: completion ok \(timeout returned false after [1-9]\d* ticks, 2 waiters woken by complete\)")
+        })
+        [void]$checks.Add(@{
+            Name = "sync: misuse guards (recursive spinlock, sleep-with-lock, mutex in IRQ detected)"
+            Pass = (Test-Marker $text "\[kernel\] sync: misuse guards ok \(recursive spinlock, sleep-with-lock, mutex in IRQ context detected\)")
+        })
+
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
             Name = "vmem: double mapping (direct map + 2 aliases)"

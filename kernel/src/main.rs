@@ -32,6 +32,7 @@ mod interrupts;
 mod mem;
 mod paging;
 mod serial;
+mod sync;
 mod thread;
 mod time;
 mod vmem;
@@ -324,6 +325,11 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     if let Err(e) = thread::selftest_churn_and_stress() {
         fatal(e);
     }
+    // Synchronization primitives: IRQ-safe spinlock, mutex, semaphore,
+    // completion with timeout, misuse detection, contention/PC stress.
+    if let Err(e) = sync::selftest() {
+        fatal(e);
+    }
     // Logged only once every self-test has finished, so test harnesses that
     // key off this marker (demo loop / screenshots / key injection) observe
     // the running demo loop rather than the self-tests.
@@ -352,7 +358,7 @@ impl Layout {
         let top_h = 42;
         let panel_x = 20;
         let panel_y = top_h + 12;
-        let panel_h = 210;
+        let panel_h = 229;
         let footer_h = 34;
         let pf_x = 20;
         let pf_y = panel_y + panel_h + 12;
@@ -547,6 +553,18 @@ fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: 
         ts.exited,
         ts.switches,
         ts.stack_bytes_live >> 10
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "sync");
+    let ss = sync::stats();
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} spin locks, {} mutex locks, {} sem acquires, {} completion waits",
+        ss.spin_locks,
+        ss.mutex_locks,
+        ss.sem_acquires,
+        ss.comp_waits
     );
     y += row_step;
 
