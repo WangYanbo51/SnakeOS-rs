@@ -2,7 +2,10 @@
 """Run SnakeOS-rs under QEMU: build the disk/ISO image, boot, probe, capture.
 
 Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
-                   [--iso] [--bios] [--keys] [--interactive]
+                   [--iso] [--bios] [--keys] [--mouse] [--interactive]
+                   [--irq auto|legacy|apic] [--action poweroff|reboot]
+                   [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
+                   [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
 Firmware:
   default   OVMF (UEFI): pflash code + writable vars copy
@@ -101,9 +104,10 @@ def pack_image(iso=False):
 
 
 def parse_reports(text):
-    """Parse `[report] key=value` lines into (last-wins map, key-event list)."""
+    """Parse `[report] key=value` lines into (last-wins map, key events, mouse events)."""
     rep = {}
     key_events = []
+    mouse_events = []
     for line in text.splitlines():
         if not line.startswith("[report] "):
             continue
@@ -116,7 +120,21 @@ def parse_reports(text):
             parts = value.split(",")
             if len(parts) == 3:
                 key_events.append({"key": parts[0], "state": parts[1], "source": parts[2]})
-    return rep, key_events
+        elif key == "input.mouse":
+            parts = value.split(",")
+            if len(parts) == 4:
+                try:
+                    mouse_events.append(
+                        {
+                            "dx": int(parts[0]),
+                            "dy": int(parts[1]),
+                            "buttons": parts[2],
+                            "source": parts[3],
+                        }
+                    )
+                except ValueError:
+                    pass
+    return rep, key_events, mouse_events
 
 
 def write_summary(result):
@@ -186,9 +204,33 @@ def main():
         action="store_true",
         help="do not attach the qemu-xhci controller (tests the no-controller path)",
     )
+    ap.add_argument(
+        "--usb-kbd",
+        action="store_true",
+        help="attach a USB HID keyboard on xhci.0 (needs the xHCI controller)",
+    )
+    ap.add_argument(
+        "--usb-mouse",
+        action="store_true",
+        help="attach a USB HID mouse on xhci.0 (needs the xHCI controller)",
+    )
+    ap.add_argument(
+        "--no-ps2",
+        action="store_true",
+        help="pass the fw_cfg hint opt/snakeos/ps2=none so the kernel skips the "
+             "8042/PS/2 path (simulates a machine without PS/2 devices)",
+    )
+    ap.add_argument(
+        "--mouse",
+        action="store_true",
+        help="inject relative mouse moves + a left click through the QEMU monitor, "
+             "check decoded input.mouse events and the cursor screen diff",
+    )
     args = ap.parse_args()
     if args.bios:
         args.iso = True
+    if args.no_xhci and (args.usb_kbd or args.usb_mouse):
+        sys.exit("--usb-kbd/--usb-mouse need the qemu-xhci controller (drop --no-xhci)")
     result = {
         "firmware": "bios" if args.bios else "uefi",
         "iso": bool(args.iso),
@@ -196,11 +238,18 @@ def main():
         "irq_arg": args.irq,
         "x2apic_arg": bool(args.x2apic),
         "mem": args.mem,
+        "usb_kbd": bool(args.usb_kbd),
+        "usb_mouse": bool(args.usb_mouse),
+        "no_ps2": bool(args.no_ps2),
+        "mouse": bool(args.mouse),
         "qemu_exit": None,
         "ready": False,
         "keys_ok": True,
+        "mouse_ok": True,
         "key_events": [],
+        "mouse_events": [],
         "screen_diff": None,
+        "mouse_diff": None,
         "report": {},
     }
 
@@ -234,6 +283,8 @@ def main():
         cmd += ["-fw_cfg", f"name=opt/snakeos/mode,string={args.irq}"]
     if args.action:
         cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={args.action}"]
+    if args.no_ps2:
+        cmd += ["-fw_cfg", "name=opt/snakeos/ps2,string=none"]
     if args.bios:
         print("[run] firmware: SeaBIOS (legacy BIOS boot, El Torito floppy emulation)")
     else:
@@ -268,9 +319,13 @@ def main():
         "-monitor", f"tcp:127.0.0.1:{MON_PORT},server,nowait",
     ]
     if not args.no_xhci:
-        # xHCI controller for the stage 5b driver skeleton. No USB devices are
-        # attached by default; stages 5c/5d add usb-kbd/usb-mouse on xhci.0.
+        # xHCI controller; USB HID devices are only attached on request so the
+        # default regression keeps exercising the PS/2-only path.
         cmd += ["-device", "qemu-xhci,id=xhci"]
+        if args.usb_kbd:
+            cmd += ["-device", "usb-kbd,bus=xhci.0"]
+        if args.usb_mouse:
+            cmd += ["-device", "usb-mouse,bus=xhci.0"]
     for spec in args.extra_device:
         cmd += ["-device", spec]
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
@@ -278,6 +333,7 @@ def main():
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     ok = False
     keys_ok = True
+    mouse_ok = True
     mon = None
     expected_source = "BIOS" if args.bios else "UEFI"
     if args.action:
@@ -292,7 +348,7 @@ def main():
         data = ""
         if os.path.exists(serial_log):
             data = open(serial_log, "rb").read().decode("utf-8", "replace")
-        rep, _ = parse_reports(data)
+        rep, _, _ = parse_reports(data)
         saw = rep.get("acpi.action") == args.action
         result["qemu_exit"] = rc
         result["report"] = rep
@@ -320,7 +376,7 @@ def main():
                 break
             if os.path.exists(serial_log):
                 data = open(serial_log, "rb").read().decode("utf-8", "replace")
-                rep, _ = parse_reports(data)
+                rep, _, _ = parse_reports(data)
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
                     ready_at = time.time()
                     ok = True
@@ -345,7 +401,8 @@ def main():
                 w, h = ppm2png.convert(ppm1, os.path.join(BUILD, "screen-1.png"))
                 print(f"[run] screen-1.png {w}x{h}")
             if args.keys:
-                # Drive the PS/2 keyboard through the QEMU monitor, then check
+                # Drive the keyboard through the QEMU monitor (HMP sendkey is
+                # routed to every keyboard, PS/2 and/or USB HID), then check
                 # the kernel's serial log for the decoded key events.
                 for k in ("left", "up", "down", "right"):
                     mon.cmd(f"sendkey {k}")
@@ -355,14 +412,14 @@ def main():
                 key_deadline = time.time() + 3.0
                 while time.time() < key_deadline:
                     log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
-                    _, key_events = parse_reports(log_now)
+                    _, key_events, _ = parse_reports(log_now)
                     pressed_keys = {e["key"] for e in key_events if e["state"] == "down"}
                     if all(k in pressed_keys for k in wanted):
                         break
                     time.sleep(0.1)
                 time.sleep(0.2)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
-                _, key_events = parse_reports(log_now)
+                _, key_events, _ = parse_reports(log_now)
                 presses = [e for e in key_events if e["state"] == "down"]
                 releases = [e for e in key_events if e["state"] == "up"]
                 other = len(key_events) - len(presses) - len(releases)
@@ -388,6 +445,52 @@ def main():
                     w2, h2, changed = screen_diff(ppm1, ppm2)
                     result["screen_diff"] = changed
                     print(f"[run] screen-2.png {w2}x{h2}, pixels changed between shots: {changed}")
+            if args.mouse:
+                # Relative mouse moves + a left click through the monitor; HMP
+                # routes them to every mouse (PS/2 and/or USB HID). Check the
+                # decoded input.mouse reports and that the cursor pixels moved.
+                for dx, dy in ((40, 25), (35, 30), (-15, 20), (25, 20)):
+                    mon.cmd(f"mouse_move {dx} {dy}")
+                    time.sleep(0.1)
+                mon.cmd("mouse_button 1")
+                time.sleep(0.15)
+                mon.cmd("mouse_button 0")
+                mouse_events = []
+                mouse_deadline = time.time() + 3.0
+                while time.time() < mouse_deadline:
+                    log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
+                    _, _, mouse_events = parse_reports(log_now)
+                    moved = any(e["dx"] != 0 or e["dy"] != 0 for e in mouse_events)
+                    clicked = any(e["buttons"] != "0x0" for e in mouse_events)
+                    if moved and clicked:
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
+                _, _, mouse_events = parse_reports(log_now)
+                print(f"[run] kernel decoded {len(mouse_events)} mouse event(s):")
+                for e in mouse_events[:12]:
+                    print(
+                        f"    dx={e['dx']} dy={e['dy']} buttons={e['buttons']} ({e['source']})"
+                    )
+                result["mouse_events"] = mouse_events
+                moved = any(e["dx"] != 0 or e["dy"] != 0 for e in mouse_events)
+                clicked = any(e["buttons"] != "0x0" for e in mouse_events)
+                if not (moved and clicked):
+                    mouse_ok = False
+                    print(f"[run] mouse NOT decoded: moved={moved} clicked={clicked}")
+                ppm3 = os.path.join(BUILD, "screen-3.ppm")
+                mon.cmd(f"screendump {ppm3}")
+                for _ in range(40):
+                    if os.path.exists(ppm3) and os.path.getsize(ppm3) > 1024:
+                        break
+                    time.sleep(0.1)
+                base_ppm = os.path.join(BUILD, "screen-2.ppm") if args.keys else ppm1
+                if os.path.exists(ppm3) and os.path.exists(base_ppm):
+                    ppm2png.convert(ppm3, os.path.join(BUILD, "screen-3.png"))
+                    w3, h3, mchanged = screen_diff(base_ppm, ppm3)
+                    result["mouse_diff"] = mchanged
+                    print(f"[run] screen-3.png {w3}x{h3}, mouse pixels changed: {mchanged}")
             if args.interactive:
                 print(
                     "[run] QEMU is still running - play with the arrow keys / WASD in the QEMU window.\n"
@@ -420,22 +523,28 @@ def main():
 
     if os.path.exists(serial_log):
         data = open(serial_log, "rb").read().decode("utf-8", "replace")
-        rep, key_events = parse_reports(data)
+        rep, key_events, mouse_events = parse_reports(data)
         result["report"] = rep
         if not result["key_events"]:
             result["key_events"] = key_events
+        if not result["mouse_events"]:
+            result["mouse_events"] = mouse_events
         print("---- serial.log ----")
         print(data)
         print("--------------------")
     result["qemu_exit"] = proc.returncode
     result["ready"] = bool(ok)
     result["keys_ok"] = bool(keys_ok)
+    result["mouse_ok"] = bool(mouse_ok)
     write_summary(result)
     if not ok:
         print("[run] FAILED: kernel did not reach the demo loop")
         sys.exit(1)
     if not keys_ok:
         print("[run] FAILED: keyboard events were not decoded by the kernel")
+        sys.exit(1)
+    if not mouse_ok:
+        print("[run] FAILED: mouse events were not decoded by the kernel")
         sys.exit(1)
 
 

@@ -160,10 +160,12 @@ fn run() -> Result<(), LoaderError> {
     // carried to the kernel through explicit BootConfig fields.
     let irq_mode = fwcfg::irq_mode();
     let post_action = fwcfg::post_action();
+    let ps2_mode = fwcfg::ps2_mode();
     println!(
-        "[loader] hints: irq_mode={} post_action={}",
+        "[loader] hints: irq_mode={} post_action={} ps2_mode={}",
         fwcfg::name_irq_mode(irq_mode),
-        fwcfg::name_post_action(post_action)
+        fwcfg::name_post_action(post_action),
+        fwcfg::name_ps2_mode(ps2_mode)
     );
 
     // --- publish BootConfig (memory map field is filled after exit) -------
@@ -198,6 +200,8 @@ fn run() -> Result<(), LoaderError> {
             kernel_entry: entry,
             irq_mode,
             post_action,
+            ps2_mode,
+            reserved: 0,
         });
     }
 

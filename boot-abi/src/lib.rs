@@ -14,7 +14,8 @@ pub const BOOT_MAGIC: u64 = u64::from_le_bytes(*b"SNKABI01");
 ///
 /// v3: appended `irq_mode` and `post_action` (boot-time harness hints become
 /// explicit BootConfig fields instead of kernel I/O port probes).
-pub const BOOT_ABI_VERSION: u32 = 3;
+/// v4: appended `ps2_mode` (harness hint to simulate a machine without PS/2).
+pub const BOOT_ABI_VERSION: u32 = 4;
 
 /// [`BootConfig::boot_source`] value: started through the UEFI loader.
 pub const BOOT_SOURCE_UEFI: u32 = 0;
@@ -37,6 +38,13 @@ pub const POST_ACTION_NONE: u32 = 0;
 pub const POST_ACTION_POWEROFF: u32 = 1;
 /// [`BootConfig::post_action`] value: ACPI reset after init.
 pub const POST_ACTION_REBOOT: u32 = 2;
+
+/// [`BootConfig::ps2_mode`] value: initialise the 8042 PS/2 controller and
+/// route IRQ1/IRQ12 as usual.
+pub const PS2_MODE_AUTO: u32 = 0;
+/// [`BootConfig::ps2_mode`] value: skip all 8042/PS/2 initialisation and
+/// leave IRQ1/IRQ12 unrouted (simulates a machine without PS/2 devices).
+pub const PS2_MODE_NONE: u32 = 1;
 
 /// Physical address the kernel is linked at and loaded to (64 MiB).
 ///
@@ -151,6 +159,10 @@ pub struct BootConfig {
     /// One of [`POST_ACTION_NONE`] / [`POST_ACTION_POWEROFF`] /
     /// [`POST_ACTION_REBOOT`].
     pub post_action: u32,
+    /// One of [`PS2_MODE_AUTO`] / [`PS2_MODE_NONE`].
+    pub ps2_mode: u32,
+    /// Explicit padding; must be zero.
+    pub reserved: u32,
 }
 
 /// Compile-time guard: the BIOS boot loader (`bios/stage2.rs`) writes this
@@ -164,7 +176,9 @@ const _: () = {
     assert!(core::mem::offset_of!(BootConfig, kernel_entry) == 96);
     assert!(core::mem::offset_of!(BootConfig, irq_mode) == 104);
     assert!(core::mem::offset_of!(BootConfig, post_action) == 108);
-    assert!(core::mem::size_of::<BootConfig>() == 112);
+    assert!(core::mem::offset_of!(BootConfig, ps2_mode) == 112);
+    assert!(core::mem::offset_of!(BootConfig, reserved) == 116);
+    assert!(core::mem::size_of::<BootConfig>() == 120);
 };
 
 /// UEFI `EFI_MEMORY_DESCRIPTOR` as returned by `GetMemoryMap`.

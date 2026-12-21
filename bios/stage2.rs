@@ -30,7 +30,7 @@ use core::mem::{offset_of, size_of};
 
 use boot_abi::{
     BootConfig, BOOT_ABI_VERSION, BOOT_MAGIC, BOOT_SOURCE_BIOS, IRQ_MODE_AUTO, KERNEL_BASE,
-    PHYS_MAP_BASE, POST_ACTION_NONE,
+    PHYS_MAP_BASE, POST_ACTION_NONE, PS2_MODE_AUTO,
 };
 
 // The asm below receives these as `const` operands, so changing boot-abi
@@ -56,15 +56,18 @@ const OFF_KERNEL_BASE: u32 = offset_of!(BootConfig, kernel_base) as u32;
 const OFF_KERNEL_ENTRY: u32 = offset_of!(BootConfig, kernel_entry) as u32;
 const OFF_IRQ_MODE: u32 = offset_of!(BootConfig, irq_mode) as u32;
 const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
+const OFF_PS2_MODE: u32 = offset_of!(BootConfig, ps2_mode) as u32;
 const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
 const ABI_PHYS_MAP_BASE: u64 = PHYS_MAP_BASE;
 // Sanity: the asm defaults above must stay in sync with the ABI constants.
 const _: () = {
     assert!(IRQ_MODE_AUTO == 0);
     assert!(POST_ACTION_NONE == 0);
+    assert!(PS2_MODE_AUTO == 0);
     assert!(OFF_IRQ_MODE == 104);
     assert!(OFF_POST_ACTION == 108);
-    assert!(size_of::<BootConfig>() == 112);
+    assert!(OFF_PS2_MODE == 112);
+    assert!(size_of::<BootConfig>() == 120);
 };
 
 global_asm!(
@@ -625,6 +628,7 @@ read_fwcfg_hints:
     pushad
     mov byte ptr [boot_irq_mode], 0
     mov byte ptr [boot_post_action], 0
+    mov byte ptr [boot_ps2_mode], 0
 
     mov dx, 0x510
     xor ax, ax
@@ -665,17 +669,28 @@ read_fwcfg_hints:
     mov cx, 19
     call fc_find
     test ax, ax
-    jz .Lfc_done
+    jz .Lfc_ps2
     call fc_read_entry
     mov al, byte ptr [0x5640]
     cmp al, 'p'
     jne .Lfc_chk_r
     mov byte ptr [boot_post_action], 1
-    jmp .Lfc_done
+    jmp .Lfc_ps2
 .Lfc_chk_r:
     cmp al, 'r'
-    jne .Lfc_done
+    jne .Lfc_ps2
     mov byte ptr [boot_post_action], 2
+.Lfc_ps2:
+    mov si, offset str_fw_ps2
+    mov cx, 16
+    call fc_find
+    test ax, ax
+    jz .Lfc_done
+    call fc_read_entry
+    mov al, byte ptr [0x5640]
+    cmp al, 'n'
+    jne .Lfc_done
+    mov byte ptr [boot_ps2_mode], 1
 .Lfc_done:
     popad
     ret
@@ -946,6 +961,8 @@ lm64_entry:
     mov dword ptr [0x6000 + {OFF_IRQ_MODE}], eax
     movzx eax, byte ptr [rip + boot_post_action]
     mov dword ptr [0x6000 + {OFF_POST_ACTION}], eax
+    movzx eax, byte ptr [rip + boot_ps2_mode]
+    mov dword ptr [0x6000 + {OFF_PS2_MODE}], eax
 
     # --- convert E820 at 0x5400 into UEFI descriptors at 0x70000 ---
     mov r8, 0x5400
@@ -1125,6 +1142,7 @@ gdt_desc:
 boot_drive: .byte 0
 boot_irq_mode: .byte 0
 boot_post_action: .byte 0
+boot_ps2_mode: .byte 0
 fc_count: .word 0
 fc_index: .word 0
 fc_namelen: .word 0
@@ -1134,6 +1152,7 @@ fc_nameptr: .word 0
 fc_size: .long 0
 str_fw_mode: .asciz "opt/snakeos/mode"
 str_fw_action: .asciz "opt/snakeos/action"
+str_fw_ps2: .asciz "opt/snakeos/ps2"
 e820_count: .word 0
 mode_ptr: .word 0
 mode_list_seg: .word 0
@@ -1193,6 +1212,7 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     OFF_KERNEL_ENTRY = const OFF_KERNEL_ENTRY,
     OFF_IRQ_MODE = const OFF_IRQ_MODE,
     OFF_POST_ACTION = const OFF_POST_ACTION,
+    OFF_PS2_MODE = const OFF_PS2_MODE,
     ABI_KERNEL_BASE = const ABI_KERNEL_BASE,
     ABI_PHYS_MAP_BASE = const ABI_PHYS_MAP_BASE,
 );

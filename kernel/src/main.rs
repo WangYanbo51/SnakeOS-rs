@@ -159,6 +159,8 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     report!("boot.kernel_entry", "{:#x}", cfg.kernel_entry);
     report!("boot.irq_mode", "{}", cfg.irq_mode);
     report!("boot.post_action", "{}", cfg.post_action);
+    report!("boot.ps2_mode", "{}", cfg.ps2_mode);
+    let ps2 = cfg.ps2_mode != boot_abi::PS2_MODE_NONE;
     kprintln!(
         "[kernel] boot config ok: abi v{}, kernel base {:#x}, entry {:#x}",
         cfg.version,
@@ -342,7 +344,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
     // legacy PIC/PIT backend according to `BootConfig::irq_mode`, then enable
     // interrupts and enter the 60 fps loop.
-    interrupts::init(acpi, interrupts::ModeHint::from_boot(cfg.irq_mode));
+    interrupts::init(acpi, interrupts::ModeHint::from_boot(cfg.irq_mode), ps2);
 
     // Optional post-boot action from the boot config (filled in by the loader
     // from QEMU fw_cfg): exercise the ACPI poweroff / reset paths.
@@ -360,9 +362,17 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         _ => {}
     }
 
-    let loop_note = match interrupts::backend() {
-        interrupts::Backend::Apic => "60 fps LAPIC timer, PS/2 via IOAPIC GSI1, interrupts on",
-        interrupts::Backend::Pic => "60 fps PIT timer, PS/2 IRQ1 keyboard, interrupts on",
+    let loop_note = match (interrupts::backend(), ps2) {
+        (interrupts::Backend::Apic, true) => {
+            "60 fps LAPIC timer, PS/2 via IOAPIC GSI1/GSI12, interrupts on"
+        }
+        (interrupts::Backend::Apic, false) => {
+            "60 fps LAPIC timer, PS/2 disabled (USB HID input only), interrupts on"
+        }
+        (interrupts::Backend::Pic, true) => "60 fps PIT timer, PS/2 IRQ1/IRQ12, interrupts on",
+        (interrupts::Backend::Pic, false) => {
+            "60 fps PIT timer, PS/2 disabled (USB HID input only), interrupts on"
+        }
     };
 
     let info = Info {

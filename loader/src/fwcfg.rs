@@ -4,7 +4,8 @@
 //! the default (`auto` / no action).
 //!
 //! The result is published to the kernel as explicit `BootConfig` fields
-//! (`irq_mode`, `post_action`); the kernel never touches fw_cfg itself.
+//! (`irq_mode`, `post_action`, `ps2_mode`); the kernel never touches fw_cfg
+//! itself.
 
 use core::arch::asm;
 
@@ -122,6 +123,26 @@ pub fn name_irq_mode(mode: u32) -> &'static str {
     match mode {
         boot_abi::IRQ_MODE_LEGACY => "legacy",
         boot_abi::IRQ_MODE_APIC => "apic",
+        _ => "auto",
+    }
+}
+
+/// Harness hint to simulate a machine without PS/2: `opt/snakeos/ps2=none`.
+/// Absent or unrecognised values keep the normal 8042/PS/2 path.
+pub fn ps2_mode() -> u32 {
+    let mut buf = [0u8; 32];
+    let Some(n) = read_file("opt/snakeos/ps2", &mut buf) else {
+        return boot_abi::PS2_MODE_AUTO;
+    };
+    match core::str::from_utf8(&buf[..n]).map(str::trim) {
+        Ok("none") | Ok("off") => boot_abi::PS2_MODE_NONE,
+        _ => boot_abi::PS2_MODE_AUTO,
+    }
+}
+
+pub fn name_ps2_mode(mode: u32) -> &'static str {
+    match mode {
+        boot_abi::PS2_MODE_NONE => "none",
         _ => "auto",
     }
 }

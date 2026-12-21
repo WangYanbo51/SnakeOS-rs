@@ -20,7 +20,14 @@ param(
 #   4. bios-apic    : BIOS ISO, no irq hint (auto -> APIC/xAPIC)
 #   5. uefi-highmem : UEFI disk, 5 GiB RAM (allocator page > 4 GiB + heap)
 #   6. bios-highmem : BIOS ISO, 5 GiB RAM (BIOS path also reaches > 4 GiB)
-#   7. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#   7. usb-apic     : UEFI disk, APIC-only, USB kbd+mouse only (no PS/2)
+#   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
+#   9. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#
+# Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
+# 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
+# opt/snakeos/ps2=none so the kernel skips the 8042 and only USB HID feeds the
+# input ring (keys, mouse motion, button press, cursor pixel diff).
 #
 # Logs, screenshots and report.json copies are kept in build\baseline\.
 # Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
@@ -225,6 +232,36 @@ try {
             X2Apic = $false
             HighMem = $true
             RunArgs = @("--bios", "--keys", "--timeout", $timeoutText, "--irq", "legacy", "--mem", "5G")
+        },
+        @{
+            Name = "usb-apic"
+            Label = "UEFI disk, APIC-only, USB keyboard+mouse only (PS/2 disabled)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            Usb = "both"
+            NoPs2 = $true
+            Mouse = $true
+            RunArgs = @("--keys", "--mouse", "--timeout", $timeoutText, "--irq", "apic", "--usb-kbd", "--usb-mouse", "--no-ps2")
+        },
+        @{
+            Name = "usb-legacy"
+            Label = "BIOS ISO, legacy PIC/PIT, USB keyboard+mouse only (PS/2 disabled)"
+            Source = "BIOS"
+            Kind = "BIOS"
+            Backend = "legacy"
+            Hint = "legacy"
+            IrqModeCode = "1"
+            X2Apic = $false
+            HighMem = $false
+            Usb = "both"
+            NoPs2 = $true
+            Mouse = $true
+            RunArgs = @("--bios", "--keys", "--mouse", "--timeout", $timeoutText, "--irq", "legacy", "--usb-kbd", "--usb-mouse", "--no-ps2")
         }
     )
 
@@ -249,7 +286,7 @@ try {
         if (Test-Path $serial) {
             Copy-Item $serial (Join-Path $baseline "$name.serial.log") -Force
         }
-        foreach ($shot in @("screen-1", "screen-2")) {
+        foreach ($shot in @("screen-1", "screen-2", "screen-3")) {
             $src = Join-Path $buildDir "$shot.png"
             if (Test-Path $src) {
                 Copy-Item $src (Join-Path $baseline "$name-$shot.png") -Force
@@ -264,9 +301,12 @@ try {
         Add-Check $checks "kernel reached demo loop (report kernel.ready)" (($null -ne $sum) -and ($sum.ready -eq $true))
         Add-Check $checks "no panic marker" (-not ($text -match "!!! PANIC !!!|\[kernel\] FATAL:"))
         Add-Check $checks "boot source = $($mode.Source)" ((Rep $rep "boot.source") -eq $mode.Source)
-        Add-Check $checks "boot ABI version 3" ((Rep $rep "boot.abi") -eq "3")
+        Add-Check $checks "boot ABI version 4" ((Rep $rep "boot.abi") -eq "4")
         Add-Check $checks "boot irq_mode = $($mode.IrqModeCode)" ((Rep $rep "boot.irq_mode") -eq $mode.IrqModeCode)
         Add-Check $checks "boot post_action = 0 (no action requested)" ((Rep $rep "boot.post_action") -eq "0")
+        $ps2Code = "0"
+        if ($mode.NoPs2) { $ps2Code = "1" }
+        Add-Check $checks "boot ps2_mode = $ps2Code" ((Rep $rep "boot.ps2_mode") -eq $ps2Code)
         Add-Check $checks "kernel base/entry reported" ((Rep $rep "boot.kernel_base") -ne $null -and (Rep $rep "boot.kernel_entry") -ne $null)
 
         # ---- paging / memory -------------------------------------------------
@@ -351,8 +391,15 @@ try {
             $x2 = if ($mode.X2Apic) { "1" } else { "0" }
             Add-Check $checks "irq: hint $expectedHint -> APIC backend, x2apic=$x2" `
                 ((Rep $rep "irq.mode") -eq $expectedHint -and (Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "irq.x2apic") -eq $x2)
-            Add-Check $checks "irq: LAPIC/IOAPIC mapped, spurious vector 47, keyboard GSI1, mouse GSI12" `
-                ((Rep $rep "irq.lapic_base") -eq "0xfee00000" -and (RepNum $rep "irq.ioapic_entries") -gt 0 -and (Rep $rep "irq.spurious_vec") -eq "47" -and (Rep $rep "irq.gsi_kbd") -eq "1" -and (Rep $rep "irq.gsi_mouse") -eq "12")
+            Add-Check $checks "irq: LAPIC/IOAPIC mapped, spurious vector 47" `
+                ((Rep $rep "irq.lapic_base") -eq "0xfee00000" -and (RepNum $rep "irq.ioapic_entries") -gt 0 -and (Rep $rep "irq.spurious_vec") -eq "47")
+            if ($mode.NoPs2) {
+                Add-Check $checks "irq: PS/2 lines not routed (gsi_kbd/gsi_mouse absent)" `
+                    ($null -eq (Rep $rep "irq.gsi_kbd") -and $null -eq (Rep $rep "irq.gsi_mouse"))
+            } else {
+                Add-Check $checks "irq: keyboard GSI1, mouse GSI12" `
+                    ((Rep $rep "irq.gsi_kbd") -eq "1" -and (Rep $rep "irq.gsi_mouse") -eq "12")
+            }
             Add-Check $checks "irq: timer calibrated from HPET/PM timer at 1000 Hz" `
                 ((RepNum $rep "irq.timer_counts_per_ms") -gt 0 -and (Rep $rep "irq.timer_hz") -eq "1000" -and ((Rep $rep "irq.timer_source") -eq "HPET" -or (Rep $rep "irq.timer_source") -eq "PM timer"))
             Add-Check $checks "irq: MSI delivery via edu (vector 48, 2 interrupts)" `
@@ -375,13 +422,25 @@ try {
             Add-Check $checks "xhci: MSI-X/MSI vector delivered (vector in 48..63, irq hits > 0)" `
                 (((Rep $rep "xhci.irq") -eq "msix" -or (Rep $rep "xhci.irq") -eq "msi") -and (RepNum $rep "xhci.vector") -ge 48 -and (RepNum $rep "xhci.vector") -le 63 -and (RepNum $rep "xhci.irq_hits") -gt 0)
         }
-        Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
-        Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces, 0 endpoints configured" `
-            ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0 -and (Rep $rep "usb.configured") -eq "0" -and (Rep $rep "usb.kbd_ready") -eq "0" -and (Rep $rep "usb.mouse_ready") -eq "0" -and (RepNum $rep "usb.ep_trbs") -eq 0)
+        if ($mode.Usb -eq "both") {
+            Add-Check $checks "xhci: 2 USB ports connected, keyboard + mouse enumerated" `
+                ((RepNum $rep "xhci.connected") -eq 2 -and (Rep $rep "usb.devices") -eq "2" -and (Rep $rep "usb.hid") -eq "2" -and (Rep $rep "usb.kbd") -eq "1" -and (Rep $rep "usb.mouse") -eq "1")
+            Add-Check $checks "usb: HID boot keyboard + mouse endpoints configured (16 TRBs each)" `
+                ((Rep $rep "usb.kbd_ep") -eq "0x81" -and (Rep $rep "usb.kbd_mps") -eq "8" -and (Rep $rep "usb.mouse_ep") -eq "0x81" -and (Rep $rep "usb.mouse_mps") -eq "4" -and (Rep $rep "usb.configured") -eq "2" -and (Rep $rep "usb.kbd_ready") -eq "1" -and (Rep $rep "usb.mouse_ready") -eq "1" -and (RepNum $rep "usb.ep_trbs") -eq 32)
+        } else {
+            Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
+            Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces, 0 endpoints configured" `
+                ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0 -and (Rep $rep "usb.configured") -eq "0" -and (Rep $rep "usb.kbd_ready") -eq "0" -and (Rep $rep "usb.mouse_ready") -eq "0" -and (RepNum $rep "usb.ep_trbs") -eq 0)
+        }
 
         # ---- input / timer / keys -------------------------------------------
-        Add-Check $checks "input: PS/2 keyboard on IRQ1 and PS/2 mouse on IRQ12 initialised" `
-            ((Rep $rep "input.ps2_irq") -eq "1" -and (Rep $rep "input.ps2_mouse") -eq "1")
+        if ($mode.NoPs2) {
+            Add-Check $checks "input: PS/2 skipped by boot config (ps2_irq=0, ps2_mouse=0)" `
+                ((Rep $rep "input.ps2_irq") -eq "0" -and (Rep $rep "input.ps2_mouse") -eq "0")
+        } else {
+            Add-Check $checks "input: PS/2 keyboard on IRQ1 and PS/2 mouse on IRQ12 initialised" `
+                ((Rep $rep "input.ps2_irq") -eq "1" -and (Rep $rep "input.ps2_mouse") -eq "1")
+        }
         Add-Check $checks "input: event queue self-test (FIFO/capacity/sources)" `
             ((Rep $rep "input.selftest") -eq "ok" -and (Rep $rep "input.queue_capacity") -eq "63")
         Add-Check $checks "input: USB HID boot report decoders self-test (kbd diff, mouse deltas, generic pointer)" `
@@ -396,8 +455,27 @@ try {
             Add-Check $checks "input: key press '$k' decoded" ($downKeys -contains $k)
             Add-Check $checks "input: key release '$k' decoded" ($upKeys -contains $k)
         }
-        Add-Check $checks "input: all key events tagged source ps2" `
-            (($events.Count -gt 0) -and (@($events | Where-Object { $_.source -ne "ps2" }).Count -eq 0))
+        $expectedInput = "ps2"
+        if ($mode.NoPs2) { $expectedInput = "usb" }
+        Add-Check $checks "input: all key events tagged source $expectedInput" `
+            (($events.Count -gt 0) -and (@($events | Where-Object { $_.source -ne $expectedInput }).Count -eq 0))
+
+        $mdiffVal = 0
+        if ($mode.Mouse) {
+            $mevents = @()
+            if ($null -ne $sum -and $null -ne $sum.mouse_events) { $mevents = @($sum.mouse_events) }
+            $moved = @($mevents | Where-Object { $_.dx -ne 0 -or $_.dy -ne 0 })
+            $clicked = @($mevents | Where-Object { $_.buttons -ne "0x0" })
+            Add-Check $checks "input: mouse motion events decoded ($($moved.Count))" ($moved.Count -gt 0)
+            Add-Check $checks "input: mouse button press decoded ($($clicked.Count))" ($clicked.Count -gt 0)
+            $expectedMouseSource = "ps2"
+            if ($mode.NoPs2) { $expectedMouseSource = "usb" }
+            Add-Check $checks "input: all mouse events tagged source $expectedMouseSource" `
+                (($mevents.Count -gt 0) -and (@($mevents | Where-Object { $_.source -ne $expectedMouseSource }).Count -eq 0))
+            if ($null -ne $sum -and $null -ne $sum.mouse_diff) { $mdiffVal = [int]$sum.mouse_diff }
+            Add-Check $checks "screen changed after mouse input (pixels > 30, got $mdiffVal)" ($mdiffVal -gt 30)
+            Add-Check $checks "screen-3 PNG saved" (Test-Path (Join-Path $baseline "$name-screen-3.png"))
+        }
 
         $diffVal = 0
         if ($null -ne $sum -and $null -ne $sum.screen_diff) { $diffVal = [int]$sum.screen_diff }
@@ -424,7 +502,11 @@ try {
 
         $status = "FAIL"
         if ($modePass) { $status = "PASS" }
-        [void]$summary.Add(("{0,-13} {1}  (pixels changed: {2})" -f $name, $status, $diffVal))
+        if ($mode.Mouse) {
+            [void]$summary.Add(("{0,-13} {1}  (pixels changed: {2}, mouse: {3})" -f $name, $status, $diffVal, $mdiffVal))
+        } else {
+            [void]$summary.Add(("{0,-13} {1}  (pixels changed: {2})" -f $name, $status, $diffVal))
+        }
     }
 
     # ---- ACPI poweroff / reboot through BootConfig post_action -----------

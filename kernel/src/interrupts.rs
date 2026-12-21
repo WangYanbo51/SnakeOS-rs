@@ -295,28 +295,38 @@ fn on_timer_irq() {
 }
 
 /// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask
-/// IRQ0/IRQ1/IRQ12.
-fn init_legacy() {
+/// IRQ0 (+ IRQ1/IRQ12 when PS/2 is enabled).
+fn init_legacy(ps2: bool) {
     remap_pic();
     time::init_pit();
-    input::init();
+    input::init(ps2);
     unmask(0); // IRQ0: 8254 PIT
-    unmask(1); // IRQ1: PS/2 keyboard
-    unmask(12); // IRQ12: PS/2 mouse
+    if ps2 {
+        unmask(1); // IRQ1: PS/2 keyboard
+        unmask(12); // IRQ12: PS/2 mouse
+    }
     BACKEND.store(BACKEND_PIC, Ordering::Relaxed);
-    kprintln!(
-        "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1/IRQ12",
-        time::TICK_HZ
-    );
+    if ps2 {
+        kprintln!(
+            "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1/IRQ12",
+            time::TICK_HZ
+        );
+    } else {
+        kprintln!(
+            "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0 (PS/2 disabled)",
+            time::TICK_HZ
+        );
+    }
     crate::report!("irq.backend", "pic");
     crate::report!("irq.pic_remap", "1");
     crate::report!("irq.pit_hz", "{}", time::TICK_HZ);
 }
 
-/// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1 -> LAPIC
-/// timer -> 8042 keyboard. Returns an error without touching the PIC remap
-/// state so the caller can fall back to the legacy backend.
-fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
+/// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1/IRQ12 (when
+/// PS/2 is enabled) -> LAPIC timer -> 8042 keyboard. Returns an error without
+/// touching the PIC remap state so the caller can fall back to the legacy
+/// backend.
+fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
     mask_pic_all();
     let ai = match apic::init(acpi) {
         Ok(ai) => ai,
@@ -325,21 +335,27 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
             return Err(e);
         }
     };
-    // ISA IRQ1 (PS/2 keyboard) -> GSI via MADT ISO (QEMU: GSI1) -> vector 33.
-    let gsi = match apic::route_isa_irq(1, VECTOR_KEYBOARD as u8) {
-        Ok(gsi) => gsi,
-        Err(e) => {
-            apic::shutdown();
-            return Err(e);
-        }
-    };
-    // ISA IRQ12 (PS/2 mouse) -> GSI12 -> vector 34.
-    let gsi_mouse = match apic::route_isa_irq(12, VECTOR_MOUSE as u8) {
-        Ok(gsi) => gsi,
-        Err(e) => {
-            apic::shutdown();
-            return Err(e);
-        }
+    // ISA IRQ1 (PS/2 keyboard) -> GSI via MADT ISO (QEMU: GSI1) -> vector 33;
+    // ISA IRQ12 (PS/2 mouse) -> GSI12 -> vector 34. With PS/2 disabled neither
+    // line is routed, so the IOAPIC entries stay masked.
+    let (gsi, gsi_mouse) = if ps2 {
+        let gsi = match apic::route_isa_irq(1, VECTOR_KEYBOARD as u8) {
+            Ok(gsi) => gsi,
+            Err(e) => {
+                apic::shutdown();
+                return Err(e);
+            }
+        };
+        let gsi_mouse = match apic::route_isa_irq(12, VECTOR_MOUSE as u8) {
+            Ok(gsi) => gsi,
+            Err(e) => {
+                apic::shutdown();
+                return Err(e);
+            }
+        };
+        (Some(gsi), Some(gsi_mouse))
+    } else {
+        (None, None)
     };
     let timer = match time::init_lapic_timer() {
         Ok(t) => t,
@@ -348,7 +364,7 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
             return Err(e);
         }
     };
-    input::init();
+    input::init(ps2);
     BACKEND.store(BACKEND_APIC, Ordering::Relaxed);
 
     kprintln!(
@@ -359,14 +375,21 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
         0x100 | ai.spurious_vector as u32,
         ai.spurious_vector
     );
-    kprintln!(
-        "[kernel] apic: IOAPIC at {:#x}, {} redir entries, GSI{} -> vector 33 (edge, high, dest {}), GSI{} -> vector 34 (mouse)",
-        ai.ioapic_addr,
-        ai.ioapic_entries,
-        gsi,
-        ai.lapic_id,
-        gsi_mouse
-    );
+    match (gsi, gsi_mouse) {
+        (Some(gsi), Some(gsi_mouse)) => kprintln!(
+            "[kernel] apic: IOAPIC at {:#x}, {} redir entries, GSI{} -> vector 33 (edge, high, dest {}), GSI{} -> vector 34 (mouse)",
+            ai.ioapic_addr,
+            ai.ioapic_entries,
+            gsi,
+            ai.lapic_id,
+            gsi_mouse
+        ),
+        _ => kprintln!(
+            "[kernel] apic: IOAPIC at {:#x}, {} redir entries, PS/2 disabled (GSI1/GSI12 not routed)",
+            ai.ioapic_addr,
+            ai.ioapic_entries
+        ),
+    }
     kprintln!(
         "[kernel] apic: LAPIC timer calibrated {} counts/ms via {}, divider 16, periodic {} Hz on vector {}",
         timer.counts_per_ms,
@@ -381,8 +404,10 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
     crate::report!("irq.ioapic_addr", "{:#x}", ai.ioapic_addr);
     crate::report!("irq.ioapic_entries", "{}", ai.ioapic_entries);
     crate::report!("irq.spurious_vec", "{}", ai.spurious_vector);
-    crate::report!("irq.gsi_kbd", "{}", gsi);
-    crate::report!("irq.gsi_mouse", "{}", gsi_mouse);
+    if let (Some(gsi), Some(gsi_mouse)) = (gsi, gsi_mouse) {
+        crate::report!("irq.gsi_kbd", "{}", gsi);
+        crate::report!("irq.gsi_mouse", "{}", gsi_mouse);
+    }
     crate::report!("irq.timer_counts_per_ms", "{}", timer.counts_per_ms);
     crate::report!("irq.timer_source", "{}", timer.source);
     crate::report!("irq.timer_hz", "{}", time::TICK_HZ);
@@ -391,9 +416,15 @@ fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
 
 /// Initialise the interrupt path. Call after `cpu::init` (IDT gates 32..63
 /// installed), `acpi::init` (LAPIC/IOAPIC/HPET MMIO mapped, MADT parsed) and
-/// `Gfx::new`, with interrupts still disabled.
-pub fn init(acpi: &AcpiInfo, hint: ModeHint) {
-    kprintln!("[kernel] irq: requested backend hint \"{}\"", hint.as_str());
+/// `Gfx::new`, with interrupts still disabled. `ps2` comes from
+/// `BootConfig::ps2_mode`; when false the 8042 is never touched and the PS/2
+/// IRQ lines are left masked/unrouted (USB HID input is unaffected).
+pub fn init(acpi: &AcpiInfo, hint: ModeHint, ps2: bool) {
+    kprintln!(
+        "[kernel] irq: requested backend hint \"{}\", ps2 {}",
+        hint.as_str(),
+        if ps2 { "enabled" } else { "disabled" }
+    );
     crate::report!("irq.mode", "{}", hint.as_str());
 
     let want_apic = match hint {
@@ -403,7 +434,7 @@ pub fn init(acpi: &AcpiInfo, hint: ModeHint) {
     };
 
     if want_apic {
-        match try_init_apic(acpi) {
+        match try_init_apic(acpi, ps2) {
             Ok(()) => return,
             Err(e) => {
                 kprintln!("[kernel] irq: APIC backend unavailable: {}", e);
@@ -416,7 +447,7 @@ pub fn init(acpi: &AcpiInfo, hint: ModeHint) {
             }
         }
     }
-    init_legacy();
+    init_legacy(ps2);
 }
 
 /// C entry point called by `irq_common` (vectors 32..63). The frame layout is

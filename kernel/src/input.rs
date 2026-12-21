@@ -29,12 +29,16 @@
 //! is safe from either an interrupt gate or a thread context: the producer
 //! disables interrupts around the ring update.
 //!
-//! `init()` flushes stale bytes from the output buffer and makes sure the
-//! controller has port-1 interrupts enabled and translation to set-1
+//! `init(ps2: bool)` flushes stale bytes from the output buffer and makes sure
+//! the controller has port-1 interrupts enabled and translation to set-1
 //! scancodes switched on. Every controller wait is bounded, so a missing or
-//! wedged 8042 (e.g. modern UEFI-only machines) cannot hang boot.
+//! wedged 8042 (e.g. modern UEFI-only machines) cannot hang boot. With
+//! `ps2 == false` (`BootConfig::ps2_mode == none`) the 8042 is left untouched,
+//! the PS/2 IRQ lines stay masked/unrouted and the handlers ignore traffic, so
+//! only USB HID feeds the ring.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cpu::{self, inb, outb};
 use crate::kprintln;
@@ -590,6 +594,11 @@ static RING: RingCell = RingCell(UnsafeCell::new(Ring {
     dropped: 0,
 }));
 
+/// True once `init(true)` has brought up the 8042. When false (`ps2_mode =
+/// none`), the IRQ handlers ignore any PS/2 traffic so only USB HID feeds the
+/// ring.
+static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Producer side: push one event. Never waits; drops the newest event when
 /// the ring is full (`Ring::dropped` counts them). Safe to call from an
 /// interrupt gate (IF=0) or a thread context (IF=1): interrupts are disabled
@@ -714,8 +723,18 @@ fn mouse_command(cmd: u8) -> bool {
 }
 
 /// Prepare the 8042 (keyboard + mouse) and the event ring before IRQ1/IRQ12
-/// are unmasked. Called with interrupts still disabled.
-pub fn init() {
+/// are unmasked. Called with interrupts still disabled. With `ps2 == false`
+/// (`BootConfig::ps2_mode == none`) the controller is left untouched and the
+/// PS/2 IRQ handlers stay inert, simulating a machine without PS/2 devices.
+pub fn init(ps2: bool) {
+    if !ps2 {
+        reset_ring();
+        PS2_ACTIVE.store(false, Ordering::Relaxed);
+        kprintln!("[kernel] input: PS/2 disabled by boot config (8042 not initialised)");
+        crate::report!("input.ps2_irq", "0");
+        crate::report!("input.ps2_mouse", "0");
+        return;
+    }
     drain_output();
 
     // Read-modify-write the 8042 command byte:
@@ -742,6 +761,7 @@ pub fn init() {
     drain_output();
 
     reset_ring();
+    PS2_ACTIVE.store(true, Ordering::Relaxed);
 
     if mouse_ok {
         kprintln!(
@@ -762,6 +782,10 @@ pub fn on_irq() {
         return;
     }
     let byte = unsafe { inb(KB_DATA) };
+    if !PS2_ACTIVE.load(Ordering::Relaxed) {
+        // PS/2 disabled by boot config: drain the stale byte, never decode.
+        return;
+    }
     if status & ST_AUX != 0 {
         // Aux byte: handled by IRQ12 (`on_mouse_irq`); drop it here.
         return;
@@ -787,6 +811,10 @@ pub fn on_mouse_irq() {
         return;
     }
     let byte = unsafe { inb(KB_DATA) };
+    if !PS2_ACTIVE.load(Ordering::Relaxed) {
+        // PS/2 disabled by boot config: drain the stale byte, never decode.
+        return;
+    }
     let decoded = {
         // SAFETY: runs inside IRQ12, IF=0.
         let r = unsafe { &mut *RING.0.get() };
