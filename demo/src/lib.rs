@@ -236,28 +236,39 @@ struct Cursor {
     buttons: u8,
 }
 
-/// Arrow pointer shape: one span `(x offset, width)` per pixel row. Rows
-/// 0..=10 grow into the classic triangle, then a short stem and barb.
-const CURSOR_SPANS: [(i32, i32); 16] = [
-    (0, 1),
-    (0, 2),
-    (0, 3),
-    (0, 4),
-    (0, 5),
-    (0, 6),
-    (0, 7),
-    (0, 8),
-    (0, 9),
-    (0, 10),
-    (0, 11),
-    (0, 6),
-    (0, 3),
-    (3, 3),
-    (3, 3),
-    (3, 3),
+/// Windows-style arrow pointer, 17x25 pixels: one string per pixel row with
+/// `#` for the 1px black outline, `o` for the white fill and ` ` for
+/// transparent pixels. The silhouette is the classic arrow: vertical left
+/// edge, lower-left barb, horizontal notch, slanted stem with a slanted tail.
+const CURSOR_ART: [&str; 25] = [
+    "#",
+    "##",
+    "###",
+    "#o##",
+    "#oo##",
+    "#ooo##",
+    "#ooooo#",
+    "#oooooo#",
+    "#ooooooo#",
+    "#oooooooo#",
+    "#ooooooooo#",
+    "#oooooooooo##",
+    "#ooooooooooo##",
+    "#oooooooooooo##",
+    "#ooooooooooooo##",
+    "#oooooooo########",
+    "#ooo##ooo##",
+    "#oo#  #ooo#",
+    "#o#   #ooo##",
+    "##    ##ooo#",
+    "#      #ooo#",
+    "       ##ooo#",
+    "        #ooo#",
+    "        #oooo#",
+    "         #####",
 ];
-const CURSOR_W: i32 = 12;
-const CURSOR_H: i32 = CURSOR_SPANS.len() as i32;
+const CURSOR_W: i32 = 17;
+const CURSOR_H: i32 = CURSOR_ART.len() as i32;
 
 /// Run the interactive demo forever.
 pub fn run(host: &mut dyn Host) -> ! {
@@ -596,16 +607,44 @@ fn draw_scene(
     draw_cursor(canvas, cursor);
 }
 
-/// Draw the arrow pointer: a 1px dark shadow offset by (1, 1) first so the
-/// pointer stays readable over both the dark play field and the light text,
-/// then the fill (accent when the left button is held).
+/// Draw the pointer the way Windows does: a white arrow with a 1px black
+/// outline and a soft drop shadow, so it stays readable over both the dark
+/// play field and the light text. While the left button is held the fill
+/// turns accent blue so button state is visible.
 fn draw_cursor(canvas: &mut dyn Canvas, c: &Cursor) {
     const SHADOW: u32 = 0x050912;
-    let fill = if c.buttons & 0x01 != 0 { ACCENT } else { TEXT };
-    for &(dx, width) in CURSOR_SPANS.iter() {
-        canvas.fill_rect(c.x + dx + 1, c.y + 1, width, 1, SHADOW);
-    }
-    for (row, &(dx, width)) in CURSOR_SPANS.iter().enumerate() {
-        canvas.fill_rect(c.x + dx, c.y + row as i32, width, 1, fill);
+    const OUTLINE: u32 = 0x000000;
+    const FILL: u32 = 0xFFFFFF;
+    let fill = if c.buttons & 0x01 != 0 { ACCENT } else { FILL };
+    // Shadow first, offset by (1, 1), then the outlined arrow on top.
+    draw_cursor_mask(canvas, c.x + 1, c.y + 1, SHADOW, SHADOW);
+    draw_cursor_mask(canvas, c.x, c.y, OUTLINE, fill);
+}
+
+/// Blit `CURSOR_ART` at `(x, y)`, merging horizontal runs of the same kind
+/// into one `fill_rect` call per run.
+fn draw_cursor_mask(canvas: &mut dyn Canvas, x: i32, y: i32, outline: u32, fill: u32) {
+    for (row, line) in CURSOR_ART.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut col = 0usize;
+        while col < bytes.len() {
+            let ch = bytes[col];
+            if ch == b' ' {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < bytes.len() && bytes[col] == ch {
+                col += 1;
+            }
+            let rgb = if ch == b'#' { outline } else { fill };
+            canvas.fill_rect(
+                x + start as i32,
+                y + row as i32,
+                (col - start) as i32,
+                1,
+                rgb,
+            );
+        }
     }
 }
