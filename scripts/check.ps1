@@ -333,6 +333,20 @@ try {
             Pass = (Test-Marker $text "\[kernel\] pci: config ok \(ecam vs legacy match, [1-9]\d* devices, BAR/cap sane\)")
         })
 
+        # ---- device model, resource distribution, vector pool (stage 4b) ----
+        [void]$checks.Add(@{
+            Name = "device: model ready (MMIO/IO BAR regions distributed)"
+            Pass = (Test-Marker $text "\[kernel\] device: model ready, [1-9]\d* device\(s\), [1-9]\d* MMIO region\(s\), \d+ IO region\(s\), \d+ bound, \d+ driver\(s\)")
+        })
+        [void]$checks.Add(@{
+            Name = "device: self-test (vector pool, match rules, timeout helper)"
+            Pass = (Test-Marker $text "\[kernel\] device: model ok \(vector pool 48\.\.63 alloc/free, match rules, timeout helper\)")
+        })
+        [void]$checks.Add(@{
+            Name = "irq: vector registry (48..63 register/unregister, duplicate rejected)"
+            Pass = (Test-Marker $text "\[kernel\] irq: vector registry ok \(48\.\.63 register/unregister, duplicate and out-of-range rejected\)")
+        })
+
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
             Name = "vmem: double mapping (direct map + 2 aliases)"

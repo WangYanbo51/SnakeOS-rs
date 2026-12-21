@@ -15,7 +15,9 @@
 //!
 //! Both backends share the IDT gates 32..47 and the `irq_dispatch` entry
 //! point; the stubs in `cpu.rs` save the full register + FPU state and
-//! handlers must not draw, print normal logs or allocate.
+//! handlers must not draw, print normal logs or allocate. Vectors 48..=63 form
+//! the device/MSI pool: drivers register handlers with `register_vector` (the
+//! IDT stubs for 48..63 are installed together with MSI support).
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -24,6 +26,7 @@ use crate::apic;
 use crate::cpu::{self, inb, outb, ExceptionFrame};
 use crate::fwcfg::{self, ModeHint};
 use crate::input;
+use crate::sync::SpinLock;
 use crate::time;
 use crate::kprintln;
 
@@ -45,6 +48,53 @@ const PIC2_OFFSET: u8 = 0x28;
 const VECTOR_TIMER: u64 = 32;
 const VECTOR_KEYBOARD: u64 = 33;
 const VECTOR_SPURIOUS: u64 = apic::SPURIOUS_VECTOR as u64;
+
+/// First vector of the device/MSI pool (48..=63). Vectors 32/33 belong to the
+/// timer and keyboard, 47 is the LAPIC spurious vector.
+pub const VECTOR_BASE: u8 = 48;
+/// Number of vectors in the device/MSI pool (48..=63).
+pub const VECTOR_COUNT: u8 = 16;
+
+/// Device handlers indexed by vector number; only 48..=63 are ever populated.
+static VECTOR_HANDLERS: SpinLock<[Option<fn()>; 64]> = SpinLock::new([None; 64]);
+
+/// Register a device interrupt handler for `vector` (48..=63).
+pub fn register_vector(vector: u8, handler: fn()) -> Result<(), &'static str> {
+    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+        return Err("irq: vector outside device pool 48..63");
+    }
+    let mut table = VECTOR_HANDLERS.lock();
+    if table[vector as usize].is_some() {
+        return Err("irq: vector already registered");
+    }
+    table[vector as usize] = Some(handler);
+    Ok(())
+}
+
+/// Remove a previously registered device handler. Returns true if one was set.
+pub fn unregister_vector(vector: u8) -> bool {
+    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+        return false;
+    }
+    let mut table = VECTOR_HANDLERS.lock();
+    table[vector as usize].take().is_some()
+}
+
+/// Whether a handler is currently registered for `vector`.
+pub fn vector_registered(vector: u8) -> bool {
+    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+        return false;
+    }
+    let table = VECTOR_HANDLERS.lock();
+    table[vector as usize].is_some()
+}
+
+/// Number of registered device handlers (48..=63).
+#[allow(dead_code)]
+pub fn registered_vector_count() -> usize {
+    let table = VECTOR_HANDLERS.lock();
+    table.iter().filter(|h| h.is_some()).count()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -256,7 +306,7 @@ pub fn init(acpi: &AcpiInfo) {
     init_legacy();
 }
 
-/// C entry point called by `irq_common` (vectors 32..47). The frame layout is
+/// C entry point called by `irq_common` (vectors 32..63). The frame layout is
 /// `ExceptionFrame`: 15 GP registers, vector, dummy error code, then the
 /// CPU-pushed RIP/CS/RFLAGS.
 #[no_mangle]
@@ -286,6 +336,20 @@ fn dispatch_apic(vector: u64) {
         }
         VECTOR_SPURIOUS => {
             // Spurious LAPIC interrupt: no EOI may be sent.
+        }
+        v if v >= VECTOR_BASE as u64 && v < (VECTOR_BASE + VECTOR_COUNT) as u64 => {
+            let handler = {
+                let table = VECTOR_HANDLERS.lock();
+                table[v as usize]
+            };
+            match handler {
+                Some(f) => f(),
+                None => kprintln!(
+                    "[kernel] irq: no handler registered for vector {} (APIC), ignoring",
+                    v
+                ),
+            }
+            apic::eoi();
         }
         _ => {
             kprintln!(
