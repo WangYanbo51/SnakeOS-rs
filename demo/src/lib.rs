@@ -236,11 +236,12 @@ struct Cursor {
     buttons: u8,
 }
 
-/// Windows-style arrow pointer, 17x25 pixels: one string per pixel row with
+/// Windows-style arrow pointer, 17x23 pixels: one string per pixel row with
 /// `#` for the 1px black outline, `o` for the white fill and ` ` for
-/// transparent pixels. The silhouette is the classic arrow: vertical left
-/// edge, lower-left barb, horizontal notch, slanted stem with a slanted tail.
-const CURSOR_ART: [&str; 25] = [
+/// transparent pixels. The silhouette is the modern Windows arrow: vertical
+/// left edge, lower-left barb, horizontal notch, short slanted stem with a
+/// slanted tail (the old Windows 95 style had a noticeably longer tail).
+const CURSOR_ART: [&str; 23] = [
     "#",
     "##",
     "###",
@@ -259,13 +260,11 @@ const CURSOR_ART: [&str; 25] = [
     "#oooooooo########",
     "#ooo##ooo##",
     "#oo#  #ooo#",
-    "#o#   #ooo##",
-    "##    ##ooo#",
-    "#      #ooo#",
-    "       ##ooo#",
+    "#o#   ##ooo#",
+    "##     #ooo#",
+    "#       #ooo#",
     "        #ooo#",
-    "        #oooo#",
-    "         #####",
+    "         ###",
 ];
 const CURSOR_W: i32 = 17;
 const CURSOR_H: i32 = CURSOR_ART.len() as i32;
