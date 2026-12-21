@@ -481,6 +481,10 @@ try {
             Pass = (Test-Marker $text "\[kernel\] input: PS/2 keyboard on IRQ1, 8042 output buffer flushed")
         })
         [void]$checks.Add(@{
+            Name = "input: event queue self-test (FIFO, press/release, ps2/usb sources)"
+            Pass = (Test-Marker $text "\[kernel\] input: event queue ok \(63 entries, full drops newest, FIFO, press/release, ps2/usb sources\)")
+        })
+        [void]$checks.Add(@{
             Name = "timer ticks alive (tick > 0)"
             Pass = (Test-Marker $text "\[kernel\] timer: ticks alive \(tick=[1-9]\d*\)")
         })
@@ -489,12 +493,20 @@ try {
             Pass = (-not (Test-Marker $text "!!! (CPU EXCEPTION|PAGE FAULT|PANIC) !!!|irq: unexpected vector"))
         })
         [void]$checks.Add(@{ Name = "4 key events decoded"; Pass = (Test-Marker $text "kernel decoded 4 key event\(s\)") })
+        [void]$checks.Add(@{
+            Name = "4 key releases decoded (press+release paired)"
+            Pass = (Test-Marker $text "kernel decoded 4 key event\(s\) \(4 release\(s\), 0 other\)")
+        })
         foreach ($k in @("Left", "Up", "Down", "Right")) {
             [void]$checks.Add(@{
                 Name = "key event: $k"
                 Pass = (Test-Marker $text ("key event: " + $k + " -> box "))
             })
         }
+        [void]$checks.Add(@{
+            Name = "key events carry press/release + source (ps2)"
+            Pass = (Test-Marker $text "key event: Left -> box \d+,\d+ \(down, ps2\)" -and (Test-Marker $text "key event: Left -> box \d+,\d+ \(up, ps2\)"))
+        })
 
         $diffVal = 0
         $diffPass = $false

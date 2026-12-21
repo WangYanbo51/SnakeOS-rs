@@ -47,7 +47,7 @@ use core::panic::PanicInfo;
 use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC, PAGE_SIZE};
 
 use gfx::{Gfx, TextWriter};
-use input::Key;
+use input::{InputEvent, Key};
 use mem::PhysAllocator;
 
 // ---------------------------------------------------------------------------
@@ -322,6 +322,12 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     };
 
     cpu::sti();
+    // Unified input event ring + PS/2 decoder self-test. Runs with IRQs on
+    // (the check masks them itself and restores the previous IF), before any
+    // scheduled thread starts producing or consuming events.
+    if let Err(e) = input::selftest() {
+        fatal(e);
+    }
     // Cooperative thread self-test: 4 workers on private stacks yielding in
     // round-robin, a nested create/join from inside a worker, and reclamation
     // of stacks/TCBs. Runs with interrupts enabled; the timer/keyboard IRQ
@@ -435,16 +441,39 @@ fn run_demo(gfx: &mut Gfx, cfg: &BootConfig, info: &Info) -> ! {
     let mut ticks_logged = false;
 
     loop {
-        // Input: drain everything IRQ1 queued since the last frame.
-        while let Some(key) = input::pop() {
-            let step = 28;
-            match key {
-                Key::Left => bx = (bx - step).max(0),
-                Key::Right => bx = (bx + step).min(inner_w - l.box_size),
-                Key::Up => by = (by - step).max(0),
-                Key::Down => by = (by + step).min(inner_h - l.box_size),
+        // Input: drain every event the backends queued since the last frame.
+        // Only a press moves the box; releases are logged for completeness.
+        while let Some(ev) = input::pop() {
+            match ev {
+                InputEvent::Key(k) => {
+                    if k.pressed {
+                        let step = 28;
+                        match k.key {
+                            Key::Left => bx = (bx - step).max(0),
+                            Key::Right => bx = (bx + step).min(inner_w - l.box_size),
+                            Key::Up => by = (by - step).max(0),
+                            Key::Down => by = (by + step).min(inner_h - l.box_size),
+                        }
+                    }
+                    kprintln!(
+                        "[kernel] key event: {:?} -> box {},{} ({}, {})",
+                        k.key,
+                        bx,
+                        by,
+                        if k.pressed { "down" } else { "up" },
+                        k.source.as_str()
+                    );
+                }
+                InputEvent::Mouse(m) => {
+                    kprintln!(
+                        "[kernel] mouse event: dx={} dy={} buttons={:#x} ({})",
+                        m.dx,
+                        m.dy,
+                        m.buttons,
+                        m.source.as_str()
+                    );
+                }
             }
-            kprintln!("[kernel] key event: {:?} -> box {},{}", key, bx, by);
         }
 
         // Autonomous bounce inside the play field (one step per 60 Hz frame).

@@ -298,11 +298,17 @@ def main():
                 time.sleep(1.0)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
                 events = [l.strip() for l in log_now.splitlines() if "key event:" in l]
-                print(f"[run] kernel decoded {len(events)} key event(s):")
+                presses = [e for e in events if "(down," in e]
+                releases = [e for e in events if "(up," in e]
+                other = len(events) - len(presses) - len(releases)
+                print(
+                    f"[run] kernel decoded {len(presses)} key event(s) "
+                    f"({len(releases)} release(s), {other} other):"
+                )
                 for line in events:
                     print("   ", line)
                 wanted = ("Left", "Up", "Down", "Right")
-                missing = [k for k in wanted if not any(f"key event: {k} " in e for e in events)]
+                missing = [k for k in wanted if not any(f"key event: {k} " in e for e in presses)]
                 if missing:
                     keys_ok = False
                     print(f"[run] keys NOT decoded: {missing}")
