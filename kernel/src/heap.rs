@@ -169,7 +169,9 @@ unsafe fn try_alloc(heap: &mut Heap, layout: Layout) -> *mut u8 {
         // Header sits immediately before the user pointer so `dealloc` can
         // find it regardless of the requested alignment.
         let header = (user - HEADER_SIZE) as *mut Block;
-        let mut block_size = alloc_end - (user - HEADER_SIZE);
+        // Size of the whole free block; the trailing remainder is carved off
+        // and returned to the free list below.
+        let mut block_size = end - (user - HEADER_SIZE);
         (*header).next = ptr::null_mut();
 
         // Trailing remainder goes back to the free list.
@@ -383,12 +385,39 @@ pub fn selftest() -> Result<(), &'static str> {
         return Err("heap selftest: leak detected (used bytes not restored)");
     }
 
+    // 6. Reuse / no-growth regression: repeated alloc/free cycles with the
+    //    sizes the kernel uses at runtime (thread TCB, Vec churn) must reuse
+    //    the existing segments instead of leaking or growing the heap.
+    for i in 0..256u64 {
+        let b = Box::new([i as u8; 608]);
+        if b[0] != i as u8 || b[607] != i as u8 {
+            return Err("heap selftest: churn Box readback mismatch");
+        }
+        drop(b);
+        let mut v: Vec<u64> = Vec::with_capacity(64);
+        for j in 0..64u64 {
+            v.push(i.wrapping_mul(64).wrapping_add(j));
+        }
+        if v[0] != i.wrapping_mul(64) || v[63] != i.wrapping_mul(64) + 63 {
+            return Err("heap selftest: churn Vec content mismatch");
+        }
+        drop(v);
+    }
+    let churned = stats();
+    if churned.total_bytes != after.total_bytes
+        || churned.segments != after.segments
+        || churned.used_bytes != after.used_bytes
+        || churned.alloc_count != after.alloc_count
+    {
+        return Err("heap selftest: churn leaked or grew the heap");
+    }
+
     kprintln!(
-        "[kernel] heap: self-test ok (Box, Vec 2048 growth, String fmt, 64-byte align, leak-free); {} KiB reserved in {} segment(s), {} live byte(s), {} KiB free",
-        after.total_bytes >> 10,
-        after.segments,
-        after.used_bytes,
-        after.free_bytes >> 10
+        "[kernel] heap: self-test ok (Box, Vec 2048 growth, String fmt, 64-byte align, 256x churn reuse, leak-free); {} KiB reserved in {} segment(s), {} live byte(s), {} KiB free",
+        churned.total_bytes >> 10,
+        churned.segments,
+        churned.used_bytes,
+        churned.free_bytes >> 10
     );
     Ok(())
 }

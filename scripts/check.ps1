@@ -248,7 +248,7 @@ try {
         }
         [void]$checks.Add(@{
             Name = "kernel heap self-test ok (Box/Vec/String/align/leak-free)"
-            Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, leak-free\); \d+ KiB reserved in \d+ segment\(s\), 0 live byte\(s\)")
+            Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, 256x churn reuse, leak-free\); \d+ KiB reserved in 1 segment\(s\), 0 live byte\(s\)")
         })
 
         # ---- kernel threads + cooperative scheduler (stage 3a) --------------
