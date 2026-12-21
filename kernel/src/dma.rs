@@ -23,6 +23,7 @@ use boot_abi::PAGE_SIZE;
 use crate::heap;
 use crate::kprintln;
 use crate::mem::DmaRegion;
+use crate::error::{Error, Result};
 
 /// Highest physical address a 32-bit DMA device can reach (exclusive).
 const DMA32_LIMIT: u64 = 0x1_0000_0000;
@@ -44,29 +45,29 @@ pub struct DmaBuffer {
 
 impl DmaBuffer {
     /// Allocate `pages` contiguous pages below 4 GiB.
-    pub fn alloc(pages: usize) -> Result<Self, &'static str> {
+    pub fn alloc(pages: usize) -> Result<Self> {
         let region = heap::with_phys(|phys| DmaRegion::alloc(phys, pages))
-            .ok_or("dma: physical allocator unavailable")?
-            .ok_or("dma: no contiguous pages below 4 GiB")?;
+            .ok_or(Error::missing("dma: physical allocator unavailable"))?
+            .ok_or(Error::exhausted("dma: no contiguous pages below 4 GiB"))?;
         LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { region })
     }
 
     /// Allocate `pages` contiguous pages below 4 GiB, aligned to `align`
     /// bytes (power of two, at least one page).
-    pub fn alloc_aligned(pages: usize, align: u64) -> Result<Self, &'static str> {
+    pub fn alloc_aligned(pages: usize, align: u64) -> Result<Self> {
         let region = heap::with_phys(|phys| DmaRegion::alloc_aligned(phys, pages, align))
-            .ok_or("dma: physical allocator unavailable")?
-            .ok_or("dma: no aligned contiguous pages below 4 GiB")?;
+            .ok_or(Error::missing("dma: physical allocator unavailable"))?
+            .ok_or(Error::exhausted("dma: no aligned contiguous pages below 4 GiB"))?;
         LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { region })
     }
 
     /// Allocate enough contiguous pages to hold `len` bytes (rounded up to
     /// whole pages). Rejects zero-length requests.
-    pub fn alloc_bytes(len: usize) -> Result<Self, &'static str> {
+    pub fn alloc_bytes(len: usize) -> Result<Self> {
         if len == 0 {
-            return Err("dma: zero-length buffer");
+            return Err(Error::invalid("dma: zero-length buffer"));
         }
         let pages = len.div_ceil(PAGE_SIZE as usize);
         Self::alloc(pages)
@@ -103,15 +104,15 @@ impl DmaBuffer {
     }
 
     /// Release the pages back to the physical allocator.
-    pub fn free(self) -> Result<(), &'static str> {
+    pub fn free(self) -> Result<()> {
         let region = self.region;
         match heap::with_phys(move |phys| region.free(phys)) {
             Some(true) => {
                 LIVE_BUFFERS.fetch_sub(1, Ordering::Relaxed);
                 Ok(())
             }
-            Some(false) => Err("dma: free rejected by allocator"),
-            None => Err("dma: physical allocator unavailable"),
+            Some(false) => Err(Error::corrupt("dma: free rejected by allocator")),
+            None => Err(Error::missing("dma: physical allocator unavailable")),
         }
     }
 }
@@ -155,12 +156,12 @@ impl ScatterList {
     }
 
     /// Append one segment; rejects zero-length or overflowing segments.
-    pub fn push(&mut self, phys: u64, len: usize) -> Result<(), &'static str> {
+    pub fn push(&mut self, phys: u64, len: usize) -> Result<()> {
         if len == 0 {
-            return Err("dma: zero-length scatter segment");
+            return Err(Error::invalid("dma: zero-length scatter segment"));
         }
         if phys.checked_add(len as u64).is_none() {
-            return Err("dma: scatter segment overflows address space");
+            return Err(Error::invalid("dma: scatter segment overflows address space"));
         }
         self.segs.push(DmaSeg { phys, len });
         Ok(())
@@ -168,9 +169,9 @@ impl ScatterList {
 
     /// Split `buf` into segments of at most `max_seg` bytes each; the last
     /// segment holds the remainder.
-    pub fn from_buffer(buf: &DmaBuffer, max_seg: usize) -> Result<Self, &'static str> {
+    pub fn from_buffer(buf: &DmaBuffer, max_seg: usize) -> Result<Self> {
         if max_seg == 0 {
-            return Err("dma: zero max segment size");
+            return Err(Error::invalid("dma: zero max segment size"));
         }
         let mut list = Self::new();
         let mut off = 0usize;
@@ -201,14 +202,14 @@ impl ScatterList {
     }
 }
 
-fn free_pages() -> Result<usize, &'static str> {
+fn free_pages() -> Result<usize> {
     heap::with_phys(|phys| phys.stats().free_pages)
-        .ok_or("dma: physical allocator unavailable")
+        .ok_or(Error::missing("dma: physical allocator unavailable"))
 }
 
 /// Exercise the DMA buffer API, scatter lists and a real device DMA transfer.
 /// Runs with interrupts enabled (uses blocking waits); logs on success.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     let baseline = free_pages()?;
     let baseline_live = live_buffers();
 
@@ -216,18 +217,18 @@ pub fn selftest() -> Result<(), &'static str> {
     for pages in [1usize, 4, 16] {
         let buf = DmaBuffer::alloc(pages)?;
         if buf.pages() != pages {
-            return Err("dma: buffer page count mismatch");
+            return Err(Error::corrupt("dma: buffer page count mismatch"));
         }
         let phys = buf.phys();
         let bytes = buf.len();
         if phys % PAGE_SIZE as u64 != 0 {
-            return Err("dma: buffer not page aligned");
+            return Err(Error::corrupt("dma: buffer not page aligned"));
         }
         if phys.checked_add(bytes as u64).map_or(true, |end| end > DMA32_LIMIT) {
-            return Err("dma: buffer not below 4 GiB");
+            return Err(Error::corrupt("dma: buffer not below 4 GiB"));
         }
         if buf.virt() != buf.virt_ptr() as u64 || buf.virt() == 0 {
-            return Err("dma: buffer virtual address mismatch");
+            return Err(Error::corrupt("dma: buffer virtual address mismatch"));
         }
         let ptr = buf.virt_ptr();
         for p in 0..pages {
@@ -248,7 +249,7 @@ pub fn selftest() -> Result<(), &'static str> {
                 )
             };
             if a != (0xA0 | p as u8) || b != (0x50 | p as u8) {
-                return Err("dma: buffer readback mismatch");
+                return Err(Error::corrupt("dma: buffer readback mismatch"));
             }
         }
         buf.zero();
@@ -262,79 +263,79 @@ pub fn selftest() -> Result<(), &'static str> {
                 )
             };
             if a != 0 || b != 0 {
-                return Err("dma: buffer zero failed");
+                return Err(Error::corrupt("dma: buffer zero failed"));
             }
         }
         buf.free()?;
     }
     if free_pages()? != baseline {
-        return Err("dma: pool not balanced after page-size test");
+        return Err(Error::corrupt("dma: pool not balanced after page-size test"));
     }
 
     // ---- Alignment and byte-sized requests --------------------------------
     let aligned = DmaBuffer::alloc_aligned(2, 65536)?;
     if aligned.phys() % 65536 != 0 || aligned.pages() != 2 {
-        return Err("dma: 64 KiB aligned buffer not aligned");
+        return Err(Error::corrupt("dma: 64 KiB aligned buffer not aligned"));
     }
     aligned.free()?;
     let bytes = DmaBuffer::alloc_bytes(4097)?;
     if bytes.pages() != 2 || bytes.len() < 4097 {
-        return Err("dma: alloc_bytes rounding wrong");
+        return Err(Error::corrupt("dma: alloc_bytes rounding wrong"));
     }
     bytes.free()?;
     let small = DmaBuffer::alloc_bytes(64)?;
     if small.pages() != 1 || small.len() != PAGE_SIZE as usize {
-        return Err("dma: 64-byte request should map one page");
+        return Err(Error::corrupt("dma: 64-byte request should map one page"));
     }
     small.free()?;
     if DmaBuffer::alloc_bytes(0).is_ok() {
-        return Err("dma: zero-length allocation accepted");
+        return Err(Error::corrupt("dma: zero-length allocation accepted"));
     }
     if free_pages()? != baseline {
-        return Err("dma: pool not balanced after aligned frees");
+        return Err(Error::corrupt("dma: pool not balanced after aligned frees"));
     }
 
     // ---- ScatterList: page-granular and odd chunk sizes -------------------
     let buf = DmaBuffer::alloc(4)?;
     let page_list = ScatterList::from_buffer(&buf, PAGE_SIZE as usize)?;
     if page_list.len() != 4 || page_list.total_len() != buf.len() {
-        return Err("dma: scatter list page split wrong");
+        return Err(Error::corrupt("dma: scatter list page split wrong"));
     }
     for (i, seg) in page_list.segs().iter().enumerate() {
         if seg.phys != buf.phys() + (i * PAGE_SIZE as usize) as u64
             || seg.len != PAGE_SIZE as usize
         {
-            return Err("dma: scatter segment address/length wrong");
+            return Err(Error::corrupt("dma: scatter segment address/length wrong"));
         }
     }
     let odd_list = ScatterList::from_buffer(&buf, 3000)?;
     let expect_segs = buf.len().div_ceil(3000);
     if odd_list.len() != expect_segs || odd_list.total_len() != buf.len() {
-        return Err("dma: scatter list odd split wrong");
+        return Err(Error::corrupt("dma: scatter list odd split wrong"));
     }
     let mut sum = 0usize;
     for seg in odd_list.segs() {
         if seg.phys != buf.phys() + sum as u64 || seg.len == 0 || seg.len > 3000 {
-            return Err("dma: scatter list segment mismatch");
+            return Err(Error::corrupt("dma: scatter list segment mismatch"));
         }
         sum += seg.len;
     }
     if sum != buf.len() {
-        return Err("dma: scatter list does not cover buffer");
+        return Err(Error::corrupt("dma: scatter list does not cover buffer"));
     }
     let mut empty = ScatterList::new();
     if empty.push(buf.phys(), 0).is_ok() || !empty.is_empty() {
-        return Err("dma: zero-length scatter segment accepted");
+        return Err(Error::corrupt("dma: zero-length scatter segment accepted"));
     }
     if ScatterList::from_buffer(&buf, 0).is_ok() {
-        return Err("dma: zero max segment size accepted");
+        return Err(Error::corrupt("dma: zero max segment size accepted"));
     }
     buf.free()?;
     if free_pages()? != baseline {
-        return Err("dma: pool not balanced after scatter test");
+        return Err(Error::corrupt("dma: pool not balanced after scatter test"));
     }
     if live_buffers() != baseline_live {
-        return Err("dma: live buffer count not balanced after frees");
+        return Err(Error::corrupt("dma: live buffer count not balanced after frees"));
     }
 
     for d in [
@@ -343,7 +344,7 @@ pub fn selftest() -> Result<(), &'static str> {
         DmaDirection::Bidirectional,
     ] {
         if d.as_str().is_empty() {
-            return Err("dma: direction has no name");
+            return Err(Error::internal("dma: direction has no name"));
         }
     }
 
@@ -354,7 +355,7 @@ pub fn selftest() -> Result<(), &'static str> {
     crate::drivers::edu::dma_selftest()?;
 
     if free_pages()? != baseline {
-        return Err("dma: pool not balanced after edu DMA test");
+        return Err(Error::corrupt("dma: pool not balanced after edu DMA test"));
     }
     Ok(())
 }

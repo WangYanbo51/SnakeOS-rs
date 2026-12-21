@@ -33,6 +33,7 @@ use crate::input;
 use crate::sync::SpinLock;
 use crate::time;
 use crate::kprintln;
+use crate::error::{Error, Result};
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -92,7 +93,7 @@ impl ModeHint {
 }
 
 /// Allocate one vector from the shared device/MSI pool (48..=63).
-pub fn alloc_vector() -> Result<u8, &'static str> {
+pub fn alloc_vector() -> Result<u8> {
     let mut bits = VECTOR_BITS.lock();
     for i in 0..VECTOR_COUNT {
         let mask = 1u16 << i;
@@ -101,18 +102,18 @@ pub fn alloc_vector() -> Result<u8, &'static str> {
             return Ok(VECTOR_BASE + i);
         }
     }
-    Err("irq: vector pool exhausted (48..63 all in use)")
+    Err(Error::exhausted("irq: vector pool exhausted (48..63 all in use)"))
 }
 
 /// Return a vector to the pool.
-pub fn free_vector(vector: u8) -> Result<(), &'static str> {
+pub fn free_vector(vector: u8) -> Result<()> {
     if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
-        return Err("irq: vector outside device pool 48..63");
+        return Err(Error::invalid("irq: vector outside device pool 48..63"));
     }
     let mut bits = VECTOR_BITS.lock();
     let mask = 1u16 << (vector - VECTOR_BASE);
     if *bits & mask == 0 {
-        return Err("irq: vector was not allocated");
+        return Err(Error::invalid("irq: vector was not allocated"));
     }
     *bits &= !mask;
     Ok(())
@@ -124,13 +125,13 @@ pub fn vectors_in_use() -> u32 {
 }
 
 /// Register a device interrupt handler for `vector` (48..=63).
-pub fn register_vector(vector: u8, handler: fn()) -> Result<(), &'static str> {
+pub fn register_vector(vector: u8, handler: fn()) -> Result<()> {
     if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
-        return Err("irq: vector outside device pool 48..63");
+        return Err(Error::invalid("irq: vector outside device pool 48..63"));
     }
     let mut table = VECTOR_HANDLERS.lock();
     if table[vector as usize].is_some() {
-        return Err("irq: vector already registered");
+        return Err(Error::conflict("irq: vector already registered"));
     }
     table[vector as usize] = Some(handler);
     Ok(())
@@ -155,7 +156,7 @@ pub fn vector_registered(vector: u8) -> bool {
 }
 
 /// Allocate a vector and register its handler as one atomic ownership step.
-pub fn alloc_vector_with_handler(handler: fn()) -> Result<u8, &'static str> {
+pub fn alloc_vector_with_handler(handler: fn()) -> Result<u8> {
     let vector = alloc_vector()?;
     if let Err(e) = register_vector(vector, handler) {
         let _ = free_vector(vector);
@@ -165,11 +166,11 @@ pub fn alloc_vector_with_handler(handler: fn()) -> Result<u8, &'static str> {
 }
 
 /// Unregister the handler and return the vector to the pool.
-pub fn free_vector_with_handler(vector: u8) -> Result<(), &'static str> {
+pub fn free_vector_with_handler(vector: u8) -> Result<()> {
     let had_handler = unregister_vector(vector);
     free_vector(vector)?;
     if !had_handler {
-        return Err("irq: vector had no registered handler");
+        return Err(Error::missing("irq: vector had no registered handler"));
     }
     Ok(())
 }
@@ -310,7 +311,7 @@ fn init_legacy() {
 /// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1 -> LAPIC
 /// timer -> 8042 keyboard. Returns an error without touching the PIC remap
 /// state so the caller can fall back to the legacy backend.
-fn try_init_apic(acpi: &AcpiInfo) -> Result<(), &'static str> {
+fn try_init_apic(acpi: &AcpiInfo) -> Result<()> {
     mask_pic_all();
     let ai = match apic::init(acpi) {
         Ok(ai) => ai,
@@ -515,31 +516,31 @@ fn dispatch_pic(vector: u64) {
 /// handler registry are one ownership step (`alloc_vector_with_handler` /
 /// `free_vector_with_handler`), out-of-range and duplicate operations are
 /// rejected, and nothing leaks.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     fn selftest_handler() {}
 
     let base = vectors_in_use();
     if base != 0 {
-        return Err("irq selftest: vector pool not empty before selftest");
+        return Err(Error::corrupt("irq selftest: vector pool not empty before selftest"));
     }
     let mut got = [0u8; VECTOR_COUNT as usize];
     for slot in got.iter_mut() {
         *slot = alloc_vector_with_handler(selftest_handler)?;
     }
     if got[0] != VECTOR_BASE || got[got.len() - 1] != VECTOR_BASE + VECTOR_COUNT - 1 {
-        return Err("irq selftest: vector pool range wrong");
+        return Err(Error::corrupt("irq selftest: vector pool range wrong"));
     }
     for w in got.windows(2) {
         if w[1] != w[0] + 1 {
-            return Err("irq selftest: vector pool not sequential");
+            return Err(Error::corrupt("irq selftest: vector pool not sequential"));
         }
     }
     if alloc_vector_with_handler(selftest_handler).is_ok() {
-        return Err("irq selftest: exhausted pool still allocated");
+        return Err(Error::corrupt("irq selftest: exhausted pool still allocated"));
     }
     for v in got.iter() {
         if !vector_registered(*v) {
-            return Err("irq selftest: allocated vector has no handler");
+            return Err(Error::missing("irq selftest: allocated vector has no handler"));
         }
     }
     if free_vector_with_handler(VECTOR_BASE - 1).is_ok()
@@ -547,26 +548,26 @@ pub fn selftest() -> Result<(), &'static str> {
         || register_vector(VECTOR_BASE - 1, selftest_handler).is_ok()
         || register_vector(VECTOR_BASE + VECTOR_COUNT, selftest_handler).is_ok()
     {
-        return Err("irq selftest: out-of-range vector accepted");
+        return Err(Error::corrupt("irq selftest: out-of-range vector accepted"));
     }
     if register_vector(got[0], selftest_handler).is_ok() {
-        return Err("irq selftest: duplicate registration accepted");
+        return Err(Error::corrupt("irq selftest: duplicate registration accepted"));
     }
     free_vector_with_handler(got[0])?;
     if vectors_in_use() != VECTOR_COUNT as u32 - 1 {
-        return Err("irq selftest: free did not return the vector");
+        return Err(Error::corrupt("irq selftest: free did not return the vector"));
     }
     if vector_registered(got[0]) || free_vector_with_handler(got[0]).is_ok() {
-        return Err("irq selftest: double free accepted or handler left behind");
+        return Err(Error::corrupt("irq selftest: double free accepted or handler left behind"));
     }
     for v in got.iter().skip(1) {
         free_vector_with_handler(*v)?;
     }
     if vectors_in_use() != base {
-        return Err("irq selftest: vector pool leaked");
+        return Err(Error::corrupt("irq selftest: vector pool leaked"));
     }
     if vector_registered(VECTOR_BASE) || unregister_vector(VECTOR_BASE) {
-        return Err("irq selftest: stray handler after free");
+        return Err(Error::corrupt("irq selftest: stray handler after free"));
     }
 
     crate::report!("irq.selftest", "ok");

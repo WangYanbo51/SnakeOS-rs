@@ -55,6 +55,7 @@ use crate::kprintln;
 use crate::paging;
 use crate::time;
 use crate::vmem;
+use crate::error::{Error, Result};
 
 /// Kernel stack size per thread (vmem-mapped, 8 pages).
 pub const STACK_SIZE: usize = 32 * 1024;
@@ -303,10 +304,10 @@ unsafe fn alloc_stack(s: *mut Scheduler) -> Option<(*mut u8, u64, u64)> {
     let root = (*s).root;
     // The closure runs with IF=0 and must not allocate from the heap (it only
     // touches the physical allocator and page tables).
-    let mapped = heap::with_phys(|phys| -> Result<u64, &'static str> {
+    let mapped = heap::with_phys(|phys| -> Result<u64> {
         let paddr = phys
             .allocate(STACK_PAGES)
-            .ok_or("thread: out of memory for stack")?;
+            .ok_or(Error::exhausted("thread: out of memory for stack"))?;
         // Zero the pages through the direct map (they may hold stale data).
         // SAFETY: fresh pages reachable via the direct map.
         unsafe {
@@ -412,7 +413,7 @@ unsafe fn make_tcb(
 /// Register the boot thread (tid 1) and create the idle thread (tid 2).
 /// Call once with interrupts disabled after the heap is ready; `root` is the
 /// live kernel PML4 physical address used to map thread stacks.
-pub fn init(root: u64) -> Result<(), &'static str> {
+pub fn init(root: u64) -> Result<()> {
     let main_tcb = Box::into_raw(Box::new(Thread {
         tid: 1,
         state: State::Running,
@@ -441,7 +442,7 @@ pub fn init(root: u64) -> Result<(), &'static str> {
         (*s).root = root;
     }
     let (stack, slot, stack_phys) =
-        unsafe { alloc_stack(s) }.ok_or("thread: out of memory for idle stack")?;
+        unsafe { alloc_stack(s) }.ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
     // SAFETY: fresh stack + TCB, interrupts are off during boot.
     let idle_tcb = unsafe { make_tcb(2, stack, slot, stack_phys, idle_entry, true) };
     // SAFETY: single-threaded boot with IF=0.
@@ -534,14 +535,14 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
 
 /// Create a new runnable thread. The entry function runs with interrupts
 /// enabled on its own stack; returning from it exits the thread.
-pub fn spawn(entry: fn()) -> Result<u64, &'static str> {
+pub fn spawn(entry: fn()) -> Result<u64> {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is protected by IF=0; the new TCB is not linked
     // until fully built.
     let res = unsafe {
         let s = SCHED.0.get();
         match alloc_stack(s) {
-            None => Err("thread: out of memory for stack"),
+            None => Err(Error::exhausted("thread: out of memory for stack")),
             Some((stack, slot, stack_phys)) => {
                 let tid = (*s).next_tid;
                 (*s).next_tid += 1;
@@ -857,7 +858,7 @@ pub fn exit() -> ! {
 }
 
 /// Wait until thread `tid` exits, then reclaim its stack and TCB.
-pub fn join(tid: u64) -> Result<(), &'static str> {
+pub fn join(tid: u64) -> Result<()> {
     loop {
         let was = cpu::irq_save();
         // SAFETY: scheduler state read/written with IF=0.
@@ -874,22 +875,22 @@ pub fn join(tid: u64) -> Result<(), &'static str> {
 /// Detach thread `tid`: when it exits, its TCB and stack are reclaimed
 /// automatically instead of waiting for `join`. If the thread already exited,
 /// it is reclaimed immediately. Joining a detached thread is rejected.
-pub fn detach(tid: u64) -> Result<(), &'static str> {
+pub fn detach(tid: u64) -> Result<()> {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is touched with IF=0.
     let res = unsafe {
         let s = SCHED.0.get();
         if (*(*s).current).tid == tid {
-            Err("thread: detach on self")
+            Err(Error::invalid("thread: detach on self"))
         } else {
             match find_pos(s, tid) {
-                None => Err("thread: unknown thread id"),
+                None => Err(Error::missing("thread: unknown thread id")),
                 Some(pos) => {
                     let target = (&(*s).threads)[pos];
                     if (*target).is_idle {
-                        Err("thread: cannot detach the idle thread")
+                        Err(Error::invalid("thread: cannot detach the idle thread"))
                     } else if (*target).detached {
-                        Err("thread: already detached")
+                        Err(Error::conflict("thread: already detached"))
                     } else {
                         (*target).detached = true;
                         if (*target).state == State::Exited {
@@ -956,20 +957,20 @@ unsafe fn reap_detached(s: *mut Scheduler) {
 }
 
 /// SAFETY: caller must have interrupts disabled.
-unsafe fn try_reap(tid: u64) -> Result<bool, &'static str> {
+unsafe fn try_reap(tid: u64) -> Result<bool> {
     let s = SCHED.0.get();
     if (*(*s).current).tid == tid {
-        return Err("thread: join on self");
+        return Err(Error::invalid("thread: join on self"));
     }
     let Some(pos) = find_pos(s, tid) else {
-        return Err("thread: unknown thread id");
+        return Err(Error::missing("thread: unknown thread id"));
     };
     let target = (&(*s).threads)[pos];
     if (*target).is_idle {
-        return Err("thread: cannot join the idle thread");
+        return Err(Error::invalid("thread: cannot join the idle thread"));
     }
     if (*target).detached {
-        return Err("thread: cannot join a detached thread");
+        return Err(Error::conflict("thread: cannot join a detached thread"));
     }
     if (*target).state != State::Exited {
         return Ok(false);
@@ -1117,10 +1118,10 @@ fn child_entry() {
     TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     let base = stats();
     if base.live != 2 {
-        return Err("thread selftest: expected 2 threads before test");
+        return Err(Error::corrupt("thread selftest: expected 2 threads before test"));
     }
     STARTED.store(0, Ordering::Relaxed);
     TOTAL.store(0, Ordering::Relaxed);
@@ -1135,7 +1136,7 @@ pub fn selftest() -> Result<(), &'static str> {
 
     let mut tids = [0u64; WORKER_COUNT];
     for slot in tids.iter_mut() {
-        *slot = spawn(worker_entry).map_err(|_| "thread selftest: spawn failed")?;
+        *slot = spawn(worker_entry).map_err(|_| Error::exhausted("thread selftest: spawn failed"))?;
     }
 
     // All four workers must have started before any of them finished; that
@@ -1147,30 +1148,30 @@ pub fn selftest() -> Result<(), &'static str> {
     for &tid in tids.iter() {
         let p = WORKER_PROGRESS[tid as usize].load(Ordering::Relaxed);
         if p == 0 || p >= WORKER_ITERS {
-            return Err("thread selftest: workers did not interleave");
+            return Err(Error::corrupt("thread selftest: workers did not interleave"));
         }
     }
 
     for &tid in tids.iter() {
-        join(tid).map_err(|_| "thread selftest: join failed")?;
+        join(tid).map_err(|_| Error::exhausted("thread selftest: join failed"))?;
     }
     // The TCB was reclaimed, so a second join must be rejected.
     if join(tids[0]).is_ok() {
-        return Err("thread selftest: double join was accepted");
+        return Err(Error::corrupt("thread selftest: double join was accepted"));
     }
 
     if FAILURES.load(Ordering::Relaxed) != 0 {
-        return Err("thread selftest: stack or data corruption detected");
+        return Err(Error::corrupt("thread selftest: stack or data corruption detected"));
     }
     if TOTAL.load(Ordering::Relaxed) != WORKER_COUNT as u64 * WORKER_ITERS + 1 {
-        return Err("thread selftest: shared counter mismatch");
+        return Err(Error::corrupt("thread selftest: shared counter mismatch"));
     }
     if NESTED.load(Ordering::Relaxed) != 1 {
-        return Err("thread selftest: nested child thread did not run");
+        return Err(Error::corrupt("thread selftest: nested child thread did not run"));
     }
     for &tid in tids.iter() {
         if WORKER_PROGRESS[tid as usize].load(Ordering::Relaxed) != WORKER_ITERS {
-            return Err("thread selftest: worker iteration count mismatch");
+            return Err(Error::corrupt("thread selftest: worker iteration count mismatch"));
         }
     }
 
@@ -1180,11 +1181,11 @@ pub fn selftest() -> Result<(), &'static str> {
     for i in 0..WORKER_COUNT {
         markers[i] = STACK_MARKERS[tids[i] as usize].load(Ordering::Relaxed);
         if markers[i] == 0 {
-            return Err("thread selftest: missing stack marker");
+            return Err(Error::missing("thread selftest: missing stack marker"));
         }
         for j in 0..i {
             if markers[i].abs_diff(markers[j]) < STACK_SIZE as u64 {
-                return Err("thread selftest: thread stacks overlap");
+                return Err(Error::corrupt("thread selftest: thread stacks overlap"));
             }
         }
     }
@@ -1194,19 +1195,19 @@ pub fn selftest() -> Result<(), &'static str> {
     // 4 worker stacks plus the nested child's stack were all freed.
     let expected_reclaimed = (WORKER_COUNT as u64 + 1) * STACK_SIZE as u64;
     if after.live != base.live {
-        return Err("thread selftest: live thread count did not return to baseline");
+        return Err(Error::corrupt("thread selftest: live thread count did not return to baseline"));
     }
     if after.stack_bytes_live != base.stack_bytes_live {
-        return Err("thread selftest: thread stacks were not reclaimed");
+        return Err(Error::corrupt("thread selftest: thread stacks were not reclaimed"));
     }
     if after.switches == base.switches {
-        return Err("thread selftest: no context switches happened");
+        return Err(Error::corrupt("thread selftest: no context switches happened"));
     }
     let expected_threads = WORKER_COUNT as u64 + 1;
     if after.spawned != base.spawned + expected_threads
         || after.exited != base.exited + expected_threads
     {
-        return Err("thread selftest: thread accounting mismatch");
+        return Err(Error::corrupt("thread selftest: thread accounting mismatch"));
     }
 
     kprintln!(
@@ -1290,10 +1291,10 @@ fn fpu_worker(seed: f64, slot: usize) {
     FPU_CHECKS[slot].fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn selftest_preempt() -> Result<(), &'static str> {
+pub fn selftest_preempt() -> Result<()> {
     let base = stats();
     if base.live != 2 {
-        return Err("preempt selftest: expected 2 threads before test");
+        return Err(Error::corrupt("preempt selftest: expected 2 threads before test"));
     }
 
     // ---- 1. tick preemption between two non-yielding busy threads ---------
@@ -1302,29 +1303,29 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     SPIN_COUNTERS[0].store(0, Ordering::Relaxed);
     SPIN_COUNTERS[1].store(0, Ordering::Relaxed);
     let sw_before = stats().switches;
-    let a = spawn(spin_worker_a).map_err(|_| "preempt selftest: spawn a failed")?;
-    let b = spawn(spin_worker_b).map_err(|_| "preempt selftest: spawn b failed")?;
+    let a = spawn(spin_worker_a).map_err(|_| Error::exhausted("preempt selftest: spawn a failed"))?;
+    let b = spawn(spin_worker_b).map_err(|_| Error::exhausted("preempt selftest: spawn b failed"))?;
     while SPIN_STARTED.load(Ordering::Relaxed) < 2 {
         yield_now();
     }
     sleep_ticks(PREEMPT_SLEEP_TICKS);
     SPIN_STOP.store(1, Ordering::Relaxed);
-    join(a).map_err(|_| "preempt selftest: join a failed")?;
-    join(b).map_err(|_| "preempt selftest: join b failed")?;
+    join(a).map_err(|_| Error::exhausted("preempt selftest: join a failed"))?;
+    join(b).map_err(|_| Error::exhausted("preempt selftest: join b failed"))?;
     let sw_after = stats().switches;
     let ca = SPIN_COUNTERS[0].load(Ordering::Relaxed);
     let cb = SPIN_COUNTERS[1].load(Ordering::Relaxed);
     if ca < 1000 || cb < 1000 {
-        return Err("preempt selftest: busy threads made no progress");
+        return Err(Error::corrupt("preempt selftest: busy threads made no progress"));
     }
     let lo = ca.min(cb);
     let hi = ca.max(cb);
     if hi > lo.saturating_mul(8) {
-        return Err("preempt selftest: busy threads not fairly scheduled");
+        return Err(Error::corrupt("preempt selftest: busy threads not fairly scheduled"));
     }
     let switches = sw_after.saturating_sub(sw_before);
     if switches < 4 {
-        return Err("preempt selftest: too few tick switches");
+        return Err(Error::corrupt("preempt selftest: too few tick switches"));
     }
     kprintln!(
         "[kernel] thread: preemption ok (2 busy threads, counters {}/{}, {} switches, {} ticks)",
@@ -1341,24 +1342,24 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     FPU_CHECKS[0].store(0, Ordering::Relaxed);
     FPU_CHECKS[1].store(0, Ordering::Relaxed);
     let sw_before = stats().switches;
-    let fa = spawn(fpu_worker_a).map_err(|_| "preempt selftest: spawn fpu a failed")?;
-    let fb = spawn(fpu_worker_b).map_err(|_| "preempt selftest: spawn fpu b failed")?;
+    let fa = spawn(fpu_worker_a).map_err(|_| Error::exhausted("preempt selftest: spawn fpu a failed"))?;
+    let fb = spawn(fpu_worker_b).map_err(|_| Error::exhausted("preempt selftest: spawn fpu b failed"))?;
     sleep_ticks(FPU_SLEEP_TICKS);
     FPU_STOP.store(1, Ordering::Relaxed);
-    join(fa).map_err(|_| "preempt selftest: join fpu a failed")?;
-    join(fb).map_err(|_| "preempt selftest: join fpu b failed")?;
+    join(fa).map_err(|_| Error::exhausted("preempt selftest: join fpu a failed"))?;
+    join(fb).map_err(|_| Error::exhausted("preempt selftest: join fpu b failed"))?;
     let sw_after = stats().switches;
     let c0 = FPU_CHECKS[0].load(Ordering::Relaxed);
     let c1 = FPU_CHECKS[1].load(Ordering::Relaxed);
     let fails = FPU_FAILS.load(Ordering::Relaxed);
     if fails != 0 {
-        return Err("preempt selftest: FPU/SSE state corrupted across preemption");
+        return Err(Error::corrupt("preempt selftest: FPU/SSE state corrupted across preemption"));
     }
     if c0 == 0 || c1 == 0 {
-        return Err("preempt selftest: FPU threads made no progress");
+        return Err(Error::corrupt("preempt selftest: FPU threads made no progress"));
     }
     if sw_after.saturating_sub(sw_before) < 4 {
-        return Err("preempt selftest: no tick switches during FPU test");
+        return Err(Error::corrupt("preempt selftest: no tick switches during FPU test"));
     }
     kprintln!(
         "[kernel] thread: fpu state ok (2 f64 threads, {}/{} checks, 0 mismatches)",
@@ -1375,10 +1376,10 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     let idle1 = idle_loops();
     let delta = t1.wrapping_sub(t0);
     if delta < SLEEP_TEST_TICKS || delta > SLEEP_TEST_TICKS + 2 {
-        return Err("preempt selftest: sleep/wake timing off");
+        return Err(Error::corrupt("preempt selftest: sleep/wake timing off"));
     }
     if idle1 <= idle0 {
-        return Err("preempt selftest: idle thread did not run while main slept");
+        return Err(Error::corrupt("preempt selftest: idle thread did not run while main slept"));
     }
     kprintln!(
         "[kernel] thread: sleep/wake ok (slept {} ticks, woke after {} ticks, idle loops {})",
@@ -1390,7 +1391,7 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
 
     let after = stats();
     if after.live != base.live || after.stack_bytes_live != base.stack_bytes_live {
-        return Err("preempt selftest: threads leaked");
+        return Err(Error::corrupt("preempt selftest: threads leaked"));
     }
     kprintln!(
         "[kernel] thread: preemptive scheduler active (slice {} ms, per-thread fxsave, blocking sleep)",
@@ -1465,10 +1466,10 @@ fn quick_worker() {
     QUICK_RAN.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
+pub fn selftest_stack_and_detach() -> Result<()> {
     let base = stats();
     if base.live != 2 {
-        return Err("thread extras selftest: expected 2 threads before test");
+        return Err(Error::corrupt("thread extras selftest: expected 2 threads before test"));
     }
     let root = unsafe { (*SCHED.0.get()).root };
 
@@ -1481,25 +1482,25 @@ pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
     GUARD_CR2.store(0, Ordering::Relaxed);
     GUARD_MAPPING_OK.store(0, Ordering::Relaxed);
     let gtid =
-        spawn(guard_worker).map_err(|_| "thread extras selftest: spawn guard worker failed")?;
-    join(gtid).map_err(|_| "thread extras selftest: join guard worker failed")?;
+        spawn(guard_worker).map_err(|_| Error::exhausted("thread extras selftest: spawn guard worker failed"))?;
+    join(gtid).map_err(|_| Error::exhausted("thread extras selftest: join guard worker failed"))?;
     let lo = GUARD_STACK_LO.load(Ordering::Relaxed);
     let hi = GUARD_STACK_HI.load(Ordering::Relaxed);
     let guard = GUARD_ADDR.load(Ordering::Relaxed);
     if lo == 0 || hi != lo + STACK_SIZE as u64 || guard + PAGE_SIZE != lo {
-        return Err("thread extras selftest: guard worker stack range invalid");
+        return Err(Error::corrupt("thread extras selftest: guard worker stack range invalid"));
     }
     if GUARD_MAPPING_OK.load(Ordering::Relaxed) == 0 {
-        return Err("thread extras selftest: stack/guard mapping metadata mismatch");
+        return Err(Error::corrupt("thread extras selftest: stack/guard mapping metadata mismatch"));
     }
     let caught = GUARD_CAUGHT.load(Ordering::Relaxed) != 0;
     let err = GUARD_ERR.load(Ordering::Relaxed);
     let cr2 = GUARD_CR2.load(Ordering::Relaxed);
     if !(caught && cr2 == guard && (err & 0x1F) == 0x2) {
-        return Err("thread extras selftest: guard page write did not fault as non-present");
+        return Err(Error::corrupt("thread extras selftest: guard page write did not fault as non-present"));
     }
     if vmem::query(root, guard).is_some() || vmem::query(root, lo).is_some() {
-        return Err("thread extras selftest: stack was not unmapped on join");
+        return Err(Error::corrupt("thread extras selftest: stack was not unmapped on join"));
     }
     kprintln!(
         "[kernel] thread: stack guard ok (guard page non-present, write fault err=0x2 caught, stack WB RW NX, unmapped on join)"
@@ -1511,23 +1512,23 @@ pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
     DETACH_DONE.store(0, Ordering::Relaxed);
     let before = stats();
     let dtid = spawn(detach_worker)
-        .map_err(|_| "thread extras selftest: spawn detach worker failed")?;
-    detach(dtid).map_err(|_| "thread extras selftest: detach failed")?;
+        .map_err(|_| Error::exhausted("thread extras selftest: spawn detach worker failed"))?;
+    detach(dtid).map_err(|_| Error::corrupt("thread extras selftest: detach failed"))?;
     // Misuse must be rejected.
     if detach(dtid).is_ok() {
-        return Err("thread extras selftest: double detach was accepted");
+        return Err(Error::corrupt("thread extras selftest: double detach was accepted"));
     }
     if join(dtid).is_ok() {
-        return Err("thread extras selftest: join of a detached thread was accepted");
+        return Err(Error::corrupt("thread extras selftest: join of a detached thread was accepted"));
     }
     if detach(current_tid()).is_ok() {
-        return Err("thread extras selftest: detach on self was accepted");
+        return Err(Error::corrupt("thread extras selftest: detach on self was accepted"));
     }
     if detach(2).is_ok() {
-        return Err("thread extras selftest: detach of idle thread was accepted");
+        return Err(Error::corrupt("thread extras selftest: detach of idle thread was accepted"));
     }
     if detach(999_999).is_ok() {
-        return Err("thread extras selftest: detach of unknown tid was accepted");
+        return Err(Error::corrupt("thread extras selftest: detach of unknown tid was accepted"));
     }
     while DETACH_DONE.load(Ordering::Relaxed) == 0 {
         yield_now();
@@ -1540,36 +1541,36 @@ pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
             break;
         }
         if time::ticks() > deadline {
-            return Err("thread extras selftest: detached thread was not auto-reaped");
+            return Err(Error::corrupt("thread extras selftest: detached thread was not auto-reaped"));
         }
         yield_now();
     }
     let after = stats();
     if after.spawned != before.spawned + 1 || after.exited != before.exited + 1 {
-        return Err("thread extras selftest: detach accounting mismatch");
+        return Err(Error::corrupt("thread extras selftest: detach accounting mismatch"));
     }
     if join(dtid).is_ok() || detach(dtid).is_ok() {
-        return Err("thread extras selftest: reaped detached tid still accepted");
+        return Err(Error::corrupt("thread extras selftest: reaped detached tid still accepted"));
     }
     // Detaching an already-exited thread reaps it immediately.
     let before2 = stats();
     QUICK_RAN.store(0, Ordering::Relaxed);
     let qtid = spawn(quick_worker)
-        .map_err(|_| "thread extras selftest: spawn quick worker failed")?;
+        .map_err(|_| Error::exhausted("thread extras selftest: spawn quick worker failed"))?;
     let deadline = time::ticks() + 500;
     while stats().exited != before2.exited + 1 {
         if time::ticks() > deadline {
-            return Err("thread extras selftest: quick worker did not exit");
+            return Err(Error::corrupt("thread extras selftest: quick worker did not exit"));
         }
         yield_now();
     }
     if QUICK_RAN.load(Ordering::Relaxed) != 1 {
-        return Err("thread extras selftest: quick worker did not run");
+        return Err(Error::corrupt("thread extras selftest: quick worker did not run"));
     }
-    detach(qtid).map_err(|_| "thread extras selftest: detach of exited thread failed")?;
+    detach(qtid).map_err(|_| Error::corrupt("thread extras selftest: detach of exited thread failed"))?;
     let after2 = stats();
     if after2.live != before2.live || after2.stack_bytes_live != before2.stack_bytes_live {
-        return Err("thread extras selftest: detach of exited thread did not reap immediately");
+        return Err(Error::corrupt("thread extras selftest: detach of exited thread did not reap immediately"));
     }
     kprintln!(
         "[kernel] thread: detach ok (auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed)"
@@ -1727,10 +1728,10 @@ fn stress_worker(slot: usize, seed: f64) {
     STRESS_PROGRESS[slot].store(iter, Ordering::Relaxed);
 }
 
-pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
+pub fn selftest_churn_and_stress() -> Result<()> {
     let base = stats();
     if base.live != 2 {
-        return Err("thread stress selftest: expected 2 threads before test");
+        return Err(Error::corrupt("thread stress selftest: expected 2 threads before test"));
     }
 
     // ---- 1. tid uniqueness + stack-slot reuse churn ------------------------
@@ -1744,23 +1745,23 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
         let mut tids = [0u64; CHURN_BATCH];
         for slot in tids.iter_mut() {
             let tid =
-                spawn(churn_worker).map_err(|_| "thread churn selftest: spawn failed")?;
+                spawn(churn_worker).map_err(|_| Error::exhausted("thread churn selftest: spawn failed"))?;
             if first_tid == 0 {
                 first_tid = tid;
             }
             if tid <= last_tid {
-                return Err("thread churn selftest: thread ids were reused");
+                return Err(Error::corrupt("thread churn selftest: thread ids were reused"));
             }
             last_tid = tid;
             *slot = tid;
             total += 1;
         }
         for &tid in tids.iter() {
-            join(tid).map_err(|_| "thread churn selftest: join failed")?;
+            join(tid).map_err(|_| Error::exhausted("thread churn selftest: join failed"))?;
         }
         let st = stats();
         if st.live != base.live || st.stack_bytes_live != base.stack_bytes_live {
-            return Err("thread churn selftest: resources leaked after a batch");
+            return Err(Error::corrupt("thread churn selftest: resources leaked after a batch"));
         }
         if batch == 0 {
             steady_heap = Some(heap::stats());
@@ -1768,26 +1769,26 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
         }
     }
     if CHURN_RAN.load(Ordering::Relaxed) != total {
-        return Err("thread churn selftest: worker run count mismatch");
+        return Err(Error::corrupt("thread churn selftest: worker run count mismatch"));
     }
     if last_tid - first_tid + 1 != total {
-        return Err("thread churn selftest: tids were not strictly increasing");
+        return Err(Error::corrupt("thread churn selftest: tids were not strictly increasing"));
     }
     let after_churn = stats();
     if after_churn.spawned != base.spawned + total || after_churn.exited != base.exited + total {
-        return Err("thread churn selftest: accounting mismatch");
+        return Err(Error::corrupt("thread churn selftest: accounting mismatch"));
     }
     let Some(steady_heap) = steady_heap else {
-        return Err("thread churn selftest: no batches ran");
+        return Err(Error::corrupt("thread churn selftest: no batches ran"));
     };
     let heap_after = heap::stats();
     if heap_after.used_bytes != steady_heap.used_bytes
         || heap_after.alloc_count != steady_heap.alloc_count
     {
-        return Err("thread churn selftest: heap grew during spawn/join churn");
+        return Err(Error::corrupt("thread churn selftest: heap grew during spawn/join churn"));
     }
     if unsafe { (*SCHED.0.get()).next_stack_va } != steady_va {
-        return Err("thread churn selftest: stack slots were not reused");
+        return Err(Error::corrupt("thread churn selftest: stack slots were not reused"));
     }
     kprintln!(
         "[kernel] thread: tid churn ok ({} threads spawned/joined, tids {}..{} strictly increasing, stack slots reused, no heap growth)",
@@ -1827,7 +1828,7 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
             Ok(tid) => tids[i] = tid,
             Err(_) => {
                 STRESS_STOP.store(1, Ordering::Relaxed);
-                return Err("thread stress selftest: spawn failed");
+                return Err(Error::exhausted("thread stress selftest: spawn failed"));
             }
         }
     }
@@ -1838,55 +1839,55 @@ pub fn selftest_churn_and_stress() -> Result<(), &'static str> {
     let t1 = time::ticks();
     STRESS_STOP.store(1, Ordering::Relaxed);
     for &tid in tids.iter() {
-        join(tid).map_err(|_| "thread stress selftest: join failed")?;
+        join(tid).map_err(|_| Error::exhausted("thread stress selftest: join failed"))?;
     }
     let elapsed = t1.wrapping_sub(t0);
     if elapsed < STRESS_TICKS {
-        return Err("thread stress selftest: stress ran too briefly");
+        return Err(Error::corrupt("thread stress selftest: stress ran too briefly"));
     }
     if STRESS_FPU_FAILS.load(Ordering::Relaxed) != 0 {
-        return Err("thread stress selftest: FPU state corrupted under stress");
+        return Err(Error::corrupt("thread stress selftest: FPU state corrupted under stress"));
     }
     if STRESS_DATA_FAILS.load(Ordering::Relaxed) != 0
         || STRESS_CHILD_FAILS.load(Ordering::Relaxed) != 0
     {
-        return Err("thread stress selftest: data or nested-child failure under stress");
+        return Err(Error::corrupt("thread stress selftest: data or nested-child failure under stress"));
     }
     let children = STRESS_CHILDREN_SPAWNED.load(Ordering::Relaxed);
     if children == 0 || STRESS_CHILDREN_RAN.load(Ordering::Relaxed) != children {
-        return Err("thread stress selftest: nested child accounting mismatch");
+        return Err(Error::corrupt("thread stress selftest: nested child accounting mismatch"));
     }
     let heap_ops = STRESS_HEAP_OPS.load(Ordering::Relaxed);
     if heap_ops == 0 {
-        return Err("thread stress selftest: no heap churn happened");
+        return Err(Error::corrupt("thread stress selftest: no heap churn happened"));
     }
     let mut fpu_checks = 0u64;
     for (i, slot) in STRESS_PROGRESS.iter().enumerate() {
         if slot.load(Ordering::Relaxed) == 0 {
-            return Err("thread stress selftest: a worker made no progress");
+            return Err(Error::corrupt("thread stress selftest: a worker made no progress"));
         }
         fpu_checks += STRESS_FPU_CHECKS[i].load(Ordering::Relaxed);
     }
     if fpu_checks == 0 {
-        return Err("thread stress selftest: no FPU checks happened");
+        return Err(Error::corrupt("thread stress selftest: no FPU checks happened"));
     }
     let after = stats();
     if after.live != base2.live || after.stack_bytes_live != base2.stack_bytes_live {
-        return Err("thread stress selftest: threads leaked");
+        return Err(Error::corrupt("thread stress selftest: threads leaked"));
     }
     let expected_spawns = STRESS_WORKERS as u64 + children;
     if after.spawned != base2.spawned + expected_spawns
         || after.exited != base2.exited + expected_spawns
     {
-        return Err("thread stress selftest: stress accounting mismatch");
+        return Err(Error::corrupt("thread stress selftest: stress accounting mismatch"));
     }
     let h_after = heap::stats();
     if h_after.used_bytes != h_before.used_bytes || h_after.alloc_count != h_before.alloc_count {
-        return Err("thread stress selftest: heap leaked during stress");
+        return Err(Error::corrupt("thread stress selftest: heap leaked during stress"));
     }
     let switches = after.switches.saturating_sub(sw_before);
     if switches < 50 {
-        return Err("thread stress selftest: too few context switches");
+        return Err(Error::corrupt("thread stress selftest: too few context switches"));
     }
     kprintln!(
         "[kernel] thread: stress ok ({} mixed threads, {} ticks, {} switches, {} f64 checks, {} heap churn, {} nested children, 0 failures)",

@@ -22,6 +22,7 @@ use crate::hpet;
 use crate::mem::PhysAllocator;
 use crate::paging;
 use crate::kprintln;
+use crate::error::{Error, Result};
 
 const MAX_ISO: usize = 16;
 const MAX_TABLES: usize = 64;
@@ -204,8 +205,8 @@ unsafe fn checksum_ok(addr: u64, len: usize) -> bool {
     sum == 0
 }
 
-fn map_range(phys: &mut PhysAllocator, root: u64, addr: u64, len: u64) -> Result<(), &'static str> {
-    let end = addr.checked_add(len).ok_or("ACPI table address overflow")?;
+fn map_range(phys: &mut PhysAllocator, root: u64, addr: u64, len: u64) -> Result<()> {
+    let end = addr.checked_add(len).ok_or(Error::corrupt("ACPI table address overflow"))?;
     paging::map_extra(phys, root, addr, end, false)?;
     Ok(())
 }
@@ -731,33 +732,33 @@ pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static Acp
 }
 
 /// Development-only invariants of the parsed ACPI state.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     let i = info();
     if !i.present {
         return Ok(());
     }
     if i.table_count == 0 || i.tables_parsed == 0 {
-        return Err("acpi selftest: RSDP present but no table parsed");
+        return Err(Error::corrupt("acpi selftest: RSDP present but no table parsed"));
     }
     if i.tables_parsed > i.table_count {
-        return Err("acpi selftest: parsed more tables than listed");
+        return Err(Error::corrupt("acpi selftest: parsed more tables than listed"));
     }
     if i.has_madt {
         if i.cpu_count == 0 {
-            return Err("acpi selftest: MADT lists no enabled CPUs");
+            return Err(Error::missing("acpi selftest: MADT lists no enabled CPUs"));
         }
         if i.lapic_base == 0 || i.ioapic_addr == 0 {
-            return Err("acpi selftest: MADT missing LAPIC/IOAPIC address");
+            return Err(Error::missing("acpi selftest: MADT missing LAPIC/IOAPIC address"));
         }
         if !i.apic_mmio_ready {
-            return Err("acpi selftest: MADT present but APIC MMIO windows not ready");
+            return Err(Error::corrupt("acpi selftest: MADT present but APIC MMIO windows not ready"));
         }
     }
     if i.has_mcfg && i.mcfg_segments == 0 {
-        return Err("acpi selftest: MCFG lists no segments");
+        return Err(Error::missing("acpi selftest: MCFG lists no segments"));
     }
     if i.has_hpet && (!hpet::available() || hpet::period_fs() == 0) {
-        return Err("acpi selftest: HPET table present but counter not initialized");
+        return Err(Error::missing("acpi selftest: HPET table present but counter not initialized"));
     }
     crate::report!("acpi.selftest", "ok");
     Ok(())

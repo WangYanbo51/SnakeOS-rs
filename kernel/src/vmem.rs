@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use boot_abi::PAGE_SIZE;
 
 use crate::cpu;
+use crate::error::{Error, Result};
 use crate::kprintln;
 use crate::mem::PhysAllocator;
 use crate::paging::{
@@ -66,7 +67,7 @@ impl MemType {
     }
 
     /// PTE bits (PWT/PCD/PAT) selecting this attribute.
-    pub fn pte_bits(self) -> Result<u64, &'static str> {
+    pub fn pte_bits(self) -> Result<u64> {
         Ok(match self {
             Self::Wb => 0,
             Self::Wt => PTE_PWT,
@@ -74,7 +75,7 @@ impl MemType {
             Self::Uc => PTE_PWT | PTE_PCD,
             Self::Wc => {
                 if !cpu::pat_wc_enabled() {
-                    return Err("WC mapping requires PAT entry 4 (unsupported or disabled)");
+                    return Err(Error::unsupported("WC mapping requires PAT entry 4 (unsupported or disabled)"));
                 }
                 PTE_PAT
             }
@@ -131,7 +132,7 @@ impl MapFlags {
         self
     }
     /// Leaf flag bits without PTE_PRESENT (added by the paging layer).
-    pub fn pte_flags(self) -> Result<u64, &'static str> {
+    pub fn pte_flags(self) -> Result<u64> {
         let mut f = self.mem.pte_bits()?;
         if self.write {
             f |= PTE_WRITABLE;
@@ -184,13 +185,13 @@ pub fn map_at(
     paddr: u64,
     len: u64,
     flags: MapFlags,
-) -> Result<(), &'static str> {
+) -> Result<()> {
     if len == 0
         || (va & (PAGE_SIZE - 1)) != 0
         || (paddr & (PAGE_SIZE - 1)) != 0
         || (len & (PAGE_SIZE - 1)) != 0
     {
-        return Err("map_at: bad address/length");
+        return Err(Error::invalid("map_at: bad address/length"));
     }
     let pte_flags = flags.pte_flags()?;
     let pages = (len / PAGE_SIZE) as usize;
@@ -211,16 +212,16 @@ pub fn map_mmio(
     paddr: u64,
     len: u64,
     flags: MapFlags,
-) -> Result<u64, &'static str> {
+) -> Result<u64> {
     if len == 0 {
-        return Err("map_mmio: zero length");
+        return Err(Error::invalid("map_mmio: zero length"));
     }
     let offset = paddr & (PAGE_SIZE - 1);
     let start_phys = paddr - offset;
-    let total = offset.checked_add(len).ok_or("map_mmio: length overflow")?;
+    let total = offset.checked_add(len).ok_or(Error::invalid("map_mmio: length overflow"))?;
     let pages = ((total + PAGE_SIZE - 1) / PAGE_SIZE) as usize;
     let pte_flags = flags.pte_flags()?;
-    let va = alloc_va(pages).ok_or("map_mmio: virtual MMIO window exhausted")?;
+    let va = alloc_va(pages).ok_or(Error::exhausted("map_mmio: virtual MMIO window exhausted"))?;
     let mut mapped = 0usize;
     for i in 0..pages {
         let v = va + (i as u64) * PAGE_SIZE;
@@ -243,13 +244,13 @@ pub fn unmap(
     root: u64,
     va: u64,
     len: u64,
-) -> Result<usize, &'static str> {
+) -> Result<usize> {
     if len == 0 {
         return Ok(0);
     }
     let start = va & !(PAGE_SIZE - 1);
     let offset = va - start;
-    let total = offset.checked_add(len).ok_or("unmap: length overflow")?;
+    let total = offset.checked_add(len).ok_or(Error::invalid("unmap: length overflow"))?;
     let pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
     paging::unmap_range(phys, root, start, pages * PAGE_SIZE)
 }
@@ -283,9 +284,9 @@ pub fn query(root: u64, va: u64) -> Option<Mapping> {
 // Self-test
 // ---------------------------------------------------------------------------
 
-pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str> {
+pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<()> {
     // ---- 1. Double mapping ------------------------------------------------
-    let p = phys.allocate(1).ok_or("vmem selftest: page alloc failed")?;
+    let p = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: page alloc failed"))?;
     let va1 = VM_TEST_BASE;
     let va2 = VM_TEST_BASE + PAGE_SIZE;
     let rw_wb = MapFlags::new(MemType::Wb).write(true);
@@ -297,29 +298,29 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
         if core::ptr::read_volatile(va1 as *const u64) != 0x1122_3344_5566_7788
             || core::ptr::read_volatile(va2 as *const u64) != 0x1122_3344_5566_7788
         {
-            return Err("vmem selftest: direct-map write not visible via aliases");
+            return Err(Error::corrupt("vmem selftest: direct-map write not visible via aliases"));
         }
         core::ptr::write_volatile(va1 as *mut u64, 0x99AA_BBCC_DDEE_FF00);
         if core::ptr::read_volatile(va2 as *const u64) != 0x99AA_BBCC_DDEE_FF00
             || core::ptr::read_volatile(phys_to_virt(p) as *const u64) != 0x99AA_BBCC_DDEE_FF00
         {
-            return Err("vmem selftest: alias write not visible via direct map/alias");
+            return Err(Error::corrupt("vmem selftest: alias write not visible via direct map/alias"));
         }
     }
-    let q1 = query(root, va1).ok_or("vmem selftest: query(va1) missing")?;
-    let q2 = query(root, va2).ok_or("vmem selftest: query(va2) missing")?;
+    let q1 = query(root, va1).ok_or(Error::missing("vmem selftest: query(va1) missing"))?;
+    let q2 = query(root, va2).ok_or(Error::missing("vmem selftest: query(va2) missing"))?;
     if q1.paddr != p || q2.paddr != p || q1.mem != Some(MemType::Wb) || q2.mem != Some(MemType::Wb)
         || !q1.write || q1.exec || q1.huge || q1.user || q2.user
     {
-        return Err("vmem selftest: alias mapping metadata mismatch");
+        return Err(Error::corrupt("vmem selftest: alias mapping metadata mismatch"));
     }
     unmap(phys, root, va1, PAGE_SIZE)?;
     unmap(phys, root, va2, PAGE_SIZE)?;
     if query(root, va1).is_some() || query(root, va2).is_some() {
-        return Err("vmem selftest: unmap left mapping present");
+        return Err(Error::corrupt("vmem selftest: unmap left mapping present"));
     }
     if !phys.deallocate(p, 1) {
-        return Err("vmem selftest: double-map page free failed");
+        return Err(Error::corrupt("vmem selftest: double-map page free failed"));
     }
     kprintln!(
         "[kernel] vmem: double mapping ok (phys {:#x} via direct map + 2 vmem aliases)",
@@ -343,27 +344,27 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
                 kprintln!("[kernel] vmem: WC attribute skipped (PAT entry 4 unavailable)");
                 continue;
             }
-            return Err("vmem selftest: attribute unavailable");
+            return Err(Error::unsupported("vmem selftest: attribute unavailable"));
         }
-        let pp = phys.allocate(1).ok_or("vmem selftest: attr page alloc failed")?;
+        let pp = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: attr page alloc failed"))?;
         let va = VM_TEST_BASE + 0x10000 + (i as u64) * PAGE_SIZE;
         let fl = MapFlags::new(*ty).write(true);
         map_at(phys, root, va, pp, PAGE_SIZE, fl)?;
-        let q = query(root, va).ok_or("vmem selftest: attr query missing")?;
+        let q = query(root, va).ok_or(Error::missing("vmem selftest: attr query missing"))?;
         if q.mem != Some(*ty) || !q.write || q.exec || q.paddr != pp {
-            return Err("vmem selftest: attribute metadata mismatch");
+            return Err(Error::corrupt("vmem selftest: attribute metadata mismatch"));
         }
         // SAFETY: fresh page mapped RW at `va`.
         unsafe {
             let marker = 0xAB00_0000u64 | (i as u64);
             core::ptr::write_volatile(va as *mut u64, marker);
             if core::ptr::read_volatile(va as *const u64) != marker {
-                return Err("vmem selftest: attribute readback mismatch");
+                return Err(Error::corrupt("vmem selftest: attribute readback mismatch"));
             }
         }
         unmap(phys, root, va, PAGE_SIZE)?;
         if !phys.deallocate(pp, 1) {
-            return Err("vmem selftest: attr page free failed");
+            return Err(Error::corrupt("vmem selftest: attr page free failed"));
         }
         tested += 1;
         if *ty == MemType::Wc {
@@ -379,7 +380,7 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
     );
 
     // ---- 3. RO / NX enforcement ------------------------------------------
-    let pp = phys.allocate(1).ok_or("vmem selftest: perm page alloc failed")?;
+    let pp = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: perm page alloc failed"))?;
     let va_ro = VM_TEST_BASE + 0x20000;
     map_at(
         phys,
@@ -391,21 +392,21 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
     )?;
     let o = cpu::probe_write_byte(va_ro);
     if !(o.caught && o.cr2 == va_ro && (o.error_code & 0x1F) == 0x3) {
-        return Err("vmem selftest: read-only mapping did not fault on write");
+        return Err(Error::corrupt("vmem selftest: read-only mapping did not fault on write"));
     }
     let o = cpu::probe_exec(va_ro);
     if !(o.caught && o.cr2 == va_ro && (o.error_code & 0x1F) == 0x11) {
-        return Err("vmem selftest: NX mapping did not fault on execute");
+        return Err(Error::corrupt("vmem selftest: NX mapping did not fault on execute"));
     }
     unmap(phys, root, va_ro, PAGE_SIZE)?;
     if !phys.deallocate(pp, 1) {
-        return Err("vmem selftest: perm page free failed");
+        return Err(Error::corrupt("vmem selftest: perm page free failed"));
     }
     kprintln!("[kernel] vmem: permissions ok (RO write fault err=0x3, NX exec fault err=0x11)");
     crate::report!("vmem.perms", "ok");
 
     // ---- 4. SMEP / SMAP toggles ------------------------------------------
-    let pp = phys.allocate(1).ok_or("vmem selftest: user page alloc failed")?;
+    let pp = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: user page alloc failed"))?;
     let va_user = VM_TEST_BASE + 0x30000;
     // Fill the page with `ret` (0xC3) so executing it succeeds when SMEP is off.
     // SAFETY: fresh page reachable through the direct map.
@@ -422,56 +423,56 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
     )?;
     // The effective U/S bit must be user on every level (x86 ANDs it across
     // PML4E/PDPTE/PDE/PTE) or SMEP/SMAP would never fire.
-    let q_user = query(root, va_user).ok_or("vmem selftest: user mapping missing")?;
+    let q_user = query(root, va_user).ok_or(Error::missing("vmem selftest: user mapping missing"))?;
     if !q_user.user || q_user.exec == false || q_user.write == false || q_user.mem != Some(MemType::Wb) {
-        return Err("vmem selftest: user page mapping metadata mismatch");
+        return Err(Error::corrupt("vmem selftest: user page mapping metadata mismatch"));
     }
     let smep_was = cpu::smep_enabled();
     let smap_was = cpu::smap_enabled();
     if cpu::smep_supported() {
         if !cpu::set_smep(true) {
-            return Err("vmem selftest: cannot enable SMEP");
+            return Err(Error::unsupported("vmem selftest: cannot enable SMEP"));
         }
         let o = cpu::probe_exec(va_user);
         if !(o.caught && o.cr2 == va_user && (o.error_code & 0x1F) == 0x11) {
-            return Err("vmem selftest: SMEP did not fault on user-page execute");
+            return Err(Error::corrupt("vmem selftest: SMEP did not fault on user-page execute"));
         }
         if !cpu::set_smep(false) {
-            return Err("vmem selftest: cannot disable SMEP");
+            return Err(Error::unsupported("vmem selftest: cannot disable SMEP"));
         }
         let o = cpu::probe_exec(va_user);
         if o.caught {
-            return Err("vmem selftest: SMEP-off still faulted");
+            return Err(Error::corrupt("vmem selftest: SMEP-off still faulted"));
         }
         let _ = cpu::set_smep(smep_was);
     }
     if cpu::smap_supported() {
         cpu::clac();
         if !cpu::set_smap(true) {
-            return Err("vmem selftest: cannot enable SMAP");
+            return Err(Error::unsupported("vmem selftest: cannot enable SMAP"));
         }
         let o = cpu::probe_write_byte(va_user);
         if !(o.caught && o.cr2 == va_user && (o.error_code & 0x1F) == 0x3) {
-            return Err("vmem selftest: SMAP did not fault on user-page write");
+            return Err(Error::corrupt("vmem selftest: SMAP did not fault on user-page write"));
         }
         cpu::stac();
         let o = cpu::probe_write_byte(va_user);
         cpu::clac();
         if o.caught {
-            return Err("vmem selftest: STAC did not bypass SMAP");
+            return Err(Error::corrupt("vmem selftest: STAC did not bypass SMAP"));
         }
         if !cpu::set_smap(false) {
-            return Err("vmem selftest: cannot disable SMAP");
+            return Err(Error::unsupported("vmem selftest: cannot disable SMAP"));
         }
         let o = cpu::probe_write_byte(va_user);
         if o.caught {
-            return Err("vmem selftest: SMAP-off still faulted");
+            return Err(Error::corrupt("vmem selftest: SMAP-off still faulted"));
         }
         let _ = cpu::set_smap(smap_was);
     }
     unmap(phys, root, va_user, PAGE_SIZE)?;
     if !phys.deallocate(pp, 1) {
-        return Err("vmem selftest: user page free failed");
+        return Err(Error::corrupt("vmem selftest: user page free failed"));
     }
     kprintln!(
         "[kernel] cpu: SMEP/SMAP probes ok (SMEP supported={} exec fault err=0x11, SMAP supported={} write fault err=0x3, STAC bypass, toggles verified)",
@@ -483,14 +484,14 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
     let va_huge = VM_TEST_BASE + 0x20_0000;
     let p2m = phys
         .allocate_aligned(512, HUGE_SIZE)
-        .ok_or("vmem selftest: aligned 2 MiB allocation failed")?;
+        .ok_or(Error::exhausted("vmem selftest: aligned 2 MiB allocation failed"))?;
     let huge_flags = MapFlags::new(MemType::Wb).write(true).pte_flags()?;
     if !paging::map_2m(phys, root, va_huge, p2m, huge_flags)? {
-        return Err("vmem selftest: 2 MiB slot already occupied");
+        return Err(Error::corrupt("vmem selftest: 2 MiB slot already occupied"));
     }
-    let q = query(root, va_huge + 0x1234).ok_or("vmem selftest: huge query missing")?;
+    let q = query(root, va_huge + 0x1234).ok_or(Error::missing("vmem selftest: huge query missing"))?;
     if !q.huge || q.paddr != p2m + 0x1234 {
-        return Err("vmem selftest: huge mapping metadata mismatch");
+        return Err(Error::corrupt("vmem selftest: huge mapping metadata mismatch"));
     }
     // Put markers into the physical pages through the direct map so we can
     // prove the split preserves the 4 KiB translations.
@@ -502,7 +503,7 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
             0x51A7_0000_0000_0002,
         );
     }
-    let sub_phys = phys.allocate(1).ok_or("vmem selftest: sub page alloc failed")?;
+    let sub_phys = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: sub page alloc failed"))?;
     let sub_va = va_huge + 0x1000;
     map_at(
         phys,
@@ -512,18 +513,18 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
         PAGE_SIZE,
         MapFlags::new(MemType::Uc).write(false).exec(false),
     )?;
-    let q0 = query(root, va_huge).ok_or("vmem selftest: split base query missing")?;
+    let q0 = query(root, va_huge).ok_or(Error::missing("vmem selftest: split base query missing"))?;
     if q0.huge || q0.paddr != p2m || q0.mem != Some(MemType::Wb) || !q0.write {
-        return Err("vmem selftest: split base mapping mismatch");
+        return Err(Error::corrupt("vmem selftest: split base mapping mismatch"));
     }
-    let q1 = query(root, sub_va).ok_or("vmem selftest: split sub query missing")?;
+    let q1 = query(root, sub_va).ok_or(Error::missing("vmem selftest: split sub query missing"))?;
     if q1.huge || q1.paddr != sub_phys || q1.mem != Some(MemType::Uc) || q1.write {
-        return Err("vmem selftest: split sub mapping mismatch");
+        return Err(Error::corrupt("vmem selftest: split sub mapping mismatch"));
     }
     // SAFETY: marker written above; mapping must still resolve to same page.
     unsafe {
         if core::ptr::read_volatile((va_huge + 0x2000) as *const u64) != 0x51A7_0000_0000_0002 {
-            return Err("vmem selftest: split lost data");
+            return Err(Error::corrupt("vmem selftest: split lost data"));
         }
     }
     // Restore the sub-page to the original WB RW NX mapping, then merge.
@@ -536,29 +537,29 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<(), &'static str>
         MapFlags::new(MemType::Wb).write(true),
     )?;
     if !phys.deallocate(sub_phys, 1) {
-        return Err("vmem selftest: sub page free failed");
+        return Err(Error::corrupt("vmem selftest: sub page free failed"));
     }
     let before_free = phys.stats().free_pages;
     if !paging::merge_2m(phys, root, va_huge) {
-        return Err("vmem selftest: merge_2m failed");
+        return Err(Error::corrupt("vmem selftest: merge_2m failed"));
     }
     let after_free = phys.stats().free_pages;
     if after_free != before_free + 1 {
-        return Err("vmem selftest: merge did not reclaim page-table page");
+        return Err(Error::corrupt("vmem selftest: merge did not reclaim page-table page"));
     }
-    let qh = query(root, va_huge + 0x1000).ok_or("vmem selftest: merged query missing")?;
+    let qh = query(root, va_huge + 0x1000).ok_or(Error::missing("vmem selftest: merged query missing"))?;
     if !qh.huge || qh.paddr != p2m + 0x1000 {
-        return Err("vmem selftest: merged huge mapping mismatch");
+        return Err(Error::corrupt("vmem selftest: merged huge mapping mismatch"));
     }
     let unmapped = paging::unmap_range(phys, root, va_huge, HUGE_SIZE)?;
     if unmapped != 512 {
-        return Err("vmem selftest: huge unmap count mismatch");
+        return Err(Error::corrupt("vmem selftest: huge unmap count mismatch"));
     }
     if query(root, va_huge).is_some() {
-        return Err("vmem selftest: huge unmap left mapping");
+        return Err(Error::corrupt("vmem selftest: huge unmap left mapping"));
     }
     if !phys.deallocate(p2m, 512) {
-        return Err("vmem selftest: 2 MiB free failed");
+        return Err(Error::corrupt("vmem selftest: 2 MiB free failed"));
     }
     kprintln!("[kernel] paging: 2MiB split/merge ok (huge -> 4KiB override -> huge, table page reclaimed)");
     crate::report!("paging.splitmerge", "ok");

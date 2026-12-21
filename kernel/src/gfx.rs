@@ -13,6 +13,7 @@ use boot_abi::{PixelFormat, VideoConfig};
 use crate::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
 use crate::mem::PhysAllocator;
 use crate::paging::phys_to_virt;
+use crate::error::{Error, Result};
 
 const LAST_CHAR: u8 = 126;
 
@@ -38,42 +39,42 @@ impl Gfx {
     /// `fb` is the virtual framebuffer pointer (mapped WC via `vmem::map_mmio`
     /// by the caller); the back buffer is reached through the kernel direct
     /// map.
-    pub fn new(video: &VideoConfig, fb: u64, phys: &mut PhysAllocator) -> Result<Self, &'static str> {
-        let format = PixelFormat::from_u32(video.format).ok_or("unknown pixel format value")?;
+    pub fn new(video: &VideoConfig, fb: u64, phys: &mut PhysAllocator) -> Result<Self> {
+        let format = PixelFormat::from_u32(video.format).ok_or(Error::unsupported("unknown pixel format value"))?;
         let swap_rb = match format {
             PixelFormat::Bgr => false,
             PixelFormat::Rgb => true,
             PixelFormat::Bitmask | PixelFormat::BltOnly => {
-                return Err("framebuffer is not 32-bit linear RGB/BGR")
+                return Err(Error::unsupported("framebuffer is not 32-bit linear RGB/BGR"))
             }
         };
         let w = video.width as usize;
         let h = video.height as usize;
         let stride = video.stride as usize;
         if w == 0 || h == 0 || w > 4096 || h > 4096 || stride < w || stride > 16384 {
-            return Err("invalid framebuffer geometry");
+            return Err(Error::invalid("invalid framebuffer geometry"));
         }
         if video.framebuffer == 0 {
-            return Err("framebuffer base is null");
+            return Err(Error::invalid("framebuffer base is null"));
         }
         let needed = (stride as u64)
             .checked_mul(h as u64)
             .and_then(|v| v.checked_mul(4))
-            .ok_or("framebuffer size overflow")?;
+            .ok_or(Error::invalid("framebuffer size overflow"))?;
         if video.framebuffer_size < needed {
-            return Err("framebuffer is smaller than stride * height * 4");
+            return Err(Error::corrupt("framebuffer is smaller than stride * height * 4"));
         }
         let bytes = w
             .checked_mul(h)
             .and_then(|v| v.checked_mul(4))
-            .ok_or("back buffer size overflow")?;
+            .ok_or(Error::invalid("back buffer size overflow"))?;
         let pages = bytes.div_ceil(0x1000);
         if fb == 0 {
-            return Err("framebuffer virtual base is null");
+            return Err(Error::missing("framebuffer virtual base is null"));
         }
         let back = phys
             .allocate(pages)
-            .ok_or("not enough conventional memory for the back buffer")?;
+            .ok_or(Error::exhausted("not enough conventional memory for the back buffer"))?;
 
         Ok(Self {
             fb: fb as *mut u32,

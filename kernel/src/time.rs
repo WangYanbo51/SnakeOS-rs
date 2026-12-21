@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apic::{self, TimerInfo};
 use crate::cpu::outb;
+use crate::error::Result;
 
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
 /// LAPIC timer calibrated to 1000 interrupts/s).
@@ -46,7 +47,7 @@ pub fn init_pit() {
 
 /// Start the LAPIC timer in periodic mode at `TICK_HZ`. Calibration and
 /// programming live in `apic.rs`; this is the clock abstraction's entry point.
-pub fn init_lapic_timer() -> Result<TimerInfo, &'static str> {
+pub fn init_lapic_timer() -> Result<TimerInfo> {
     apic::start_periodic_timer(TICK_HZ)
 }
 

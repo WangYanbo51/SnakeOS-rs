@@ -19,6 +19,7 @@ use crate::cpu;
 use crate::heap;
 use crate::kprintln;
 use crate::vmem::{self, MapFlags, MemType};
+use crate::error::{Error, Result};
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -283,8 +284,8 @@ pub fn cap_offset(addr: PciAddr, id: u8) -> Option<u8> {
 
 /// Program the MSI capability of `addr` to deliver `vector` to the local APIC
 /// with ID `dest_apic_id`, enable MSI (single message) and disable INTx.
-pub fn enable_msi(addr: PciAddr, dest_apic_id: u8, vector: u8) -> Result<(), &'static str> {
-    let off = cap_offset(addr, CAP_MSI).ok_or("pci: no MSI capability")?;
+pub fn enable_msi(addr: PciAddr, dest_apic_id: u8, vector: u8) -> Result<()> {
+    let off = cap_offset(addr, CAP_MSI).ok_or(Error::missing("pci: no MSI capability"))?;
     let ctrl = read16(addr, off + 0x2);
     let addr64 = ctrl & (1 << 7) != 0;
     let maskable = ctrl & (1 << 8) != 0;
@@ -308,8 +309,8 @@ pub fn enable_msi(addr: PciAddr, dest_apic_id: u8, vector: u8) -> Result<(), &'s
 }
 
 /// Disable MSI on `addr` (programmed address/data stay in place).
-pub fn disable_msi(addr: PciAddr) -> Result<(), &'static str> {
-    let off = cap_offset(addr, CAP_MSI).ok_or("pci: no MSI capability")?;
+pub fn disable_msi(addr: PciAddr) -> Result<()> {
+    let off = cap_offset(addr, CAP_MSI).ok_or(Error::missing("pci: no MSI capability"))?;
     let ctrl = read16(addr, off + 0x2);
     write16(addr, off + 0x2, ctrl & !0x1);
     Ok(())
@@ -360,10 +361,10 @@ pub fn enable_msix(
     entry: u16,
     dest_apic_id: u8,
     vector: u8,
-) -> Result<(), &'static str> {
-    let info = msix_info(addr).ok_or("pci: no MSI-X capability")?;
+) -> Result<()> {
+    let info = msix_info(addr).ok_or(Error::missing("pci: no MSI-X capability"))?;
     if entry >= info.entries {
-        return Err("pci: MSI-X entry out of range");
+        return Err(Error::invalid("pci: MSI-X entry out of range"));
     }
     let base = table_va + (entry as u64) * 16;
     let msg_addr = MSI_ADDR_BASE | ((dest_apic_id as u32) << 12);
@@ -383,8 +384,8 @@ pub fn enable_msix(
 }
 
 /// Disable MSI-X on `addr` (table contents stay untouched).
-pub fn disable_msix(addr: PciAddr) -> Result<(), &'static str> {
-    let info = msix_info(addr).ok_or("pci: no MSI-X capability")?;
+pub fn disable_msix(addr: PciAddr) -> Result<()> {
+    let info = msix_info(addr).ok_or(Error::missing("pci: no MSI-X capability"))?;
     let ctrl = read16(addr, info.cap + 0x2);
     write16(addr, info.cap + 0x2, ctrl & !(1 << 15));
     Ok(())
@@ -522,7 +523,7 @@ fn scan_caps(addr: PciAddr, header_type: u8) -> Vec<Cap> {
 ///
 /// Must run after `heap::init` and `thread::init` (uses `heap::with_phys` to
 /// map ECAM and a `SpinLock` for the device table).
-pub fn init(root: u64, acpi: &AcpiInfo) -> Result<Vec<PciDevice>, &'static str> {
+pub fn init(root: u64, acpi: &AcpiInfo) -> Result<Vec<PciDevice>> {
     let mut ecam_ok = false;
     if acpi.has_mcfg && acpi.mcfg_base != 0 {
         if let Some(va) = map_ecam_bus(root, acpi.mcfg_base, 0) {
@@ -644,9 +645,9 @@ pub fn init(root: u64, acpi: &AcpiInfo) -> Result<Vec<PciDevice>, &'static str> 
 /// Self-test: ECAM and legacy config reads must agree, and the stored BAR and
 /// capability data must be internally consistent (restored values, power-of-two
 /// sizes, aligned bases, unique terminating capability chain).
-pub fn selftest(devs: &[PciDevice]) -> Result<(), &'static str> {
+pub fn selftest(devs: &[PciDevice]) -> Result<()> {
     if devs.is_empty() {
-        return Err("pci selftest: no devices enumerated");
+        return Err(Error::corrupt("pci selftest: no devices enumerated"));
     }
     let mode = ACCESS.load(Ordering::Relaxed);
     if mode == ACCESS_ECAM {
@@ -654,41 +655,41 @@ pub fn selftest(devs: &[PciDevice]) -> Result<(), &'static str> {
             let id_ecam = read32(d.addr, 0);
             let id_legacy = legacy_read32(d.addr, 0);
             if id_ecam != id_legacy {
-                return Err("pci selftest: ecam/legacy id mismatch");
+                return Err(Error::corrupt("pci selftest: ecam/legacy id mismatch"));
             }
             if ((id_ecam & 0xFFFF) as u16) != d.vendor || ((id_ecam >> 16) as u16) != d.device {
-                return Err("pci selftest: stored vendor/device mismatch");
+                return Err(Error::corrupt("pci selftest: stored vendor/device mismatch"));
             }
             let cls_ecam = read32(d.addr, 0x08);
             let cls_legacy = legacy_read32(d.addr, 0x08);
             if cls_ecam != cls_legacy {
-                return Err("pci selftest: ecam/legacy class mismatch");
+                return Err(Error::corrupt("pci selftest: ecam/legacy class mismatch"));
             }
             if (cls_ecam >> 24) as u8 != d.class
                 || ((cls_ecam >> 16) & 0xFF) as u8 != d.subclass
                 || ((cls_ecam >> 8) & 0xFF) as u8 != d.prog_if
                 || (cls_ecam & 0xFF) as u8 != d.revision
             {
-                return Err("pci selftest: stored class mismatch");
+                return Err(Error::corrupt("pci selftest: stored class mismatch"));
             }
         }
     }
     for d in devs.iter() {
         if d.vendor == 0xFFFF || d.vendor == 0 {
-            return Err("pci selftest: bogus vendor id");
+            return Err(Error::corrupt("pci selftest: bogus vendor id"));
         }
         if d.caps.len() > MAX_CAPS {
-            return Err("pci selftest: capability list not bounded");
+            return Err(Error::missing("pci selftest: capability list not bounded"));
         }
         for (i, c) in d.caps.iter().enumerate() {
             if c.off < 0x40 {
-                return Err("pci selftest: bad capability pointer");
+                return Err(Error::corrupt("pci selftest: bad capability pointer"));
             }
             if d.caps[..i].iter().any(|o| o.off == c.off) {
-                return Err("pci selftest: duplicate capability");
+                return Err(Error::corrupt("pci selftest: duplicate capability"));
             }
             if read8(d.addr, c.off) != c.id {
-                return Err("pci selftest: capability id changed");
+                return Err(Error::corrupt("pci selftest: capability id changed"));
             }
         }
         let kind = d.header_type & 0x7F;
@@ -703,28 +704,28 @@ pub fn selftest(devs: &[PciDevice]) -> Result<(), &'static str> {
                 if d.bar_sizes[i] != 0 {
                     let size = d.bar_sizes[i];
                     if !size.is_power_of_two() {
-                        return Err("pci selftest: IO BAR size not power of two");
+                        return Err(Error::corrupt("pci selftest: IO BAR size not power of two"));
                     }
                     if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
-                        return Err("pci selftest: IO BAR base misaligned");
+                        return Err(Error::corrupt("pci selftest: IO BAR base misaligned"));
                     }
                     if ((cur & !0x3) as u64) != d.bars[i] {
-                        return Err("pci selftest: IO BAR not restored");
+                        return Err(Error::corrupt("pci selftest: IO BAR not restored"));
                     }
                 }
             } else if ((cur >> 1) & 3) == 2 && i + 1 < 6 {
                 if d.bar_sizes[i] != 0 {
                     let size = d.bar_sizes[i];
                     if !size.is_power_of_two() {
-                        return Err("pci selftest: 64-bit BAR size not power of two");
+                        return Err(Error::corrupt("pci selftest: 64-bit BAR size not power of two"));
                     }
                     if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
-                        return Err("pci selftest: 64-bit BAR base misaligned");
+                        return Err(Error::corrupt("pci selftest: 64-bit BAR base misaligned"));
                     }
                     let hi = read32(d.addr, off + 4);
                     let combined = ((hi as u64) << 32) | ((cur & !0xFu32) as u64);
                     if combined != d.bars[i] {
-                        return Err("pci selftest: 64-bit BAR not restored");
+                        return Err(Error::corrupt("pci selftest: 64-bit BAR not restored"));
                     }
                 }
                 i += 2;
@@ -733,13 +734,13 @@ pub fn selftest(devs: &[PciDevice]) -> Result<(), &'static str> {
                 if d.bar_sizes[i] != 0 {
                     let size = d.bar_sizes[i];
                     if !size.is_power_of_two() {
-                        return Err("pci selftest: BAR size not power of two");
+                        return Err(Error::corrupt("pci selftest: BAR size not power of two"));
                     }
                     if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
-                        return Err("pci selftest: BAR base misaligned");
+                        return Err(Error::corrupt("pci selftest: BAR base misaligned"));
                     }
                     if ((cur & !0xFu32) as u64) != d.bars[i] {
-                        return Err("pci selftest: BAR not restored");
+                        return Err(Error::corrupt("pci selftest: BAR not restored"));
                     }
                 }
             }

@@ -25,6 +25,7 @@ use crate::cpu;
 use crate::kprintln;
 use crate::mem::PhysAllocator;
 use crate::paging::phys_to_virt;
+use crate::error::{Error, Result};
 
 const ALIGN: usize = 16;
 
@@ -307,7 +308,7 @@ pub fn stats() -> HeapStats {
 /// Exercise the heap through the real `alloc` crate types: `Box`, `Vec`
 /// growth (realloc path), `String` formatting, over-aligned allocation, and
 /// a leak check that used bytes return to the baseline.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -318,7 +319,7 @@ pub fn selftest() -> Result<(), &'static str> {
     // 1. Box read/write.
     let b = Box::new(0x1234_5678_9ABC_DEF0u64);
     if *b != 0x1234_5678_9ABC_DEF0u64 {
-        return Err("heap selftest: Box readback mismatch");
+        return Err(Error::corrupt("heap selftest: Box readback mismatch"));
     }
     drop(b);
 
@@ -328,18 +329,18 @@ pub fn selftest() -> Result<(), &'static str> {
         v.push(i * 3 + 1);
     }
     if v.len() != 2048 {
-        return Err("heap selftest: Vec length mismatch");
+        return Err(Error::corrupt("heap selftest: Vec length mismatch"));
     }
     let mut sum = 0u64;
     for (i, x) in v.iter().enumerate() {
         if *x != (i as u64) * 3 + 1 {
-            return Err("heap selftest: Vec content mismatch");
+            return Err(Error::corrupt("heap selftest: Vec content mismatch"));
         }
         sum = sum.wrapping_add(*x);
     }
     let expected: u64 = (0..2048u64).map(|i| i * 3 + 1).sum();
     if sum != expected {
-        return Err("heap selftest: Vec checksum mismatch");
+        return Err(Error::corrupt("heap selftest: Vec checksum mismatch"));
     }
     drop(v);
 
@@ -350,20 +351,20 @@ pub fn selftest() -> Result<(), &'static str> {
         let _ = write!(s, "{:02x}", i);
     }
     if s.len() != "SnakeOS-rs heap: ".len() + 128 || !s.starts_with("SnakeOS-rs heap: 00") {
-        return Err("heap selftest: String content mismatch");
+        return Err(Error::corrupt("heap selftest: String content mismatch"));
     }
     drop(s);
 
     // 4. Over-aligned allocation (alignment > 16).
-    let layout = Layout::from_size_align(96, 64).map_err(|_| "heap selftest: bad layout")?;
+    let layout = Layout::from_size_align(96, 64).map_err(|_| Error::corrupt("heap selftest: bad layout"))?;
     // SAFETY: standard allocator call with a valid non-zero layout.
     let p = unsafe { alloc::alloc::alloc(layout) };
     if p.is_null() {
-        return Err("heap selftest: over-aligned allocation failed");
+        return Err(Error::exhausted("heap selftest: over-aligned allocation failed"));
     }
     if (p as usize) % 64 != 0 {
         unsafe { alloc::alloc::dealloc(p, layout) };
-        return Err("heap selftest: over-aligned pointer misaligned");
+        return Err(Error::corrupt("heap selftest: over-aligned pointer misaligned"));
     }
     // SAFETY: `p` covers 96 writable bytes.
     unsafe {
@@ -373,7 +374,7 @@ pub fn selftest() -> Result<(), &'static str> {
         for i in 0..96usize {
             if *p.add(i) != (i as u8) ^ 0x5A {
                 alloc::alloc::dealloc(p, layout);
-                return Err("heap selftest: over-aligned readback mismatch");
+                return Err(Error::corrupt("heap selftest: over-aligned readback mismatch"));
             }
         }
         alloc::alloc::dealloc(p, layout);
@@ -382,7 +383,7 @@ pub fn selftest() -> Result<(), &'static str> {
     // 5. Leak check: every temporary has been dropped.
     let after = stats();
     if after.used_bytes != base.used_bytes || after.alloc_count != base.alloc_count {
-        return Err("heap selftest: leak detected (used bytes not restored)");
+        return Err(Error::corrupt("heap selftest: leak detected (used bytes not restored)"));
     }
 
     // 6. Reuse / no-growth regression: repeated alloc/free cycles with the
@@ -391,7 +392,7 @@ pub fn selftest() -> Result<(), &'static str> {
     for i in 0..256u64 {
         let b = Box::new([i as u8; 608]);
         if b[0] != i as u8 || b[607] != i as u8 {
-            return Err("heap selftest: churn Box readback mismatch");
+            return Err(Error::corrupt("heap selftest: churn Box readback mismatch"));
         }
         drop(b);
         let mut v: Vec<u64> = Vec::with_capacity(64);
@@ -399,7 +400,7 @@ pub fn selftest() -> Result<(), &'static str> {
             v.push(i.wrapping_mul(64).wrapping_add(j));
         }
         if v[0] != i.wrapping_mul(64) || v[63] != i.wrapping_mul(64) + 63 {
-            return Err("heap selftest: churn Vec content mismatch");
+            return Err(Error::corrupt("heap selftest: churn Vec content mismatch"));
         }
         drop(v);
     }
@@ -409,7 +410,7 @@ pub fn selftest() -> Result<(), &'static str> {
         || churned.used_bytes != after.used_bytes
         || churned.alloc_count != after.alloc_count
     {
-        return Err("heap selftest: churn leaked or grew the heap");
+        return Err(Error::corrupt("heap selftest: churn leaked or grew the heap"));
     }
 
     kprintln!(

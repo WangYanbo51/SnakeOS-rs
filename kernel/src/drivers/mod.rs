@@ -7,15 +7,16 @@
 pub mod edu;
 
 use crate::device;
+use crate::error::Result;
 
 /// Register every built-in driver (names must be unique in the registry).
-pub fn register_all() -> Result<(), &'static str> {
+pub fn register_all() -> Result<()> {
     device::register_driver(edu::DRIVER)?;
     Ok(())
 }
 
 /// Device-level self-test: MSI delivery through QEMU `edu`, MSI-X table
 /// programming on the first MSI-X capable device.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     edu::selftest()
 }

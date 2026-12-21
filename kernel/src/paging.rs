@@ -31,6 +31,7 @@ use boot_abi::{BootConfig, PAGE_SIZE, PHYS_MAP_BASE};
 use crate::cpu;
 use crate::mem::PhysAllocator;
 use crate::kprintln;
+use crate::error::{Error, Result};
 
 const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
 const HUGE_SIZE: u64 = 0x20_0000;
@@ -157,8 +158,8 @@ struct Mapper<'a> {
 }
 
 impl<'a> Mapper<'a> {
-    fn new(alloc: &'a mut PhysAllocator) -> Result<Self, &'static str> {
-        let root = alloc.allocate(1).ok_or("out of physical memory for PML4")?;
+    fn new(alloc: &'a mut PhysAllocator) -> Result<Self> {
+        let root = alloc.allocate(1).ok_or(Error::exhausted("out of physical memory for PML4"))?;
         // SAFETY: fresh page from conventional RAM, reachable through the
         // direct map (bootstrap tables map phys 0..4 GiB high before this).
         unsafe { zero_phys_page(root) };
@@ -171,11 +172,11 @@ impl<'a> Mapper<'a> {
         })
     }
 
-    unsafe fn new_table(&mut self) -> Result<u64, &'static str> {
+    unsafe fn new_table(&mut self) -> Result<u64> {
         let page = self
             .alloc
             .allocate(1)
-            .ok_or("out of physical memory for page tables")?;
+            .ok_or(Error::exhausted("out of physical memory for page tables"))?;
         zero_phys_page(page);
         self.table_pages += 1;
         Ok(page)
@@ -186,7 +187,7 @@ impl<'a> Mapper<'a> {
     /// `user` sets the effective U/S bit on every level walked: x86 ANDs the
     /// U/S bit across PML4E/PDPTE/PDE/PTE, so a user leaf needs USER in all
     /// intermediate entries too (SMEP/SMAP only apply to effective user pages).
-    unsafe fn ensure_pd(&mut self, vaddr: u64, user: bool) -> Result<*mut u64, &'static str> {
+    unsafe fn ensure_pd(&mut self, vaddr: u64, user: bool) -> Result<*mut u64> {
         let pml4 = phys_to_virt(self.root) as *mut u64;
         let i4 = pml4_index(vaddr);
         let mut e4 = read_entry(pml4, i4);
@@ -206,7 +207,7 @@ impl<'a> Mapper<'a> {
             e3 = t | PTE_PRESENT | PTE_WRITABLE | if user { PTE_USER } else { 0 };
             write_entry(pdpt, i3, e3);
         } else if e3 & PTE_PS != 0 {
-            return Err("unexpected 1 GiB mapping");
+            return Err(Error::corrupt("unexpected 1 GiB mapping"));
         } else if user && e3 & PTE_USER == 0 {
             e3 |= PTE_USER;
             write_entry(pdpt, i3, e3);
@@ -216,7 +217,7 @@ impl<'a> Mapper<'a> {
 
     /// Return a pointer to the 4 KiB PTE covering `vaddr`, allocating/splitting
     /// intermediate tables as needed.
-    unsafe fn prepare_4k(&mut self, vaddr: u64, user: bool) -> Result<*mut u64, &'static str> {
+    unsafe fn prepare_4k(&mut self, vaddr: u64, user: bool) -> Result<*mut u64> {
         let pd = self.ensure_pd(vaddr, user)?;
         let i2 = pd_index(vaddr);
         let mut e2 = read_entry(pd, i2);
@@ -265,7 +266,7 @@ impl<'a> Mapper<'a> {
         Ok(pt.add(pt_index(vaddr)))
     }
 
-    unsafe fn map_4k(&mut self, vaddr: u64, paddr: u64, flags: u64) -> Result<(), &'static str> {
+    unsafe fn map_4k(&mut self, vaddr: u64, paddr: u64, flags: u64) -> Result<()> {
         let user = flags & PTE_USER != 0;
         let pte = self.prepare_4k(vaddr, user)?;
         let leaf = (paddr & PAGE_MASK) | PTE_PRESENT | flags;
@@ -277,7 +278,7 @@ impl<'a> Mapper<'a> {
 
     /// Try to install a 2 MiB leaf. Returns `false` when a lower-level page
     /// table already exists for this slot (caller falls back to 4 KiB pages).
-    unsafe fn map_2m(&mut self, vaddr: u64, paddr: u64, flags: u64) -> Result<bool, &'static str> {
+    unsafe fn map_2m(&mut self, vaddr: u64, paddr: u64, flags: u64) -> Result<bool> {
         let user = flags & PTE_USER != 0;
         let pd = self.ensure_pd(vaddr, user)?;
         let i2 = pd_index(vaddr);
@@ -303,23 +304,23 @@ impl<'a> Mapper<'a> {
         len: u64,
         flags: u64,
         use_huge: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
         if (vaddr & (PAGE_SIZE - 1)) != (paddr & (PAGE_SIZE - 1)) {
-            return Err("map_range: vaddr/paddr page offset mismatch");
+            return Err(Error::invalid("map_range: vaddr/paddr page offset mismatch"));
         }
-        let vend_un = vaddr.checked_add(len).ok_or("mapping end overflow")?;
-        let _pend_un = paddr.checked_add(len).ok_or("mapping end overflow")?;
+        let vend_un = vaddr.checked_add(len).ok_or(Error::invalid("mapping end overflow"))?;
+        let _pend_un = paddr.checked_add(len).ok_or(Error::invalid("mapping end overflow"))?;
         if !canonical_ok(vaddr) || !canonical_ok(vend_un - 1) {
-            return Err("mapping range is not canonical");
+            return Err(Error::invalid("mapping range is not canonical"));
         }
         let start_v = vaddr & PAGE_MASK;
         let start_p = paddr & PAGE_MASK;
         let end_v = vend_un
             .checked_add(PAGE_SIZE - 1)
-            .ok_or("mapping end overflow")?
+            .ok_or(Error::invalid("mapping end overflow"))?
             & PAGE_MASK;
         let total = end_v - start_v;
         let mut off = 0u64;
@@ -359,7 +360,7 @@ impl<'a> Mapper<'a> {
         Some(table_ptr(e3))
     }
 
-    unsafe fn unmap_page(&mut self, vaddr: u64) -> Result<bool, &'static str> {
+    unsafe fn unmap_page(&mut self, vaddr: u64) -> Result<bool> {
         let v = vaddr & PAGE_MASK;
         let pd = match self.existing_pd(v) {
             Some(pd) => pd,
@@ -385,16 +386,16 @@ impl<'a> Mapper<'a> {
         Ok(true)
     }
 
-    unsafe fn unmap_range_impl(&mut self, vaddr: u64, len: u64) -> Result<usize, &'static str> {
+    unsafe fn unmap_range_impl(&mut self, vaddr: u64, len: u64) -> Result<usize> {
         if len == 0 {
             return Ok(0);
         }
         let start = vaddr & PAGE_MASK;
         let end = vaddr
             .checked_add(len)
-            .ok_or("unmap range overflow")?
+            .ok_or(Error::invalid("unmap range overflow"))?
             .checked_add(PAGE_SIZE - 1)
-            .ok_or("unmap range overflow")?
+            .ok_or(Error::invalid("unmap range overflow"))?
             & PAGE_MASK;
         let mut v = start;
         let mut count = 0usize;
@@ -508,7 +509,7 @@ pub fn init(
     phys: &mut PhysAllocator,
     cfg: &BootConfig,
     boot_cfg_addr: u64,
-) -> Result<PagingInfo, &'static str> {
+) -> Result<PagingInfo> {
     let mut m = Mapper::new(phys)?;
 
     // 1. High-half direct map of every usable RAM descriptor, including RAM
@@ -546,14 +547,14 @@ pub fn init(
     //    descriptor pointer is a low physical address). Small and RW NX.
     let cfg_end = boot_cfg_addr
         .checked_add(size_of::<BootConfig>() as u64)
-        .ok_or("boot config address overflow")?;
+        .ok_or(Error::invalid("boot config address overflow"))?;
     m.map_range(boot_cfg_addr, boot_cfg_addr, cfg_end - boot_cfg_addr, F_RW_NX, false)?;
     if cfg.memory_map.ptr != 0 && cfg.memory_map.len != 0 {
         let mm_end = cfg
             .memory_map
             .ptr
             .checked_add(cfg.memory_map.len)
-            .ok_or("memory map buffer address overflow")?;
+            .ok_or(Error::invalid("memory map buffer address overflow"))?;
         m.map_range(
             cfg.memory_map.ptr,
             cfg.memory_map.ptr,
@@ -577,9 +578,9 @@ pub fn init(
                 symbol_addr(ptr::addr_of!(__stack_guard_end)),
             )
         };
-    let text_phys = virt_to_phys(text_start).ok_or("kernel text not in high half")?;
-    let rodata_phys = virt_to_phys(rodata_start).ok_or("kernel rodata not in high half")?;
-    let data_phys = virt_to_phys(data_start).ok_or("kernel data not in high half")?;
+    let text_phys = virt_to_phys(text_start).ok_or(Error::invalid("kernel text not in high half"))?;
+    let rodata_phys = virt_to_phys(rodata_start).ok_or(Error::invalid("kernel rodata not in high half"))?;
+    let data_phys = virt_to_phys(data_start).ok_or(Error::invalid("kernel data not in high half"))?;
     m.map_range(text_start, text_phys, text_end - text_start, F_TEXT, false)?;
     m.map_range(
         rodata_start,
@@ -617,7 +618,7 @@ pub fn init(
     cpu::switch_cr3(root);
     let cr3 = cpu::read_cr3();
     if cr3 != root {
-        return Err("CR3 did not load the new PML4");
+        return Err(Error::hardware("CR3 did not load the new PML4"));
     }
     // PCID (if CPUID advertises it) is enabled only after our own CR3 is
     // loaded: the single kernel address space uses PCID 0.
@@ -654,7 +655,7 @@ pub fn map_extra(
     start: u64,
     end: u64,
     mmio_uc: bool,
-) -> Result<usize, &'static str> {
+) -> Result<usize> {
     if end <= start {
         return Ok(0);
     }
@@ -677,12 +678,12 @@ pub fn map_4k(
     vaddr: u64,
     paddr: u64,
     flags: u64,
-) -> Result<(), &'static str> {
+) -> Result<()> {
     if (vaddr & (PAGE_SIZE - 1)) != 0 || (paddr & (PAGE_SIZE - 1)) != 0 {
-        return Err("map_4k: unaligned address");
+        return Err(Error::invalid("map_4k: unaligned address"));
     }
     if !canonical_ok(vaddr) {
-        return Err("map_4k: non-canonical virtual address");
+        return Err(Error::invalid("map_4k: non-canonical virtual address"));
     }
     let mut m = Mapper {
         alloc: phys,
@@ -704,12 +705,12 @@ pub fn map_2m(
     vaddr: u64,
     paddr: u64,
     flags: u64,
-) -> Result<bool, &'static str> {
+) -> Result<bool> {
     if (vaddr & (HUGE_SIZE - 1)) != 0 || (paddr & (HUGE_SIZE - 1)) != 0 {
-        return Err("map_2m: unaligned address");
+        return Err(Error::invalid("map_2m: unaligned address"));
     }
     if !canonical_ok(vaddr) {
-        return Err("map_2m: non-canonical virtual address");
+        return Err(Error::invalid("map_2m: non-canonical virtual address"));
     }
     let mut m = Mapper {
         alloc: phys,
@@ -728,7 +729,7 @@ pub fn unmap_page(
     phys: &mut PhysAllocator,
     root: u64,
     vaddr: u64,
-) -> Result<bool, &'static str> {
+) -> Result<bool> {
     let mut m = Mapper {
         alloc: phys,
         root,
@@ -747,7 +748,7 @@ pub fn unmap_range(
     root: u64,
     vaddr: u64,
     len: u64,
-) -> Result<usize, &'static str> {
+) -> Result<usize> {
     let mut m = Mapper {
         alloc: phys,
         root,
@@ -869,7 +870,7 @@ fn report(name: &str, outcome: cpu::ProbeOutcome, ok: bool, passed: &mut usize) 
 /// Prove that W^X, NULL, and stack-guard protections actually fault. Each
 /// probe catches its #PF and resumes, so a failed check is reported without
 /// killing the machine.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     const TOTAL: usize = 5;
     let mut passed = 0usize;
 
@@ -920,6 +921,6 @@ pub fn selftest() -> Result<(), &'static str> {
             passed,
             TOTAL
         );
-        Err("protection self-test failed")
+        Err(Error::corrupt("protection self-test failed"))
     }
 }

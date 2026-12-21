@@ -27,6 +27,7 @@ use core::cell::UnsafeCell;
 
 use crate::cpu::{self, inb, outb};
 use crate::kprintln;
+use crate::error::{Error, Result};
 
 const KB_DATA: u16 = 0x60;
 const KB_STATUS: u16 = 0x64;
@@ -310,7 +311,7 @@ fn map_extended(sc: u8) -> Option<Key> {
 /// Self-test for the event ring and the PS/2 decoder. Interrupts are disabled
 /// across the check so the IRQ1 producer cannot interleave; the ring is left
 /// empty afterwards. Logs one line on success.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     let was_enabled = cpu::irq_save();
     let result = selftest_inner();
     reset_ring();
@@ -324,7 +325,7 @@ pub fn selftest() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn selftest_inner() -> Result<(), &'static str> {
+fn selftest_inner() -> Result<()> {
     reset_ring();
 
     // 1. FIFO order and full event content (press/release/source/mouse).
@@ -356,11 +357,11 @@ fn selftest_inner() -> Result<(), &'static str> {
     }
     for ev in seq {
         if pop() != Some(ev) {
-            return Err("input selftest: FIFO order/content mismatch");
+            return Err(Error::corrupt("input selftest: FIFO order/content mismatch"));
         }
     }
     if pop().is_some() {
-        return Err("input selftest: queue not empty after draining");
+        return Err(Error::corrupt("input selftest: queue not empty after draining"));
     }
 
     // 2. PS/2 set-1 decoder: make/break for WASD and 0xE0-prefixed arrows.
@@ -385,7 +386,7 @@ fn selftest_inner() -> Result<(), &'static str> {
     ];
     for &(byte, want) in cases.iter() {
         if dec.feed(byte) != want {
-            return Err("input selftest: PS/2 decode mismatch");
+            return Err(Error::corrupt("input selftest: PS/2 decode mismatch"));
         }
     }
 
@@ -402,7 +403,7 @@ fn selftest_inner() -> Result<(), &'static str> {
         // SAFETY: self-test holds interrupts disabled.
         let r = unsafe { &*RING.0.get() };
         if r.dropped != 0 {
-            return Err("input selftest: capacity smaller than QUEUE_LEN - 1");
+            return Err(Error::corrupt("input selftest: capacity smaller than QUEUE_LEN - 1"));
         }
     }
     push(InputEvent::Key(KeyEvent {
@@ -419,19 +420,19 @@ fn selftest_inner() -> Result<(), &'static str> {
         // SAFETY: self-test holds interrupts disabled.
         let r = unsafe { &*RING.0.get() };
         if r.dropped != 2 {
-            return Err("input selftest: full ring did not drop newest events");
+            return Err(Error::corrupt("input selftest: full ring did not drop newest events"));
         }
     }
     let mut count = 0usize;
     while let Some(ev) = pop() {
         match ev {
             InputEvent::Key(k) if k.key == Key::Up && k.pressed && k.source == Source::Ps2 => {}
-            _ => return Err("input selftest: FIFO corrupted while full"),
+            _ => return Err(Error::corrupt("input selftest: FIFO corrupted while full")),
         }
         count += 1;
     }
     if count != QUEUE_CAPACITY {
-        return Err("input selftest: drained count mismatch");
+        return Err(Error::corrupt("input selftest: drained count mismatch"));
     }
     Ok(())
 }

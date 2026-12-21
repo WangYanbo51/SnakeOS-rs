@@ -129,6 +129,7 @@ pub unsafe extern "C" fn bcmp(
 
 use crate::kprintln;
 use crate::paging::phys_to_virt;
+use crate::error::{Error, Result};
 
 const MAX_REGIONS: usize = 64;
 /// First physical address considered "high memory" (above the 4 GiB hole).
@@ -780,20 +781,20 @@ impl DmaRegion {
 /// Exercise the bitmap allocator: single page, contiguous multi-page,
 /// constrained low/high allocations, double-free rejection and accounting.
 /// Runs with paging already active (so pages above 4 GiB are accessible).
-pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
+pub fn selftest(alloc: &mut PhysAllocator) -> Result<()> {
     let before = alloc.stats();
     if before.regions == 0 {
-        return Err("mem selftest: no usable memory regions");
+        return Err(Error::corrupt("mem selftest: no usable memory regions"));
     }
 
     // 1. Single page: alignment, page-zero guard, read/write, free, and
     //    double-free rejection.
-    let p1 = alloc.allocate(1).ok_or("mem selftest: single page allocation failed")?;
+    let p1 = alloc.allocate(1).ok_or(Error::exhausted("mem selftest: single page allocation failed"))?;
     if (p1 & !PAGE_MASK) != 0 {
-        return Err("mem selftest: single page not aligned");
+        return Err(Error::corrupt("mem selftest: single page not aligned"));
     }
     if p1 < PAGE_SIZE {
-        return Err("mem selftest: page zero handed out");
+        return Err(Error::corrupt("mem selftest: page zero handed out"));
     }
     // SAFETY: `p1` is a freshly allocated conventional RAM page, accessed
     // through the high-half direct map.
@@ -804,19 +805,19 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
         if core::ptr::read_volatile(ptr) != 0xA5
             || core::ptr::read_volatile(ptr.add(PAGE_SIZE as usize - 1)) != 0x5A
         {
-            return Err("mem selftest: single page readback mismatch");
+            return Err(Error::corrupt("mem selftest: single page readback mismatch"));
         }
     }
     if !alloc.deallocate(p1, 1) {
-        return Err("mem selftest: free of single page failed");
+        return Err(Error::corrupt("mem selftest: free of single page failed"));
     }
     if alloc.deallocate(p1, 1) {
-        return Err("mem selftest: double free was accepted");
+        return Err(Error::corrupt("mem selftest: double free was accepted"));
     }
 
     // 2. Four contiguous pages: verify contiguity via per-page patterns and
     //    release them as one run.
-    let p4 = alloc.allocate(4).ok_or("mem selftest: 4-page allocation failed")?;
+    let p4 = alloc.allocate(4).ok_or(Error::exhausted("mem selftest: 4-page allocation failed"))?;
     let p4v = phys_to_virt(p4) as *mut u64;
     for i in 0..4usize {
         // SAFETY: `p4` covers 4 pages; write one marker per page.
@@ -827,30 +828,30 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     for i in 0..4usize {
         let v = unsafe { core::ptr::read_volatile(p4v.add(i * 512)) };
         if v != 0x51A7_0000_0000_0000 | i as u64 {
-            return Err("mem selftest: contiguous 4-page readback mismatch");
+            return Err(Error::corrupt("mem selftest: contiguous 4-page readback mismatch"));
         }
     }
     if !alloc.deallocate(p4, 4) {
-        return Err("mem selftest: free of 4-page run failed");
+        return Err(Error::corrupt("mem selftest: free of 4-page run failed"));
     }
 
     // 3. Constrained allocation below 4 GiB.
     let pb = alloc
         .allocate_below(2, HIGH_MEM_BASE)
-        .ok_or("mem selftest: below-4G allocation failed")?;
+        .ok_or(Error::exhausted("mem selftest: below-4G allocation failed"))?;
     if pb + 2 * PAGE_SIZE > HIGH_MEM_BASE {
-        return Err("mem selftest: below-4G allocation crossed 4 GiB");
+        return Err(Error::corrupt("mem selftest: below-4G allocation crossed 4 GiB"));
     }
     // SAFETY: fresh pages below 4 GiB, accessed through the direct map.
     unsafe {
         let pbv = phys_to_virt(pb) as *mut u64;
         core::ptr::write_volatile(pbv, 0xB010_0000_0000_0001);
         if core::ptr::read_volatile(pbv) != 0xB010_0000_0000_0001 {
-            return Err("mem selftest: below-4G readback mismatch");
+            return Err(Error::corrupt("mem selftest: below-4G readback mismatch"));
         }
     }
     if !alloc.deallocate(pb, 2) {
-        return Err("mem selftest: free of below-4G run failed");
+        return Err(Error::corrupt("mem selftest: free of below-4G run failed"));
     }
 
     // 4. Constrained allocation above 4 GiB (only when the machine has RAM
@@ -858,9 +859,9 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     if before.high_pages > 0 {
         let pa = alloc
             .allocate_above(1, HIGH_MEM_BASE)
-            .ok_or("mem selftest: above-4G allocation failed")?;
+            .ok_or(Error::exhausted("mem selftest: above-4G allocation failed"))?;
         if pa < HIGH_MEM_BASE {
-            return Err("mem selftest: above-4G allocation returned low page");
+            return Err(Error::corrupt("mem selftest: above-4G allocation returned low page"));
         }
         // SAFETY: fresh page above 4 GiB, reachable through the high-half
         // direct map (PHYS_MAP_BASE + pa).
@@ -868,13 +869,13 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
             let pav = phys_to_virt(pa) as *mut u64;
             core::ptr::write_volatile(pav, 0xDEAD_BEEF_CAFE_F00D);
             if core::ptr::read_volatile(pav) != 0xDEAD_BEEF_CAFE_F00D {
-                return Err("mem selftest: above-4G readback mismatch");
+                return Err(Error::corrupt("mem selftest: above-4G readback mismatch"));
             }
         }
         kprintln!("[kernel] mem: high memory ok (page at {:#x} above 4 GiB)", pa);
         crate::report!("mem.high", "1");
         if !alloc.deallocate(pa, 1) {
-            return Err("mem selftest: free of above-4G page failed");
+            return Err(Error::corrupt("mem selftest: free of above-4G page failed"));
         }
     } else {
         kprintln!("[kernel] mem: high memory test skipped (no RAM above 4 GiB in map)");
@@ -884,17 +885,17 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
     // 5. DMA constrained region: contiguous pages below 4 GiB + direct-map
     //    alias for CPU access.
     if DmaRegion::alloc(alloc, 0).is_some() {
-        return Err("mem selftest: zero-page DMA allocation accepted");
+        return Err(Error::corrupt("mem selftest: zero-page DMA allocation accepted"));
     }
-    let dma = DmaRegion::alloc(alloc, 3).ok_or("mem selftest: DMA allocation failed")?;
+    let dma = DmaRegion::alloc(alloc, 3).ok_or(Error::exhausted("mem selftest: DMA allocation failed"))?;
     let dma_phys = dma.phys();
     let dma_virt = dma.virt() as u64;
     let dma_bytes = dma.bytes();
     if (dma_phys & !PAGE_MASK) != 0 || dma_phys + dma_bytes as u64 > HIGH_MEM_BASE {
-        return Err("mem selftest: DMA region not aligned/below 4 GiB");
+        return Err(Error::corrupt("mem selftest: DMA region not aligned/below 4 GiB"));
     }
     if dma.pages() != 3 || dma_bytes != 3 * PAGE_SIZE as usize {
-        return Err("mem selftest: DMA region size mismatch");
+        return Err(Error::corrupt("mem selftest: DMA region size mismatch"));
     }
     dma.zero();
     // SAFETY: 3 freshly allocated contiguous pages, just zeroed.
@@ -903,7 +904,7 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
         if core::ptr::read_volatile(v as *const u64) != 0
             || core::ptr::read_volatile(v.add(dma_bytes - 8) as *const u64) != 0
         {
-            return Err("mem selftest: DMA zero() did not clear the buffer");
+            return Err(Error::corrupt("mem selftest: DMA zero() did not clear the buffer"));
         }
     }
     // SAFETY: 3 freshly allocated contiguous pages.
@@ -914,21 +915,21 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
         if core::ptr::read_volatile(v as *const u64) != 0xD4A0_0000_0000_0001
             || core::ptr::read_volatile(v.add(dma_bytes - 8) as *const u64) != 0xD4A0_0000_0000_0002
         {
-            return Err("mem selftest: DMA region readback mismatch");
+            return Err(Error::corrupt("mem selftest: DMA region readback mismatch"));
         }
     }
     if !dma.free(alloc) {
-        return Err("mem selftest: DMA region free failed");
+        return Err(Error::corrupt("mem selftest: DMA region free failed"));
     }
     // Aligned DMA run (64 KiB alignment) also stays below 4 GiB.
     let dma2 = DmaRegion::alloc_aligned(alloc, 2, 0x1_0000)
-        .ok_or("mem selftest: aligned DMA allocation failed")?;
+        .ok_or(Error::exhausted("mem selftest: aligned DMA allocation failed"))?;
     let dma2_phys = dma2.phys();
     if (dma2_phys & 0xFFFF) != 0 || dma2_phys + dma2.bytes() as u64 > HIGH_MEM_BASE {
-        return Err("mem selftest: aligned DMA region not aligned/below 4 GiB");
+        return Err(Error::corrupt("mem selftest: aligned DMA region not aligned/below 4 GiB"));
     }
     if !dma2.free(alloc) {
-        return Err("mem selftest: aligned DMA region free failed");
+        return Err(Error::corrupt("mem selftest: aligned DMA region free failed"));
     }
     kprintln!(
         "[kernel] mem: dma region ok (3 contiguous pages at phys {:#x}, virt {:#x}; aligned 2p at {:#x}; below 4 GiB)",
@@ -939,14 +940,14 @@ pub fn selftest(alloc: &mut PhysAllocator) -> Result<(), &'static str> {
 
     // 6. Bogus frees must be rejected, and accounting must balance exactly.
     if alloc.deallocate(p1 + 1, 1) {
-        return Err("mem selftest: misaligned free was accepted");
+        return Err(Error::corrupt("mem selftest: misaligned free was accepted"));
     }
     if alloc.deallocate(0, 1) {
-        return Err("mem selftest: null free was accepted");
+        return Err(Error::corrupt("mem selftest: null free was accepted"));
     }
     let after = alloc.stats();
     if after.free_pages != before.free_pages || after.used_pages != before.used_pages {
-        return Err("mem selftest: page accounting mismatch after frees");
+        return Err(Error::corrupt("mem selftest: page accounting mismatch after frees"));
     }
 
     kprintln!(

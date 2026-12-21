@@ -17,6 +17,7 @@ use crate::kprintln;
 use crate::pci;
 use crate::sync::Completion;
 use crate::thread;
+use crate::error::{Error, Result};
 
 pub const VENDOR: u16 = 0x1234;
 pub const DEVICE: u16 = 0x11E8;
@@ -91,16 +92,16 @@ fn write32(va: u64, off: u64, value: u32) {
 }
 
 /// Bind probe: enable memory decoding and check the ID register.
-pub fn probe(dev: &mut Device) -> Result<(), &'static str> {
+pub fn probe(dev: &mut Device) -> Result<()> {
     let addr = dev.pci;
-    let bar0 = *dev.find_mmio(0).ok_or("edu: BAR0 MMIO not mapped")?;
+    let bar0 = *dev.find_mmio(0).ok_or(Error::missing("edu: BAR0 MMIO not mapped"))?;
     pci::enable_mem(addr);
     // QEMU routes MSI writes through the device's bus-master address space,
     // which stays disabled until PCI_COMMAND_MASTER is set; the DMA engine
     // used in stage 4d needs bus mastering as well.
     pci::enable_bus_master(addr);
     if read32(bar0.va, REG_ID) != EDU_ID {
-        return Err("edu: unexpected ID register");
+        return Err(Error::hardware("edu: unexpected ID register"));
     }
     Ok(())
 }
@@ -109,7 +110,7 @@ pub fn probe(dev: &mut Device) -> Result<(), &'static str> {
 /// two separate MSI deliveries on vector 48 through `edu`, then MSI-X table
 /// programming on the first enumerated device that exposes MSI-X. Machines
 /// without an `edu` device (e.g. VMware) skip the delivery part only.
-pub fn selftest() -> Result<(), &'static str> {
+pub fn selftest() -> Result<()> {
     if interrupts::backend() != interrupts::Backend::Apic {
         kprintln!("[kernel] irq: msi skipped (legacy PIC backend)");
         crate::report!("irq.msi", "skipped");
@@ -146,7 +147,7 @@ pub fn selftest() -> Result<(), &'static str> {
         // Save the firmware state of everything the probe touches (table
         // entry 0, MSI-X capability control, PCI command register) so it can
         // be put back verbatim after the readback checks.
-        let info = pci::msix_info(maddr).ok_or("edu selftest: MSI-X capability vanished")?;
+        let info = pci::msix_info(maddr).ok_or(Error::missing("edu selftest: MSI-X capability vanished"))?;
         let orig_entry = pci::read_msix_entry(table_va, 0);
         let orig_ctrl = pci::read16(maddr, info.cap + 0x2);
         let orig_cmd = pci::command(maddr);
@@ -165,19 +166,19 @@ pub fn selftest() -> Result<(), &'static str> {
         {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
             let _ = interrupts::free_vector_with_handler(v2);
-            return Err("edu selftest: MSI-X table entry readback mismatch");
+            return Err(Error::corrupt("edu selftest: MSI-X table entry readback mismatch"));
         }
         let ctrl = pci::read16(maddr, info.cap + 0x2);
         if ctrl & (1 << 15) == 0 || ctrl & (1 << 14) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
             let _ = interrupts::free_vector_with_handler(v2);
-            return Err("edu selftest: MSI-X enable/function-mask bits wrong");
+            return Err(Error::corrupt("edu selftest: MSI-X enable/function-mask bits wrong"));
         }
         pci::disable_msix(maddr)?;
         if pci::read16(maddr, info.cap + 0x2) & (1 << 15) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
             let _ = interrupts::free_vector_with_handler(v2);
-            return Err("edu selftest: MSI-X still enabled after disable");
+            return Err(Error::corrupt("edu selftest: MSI-X still enabled after disable"));
         }
         // Put entry 0, the capability control register and the command
         // register back exactly as firmware had them, then verify.
@@ -191,7 +192,7 @@ pub fn selftest() -> Result<(), &'static str> {
             || pci::command(maddr) != orig_cmd
         {
             let _ = interrupts::free_vector_with_handler(v2);
-            return Err("edu selftest: MSI-X state not restored");
+            return Err(Error::corrupt("edu selftest: MSI-X state not restored"));
         }
         interrupts::free_vector_with_handler(v2)?;
         kprintln!(
@@ -225,7 +226,7 @@ pub fn selftest() -> Result<(), &'static str> {
 /// MSI part of the self-test: two separate deliveries on vector 48 through
 /// `edu`. Returns `Ok(None)` (after a skip line) when the machine has no
 /// `edu` device, so MSI-X programming is still exercised.
-fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
+fn edu_msi_selftest() -> Result<Option<u32>> {
     let target = device::with_devices(|devs| {
         devs.iter()
             .find(|d| d.vendor == VENDOR && d.device == DEVICE)
@@ -236,12 +237,12 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
         return Ok(None);
     };
     let Some(bar0_va) = bar0 else {
-        return Err("edu selftest: edu BAR0 not mapped");
+        return Err(Error::missing("edu selftest: edu BAR0 not mapped"));
     };
     if state != DeviceState::Bound {
-        return Err("edu selftest: edu device not bound");
+        return Err(Error::missing("edu selftest: edu device not bound"));
     }
-    let msi_off = pci::cap_offset(addr, pci::CAP_MSI).ok_or("edu selftest: edu has no MSI capability")?;
+    let msi_off = pci::cap_offset(addr, pci::CAP_MSI).ok_or(Error::missing("edu selftest: edu has no MSI capability"))?;
     // Save the firmware state we are about to change so it can be restored.
     let orig_msi_ctrl = pci::read16(addr, msi_off + 0x2);
     let orig_cmd = pci::command(addr);
@@ -249,7 +250,7 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     let vector = interrupts::alloc_vector_with_handler(msi_handler)?;
     if vector != interrupts::VECTOR_BASE {
         let _ = interrupts::free_vector_with_handler(vector);
-        return Err("edu selftest: expected vector 48 from an empty pool");
+        return Err(Error::corrupt("edu selftest: expected vector 48 from an empty pool"));
     }
     let dest = apic::lapic_id();
     pci::enable_msi(addr, dest, vector)?;
@@ -257,41 +258,41 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     // First raise.
     write32(bar0_va, REG_IRQ_RAISE, IRQ_FACT);
     if !MSI_FIRST.wait_timeout(500) {
-        return Err("edu selftest: first MSI not delivered within 500 ms");
+        return Err(Error::timeout("edu selftest: first MSI not delivered within 500 ms"));
     }
     if read32(bar0_va, REG_IRQ_STATUS) & IRQ_FACT == 0 {
-        return Err("edu selftest: interrupt status not set after raise");
+        return Err(Error::corrupt("edu selftest: interrupt status not set after raise"));
     }
     write32(bar0_va, REG_IRQ_ACK, IRQ_FACT);
     thread::sleep_ms(20);
     if MSI_HITS.load(Ordering::Relaxed) != 1 {
-        return Err("edu selftest: unexpected interrupt count after first raise");
+        return Err(Error::corrupt("edu selftest: unexpected interrupt count after first raise"));
     }
 
     // Second raise: the same vector is delivered again.
     write32(bar0_va, REG_IRQ_RAISE, IRQ_FACT);
     if !MSI_SECOND.wait_timeout(500) {
-        return Err("edu selftest: second MSI not delivered within 500 ms");
+        return Err(Error::timeout("edu selftest: second MSI not delivered within 500 ms"));
     }
     write32(bar0_va, REG_IRQ_ACK, IRQ_FACT);
     thread::sleep_ms(20);
     let hits = MSI_HITS.load(Ordering::Relaxed);
     if hits != 2 {
-        return Err("edu selftest: unexpected interrupt count after second raise");
+        return Err(Error::corrupt("edu selftest: unexpected interrupt count after second raise"));
     }
 
     // Programmed MSI registers must read back and disable cleanly.
     let ctrl = pci::read16(addr, msi_off + 0x2);
     if ctrl & 0x1 == 0 {
-        return Err("edu selftest: MSI enable bit not set");
+        return Err(Error::corrupt("edu selftest: MSI enable bit not set"));
     }
     let want_addr = pci::MSI_ADDR_BASE | ((dest as u32) << 12);
     if pci::read32(addr, msi_off + 0x4) != want_addr {
-        return Err("edu selftest: MSI address register mismatch");
+        return Err(Error::corrupt("edu selftest: MSI address register mismatch"));
     }
     pci::disable_msi(addr)?;
     if pci::read16(addr, msi_off + 0x2) & 0x1 != 0 {
-        return Err("edu selftest: MSI still enabled after disable");
+        return Err(Error::corrupt("edu selftest: MSI still enabled after disable"));
     }
     pci::write16(addr, msi_off + 0x2, orig_msi_ctrl);
     pci::set_command(addr, orig_cmd);
@@ -310,27 +311,27 @@ fn dma_transfer(
     src: u64,
     dst: u64,
     cnt: u32,
-) -> Result<(), &'static str> {
+) -> Result<()> {
     let dir_bit = match dir {
         DmaDirection::ToDevice => 0,
         DmaDirection::FromDevice => DMA_DIR,
-        DmaDirection::Bidirectional => return Err("edu dma: bidirectional transfer not supported"),
+        DmaDirection::Bidirectional => return Err(Error::unsupported("edu dma: bidirectional transfer not supported")),
     };
     // A previous transfer must have finished: QEMU clears the RUN bit itself
     // and ignores register writes while RUN is set.
     if !device::poll_until(500, || read32(bar0_va, REG_DMA_CMD) & DMA_RUN == 0) {
-        return Err("edu dma: engine still busy");
+        return Err(Error::conflict("edu dma: engine still busy"));
     }
     write32(bar0_va, REG_DMA_SRC, src as u32);
     write32(bar0_va, REG_DMA_DST, dst as u32);
     write32(bar0_va, REG_DMA_CNT, cnt);
     write32(bar0_va, REG_DMA_CMD, DMA_RUN | DMA_IRQ | dir_bit);
     if !device::poll_until(1000, || read32(bar0_va, REG_IRQ_STATUS) & DMA_IRQ_STATUS != 0) {
-        return Err("edu dma: transfer timed out");
+        return Err(Error::timeout("edu dma: transfer timed out"));
     }
     write32(bar0_va, REG_IRQ_ACK, DMA_IRQ_STATUS);
     if read32(bar0_va, REG_IRQ_STATUS) & DMA_IRQ_STATUS != 0 {
-        return Err("edu dma: DMA_IRQ status did not clear");
+        return Err(Error::hardware("edu dma: DMA_IRQ status did not clear"));
     }
     Ok(())
 }
@@ -340,7 +341,7 @@ fn dma_transfer(
 /// Completion is polled through IRQ_STATUS, so this works on both interrupt
 /// backends; skipped when no edu device is present or the allocated buffer
 /// lies outside edu's 28-bit DMA mask.
-pub fn dma_selftest() -> Result<(), &'static str> {
+pub fn dma_selftest() -> Result<()> {
     let target = device::with_devices(|devs| {
         devs.iter()
             .find(|d| d.vendor == VENDOR && d.device == DEVICE)
@@ -352,10 +353,10 @@ pub fn dma_selftest() -> Result<(), &'static str> {
         return Ok(());
     };
     let Some(bar0_va) = bar0 else {
-        return Err("edu dma: BAR0 not mapped");
+        return Err(Error::missing("edu dma: BAR0 not mapped"));
     };
     if state != DeviceState::Bound {
-        return Err("edu dma: edu device not bound");
+        return Err(Error::missing("edu dma: edu device not bound"));
     }
 
     let buf = DmaBuffer::alloc(1)?;
@@ -387,7 +388,7 @@ pub fn dma_selftest() -> Result<(), &'static str> {
     for i in 0..len {
         // SAFETY: as above.
         if unsafe { core::ptr::read_volatile(ptr.add(i)) } != 0 {
-            return Err("edu dma: host buffer scrub failed");
+            return Err(Error::corrupt("edu dma: host buffer scrub failed"));
         }
     }
 
@@ -398,13 +399,13 @@ pub fn dma_selftest() -> Result<(), &'static str> {
         // SAFETY: as above.
         let got = unsafe { core::ptr::read_volatile(ptr.add(i)) };
         if got != pattern(i) {
-            return Err("edu dma: round-trip data mismatch");
+            return Err(Error::corrupt("edu dma: round-trip data mismatch"));
         }
     }
     // The transfer length must be honoured: the next byte stays zero.
     // SAFETY: offset `len` is still inside the page owned by `buf`.
     if unsafe { core::ptr::read_volatile(ptr.add(len)) } != 0 {
-        return Err("edu dma: transfer wrote past requested length");
+        return Err(Error::corrupt("edu dma: transfer wrote past requested length"));
     }
 
     buf.free()?;

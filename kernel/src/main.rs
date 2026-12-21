@@ -33,6 +33,7 @@ mod device;
 mod dma;
 mod drivers;
 mod entry;
+mod error;
 mod font_data;
 mod gfx;
 mod heap;
@@ -120,7 +121,7 @@ fn panic_handler(info: &PanicInfo) -> ! {
     cpu::halt_loop();
 }
 
-fn fatal(msg: &str) -> ! {
+fn fatal(msg: impl core::fmt::Display) -> ! {
     kprintln!("[kernel] FATAL: {}", msg);
     cpu::halt_loop();
 }
@@ -270,7 +271,9 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         vmem::MapFlags::new(vmem::MemType::Wc).write(true),
     ) {
         Ok(va) => (va, vmem::MemType::Wc),
-        Err(e) => {
+        // Only a missing PAT write-combining entry justifies the UC fallback;
+        // any other mapping failure is a real error and stops the boot.
+        Err(e) if e.kind() == error::Kind::Unsupported => {
             kprintln!("[kernel] vmem: framebuffer WC mapping unavailable ({}), using UC", e);
             match vmem::map_mmio(
                 &mut phys,
@@ -283,6 +286,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
                 Err(e) => fatal(e),
             }
         }
+        Err(e) => fatal(e),
     };
     report!("vmem.fb_va", "{:#x}", fb_va);
     report!("vmem.fb_mem", "{}", fb_mem.name());

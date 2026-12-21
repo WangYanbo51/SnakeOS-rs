@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::acpi::{self, AcpiInfo};
 use crate::cpu;
 use crate::hpet;
+use crate::error::{Error, Result};
 
 const MSR_APIC_BASE: u32 = 0x1B;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
@@ -128,12 +129,12 @@ pub struct TimerInfo {
 }
 
 /// Enable the LAPIC, mask all local vectors and mask every IOAPIC entry.
-pub fn init(acpi: &AcpiInfo) -> Result<ApicInfo, &'static str> {
+pub fn init(acpi: &AcpiInfo) -> Result<ApicInfo> {
     if !cpu::apic_supported() {
-        return Err("CPUID reports no local APIC");
+        return Err(Error::missing("CPUID reports no local APIC"));
     }
     if !acpi.can_apic() {
-        return Err("ACPI MADT has no LAPIC/IOAPIC");
+        return Err(Error::missing("ACPI MADT has no LAPIC/IOAPIC"));
     }
     let base = acpi.lapic_base & APIC_BASE_MASK;
     BASE.store(base, Ordering::Relaxed);
@@ -234,11 +235,11 @@ pub fn eoi() {
 
 /// Route ISA IRQ `isa` to `vector` through the IOAPIC, honouring MADT ISO
 /// overrides (GSI, polarity, trigger mode). Returns the resolved GSI.
-pub fn route_isa_irq(isa: u8, vector: u8) -> Result<u32, &'static str> {
+pub fn route_isa_irq(isa: u8, vector: u8) -> Result<u32> {
     let info = acpi::info();
     let (gsi, flags) = info.isa_gsi(isa);
     if gsi >= IOAPIC_ENTRIES.load(Ordering::Relaxed) {
-        return Err("GSI outside IOAPIC redirection table");
+        return Err(Error::invalid("GSI outside IOAPIC redirection table"));
     }
     let mut low = vector as u32;
     // MADT ISO flags: bits 0-1 polarity (2 = active low), bits 2-3 trigger
@@ -257,9 +258,9 @@ pub fn route_isa_irq(isa: u8, vector: u8) -> Result<u32, &'static str> {
 }
 
 /// Calibrate the LAPIC timer and start it in periodic mode at `hz`.
-pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo, &'static str> {
+pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo> {
     if hz == 0 {
-        return Err("invalid timer rate");
+        return Err(Error::invalid("invalid timer rate"));
     }
     // Stop and mask the timer; set divide-by-16 before programming counts.
     lapic_write(REG_LVT_TIMER, LVT_MASKED);
@@ -278,13 +279,13 @@ pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo, &'static str> {
         let start = hpet::counter();
         if !hpet::wait_us(WINDOW_US) {
             lapic_write(REG_TIMER_INIT, 0);
-            return Err("HPET calibration window timed out");
+            return Err(Error::timeout("HPET calibration window timed out"));
         }
         let cur = lapic_read(REG_TIMER_CURRENT);
         let elapsed = hpet::counter().wrapping_sub(start);
         lapic_write(REG_TIMER_INIT, 0);
         if cur == 0 || cur == 0xFFFF_FFFF {
-            return Err("LAPIC timer did not count (HPET calibration)");
+            return Err(Error::hardware("LAPIC timer did not count (HPET calibration)"));
         }
         counts = 0xFFFF_FFFF - cur as u64;
         measured_us = ((elapsed as u128 * hpet::period_fs() as u128) / 1_000_000_000u128) as u64;
@@ -310,24 +311,24 @@ pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo, &'static str> {
             spins += 1;
             if spins > 500_000_000 {
                 lapic_write(REG_TIMER_INIT, 0);
-                return Err("PM timer calibration window timed out");
+                return Err(Error::timeout("PM timer calibration window timed out"));
             }
         }
         let cur = lapic_read(REG_TIMER_CURRENT);
         lapic_write(REG_TIMER_INIT, 0);
         if cur == 0 || cur == 0xFFFF_FFFF {
-            return Err("LAPIC timer did not count (PM timer calibration)");
+            return Err(Error::hardware("LAPIC timer did not count (PM timer calibration)"));
         }
         counts = 0xFFFF_FFFF - cur as u64;
         measured_us = ((elapsed as u128 * 1_000_000u128) / PM_HZ as u128) as u64;
         source = "PM timer";
     } else {
-        return Err("no calibration clock (neither HPET nor PM timer)");
+        return Err(Error::missing("no calibration clock (neither HPET nor PM timer)"));
     }
 
     let counts_per_ms = ((counts as u128 * 1000u128) / measured_us.max(1) as u128) as u32;
     if counts_per_ms < 16 {
-        return Err("LAPIC timer calibration implausible");
+        return Err(Error::hardware("LAPIC timer calibration implausible"));
     }
     // Periodic mode on the timer vector, one interrupt per tick (1/hz s).
     lapic_write(REG_LVT_TIMER, LVT_PERIODIC | TIMER_VECTOR as u32);

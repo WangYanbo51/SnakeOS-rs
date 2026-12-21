@@ -8,6 +8,7 @@
 
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::error::{Error, Result};
 
 const REG_CAPABILITIES: u64 = 0x000;
 const REG_GENERAL_CONFIG: u64 = 0x010;
@@ -41,15 +42,15 @@ pub struct HpetInfo {
 }
 
 /// Read capabilities, enable the main counter and record the clock period.
-pub fn init(base: u64) -> Result<HpetInfo, &'static str> {
+pub fn init(base: u64) -> Result<HpetInfo> {
     if base == 0 {
-        return Err("no HPET base address");
+        return Err(Error::missing("no HPET base address"));
     }
     BASE.store(base, Ordering::Relaxed);
     let cap = rd64(REG_CAPABILITIES);
     let period_fs = (cap >> 32) & 0xFFFF_FFFF;
     if period_fs == 0 || period_fs > 1_000_000_000 {
-        return Err("implausible HPET period");
+        return Err(Error::hardware("implausible HPET period"));
     }
     let timers = (((cap >> 8) & 0x1F) as u8) + 1;
     let cfg = rd64(REG_GENERAL_CONFIG);
