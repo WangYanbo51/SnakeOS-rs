@@ -251,6 +251,20 @@ try {
             Pass = (Test-Marker $text "\[kernel\] heap: self-test ok \(Box, Vec 2048 growth, String fmt, 64-byte align, leak-free\); \d+ KiB reserved in \d+ segment\(s\), 0 live byte\(s\)")
         })
 
+        # ---- kernel threads + cooperative scheduler (stage 3a) --------------
+        [void]$checks.Add(@{
+            Name = "thread: scheduler ready (boot thread + idle, 32 KiB stacks)"
+            Pass = (Test-Marker $text "\[kernel\] thread: scheduler ready \(boot thread tid 1, idle tid 2, 32 KiB stacks\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: context switch (4 workers, 4-way interleaving, stacks isolated, nested child)"
+            Pass = (Test-Marker $text "\[kernel\] thread: context switch ok \(4 workers x 1000 yields, total 4001, 4-way interleaving, 5 stacks isolated, nested child ok\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: self-test ok (stacks/TCBs reclaimed, double join rejected)"
+            Pass = (Test-Marker $text "\[kernel\] thread: self-test ok \(live threads 2, stacks reclaimed 163840/163840 bytes, [1-9]\d* switches, double join rejected\)")
+        })
+
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
             Name = "vmem: double mapping (direct map + 2 aliases)"

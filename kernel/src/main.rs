@@ -32,6 +32,7 @@ mod interrupts;
 mod mem;
 mod paging;
 mod serial;
+mod thread;
 mod time;
 mod vmem;
 
@@ -263,6 +264,13 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         fatal(e);
     }
 
+    // Kernel threads: register the boot thread as tid 1 and create the idle
+    // thread (tid 2). Still IF=0; no thread runs until the self-test after
+    // interrupts are enabled.
+    if let Err(e) = thread::init() {
+        fatal(e);
+    }
+
     // Interrupt path: everything above ran with IF=0 (paging self-test relies
     // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
     // legacy PIC/PIT backend, log readiness, then enable interrupts and enter
@@ -293,6 +301,13 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     };
 
     cpu::sti();
+    // Cooperative thread self-test: 4 workers on private stacks yielding in
+    // round-robin, a nested create/join from inside a worker, and reclamation
+    // of stacks/TCBs. Runs with interrupts enabled; the timer/keyboard IRQ
+    // handlers do not touch the scheduler yet.
+    if let Err(e) = thread::selftest() {
+        fatal(e);
+    }
     run_demo(&mut gfx, cfg, &info)
 }
 
@@ -317,7 +332,7 @@ impl Layout {
         let top_h = 42;
         let panel_x = 20;
         let panel_y = top_h + 12;
-        let panel_h = 190;
+        let panel_h = 210;
         let footer_h = 34;
         let pf_x = 20;
         let pf_y = panel_y + panel_h + 12;
@@ -499,6 +514,19 @@ fn draw_scene(gfx: &mut Gfx, cfg: &BootConfig, info: &Info, l: &Layout, frames: 
         hs.total_bytes >> 10,
         hs.alloc_count,
         hs.segments
+    );
+    y += row_step;
+
+    gfx.draw_text(label_x, y as usize, 1, MUTED, "threads");
+    let ts = thread::stats();
+    let _ = write!(
+        TextWriter::new(gfx, value_x, y as usize, 1, TEXT),
+        "{} live ({} spawned, {} exited)   {} switches   {} KiB stacks",
+        ts.live,
+        ts.spawned,
+        ts.exited,
+        ts.switches,
+        ts.stack_bytes_live >> 10
     );
     y += row_step;
 
