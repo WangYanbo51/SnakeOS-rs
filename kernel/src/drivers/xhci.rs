@@ -31,9 +31,9 @@
 //!    and ring the endpoint doorbell. Generic HID interfaces (class 0x03
 //!    subclass 0, e.g. VMware's virtual USB mouse) skip SET_PROTOCOL(boot):
 //!    their report descriptor is fetched (GET_DESCRIPTOR type 0x22) and
-//!    parsed into a relative pointer layout (`HidPointerLayout`), which the
-//!    endpoint's `HidPointerDecoder` uses to turn 8-byte reports into
-//!    `MouseEvent`s. Absolute-only pointers are skipped.
+//!    parsed into a pointer layout (`HidPointerLayout`, relative or
+//!    absolute), which the endpoint's `HidPointerDecoder` uses to turn
+//!    8-byte reports into `MouseEvent`s or `AbsPointerEvent`s.
 //!
 //! The ISR only acknowledges `USBSTS.EINT` / `IMAN` and raises
 //! `EVENT_PENDING`; `poll()` (thread context, called by the main loop) consumes
@@ -1144,7 +1144,7 @@ impl Controller {
                 }
                 HidDecoder::Pointer(ptr) => {
                     if let Some(ev) = ptr.feed(&buf[..actual]) {
-                        input::push_event(InputEvent::Mouse(ev));
+                        input::push_event(ev);
                     }
                     ep.report_count += 1;
                 }
@@ -2009,7 +2009,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
             };
             let Some(layout) = HidPointerLayout::parse(&rb[..m]) else {
                 kprintln!(
-                    "[usb] HID generic iface {} ep {:#04x} skipped (not a relative pointer)",
+                    "[usb] HID generic iface {} ep {:#04x} skipped (not a pointer)",
                     h.interface,
                     h.ep_addr
                 );
@@ -2025,18 +2025,28 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
             }
             let mut info = *h;
             info.protocol = HID_PROTOCOL_MOUSE;
+            let kind = if layout.absolute {
+                "absolute"
+            } else {
+                "relative"
+            };
             kprintln!(
-                "[usb] HID generic pointer iface {} ep {:#04x} mps {} interval {} report {} bytes ({} buttons, X {} bits @{}, Y {} bits @{})",
+                "[usb] HID generic pointer iface {} ep {:#04x} mps {} interval {} report {} bytes ({} buttons, {} X {} bits @{} {}..={}, Y {} bits @{} {}..={})",
                 info.interface,
                 info.ep_addr,
                 info.mps,
                 info.interval,
                 layout.report_len(),
                 layout.buttons_count,
+                kind,
                 layout.x_bits,
                 layout.x_bit,
+                layout.x_min,
+                layout.x_max,
                 layout.y_bits,
-                layout.y_bit
+                layout.y_bit,
+                layout.y_min,
+                layout.y_max
             );
             match setup_hid_endpoint(&info, Some(layout)) {
                 Ok(ep) => {

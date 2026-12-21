@@ -9,7 +9,7 @@
 
 use boot_abi::{BootConfig, PixelFormat};
 
-use snake_demo::{Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
+use snake_demo::{AbsPointerInfo, Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
 
 use crate::gfx::Gfx;
 use crate::input;
@@ -62,6 +62,10 @@ pub struct KernelHost<'a> {
     /// boot/self-test time never turns into catch-up frames (the box would
     /// otherwise jump forward for one frame per elapsed boot millisecond).
     frame_origin_us: u64,
+    /// Absolute pointer events seen so far (for rate-limited logging).
+    abs_events: u32,
+    /// Last absolute pointer button mask (log every change).
+    abs_buttons: u8,
 }
 
 impl<'a> KernelHost<'a> {
@@ -71,6 +75,8 @@ impl<'a> KernelHost<'a> {
             cfg,
             info,
             frame_origin_us: time::uptime_us(),
+            abs_events: 0,
+            abs_buttons: 0,
         }
     }
 }
@@ -162,6 +168,14 @@ impl Host for KernelHost<'_> {
                 buttons: m.buttons,
                 source: m.source.as_str(),
             }),
+            input::InputEvent::PointerAbs(a) => Event::PointerAbs(AbsPointerInfo {
+                x: a.x,
+                y: a.y,
+                x_max: a.x_max,
+                y_max: a.y_max,
+                buttons: a.buttons,
+                source: a.source.as_str(),
+            }),
         })
     }
 
@@ -206,6 +220,37 @@ impl Host for KernelHost<'_> {
             ev.buttons,
             ev.source
         );
+    }
+
+    fn on_pointer_abs(&mut self, ev: AbsPointerInfo) {
+        // Absolute pointers (VMware's virtual USB mouse) report every change
+        // of the host pointer; logging every event over the 115200-baud
+        // serial line would stall the demo loop, so log the first few, every
+        // button change, and a periodic sample.
+        self.abs_events = self.abs_events.wrapping_add(1);
+        let buttons_changed = ev.buttons != self.abs_buttons;
+        self.abs_buttons = ev.buttons;
+        if self.abs_events <= 4 || buttons_changed || self.abs_events % 16 == 0 {
+            crate::kprintln!(
+                "[kernel] pointer event: x={}/{} y={}/{} buttons={:#x} ({})",
+                ev.x,
+                ev.x_max,
+                ev.y,
+                ev.y_max,
+                ev.buttons,
+                ev.source
+            );
+            crate::report!(
+                "input.pointer",
+                "{},{},{},{},{:#x},{}",
+                ev.x,
+                ev.y,
+                ev.x_max,
+                ev.y_max,
+                ev.buttons,
+                ev.source
+            );
+        }
     }
 
     fn on_timer_alive(&mut self, ticks: u64) {

@@ -45,10 +45,23 @@ pub struct MouseInfo {
     pub source: &'static str,
 }
 
+/// Absolute pointer position in the device's logical range `0..=x_max`,
+/// `0..=y_max` (HID absolute pointer, e.g. VMware's virtual USB mouse).
+#[derive(Clone, Copy)]
+pub struct AbsPointerInfo {
+    pub x: i32,
+    pub y: i32,
+    pub x_max: i32,
+    pub y_max: i32,
+    pub buttons: u8,
+    pub source: &'static str,
+}
+
 #[derive(Clone, Copy)]
 pub enum Event {
     Key(KeyInfo),
     Mouse(MouseInfo),
+    PointerAbs(AbsPointerInfo),
 }
 
 /// Read-only facts the host provides each frame (kernel stats today, a
@@ -113,6 +126,7 @@ pub trait Host {
     fn wait_frame(&mut self, frame: u64);
     fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32);
     fn on_mouse(&mut self, ev: MouseInfo);
+    fn on_pointer_abs(&mut self, ev: AbsPointerInfo);
     fn on_timer_alive(&mut self, ticks: u64);
 }
 
@@ -212,8 +226,10 @@ macro_rules! text {
     }};
 }
 
-/// Pointer drawn over the whole scene. Position is a relative-delta cursor
-/// clamped to the screen; `buttons` is the last mouse button bitmask.
+/// Pointer drawn over the whole scene. Relative devices move the cursor by
+/// deltas; absolute devices (HID pointer/tablet) map their logical range onto
+/// the screen. Either way the position is clamped to the screen; `buttons`
+/// is the last mouse button bitmask.
 struct Cursor {
     x: i32,
     y: i32,
@@ -265,6 +281,12 @@ pub fn run(host: &mut dyn Host) -> ! {
         buttons: 0,
     };
     let mut last_source: &'static str = "-";
+    // VMware's virtual USB mouse exposes two interfaces: an absolute pointer
+    // that carries the position and a relative mouse that carries the button
+    // state (button-only reports with dx = dy = 0). Once relative mouse
+    // events are seen, they own the button mask; otherwise an absolute-only
+    // device's own buttons are used.
+    let mut relative_seen = false;
 
     loop {
         while let Some(ev) = host.pop_event() {
@@ -286,8 +308,22 @@ pub fn run(host: &mut dyn Host) -> ! {
                     cursor.x = (cursor.x + m.dx).clamp(0, (w - CURSOR_W).max(0));
                     cursor.y = (cursor.y + m.dy).clamp(0, (h - CURSOR_H).max(0));
                     cursor.buttons = m.buttons;
+                    relative_seen = true;
                     last_source = m.source;
                     host.on_mouse(m);
+                }
+                Event::PointerAbs(a) => {
+                    let xmax = a.x_max.max(1);
+                    let ymax = a.y_max.max(1);
+                    let sw = (w - CURSOR_W).max(0);
+                    let sh = (h - CURSOR_H).max(0);
+                    cursor.x = ((a.x.clamp(0, xmax) as i64 * sw as i64) / xmax as i64) as i32;
+                    cursor.y = ((a.y.clamp(0, ymax) as i64 * sh as i64) / ymax as i64) as i32;
+                    if !relative_seen {
+                        cursor.buttons = a.buttons;
+                    }
+                    last_source = a.source;
+                    host.on_pointer_abs(a);
                 }
             }
         }

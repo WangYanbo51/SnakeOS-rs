@@ -97,10 +97,25 @@ pub struct MouseEvent {
     pub source: Source,
 }
 
+/// Absolute pointer position (HID absolute pointer / tablet, e.g. VMware's
+/// virtual USB mouse). `x`/`y` are in the device's logical range
+/// `0..=x_max` / `0..=y_max`; the UI maps that range onto the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AbsPointerEvent {
+    pub x: i32,
+    pub y: i32,
+    pub x_max: i32,
+    pub y_max: i32,
+    /// Bit 0 = left, 1 = right, 2 = middle.
+    pub buttons: u8,
+    pub source: Source,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InputEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
+    PointerAbs(AbsPointerEvent),
 }
 
 /// USB HID boot keyboard report length (HID 1.11 appendix B.1).
@@ -218,13 +233,15 @@ fn map_hid_key(usage: u8) -> Option<Key> {
     }
 }
 
-/// Layout of a relative pointer input report parsed from a HID report
-/// descriptor. Generic HID mice (e.g. VMware's virtual USB mouse, which
-/// reports as HID class 0x03 subclass 0) do not implement the boot protocol,
-/// so their report fields have to be located from the descriptor: button
-/// bits, relative X and Y fields with their size and logical minimum.
-/// Bit offsets are counted from the start of the input report; report IDs are
-/// not supported (the parser rejects descriptors that declare one).
+/// Layout of a pointer input report parsed from a HID report descriptor.
+/// Generic HID mice/tablets (e.g. VMware's virtual USB mouse, which reports
+/// as HID class 0x03 subclass 0) do not implement the boot protocol, so
+/// their report fields have to be located from the descriptor: button bits
+/// and X/Y fields with their size, logical minimum and logical maximum.
+/// X/Y may be relative deltas (mouse) or absolute positions (pointer/tablet,
+/// e.g. VMware interface 0 with logical range 0..=32767). Bit offsets are
+/// counted from the start of the input report; report IDs are not supported
+/// (the parser rejects descriptors that declare one).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HidPointerLayout {
     /// Total size of one input report in bits (rounded up to bytes).
@@ -234,19 +251,36 @@ pub struct HidPointerLayout {
     pub x_bit: u8,
     pub x_bits: u8,
     pub x_min: i32,
+    pub x_max: i32,
     pub y_bit: u8,
     pub y_bits: u8,
     pub y_min: i32,
+    pub y_max: i32,
+    /// True when X/Y are absolute positions, false for relative deltas.
+    pub absolute: bool,
+}
+
+/// Largest value an absolute field of `bits` bits can report when the
+/// descriptor declares no usable logical maximum.
+fn abs_field_max(bits: u8, logical_max: i32) -> i32 {
+    if logical_max > 0 {
+        logical_max
+    } else if bits < 31 {
+        (1i32 << bits) - 1
+    } else {
+        i32::MAX
+    }
 }
 
 impl HidPointerLayout {
     /// Parse a HID report descriptor (HID 1.11 section 6.2.2). Returns the
-    /// layout only for a pointer whose X and Y are both relative fields
-    /// (absolute tablets are rejected: the input ring carries deltas).
+    /// layout for a pointer whose X and Y are both relative (mouse) or both
+    /// absolute (pointer/tablet).
     pub fn parse(desc: &[u8]) -> Option<Self> {
         let mut i = 0usize;
         let mut usage_page: u16 = 0;
         let mut logical_min: i32 = 0;
+        let mut logical_max: i32 = 0;
         let mut report_size: u32 = 0;
         let mut report_count: u32 = 0;
         let mut report_id: u32 = 0;
@@ -259,8 +293,9 @@ impl HidPointerLayout {
         let mut buttons_bit: u8 = 0;
         let mut buttons_count: u8 = 0;
         let mut have_buttons = false;
-        let mut x: Option<(u8, u8, i32, bool)> = None;
-        let mut y: Option<(u8, u8, i32, bool)> = None;
+        // (bit offset, bit width, logical min, logical max, relative)
+        let mut x: Option<(u8, u8, i32, i32, bool)> = None;
+        let mut y: Option<(u8, u8, i32, i32, bool)> = None;
 
         while i < desc.len() {
             let b = desc[i];
@@ -326,14 +361,26 @@ impl HidPointerLayout {
                                     && bits <= 16
                                     && bit_pos <= 255
                                 {
-                                    x = Some((bit_pos as u8, bits as u8, logical_min, relative));
+                                    x = Some((
+                                        bit_pos as u8,
+                                        bits as u8,
+                                        logical_min,
+                                        logical_max,
+                                        relative,
+                                    ));
                                 } else if page == 0x01
                                     && usage == 0x31
                                     && y.is_none()
                                     && bits <= 16
                                     && bit_pos <= 255
                                 {
-                                    y = Some((bit_pos as u8, bits as u8, logical_min, relative));
+                                    y = Some((
+                                        bit_pos as u8,
+                                        bits as u8,
+                                        logical_min,
+                                        logical_max,
+                                        relative,
+                                    ));
                                 }
                             }
                             bit_pos = bit_pos.checked_add(bits)?;
@@ -348,7 +395,7 @@ impl HidPointerLayout {
                 1 => match btag {
                     0x00 => usage_page = raw as u16,
                     0x01 => logical_min = sval,
-                    0x02 => {}
+                    0x02 => logical_max = sval,
                     0x07 => report_size = raw,
                     0x08 => report_id = raw,
                     0x09 => report_count = raw,
@@ -380,11 +427,17 @@ impl HidPointerLayout {
         if report_id != 0 || bit_pos == 0 || bit_pos > 128 {
             return None;
         }
-        let (x_bit, x_bits, x_min, x_rel) = x?;
-        let (y_bit, y_bits, y_min, y_rel) = y?;
-        if !x_rel || !y_rel || x_bits == 0 || y_bits == 0 {
+        let (x_bit, x_bits, x_min, x_lmax, x_rel) = x?;
+        let (y_bit, y_bits, y_min, y_lmax, y_rel) = y?;
+        if x_rel != y_rel || x_bits == 0 || y_bits == 0 {
             return None;
         }
+        let absolute = !x_rel;
+        let (x_max, y_max) = if absolute {
+            (abs_field_max(x_bits, x_lmax), abs_field_max(y_bits, y_lmax))
+        } else {
+            (x_lmax, y_lmax)
+        };
         Some(Self {
             report_bits: bit_pos as u16,
             buttons_bit,
@@ -392,9 +445,12 @@ impl HidPointerLayout {
             x_bit,
             x_bits,
             x_min,
+            x_max,
             y_bit,
             y_bits,
             y_min,
+            y_max,
+            absolute,
         })
     }
 
@@ -426,13 +482,18 @@ fn read_report_field(report: &[u8], bit: usize, bits: usize, signed: bool) -> i3
     }
 }
 
-/// Decoder for a generic HID relative pointer report (see
-/// `HidPointerLayout`). Turns the descriptor-derived fields into the same
-/// `MouseEvent` as the boot mouse decoder.
+/// Decoder for a generic HID pointer report (see `HidPointerLayout`).
+/// Relative layouts produce `InputEvent::Mouse` (same `MouseEvent` as the
+/// boot mouse decoder); absolute layouts produce `InputEvent::PointerAbs`
+/// and only emit when the position or buttons actually change, so a device
+/// that reports continuously at its polling interval does not flood the ring.
 #[derive(Clone, Copy)]
 pub struct HidPointerDecoder {
     layout: HidPointerLayout,
     prev_buttons: u8,
+    prev_x: i32,
+    prev_y: i32,
+    have_pos: bool,
 }
 
 impl HidPointerDecoder {
@@ -440,10 +501,13 @@ impl HidPointerDecoder {
         Self {
             layout,
             prev_buttons: 0,
+            prev_x: 0,
+            prev_y: 0,
+            have_pos: false,
         }
     }
 
-    pub fn feed(&mut self, report: &[u8]) -> Option<MouseEvent> {
+    pub fn feed(&mut self, report: &[u8]) -> Option<InputEvent> {
         if report.len() < self.layout.report_len() {
             return None;
         }
@@ -465,18 +529,41 @@ impl HidPointerDecoder {
             self.layout.y_bits as usize,
             self.layout.y_min < 0,
         );
+        if self.layout.absolute {
+            let x = (x - self.layout.x_min).clamp(0, self.layout.x_max);
+            let y = (y - self.layout.y_min).clamp(0, self.layout.y_max);
+            if self.have_pos
+                && x == self.prev_x
+                && y == self.prev_y
+                && buttons == self.prev_buttons
+            {
+                return None;
+            }
+            self.prev_x = x;
+            self.prev_y = y;
+            self.prev_buttons = buttons;
+            self.have_pos = true;
+            return Some(InputEvent::PointerAbs(AbsPointerEvent {
+                x,
+                y,
+                x_max: self.layout.x_max,
+                y_max: self.layout.y_max,
+                buttons,
+                source: Source::Usb,
+            }));
+        }
         let dx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let dy = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         if dx == 0 && dy == 0 && buttons == self.prev_buttons {
             return None;
         }
         self.prev_buttons = buttons;
-        Some(MouseEvent {
+        Some(InputEvent::Mouse(MouseEvent {
             dx,
             dy,
             buttons,
             source: Source::Usb,
-        })
+        }))
     }
 }
 
@@ -599,6 +686,14 @@ static RING: RingCell = RingCell(UnsafeCell::new(Ring {
 /// ring.
 static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// True once a USB pointer (boot mouse, generic relative pointer or generic
+/// absolute pointer such as VMware's virtual USB mouse) has produced an
+/// event. From then on PS/2 mouse deltas are ignored so the two backends
+/// cannot fight over the cursor when a hypervisor exposes both (VMware with
+/// `mouse.vusb.enable = TRUE` keeps the PS/2 keyboard but feeds the mouse
+/// through USB). PS/2 keyboard events are unaffected.
+static USB_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Producer side: push one event. Never waits; drops the newest event when
 /// the ring is full (`Ring::dropped` counts them). Safe to call from an
 /// interrupt gate (IF=0) or a thread context (IF=1): interrupts are disabled
@@ -606,8 +701,25 @@ static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// be preempted by IRQ1 halfway through a push.
 pub fn push_event(ev: InputEvent) {
     let was_enabled = cpu::irq_save();
+    if matches!(
+        ev,
+        InputEvent::PointerAbs(_) | InputEvent::Mouse(MouseEvent { source: Source::Usb, .. })
+    ) {
+        USB_POINTER_ACTIVE.store(true, Ordering::Relaxed);
+    }
     // SAFETY: interrupts are disabled, so no other producer can run.
     let r = unsafe { &mut *RING.0.get() };
+    // Coalesce consecutive absolute pointer reports: only the newest position
+    // matters, so overwrite the pending one instead of filling the ring while
+    // the pointer moves at the device's polling rate.
+    if matches!(ev, InputEvent::PointerAbs(_)) && r.head != r.tail {
+        let last = (r.tail + QUEUE_LEN - 1) % QUEUE_LEN;
+        if matches!(r.slots[last], Some(InputEvent::PointerAbs(_))) {
+            r.slots[last] = Some(ev);
+            cpu::irq_restore(was_enabled);
+            return;
+        }
+    }
     let next = (r.tail + 1) % QUEUE_LEN;
     if next == r.head {
         r.dropped = r.dropped.wrapping_add(1);
@@ -653,6 +765,7 @@ fn reset_ring() {
     r.ps2 = Ps2Decoder::new();
     r.ps2_mouse = Ps2MouseDecoder::new();
     r.dropped = 0;
+    USB_POINTER_ACTIVE.store(false, Ordering::Relaxed);
 }
 
 #[inline]
@@ -821,7 +934,11 @@ pub fn on_mouse_irq() {
         r.ps2_mouse.feed(byte)
     };
     if let Some(ev) = decoded {
-        push_event(InputEvent::Mouse(ev));
+        // A USB pointer has taken over (see `USB_POINTER_ACTIVE`): keep
+        // draining/decoding PS/2 packets but do not push duplicate motion.
+        if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
+            push_event(InputEvent::Mouse(ev));
+        }
     }
 }
 
@@ -861,7 +978,7 @@ pub fn selftest() -> Result<()> {
         "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
     );
     kprintln!(
-        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative pointer layout)"
+        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative/absolute pointer layout)"
     );
     kprintln!(
         "[kernel] input: PS/2 mouse decoder ok (3-byte packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
@@ -1065,10 +1182,11 @@ fn selftest_inner() -> Result<()> {
         return Err(Error::corrupt("input selftest: HID short mouse report accepted"));
     }
 
-    // 5. Generic HID relative pointer (report-descriptor layout): the two
-    //    interfaces of VMware's virtual USB mouse (0e0f:0003). Interface 1 is
-    //    the relative mouse (16 buttons, 16-bit signed X/Y, wheel, pan);
-    //    interface 0 is the absolute pointer and must be rejected.
+    // 5. Generic HID pointer (report-descriptor layout): the two interfaces
+    //    of VMware's virtual USB mouse (0e0f:0003). Interface 0 is the
+    //    absolute pointer (16 buttons, 16-bit X/Y with logical range
+    //    0..=32767); interface 1 is the relative mouse (16 buttons, 16-bit
+    //    signed X/Y, wheel, pan). Both descriptors must parse.
     let abs_desc: [u8; 66] = [
         0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
         0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
@@ -1083,10 +1201,67 @@ fn selftest_inner() -> Result<()> {
         0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38,
         0x02, 0x81, 0x06, 0xc0, 0xc0,
     ];
-    if HidPointerLayout::parse(&abs_desc).is_some() {
-        return Err(Error::corrupt(
-            "input selftest: absolute HID pointer descriptor accepted",
-        ));
+    let abs_layout = match HidPointerLayout::parse(&abs_desc) {
+        Some(l) => l,
+        None => return Err(Error::corrupt("input selftest: absolute pointer descriptor rejected")),
+    };
+    if abs_layout.report_len() != 8
+        || abs_layout.buttons_bit != 0
+        || abs_layout.buttons_count != 16
+        || abs_layout.x_bit != 16
+        || abs_layout.x_bits != 16
+        || abs_layout.x_min != 0
+        || abs_layout.x_max != 32767
+        || abs_layout.y_bit != 32
+        || abs_layout.y_bits != 16
+        || abs_layout.y_min != 0
+        || abs_layout.y_max != 32767
+        || !abs_layout.absolute
+    {
+        return Err(Error::corrupt("input selftest: absolute pointer layout mismatch"));
+    }
+    let mut abs = HidPointerDecoder::new(abs_layout);
+    // Report captured from VMware's virtual USB mouse: X = 0x46f1 (18161),
+    // Y = 0x3d2f (15663), no buttons.
+    let want = InputEvent::PointerAbs(AbsPointerEvent {
+        x: 0x46f1,
+        y: 0x3d2f,
+        x_max: 32767,
+        y_max: 32767,
+        buttons: 0,
+        source: Source::Usb,
+    });
+    if abs.feed(&[0x00, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]) != Some(want) {
+        return Err(Error::corrupt("input selftest: absolute pointer report decode mismatch"));
+    }
+    // Same position and buttons again -> no event (the device keeps
+    // reporting at its polling rate even when the pointer is idle).
+    if abs.feed(&[0x00, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]).is_some() {
+        return Err(Error::corrupt("input selftest: absolute pointer no-op produced an event"));
+    }
+    // Same position with the left button pressed -> button-only event.
+    let want = InputEvent::PointerAbs(AbsPointerEvent {
+        x: 0x46f1,
+        y: 0x3d2f,
+        x_max: 32767,
+        y_max: 32767,
+        buttons: 0x1,
+        source: Source::Usb,
+    });
+    if abs.feed(&[0x01, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]) != Some(want) {
+        return Err(Error::corrupt("input selftest: absolute pointer button mismatch"));
+    }
+    // Out-of-range coordinates clamp to the logical maximum.
+    let want = InputEvent::PointerAbs(AbsPointerEvent {
+        x: 32767,
+        y: 0,
+        x_max: 32767,
+        y_max: 32767,
+        buttons: 0x1,
+        source: Source::Usb,
+    });
+    if abs.feed(&[0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]) != Some(want) {
+        return Err(Error::corrupt("input selftest: absolute pointer range clamp mismatch"));
     }
     let layout = match HidPointerLayout::parse(&rel_desc) {
         Some(l) => l,
@@ -1098,20 +1273,23 @@ fn selftest_inner() -> Result<()> {
         || layout.x_bit != 16
         || layout.x_bits != 16
         || layout.x_min != -32767
+        || layout.x_max != 32767
         || layout.y_bit != 32
         || layout.y_bits != 16
         || layout.y_min != -32767
+        || layout.y_max != 32767
+        || layout.absolute
     {
         return Err(Error::corrupt("input selftest: pointer layout mismatch"));
     }
     let mut ptr = HidPointerDecoder::new(layout);
     // buttons = 0x0001, dx = +5, dy = -5, wheel = 0, pan = 0
-    let want = MouseEvent {
+    let want = InputEvent::Mouse(MouseEvent {
         dx: 5,
         dy: -5,
         buttons: 0x1,
         source: Source::Usb,
-    };
+    });
     if ptr.feed(&[0x01, 0x00, 0x05, 0x00, 0xfb, 0xff, 0x00, 0x00]) != Some(want) {
         return Err(Error::corrupt("input selftest: pointer report decode mismatch"));
     }
@@ -1121,12 +1299,12 @@ fn selftest_inner() -> Result<()> {
     }
     // 16-bit extremes: dx = -32767, dy = +32767, left button released,
     // right button (bit 1) pressed.
-    let want = MouseEvent {
+    let want = InputEvent::Mouse(MouseEvent {
         dx: -32767,
         dy: 32767,
         buttons: 0x2,
         source: Source::Usb,
-    };
+    });
     if ptr.feed(&[0x02, 0x00, 0x01, 0x80, 0xff, 0x7f, 0x00, 0x00]) != Some(want) {
         return Err(Error::corrupt("input selftest: pointer 16-bit delta mismatch"));
     }
