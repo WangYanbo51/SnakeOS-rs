@@ -347,6 +347,16 @@ try {
             Pass = (Test-Marker $text "\[kernel\] irq: vector registry ok \(48\.\.63 register/unregister, duplicate and out-of-range rejected\)")
         })
 
+        # ---- DMA buffers and edu DMA round-trip (stage 4d) -------------------
+        [void]$checks.Add(@{
+            Name = "dma: buffer self-test (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)"
+            Pass = (Test-Marker $text "\[kernel\] dma: buffer ok \(1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced\)")
+        })
+        [void]$checks.Add(@{
+            Name = "dma: edu DMA round-trip (host->device->host, IRQ 0x100 acked)"
+            Pass = (Test-Marker $text "\[kernel\] dma: edu copy ok \(256 bytes host->device->host via edu DMA, dma_mask 28-bit, irq 0x100 acked\)")
+        })
+
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
             Name = "vmem: double mapping (direct map + 2 aliases)"

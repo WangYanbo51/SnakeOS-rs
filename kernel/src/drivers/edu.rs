@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::apic;
 use crate::device::{self, Device, DeviceState, Driver, MatchRule};
+use crate::dma::{DmaBuffer, DmaDirection};
 use crate::interrupts;
 use crate::kprintln;
 use crate::pci;
@@ -24,8 +25,21 @@ const REG_ID: u64 = 0x00;
 const REG_IRQ_STATUS: u64 = 0x24;
 const REG_IRQ_RAISE: u64 = 0x60;
 const REG_IRQ_ACK: u64 = 0x64;
+const REG_DMA_SRC: u64 = 0x80;
+const REG_DMA_DST: u64 = 0x88;
+const REG_DMA_CNT: u64 = 0x90;
+const REG_DMA_CMD: u64 = 0x98;
 const EDU_ID: u32 = 0x0100_00ED;
 const IRQ_FACT: u32 = 0x1;
+const DMA_IRQ_STATUS: u32 = 0x100;
+/// Device-side DMA buffer window (offset 0x40000, 4 KiB).
+const DMA_START: u64 = 0x40000;
+const DMA_RUN: u32 = 0x1;
+/// 1 = device -> host memory; 0 = host memory -> device.
+const DMA_DIR: u32 = 0x2;
+const DMA_IRQ: u32 = 0x4;
+/// edu's default `dma_mask` property: 28 address bits (256 MiB).
+const DMA_MASK_28: u64 = (1 << 28) - 1;
 
 pub const DRIVER: Driver = Driver {
     name: "edu",
@@ -236,4 +250,118 @@ fn edu_msi_selftest() -> Result<Option<u32>, &'static str> {
     interrupts::unregister_vector(vector);
     device::free_vector(vector)?;
     Ok(Some(hits))
+}
+
+/// Program one edu DMA transfer and wait for its completion status bit.
+/// `ToDevice` copies host memory -> device buffer window (`src` = host phys,
+/// `dst` = offset inside the window); `FromDevice` copies the other way.
+/// The engine runs asynchronously and raises the DMA_IRQ status bit (0x100)
+/// about 100 ms later.
+fn dma_transfer(
+    bar0_va: u64,
+    dir: DmaDirection,
+    src: u64,
+    dst: u64,
+    cnt: u32,
+) -> Result<(), &'static str> {
+    let dir_bit = match dir {
+        DmaDirection::ToDevice => 0,
+        DmaDirection::FromDevice => DMA_DIR,
+        DmaDirection::Bidirectional => return Err("edu dma: bidirectional transfer not supported"),
+    };
+    // A previous transfer must have finished: QEMU clears the RUN bit itself
+    // and ignores register writes while RUN is set.
+    if !device::poll_until(500, || read32(bar0_va, REG_DMA_CMD) & DMA_RUN == 0) {
+        return Err("edu dma: engine still busy");
+    }
+    write32(bar0_va, REG_DMA_SRC, src as u32);
+    write32(bar0_va, REG_DMA_DST, dst as u32);
+    write32(bar0_va, REG_DMA_CNT, cnt);
+    write32(bar0_va, REG_DMA_CMD, DMA_RUN | DMA_IRQ | dir_bit);
+    if !device::poll_until(1000, || read32(bar0_va, REG_IRQ_STATUS) & DMA_IRQ_STATUS != 0) {
+        return Err("edu dma: transfer timed out");
+    }
+    write32(bar0_va, REG_IRQ_ACK, DMA_IRQ_STATUS);
+    if read32(bar0_va, REG_IRQ_STATUS) & DMA_IRQ_STATUS != 0 {
+        return Err("edu dma: DMA_IRQ status did not clear");
+    }
+    Ok(())
+}
+
+/// DMA round-trip self-test through the edu DMA engine: host buffer ->
+/// device buffer window (0x40000) -> host buffer, verified byte for byte.
+/// Completion is polled through IRQ_STATUS, so this works on both interrupt
+/// backends; skipped when no edu device is present or the allocated buffer
+/// lies outside edu's 28-bit DMA mask.
+pub fn dma_selftest() -> Result<(), &'static str> {
+    let target = device::with_devices(|devs| {
+        devs.iter()
+            .find(|d| d.vendor == VENDOR && d.device == DEVICE)
+            .map(|d| (d.state, d.find_mmio(0).map(|m| m.va)))
+    });
+    let Some((state, bar0)) = target else {
+        kprintln!("[kernel] dma: edu copy skipped (no edu device enumerated)");
+        return Ok(());
+    };
+    let Some(bar0_va) = bar0 else {
+        return Err("edu dma: BAR0 not mapped");
+    };
+    if state != DeviceState::Bound {
+        return Err("edu dma: edu device not bound");
+    }
+
+    let buf = DmaBuffer::alloc(1)?;
+    let phys = buf.phys();
+    let len: usize = 256;
+    if phys & !DMA_MASK_28 != 0 || phys + (len as u64) - 1 > DMA_MASK_28 {
+        let _ = buf.free();
+        kprintln!(
+            "[kernel] dma: edu copy skipped (buffer {:#x} outside 28-bit dma_mask)",
+            phys
+        );
+        return Ok(());
+    }
+
+    let pattern = |i: usize| -> u8 { (i as u8).wrapping_mul(37).wrapping_add(0x5A) };
+    let ptr = buf.virt_ptr();
+    buf.zero();
+    for i in 0..len {
+        // SAFETY: `buf` owns one page mapped through the direct map.
+        unsafe { core::ptr::write_volatile(ptr.add(i), pattern(i)) };
+    }
+
+    // Host -> device: the device reads host memory into its internal buffer.
+    dma_transfer(bar0_va, DmaDirection::ToDevice, phys, DMA_START, len as u32)?;
+
+    // Scrub the host buffer so the return transfer must really write it.
+    buf.zero();
+    for i in 0..len {
+        // SAFETY: as above.
+        if unsafe { core::ptr::read_volatile(ptr.add(i)) } != 0 {
+            return Err("edu dma: host buffer scrub failed");
+        }
+    }
+
+    // Device -> host: the device writes its buffer back to host memory.
+    dma_transfer(bar0_va, DmaDirection::FromDevice, DMA_START, phys, len as u32)?;
+
+    for i in 0..len {
+        // SAFETY: as above.
+        let got = unsafe { core::ptr::read_volatile(ptr.add(i)) };
+        if got != pattern(i) {
+            return Err("edu dma: round-trip data mismatch");
+        }
+    }
+    // The transfer length must be honoured: the next byte stays zero.
+    // SAFETY: offset `len` is still inside the page owned by `buf`.
+    if unsafe { core::ptr::read_volatile(ptr.add(len)) } != 0 {
+        return Err("edu dma: transfer wrote past requested length");
+    }
+
+    buf.free()?;
+    kprintln!(
+        "[kernel] dma: edu copy ok ({} bytes host->device->host via edu DMA, dma_mask 28-bit, irq 0x100 acked)",
+        len
+    );
+    Ok(())
 }

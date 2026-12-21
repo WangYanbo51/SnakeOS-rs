@@ -22,6 +22,7 @@ mod acpi;
 mod apic;
 mod cpu;
 mod device;
+mod dma;
 mod drivers;
 mod entry;
 mod font_data;
@@ -360,6 +361,11 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // Device interrupts: MSI delivery through QEMU edu (vector 48) and MSI-X
     // table programming on the first MSI-X capable device. PIC backend skips.
     if let Err(e) = drivers::selftest() {
+        fatal(e);
+    }
+    // DMA buffers and scatter-gather lists, plus a real DMA round-trip
+    // through QEMU edu's DMA engine (skipped when no edu device is present).
+    if let Err(e) = dma::selftest() {
         fatal(e);
     }
     // Logged only once every self-test has finished, so test harnesses that
