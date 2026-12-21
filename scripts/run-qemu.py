@@ -80,10 +80,10 @@ class Monitor:
 
 
 def pack_image(iso=False):
+    # Stage the two boot artifacts in place (overwrite); the staging directory
+    # only ever holds these files, so no destructive wipe is needed.
     stage = os.path.join(BUILD, "esp")
-    if os.path.isdir(stage):
-        shutil.rmtree(stage)
-    os.makedirs(os.path.join(stage, "EFI", "BOOT"))
+    os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
     shutil.copyfile(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
     shutil.copyfile(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
     if iso:

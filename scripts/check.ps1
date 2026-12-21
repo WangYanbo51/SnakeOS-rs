@@ -363,9 +363,9 @@ try {
         }
         Add-Check $checks "irq: vector pool ownership self-test" ((Rep $rep "irq.selftest") -eq "ok" -and (Rep $rep "irq.vector_base") -eq "48" -and (Rep $rep "irq.vector_count") -eq "16")
 
-        # ---- xHCI (stage 5b) ------------------------------------------------
-        Add-Check $checks "xhci: controller present, reset/running, No-Op ok" `
-            ((Rep $rep "xhci.present") -eq "1" -and (Rep $rep "xhci.reset") -eq "ok" -and (Rep $rep "xhci.state") -eq "running" -and (Rep $rep "xhci.noop") -eq "ok" -and (Rep $rep "xhci.selftest") -eq "ok")
+        # ---- xHCI (stage 5b / 5d helpers) -----------------------------------
+        Add-Check $checks "xhci: controller present, reset/running, No-Op ok, protocol helpers ok" `
+            ((Rep $rep "xhci.present") -eq "1" -and (Rep $rep "xhci.reset") -eq "ok" -and (Rep $rep "xhci.state") -eq "running" -and (Rep $rep "xhci.noop") -eq "ok" -and (Rep $rep "xhci.selftest") -eq "ok" -and (Rep $rep "xhci.ep_selftest") -eq "ok")
         Add-Check $checks "xhci: capability registers sane (slots/ports/intrs/ctx)" `
             ((RepNum $rep "xhci.slots") -gt 0 -and (RepNum $rep "xhci.ports") -gt 0 -and (RepNum $rep "xhci.intrs") -gt 0 -and ((Rep $rep "xhci.ctx_size") -eq "32" -or (Rep $rep "xhci.ctx_size") -eq "64") -and (Rep $rep "xhci.version") -ne $null)
         if ($mode.Backend -eq "legacy") {
@@ -376,13 +376,15 @@ try {
                 (((Rep $rep "xhci.irq") -eq "msix" -or (Rep $rep "xhci.irq") -eq "msi") -and (RepNum $rep "xhci.vector") -ge 48 -and (RepNum $rep "xhci.vector") -le 63 -and (RepNum $rep "xhci.irq_hits") -gt 0)
         }
         Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
-        Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces" `
-            ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0)
+        Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces, 0 endpoints configured" `
+            ((Rep $rep "usb.devices") -eq "0" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (RepNum $rep "usb.kbd_ep") -eq 0 -and (RepNum $rep "usb.mouse_ep") -eq 0 -and (Rep $rep "usb.configured") -eq "0" -and (Rep $rep "usb.kbd_ready") -eq "0" -and (Rep $rep "usb.mouse_ready") -eq "0" -and (RepNum $rep "usb.ep_trbs") -eq 0)
 
         # ---- input / timer / keys -------------------------------------------
         Add-Check $checks "input: PS/2 keyboard on IRQ1 initialised" ((Rep $rep "input.ps2_irq") -eq "1")
         Add-Check $checks "input: event queue self-test (FIFO/capacity/sources)" `
             ((Rep $rep "input.selftest") -eq "ok" -and (Rep $rep "input.queue_capacity") -eq "63")
+        Add-Check $checks "input: USB HID boot report decoders self-test (kbd diff, mouse deltas)" `
+            ((Rep $rep "input.hid") -eq "ok")
         Add-Check $checks "timer: ticks alive (report timer.alive > 0)" ((RepNum $rep "timer.alive") -gt 0)
 
         $events = @()

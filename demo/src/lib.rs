@@ -212,6 +212,37 @@ macro_rules! text {
     }};
 }
 
+/// Pointer drawn over the whole scene. Position is a relative-delta cursor
+/// clamped to the screen; `buttons` is the last mouse button bitmask.
+struct Cursor {
+    x: i32,
+    y: i32,
+    buttons: u8,
+}
+
+/// Arrow pointer shape: one span `(x offset, width)` per pixel row. Rows
+/// 0..=10 grow into the classic triangle, then a short stem and barb.
+const CURSOR_SPANS: [(i32, i32); 16] = [
+    (0, 1),
+    (0, 2),
+    (0, 3),
+    (0, 4),
+    (0, 5),
+    (0, 6),
+    (0, 7),
+    (0, 8),
+    (0, 9),
+    (0, 10),
+    (0, 11),
+    (0, 6),
+    (0, 3),
+    (3, 3),
+    (3, 3),
+    (3, 3),
+];
+const CURSOR_W: i32 = 12;
+const CURSOR_H: i32 = CURSOR_SPANS.len() as i32;
+
 /// Run the interactive demo forever.
 pub fn run(host: &mut dyn Host) -> ! {
     let (w, h) = {
@@ -228,6 +259,12 @@ pub fn run(host: &mut dyn Host) -> ! {
     let mut vy = 2i32;
     let mut frames: u64 = 0;
     let mut ticks_logged = false;
+    let mut cursor = Cursor {
+        x: w / 2,
+        y: h / 2,
+        buttons: 0,
+    };
+    let mut last_source: &'static str = "-";
 
     loop {
         while let Some(ev) = host.pop_event() {
@@ -242,9 +279,16 @@ pub fn run(host: &mut dyn Host) -> ! {
                             Key::Down => by = (by + step).min(inner_h - l.box_size),
                         }
                     }
+                    last_source = k.source;
                     host.on_key(k, bx, by);
                 }
-                Event::Mouse(m) => host.on_mouse(m),
+                Event::Mouse(m) => {
+                    cursor.x = (cursor.x + m.dx).clamp(0, (w - CURSOR_W).max(0));
+                    cursor.y = (cursor.y + m.dy).clamp(0, (h - CURSOR_H).max(0));
+                    cursor.buttons = m.buttons;
+                    last_source = m.source;
+                    host.on_mouse(m);
+                }
             }
         }
 
@@ -269,7 +313,7 @@ pub fn run(host: &mut dyn Host) -> ! {
         let snap = host.snapshot();
         {
             let canvas = host.canvas();
-            draw_scene(canvas, &snap, &l, frames, bx, by);
+            draw_scene(canvas, &snap, &l, frames, bx, by, &cursor, last_source);
             canvas.present();
         }
 
@@ -282,7 +326,16 @@ pub fn run(host: &mut dyn Host) -> ! {
     }
 }
 
-fn draw_scene(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout, frames: u64, bx: i32, by: i32) {
+fn draw_scene(
+    canvas: &mut dyn Canvas,
+    s: &Snapshot,
+    l: &Layout,
+    frames: u64,
+    bx: i32,
+    by: i32,
+    cursor: &Cursor,
+    last_source: &str,
+) {
     let w = l.w;
     let h = l.h;
     canvas.clear(BG);
@@ -298,16 +351,7 @@ fn draw_scene(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout, frames: u64, bx
     ];
     let sw_total = swatches.len() as i32 * 18 - 6;
     let sw_x0 = w - 20 - sw_total;
-    let _ = write!(
-        TextSink {
-            canvas,
-            x: (sw_x0 - 70).max(0) as usize,
-            y: 15,
-            scale: 1,
-            rgb: MUTED,
-        },
-        "pixel"
-    );
+    canvas.draw_text((sw_x0 - 70).max(0) as usize, 15, 1, MUTED, "pixel");
     for (i, color) in swatches.iter().enumerate() {
         canvas.fill_rect(sw_x0 + i as i32 * 18, 14, 12, 12, *color);
     }
@@ -489,37 +533,43 @@ fn draw_scene(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout, frames: u64, bx
     canvas.fill_rect(0, fy, w, l.footer_h, PANEL);
     canvas.fill_rect(0, fy, w, 1, BORDER);
     canvas.draw_text(20, (fy + 9) as usize, 1, MUTED, "ARROWS / WASD  move");
-    let _ = write!(
-        TextSink {
-            canvas,
-            x: (w - 20 - 25 * 8).max(20) as usize,
-            y: (fy + 9) as usize,
-            scale: 1,
-            rgb: MUTED,
-        },
+    text!(
+        canvas,
+        200,
+        (fy + 9) as usize,
+        1,
+        MUTED,
+        "mouse {:>4},{:>4}   src {}",
+        cursor.x,
+        cursor.y,
+        last_source
+    );
+    text!(
+        canvas,
+        (w - 20 - 25 * 8).max(20) as usize,
+        (fy + 9) as usize,
+        1,
+        MUTED,
         "frame {:05}   box {:>3},{:>3}",
         frames,
         bx,
         by
     );
+
+    // ---- pointer (topmost, drawn over panel/field/footer) ------------------
+    draw_cursor(canvas, cursor);
 }
 
-struct TextSink<'a> {
-    canvas: &'a mut dyn Canvas,
-    x: usize,
-    y: usize,
-    scale: usize,
-    rgb: u32,
-}
-
-impl fmt::Write for TextSink<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if s.is_empty() {
-            return Ok(());
-        }
-        let mut line = Line::new();
-        line.write_str(s)?;
-        self.canvas.draw_text(self.x, self.y, self.scale, self.rgb, line.as_str());
-        Ok(())
+/// Draw the arrow pointer: a 1px dark shadow offset by (1, 1) first so the
+/// pointer stays readable over both the dark play field and the light text,
+/// then the fill (accent when the left button is held).
+fn draw_cursor(canvas: &mut dyn Canvas, c: &Cursor) {
+    const SHADOW: u32 = 0x050912;
+    let fill = if c.buttons & 0x01 != 0 { ACCENT } else { TEXT };
+    for &(dx, width) in CURSOR_SPANS.iter() {
+        canvas.fill_rect(c.x + dx + 1, c.y + 1, width, 1, SHADOW);
+    }
+    for (row, &(dx, width)) in CURSOR_SPANS.iter().enumerate() {
+        canvas.fill_rect(c.x + dx, c.y + row as i32, width, 1, fill);
     }
 }

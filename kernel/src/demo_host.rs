@@ -134,8 +134,19 @@ impl Host for KernelHost<'_> {
     }
 
     fn pop_event(&mut self) -> Option<Event> {
-        match input::pop()? {
-            input::InputEvent::Key(k) => Some(Event::Key(KeyInfo {
+        // The unified ring is fed by the PS/2 IRQ and by `drivers::poll()`
+        // (xHCI HID reports decoded in thread context). When the ring is
+        // empty, give the USB backend one chance to drain its event ring
+        // before reporting "no event" to the program.
+        let ev = match input::pop() {
+            Some(ev) => ev,
+            None => {
+                crate::drivers::poll();
+                input::pop()?
+            }
+        };
+        Some(match ev {
+            input::InputEvent::Key(k) => Event::Key(KeyInfo {
                 key: match k.key {
                     input::Key::Up => snake_demo::Key::Up,
                     input::Key::Down => snake_demo::Key::Down,
@@ -144,14 +155,14 @@ impl Host for KernelHost<'_> {
                 },
                 pressed: k.pressed,
                 source: k.source.as_str(),
-            })),
-            input::InputEvent::Mouse(m) => Some(Event::Mouse(MouseInfo {
+            }),
+            input::InputEvent::Mouse(m) => Event::Mouse(MouseInfo {
                 dx: m.dx as i32,
                 dy: m.dy as i32,
                 buttons: m.buttons,
                 source: m.source.as_str(),
-            })),
-        }
+            }),
+        })
     }
 
     fn wait_frame(&mut self, frame: u64) {

@@ -1,5 +1,6 @@
 //! xHCI (USB 3.x host controller) driver (stage 5b controller bring-up,
-//! stage 5c port reset + device enumeration over EP0).
+//! stage 5c port reset + device enumeration over EP0, stage 5d HID boot
+//! reports into the unified input ring).
 //!
 //! Matches any PCI function of class `0c:03` with programming interface
 //! `0x30` (USB xHCI, including QEMU's `qemu-xhci` 1b36:000d). `probe()` runs
@@ -22,14 +23,28 @@
 //!    Enable Slot, Address Device (Input Context with Slot + EP0 contexts),
 //!    then GET_DESCRIPTOR over EP0 control transfers (Device 8 -> 18 bytes,
 //!    Configuration 9 -> wTotalLength) and parse the HID boot interface plus
-//!    its Interrupt IN endpoint (stage 5c). HID report polling is stage 5d.
+//!    its Interrupt IN endpoint (stage 5c),
+//! 7. bring each HID boot interface up (stage 5d): SET_CONFIGURATION once per
+//!    device, HID SET_IDLE(0) + SET_PROTOCOL(boot) to its interface,
+//!    Configure Endpoint (Slot Context Context Entries = DCI, Interrupt IN
+//!    endpoint context), then arm 16 Normal TRBs pointing at 16 report slots
+//!    and ring the endpoint doorbell.
 //!
 //! The ISR only acknowledges `USBSTS.EINT` / `IMAN` and raises
-//! `EVENT_PENDING`; `poll()` (thread context) consumes the event ring,
-//! clears EHB and advances ERDP. `send_command()` waits for its completion
-//! event by polling the event ring, so it works with or without interrupts.
-//! Control transfers use a per-device EP0 Transfer Ring (Setup/Data/Status
-//! TRBs) and wait for the Transfer Event of the Status Stage the same way.
+//! `EVENT_PENDING`; `poll()` (thread context, called by the main loop) consumes
+//! the event ring, clears EHB and advances ERDP. Transfer Events on EP0 fill
+//! `last_transfer` for the synchronous control-transfer waiters; Transfer
+//! Events on HID interrupt-IN endpoints are decoded right there: the report
+//! is read from its DMA slot, fed to the HID boot decoder in `input.rs`, the
+//! resulting `InputEvent`s are pushed into the unified ring and the TRB is
+//! re-armed. A completion code other than Success / Short Packet marks the
+//! endpoint for recovery (Reset Endpoint + Set TR Dequeue Pointer + re-arm)
+//! on the next `poll()`.
+//!
+//! `send_command()` waits for its completion event by polling the event ring,
+//! so it works with or without interrupts. Control transfers use a per-device
+//! EP0 Transfer Ring (Setup/Data/Status TRBs) and wait for the Transfer Event
+//! of the Status Stage the same way.
 //!
 //! Note on `IMAN`: the xHCI spec puts IE in bit 0 and IP (RW1C) in bit 1,
 //! while QEMU's `hcd-xhci` swaps them (bit 0 IP, bit 1 IE). Every write here
@@ -43,6 +58,9 @@ use crate::apic;
 use crate::device::{self, Device, DeviceState, Driver, MatchRule};
 use crate::dma::DmaBuffer;
 use crate::error::{Error, Result};
+use crate::input::{
+    self, HidKeyboardDecoder, HidMouseDecoder, InputEvent, Key, KeyEvent, HID_MAX_KEY_EVENTS,
+};
 use crate::interrupts;
 use crate::kprintln;
 use crate::pci;
@@ -106,6 +124,7 @@ const IMAN_ENABLE_CLEAR: u32 = IMAN_IE | IMAN_IP;
 
 // TRB control field: bits 15:10 = TRB type, bit 0 = cycle, bit 1 = TC (Link).
 const TRB_TYPE_SHIFT: u32 = 10;
+const TRB_NORMAL: u32 = 1;
 const TRB_LINK: u32 = 6;
 const TRB_NOOP_CMD: u32 = 23;
 const TRB_CMD_COMPLETION: u32 = 33;
@@ -116,7 +135,10 @@ const LINK_TC: u32 = 1 << 1;
 // Command TRB types.
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
+const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVAL_CONTEXT: u32 = 13;
+const TRB_RESET_ENDPOINT: u32 = 15;
+const TRB_SET_TR_DEQUEUE: u32 = 16;
 
 // Transfer TRB types and flags.
 const TRB_SETUP: u32 = 2;
@@ -125,7 +147,7 @@ const TRB_STATUS: u32 = 4;
 const TRB_IOC: u32 = 1 << 5;
 const TRB_IDT: u32 = 1 << 6;
 const TRB_DIR_IN: u32 = 1 << 16;
-// Setup Stage TRB transfer type (bits 17:16).
+// Setup Stage TRB transfer type (bits 17:16): 0 = no data stage, 3 = IN data.
 const TRT_IN_DATA: u32 = 3 << 16;
 
 // Completion codes (xHCI spec 6.4.2.1).
@@ -134,9 +156,21 @@ const COMPLETION_SHORT_PACKET: u32 = 13;
 
 // Endpoint Context types and default control endpoint (EP0, DCI 1).
 const EP_TYPE_CONTROL: u32 = 4;
+const EP_TYPE_INTERRUPT_IN: u32 = 7;
 const EP0_DCI: u8 = 1;
 const CTX_SLOT: usize = 0;
 const CTX_EP0: usize = 1;
+
+/// TRBs armed per HID interrupt-IN endpoint; each one has its own report slot
+/// in the endpoint's report buffer (16 x 8 bytes fit in one DMA page).
+const HID_EP_TRBS: usize = 16;
+/// Largest boot report we decode (keyboard 8 bytes, mouse 3-4 bytes).
+const HID_REPORT_SLOT: usize = 8;
+
+// Standard / HID class control requests used by stage 5d.
+const USB_REQ_SET_CONFIGURATION: u8 = 0x09;
+const HID_REQ_SET_IDLE: u8 = 0x0A;
+const HID_REQ_SET_PROTOCOL: u8 = 0x0B;
 
 /// TRBs per ring (16 bytes each -> one 4 KiB page).
 const RING_TRBS: usize = 256;
@@ -179,35 +213,38 @@ struct Completion {
     slot_id: u32,
 }
 
-/// Result of one Transfer Event on a transfer ring.
+/// Result of one Transfer Event on the default control endpoint (EP0).
 #[derive(Clone, Copy)]
 struct TransferDone {
     slot_id: u8,
     ep_id: u8,
     code: u32,
     residual: u32,
-    /// Physical address of the TRB that completed (used by stage 5d to map
-    /// completion events back to endpoint ring entries).
-    _trb_ptr: u64,
 }
 
-/// A 256-entry Transfer/Command style TRB ring (one 4 KiB page). The last
-/// slot is the Link TRB (TC=1) that wraps back to entry 0.
+/// A TRB ring in one 4 KiB page: `slots` usable entries followed by the Link
+/// TRB (TC=1) at index `slots` that wraps back to entry 0. The command ring
+/// and EP0 rings use 255 slots; HID interrupt-IN rings use 16.
 struct TrbRing {
     buf: DmaBuffer,
     phys: u64,
+    slots: usize,
     enqueue: usize,
     cycle: u32,
 }
 
 impl TrbRing {
-    fn new() -> Result<Self> {
+    fn new(slots: usize) -> Result<Self> {
+        if slots == 0 || (slots + 1) * 16 > boot_abi::PAGE_SIZE as usize {
+            return Err(Error::invalid("xhci: TRB ring does not fit one page"));
+        }
         let buf = DmaBuffer::alloc(1)?;
         buf.zero();
         let phys = buf.phys();
         Ok(Self {
             buf,
             phys,
+            slots,
             enqueue: 0,
             cycle: 1,
         })
@@ -217,12 +254,12 @@ impl TrbRing {
     /// Writes the Link TRB and flips the cycle when wrapping. Returns the
     /// physical address of the TRB just written.
     fn push(&mut self, d0: u32, d1: u32, d2: u32, ctrl: u32) -> u64 {
-        if self.enqueue >= RING_TRBS - 1 {
+        if self.enqueue >= self.slots {
             let link = self.phys;
             let lctrl = (TRB_LINK << TRB_TYPE_SHIFT) | LINK_TC | self.cycle;
             write_trb(
                 &self.buf,
-                RING_TRBS - 1,
+                self.slots,
                 link as u32,
                 (link >> 32) as u32,
                 0,
@@ -236,6 +273,14 @@ impl TrbRing {
         self.enqueue += 1;
         ptr
     }
+
+    /// Zero the ring and restart at entry 0 with cycle 1 (endpoint recovery).
+    /// Only call while the endpoint is stopped.
+    fn reset(&mut self) {
+        self.buf.zero();
+        self.enqueue = 0;
+        self.cycle = 1;
+    }
 }
 
 /// One enumerated USB device on an xHCI slot. The DMA buffers stay alive as
@@ -248,18 +293,20 @@ struct UsbDevice {
     speed: u32,
     /// Device Context (Slot + 31 Endpoint Contexts), pointed to by DCBAA.
     _dev_ctx: DmaBuffer,
-    /// Input Context scratch for Address Device / Evaluate Context.
+    /// Input Context scratch for Address Device / Evaluate Context /
+    /// Configure Endpoint.
     in_ctx: DmaBuffer,
     /// Default control endpoint ring (DCI 1).
     ep0: TrbRing,
     ep0_mps: u16,
     /// Data stage scratch for control transfers (one page).
     scratch: DmaBuffer,
+    /// SET_CONFIGURATION has been sent (once per device).
+    configured: bool,
 }
 
-/// A HID boot interface found while parsing a configuration descriptor.
-/// Stage 5c only records it; stage 5d configures the endpoint and polls it.
-#[allow(dead_code)] // endpoint fields are consumed by the stage 5d HID path
+/// A HID boot interface found while parsing a configuration descriptor
+/// (stage 5c). Stage 5d turns each one into a `HidEndpoint`.
 #[derive(Clone, Copy)]
 struct HidInterface {
     slot_id: u8,
@@ -273,6 +320,44 @@ struct HidInterface {
     ep_dci: u8,
     mps: u16,
     interval: u8,
+}
+
+/// A configured HID boot interface (stage 5d): its interrupt-IN ring, report
+/// slots and decoder state. Reports are decoded in `poll()` (thread context)
+/// and pushed into the unified input ring as `Source::Usb` events.
+struct HidEndpoint {
+    slot_id: u8,
+    interface: u8,
+    protocol: u8,
+    ep_addr: u8,
+    ep_dci: u8,
+    mps: u16,
+    interval: u8,
+    /// Transfer ring: `HID_EP_TRBS` Normal TRBs + Link TRB.
+    ring: TrbRing,
+    /// Report slots: `HID_EP_TRBS` slots of `HID_REPORT_SLOT` bytes each.
+    report_buf: DmaBuffer,
+    kbd: HidKeyboardDecoder,
+    mouse: HidMouseDecoder,
+    /// Reports decoded from this endpoint.
+    report_count: u32,
+    /// Transfer completions with an error code.
+    errors: u32,
+    /// A transfer failed; `poll()` resets and re-arms the endpoint.
+    needs_reset: bool,
+}
+
+impl HidEndpoint {
+    /// Bytes requested per interrupt-IN TRB: one report, capped by
+    /// wMaxPacketSize so a single USB transaction completes the TRB (a
+    /// larger length would make the controller chain two polls into one TRB).
+    fn trb_len(&self) -> usize {
+        (self.mps as usize).min(HID_REPORT_SLOT)
+    }
+
+    fn is_protocol(&self, protocol: u8) -> bool {
+        self.protocol == protocol
+    }
 }
 
 /// Runtime state of the single controller. Holds the DMA rings so they stay
@@ -304,9 +389,9 @@ struct Controller {
     last_transfer: Option<TransferDone>,
     events_total: u64,
     cmd_count: u64,
-    /// Enumerated devices and their HID interfaces (stage 5c).
+    /// Enumerated devices (stage 5c) and configured HID endpoints (5d).
     devices: Vec<UsbDevice>,
-    hids: Vec<HidInterface>,
+    endpoints: Vec<HidEndpoint>,
 }
 
 static CONTROLLER: SpinLock<Option<Controller>> = SpinLock::new(None);
@@ -596,7 +681,7 @@ pub fn init() -> Result<()> {
         events_total: 0,
         cmd_count: 0,
         devices: Vec::new(),
-        hids: Vec::new(),
+        endpoints: Vec::new(),
     };
     *CONTROLLER.lock() = Some(controller);
 
@@ -687,6 +772,33 @@ pub fn init() -> Result<()> {
     crate::report!("usb.kbd_mps", "{}", kbd_mps);
     crate::report!("usb.mouse_ep", "{:#04x}", mouse_ep);
     crate::report!("usb.mouse_mps", "{}", mouse_mps);
+
+    // ---- stage 5d: HID endpoints configured and armed ----------------------
+    let (configured, kbd_ready, mouse_ready, ep_trbs) = {
+        let guard = CONTROLLER.lock();
+        match guard.as_ref() {
+            Some(c) => (
+                c.endpoints.len(),
+                c.endpoints.iter().any(|e| e.is_protocol(HID_PROTOCOL_KEYBOARD)),
+                c.endpoints.iter().any(|e| e.is_protocol(HID_PROTOCOL_MOUSE)),
+                c.endpoints.len() * HID_EP_TRBS,
+            ),
+            None => (0, false, false, 0),
+        }
+    };
+    if configured > 0 {
+        kprintln!(
+            "[usb] HID ready: {} endpoint(s) configured (keyboard {}, mouse {}), {} TRBs armed",
+            configured,
+            u8::from(kbd_ready),
+            u8::from(mouse_ready),
+            ep_trbs
+        );
+    }
+    crate::report!("usb.configured", "{}", configured);
+    crate::report!("usb.kbd_ready", "{}", u8::from(kbd_ready));
+    crate::report!("usb.mouse_ready", "{}", u8::from(mouse_ready));
+    crate::report!("usb.ep_trbs", "{}", ep_trbs);
     Ok(())
 }
 
@@ -701,6 +813,10 @@ fn report_no_usb() {
     crate::report!("usb.kbd_mps", "0");
     crate::report!("usb.mouse_ep", "0x00");
     crate::report!("usb.mouse_mps", "0");
+    crate::report!("usb.configured", "0");
+    crate::report!("usb.kbd_ready", "0");
+    crate::report!("usb.mouse_ready", "0");
+    crate::report!("usb.ep_trbs", "0");
 }
 
 /// Set PP=1 on every port that is not powered yet and clear the RW1C change
@@ -822,13 +938,14 @@ fn enumerate_ports() -> (usize, usize, usize, usize, u8, u16, u8, u16) {
 
 impl Controller {
     /// Append one command TRB to the command ring, returning its physical
-    /// address. `slot_id` goes into bits 31:24 of the control dword (0 for
-    /// commands without a slot, e.g. No-Op / Enable Slot). Closes the ring
-    /// through the Link TRB (TC=1) when the enqueue pointer reaches the last
-    /// slot.
+    /// address. `slot_id` goes into bits 31:24 and `ep_id` into bits 20:16 of
+    /// the control dword (0 for commands without a slot / endpoint, e.g.
+    /// No-Op / Enable Slot). Closes the ring through the Link TRB (TC=1) when
+    /// the enqueue pointer reaches the last slot.
     fn enqueue_command(
         &mut self,
         slot_id: u8,
+        ep_id: u8,
         d0: u32,
         d1: u32,
         d2: u32,
@@ -848,7 +965,10 @@ impl Controller {
             self.cmd_enqueue = 0;
             self.cmd_cycle ^= 1;
         }
-        let d3 = ((slot_id as u32) << 24) | (trb_type << TRB_TYPE_SHIFT) | self.cmd_cycle;
+        let d3 = ((slot_id as u32) << 24)
+            | ((ep_id as u32) << 16)
+            | (trb_type << TRB_TYPE_SHIFT)
+            | self.cmd_cycle;
         let ptr = self.cmd_ring.phys() + (self.cmd_enqueue as u64) * 16;
         write_trb(&self.cmd_ring, self.cmd_enqueue, d0, d1, d2, d3);
         self.cmd_enqueue += 1;
@@ -883,13 +1003,19 @@ impl Controller {
                 let ep_id = ((d3 >> 16) & 0x1F) as u8;
                 let slot_id = ((d3 >> 24) & 0xFF) as u8;
                 let ptr = (d0 as u64) | ((d1 as u64) << 32);
-                self.last_transfer = Some(TransferDone {
-                    slot_id,
-                    ep_id,
-                    code,
-                    residual,
-                    _trb_ptr: ptr,
-                });
+                if ep_id == EP0_DCI {
+                    // Control transfer completion: consumed by the EP0 waiter.
+                    self.last_transfer = Some(TransferDone {
+                        slot_id,
+                        ep_id,
+                        code,
+                        residual,
+                    });
+                } else {
+                    // HID interrupt-IN completion: decode the report, push
+                    // the events into the input ring and re-arm the TRB.
+                    self.on_hid_transfer(slot_id, ep_id, code, residual, ptr);
+                }
             } else if trb_type == TRB_PORT_STATUS {
                 // Port Status Change Event: stage 5c enumerates ports once at
                 // boot; hot-plug handling is left for later.
@@ -910,6 +1036,96 @@ impl Controller {
         }
         processed
     }
+
+    /// Handle one Transfer Event on a HID interrupt-IN endpoint: read the
+    /// report from its DMA slot, decode it into unified input events (pushed
+    /// into the input ring as `Source::Usb`) and re-arm the TRB. A completion
+    /// code other than Success / Short Packet marks the endpoint for reset;
+    /// the actual recovery runs in `poll()` outside this lock.
+    fn on_hid_transfer(
+        &mut self,
+        slot_id: u8,
+        ep_id: u8,
+        code: u32,
+        residual: u32,
+        trb_ptr: u64,
+    ) {
+        let db = self.db;
+        let Some(ep) = self
+            .endpoints
+            .iter_mut()
+            .find(|e| e.slot_id == slot_id && e.ep_dci == ep_id)
+        else {
+            return;
+        };
+        let len = ep.trb_len();
+        let index = if trb_ptr >= ep.ring.phys {
+            ((trb_ptr - ep.ring.phys) / 16) as usize
+        } else {
+            usize::MAX
+        };
+        if code != COMPLETION_SUCCESS && code != COMPLETION_SHORT_PACKET {
+            ep.errors += 1;
+            ep.needs_reset = true;
+            kprintln!(
+                "[usb] HID ep slot {} dci {} transfer error (code {}), endpoint reset scheduled",
+                slot_id,
+                ep_id,
+                code
+            );
+            return;
+        }
+        if index >= HID_EP_TRBS {
+            // Event does not point at one of our report TRBs; nothing to read
+            // or re-arm (count it so the anomaly is visible in the stats).
+            ep.errors += 1;
+            return;
+        }
+        let actual = len.saturating_sub(residual as usize).min(len);
+        if actual > 0 {
+            let mut buf = [0u8; HID_REPORT_SLOT];
+            // SAFETY: slot `index` lies inside the page owned by `report_buf`.
+            unsafe {
+                let src = ep.report_buf.virt_ptr().add(index * HID_REPORT_SLOT);
+                core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), actual);
+            }
+            match ep.protocol {
+                HID_PROTOCOL_KEYBOARD => {
+                    let blank = KeyEvent {
+                        key: Key::Up,
+                        pressed: false,
+                        source: input::Source::Usb,
+                    };
+                    let mut out = [blank; HID_MAX_KEY_EVENTS];
+                    let n = ep.kbd.feed(&buf[..actual], &mut out);
+                    for ev in &out[..n] {
+                        input::push_event(InputEvent::Key(*ev));
+                    }
+                    ep.report_count += 1;
+                }
+                HID_PROTOCOL_MOUSE => {
+                    if let Some(ev) = ep.mouse.feed(&buf[..actual]) {
+                        input::push_event(InputEvent::Mouse(ev));
+                    }
+                    ep.report_count += 1;
+                }
+                _ => {}
+            }
+        }
+        // Re-arm: push the next TRB pointing at the report slot this
+        // completion freed (the ring enqueue position equals the completed
+        // index because exactly one TRB is re-armed per completion), then
+        // ring the endpoint doorbell.
+        let addr = ep.report_buf.phys() + (index * HID_REPORT_SLOT) as u64;
+        ep.ring.push(
+            addr as u32,
+            (addr >> 32) as u32,
+            len as u32,
+            (TRB_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC,
+        );
+        core::sync::atomic::fence(Ordering::SeqCst);
+        write32(db, slot_id as u64 * 4, ep_id as u32);
+    }
 }
 
 /// Issue one command TRB on the command ring (doorbell 0) and wait for its
@@ -923,12 +1139,26 @@ fn send_command(
     trb_type: u32,
     timeout_us: u64,
 ) -> Result<Completion> {
+    send_command_ep(slot_id, 0, d0, d1, d2, trb_type, timeout_us)
+}
+
+/// Like `send_command`, with an Endpoint ID in bits 20:16 of the command TRB
+/// (used by Reset Endpoint and Set TR Dequeue Pointer).
+fn send_command_ep(
+    slot_id: u8,
+    ep_id: u8,
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    trb_type: u32,
+    timeout_us: u64,
+) -> Result<Completion> {
     {
         let mut guard = CONTROLLER.lock();
         let c = guard
             .as_mut()
             .ok_or(Error::missing("xhci: controller not initialised"))?;
-        let ptr = c.enqueue_command(slot_id, d0, d1, d2, trb_type);
+        let ptr = c.enqueue_command(slot_id, ep_id, d0, d1, d2, trb_type);
         c.pending_cmd = Some(ptr);
         c.last_completion = None;
         c.cmd_count += 1;
@@ -1064,6 +1294,55 @@ fn control_in(slot_id: u8, setup: [u8; 8], buf: &mut [u8], timeout_us: u64) -> R
     Ok(actual)
 }
 
+/// One control transfer without a data stage on EP0: Setup Stage (IDT, TRT =
+/// no data) + Status Stage (IN, IOC). Used for SET_CONFIGURATION and the HID
+/// class requests (SET_IDLE / SET_PROTOCOL).
+fn control_no_data(slot_id: u8, setup: [u8; 8], timeout_us: u64) -> Result<()> {
+    let setup_d0 = u32::from_le_bytes([setup[0], setup[1], setup[2], setup[3]]);
+    let setup_d1 = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
+    {
+        let mut guard = CONTROLLER.lock();
+        let c = guard
+            .as_mut()
+            .ok_or(Error::missing("xhci: controller not initialised"))?;
+        let db = c.db;
+        let dev = c
+            .devices
+            .iter_mut()
+            .find(|d| d.slot_id == slot_id)
+            .ok_or(Error::missing("xhci: no such USB slot"))?;
+        dev.ep0.push(
+            setup_d0,
+            setup_d1,
+            8,
+            (TRB_SETUP << TRB_TYPE_SHIFT) | TRB_IDT,
+        );
+        // No data stage: the status stage is IN (device acknowledges with ZLP).
+        dev.ep0
+            .push(0, 0, 0, (TRB_STATUS << TRB_TYPE_SHIFT) | TRB_IOC | TRB_DIR_IN);
+        c.last_transfer = None;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        write32(db, slot_id as u64 * 4, EP0_DCI as u32);
+    }
+    let ev = wait_transfer(slot_id, EP0_DCI, timeout_us)?;
+    if ev.code != COMPLETION_SUCCESS && ev.code != COMPLETION_SHORT_PACKET {
+        return Err(completion_error(ev.code));
+    }
+    Ok(())
+}
+
+/// Standard SET_CONFIGURATION request (host-to-device, recipient device).
+fn set_configuration_setup(config_value: u8) -> [u8; 8] {
+    [0x00, USB_REQ_SET_CONFIGURATION, config_value, 0, 0, 0, 0, 0]
+}
+
+/// HID class request to an interface with no data stage. `wValue` 0 means
+/// "indefinite" for SET_IDLE (report only on change) and "boot protocol" for
+/// SET_PROTOCOL.
+fn hid_class_setup(request: u8, interface: u8) -> [u8; 8] {
+    [0x21, request, 0, 0, interface, 0, 0, 0]
+}
+
 /// Standard GET_DESCRIPTOR setup packet (device-to-host, recipient device).
 fn get_descriptor_setup(desc_type: u8, index: u8, langid: u16, length: u16) -> [u8; 8] {
     let wvalue = ((desc_type as u16) << 8) | index as u16;
@@ -1119,6 +1398,247 @@ fn write_input_context(
     write32(va, e + 0x10, 8); // average TRB length
 }
 
+/// Endpoint Context Interval field: the controller services the endpoint
+/// every 2^field * 125 µs. High/Super speed bInterval already encodes the
+/// period as 2^(bInterval-1) microframes, so the field is `bInterval - 1`.
+/// Full/Low speed bInterval is in 1 ms frames (8 microframes each), rounded
+/// down to a power of two. (QEMU's hcd-xhci reads the field as this exponent:
+/// `interval = 1 << field`.)
+fn interval_exponent(speed: u32, b_interval: u8) -> u8 {
+    match speed {
+        3 | 4 | 5 => b_interval.clamp(1, 16) - 1,
+        _ => {
+            let microframes = (b_interval.max(1) as u32) * 8;
+            let exponent = 31 - microframes.leading_zeros();
+            exponent.clamp(3, 10) as u8
+        }
+    }
+}
+
+/// Fill an Input Context for Configure Endpoint: Add Slot + the Interrupt IN
+/// endpoint context at index `ep_dci`; the Slot Context keeps speed/root port
+/// and raises Context Entries to the highest DCI.
+fn write_ep_input_context(
+    buf: &DmaBuffer,
+    ctx_size: usize,
+    speed: u32,
+    port_num: u8,
+    info: &HidInterface,
+    ring_phys: u64,
+    interval: u8,
+) {
+    let va = buf.virt_ptr() as u64;
+    // Input Control Context: Drop = none, Add = Slot Context + endpoint.
+    write32(va, 0x00, 0);
+    write32(va, 0x04, (1 << CTX_SLOT) | (1 << info.ep_dci));
+    // Slot Context: route 0, speed, Context Entries = highest DCI, root port.
+    let s = ((1 + CTX_SLOT) * ctx_size) as u64;
+    write32(va, s + 0x00, (speed << 20) | ((info.ep_dci as u32) << 27));
+    write32(va, s + 0x04, (port_num as u32) << 16);
+    // Endpoint Context (index = DCI): Interval exponent, CErr=3, EP type
+    // Interrupt IN, max packet size, ring dequeue pointer with DCS=1, average
+    // TRB length.
+    let e = ((1 + info.ep_dci as usize) * ctx_size) as u64;
+    write32(va, e + 0x00, (interval as u32) << 16);
+    write32(
+        va,
+        e + 0x04,
+        (3 << 1) | (EP_TYPE_INTERRUPT_IN << 3) | ((info.mps as u32) << 16),
+    );
+    write32(va, e + 0x08, ((ring_phys as u32) & !0xF) | 1);
+    write32(va, e + 0x0C, (ring_phys >> 32) as u32);
+    write32(va, e + 0x10, info.mps as u32);
+}
+
+/// Add one HID interrupt-IN endpoint context to its slot (Configure Endpoint
+/// command, type 12).
+fn configure_endpoint(slot_id: u8, info: &HidInterface, ring_phys: u64) -> Result<()> {
+    let phys = {
+        let mut guard = CONTROLLER.lock();
+        let c = guard
+            .as_mut()
+            .ok_or(Error::missing("xhci: controller not initialised"))?;
+        let ctx_size = c.ctx_size;
+        let dev = c
+            .devices
+            .iter_mut()
+            .find(|d| d.slot_id == slot_id)
+            .ok_or(Error::missing("xhci: no such USB slot"))?;
+        dev.in_ctx.zero();
+        let interval = interval_exponent(dev.speed, info.interval);
+        write_ep_input_context(
+            &dev.in_ctx,
+            ctx_size,
+            dev.speed,
+            dev.port_num,
+            info,
+            ring_phys,
+            interval,
+        );
+        core::sync::atomic::fence(Ordering::SeqCst);
+        dev.in_ctx.phys()
+    };
+    let comp = send_command(
+        slot_id,
+        phys as u32,
+        (phys >> 32) as u32,
+        0,
+        TRB_CONFIGURE_ENDPOINT,
+        1_000_000,
+    )?;
+    if comp.code != COMPLETION_SUCCESS {
+        return Err(Error::hardware("xhci: Configure Endpoint command failed"));
+    }
+    Ok(())
+}
+
+/// Arm a HID endpoint's ring: `HID_EP_TRBS` Normal TRBs with IOC, one per
+/// report slot, then ring the endpoint doorbell.
+fn arm_hid_ring(ep: &mut HidEndpoint, db: u64) {
+    let len = ep.trb_len();
+    let base = ep.report_buf.phys();
+    for i in 0..HID_EP_TRBS {
+        let addr = base + (i * HID_REPORT_SLOT) as u64;
+        ep.ring.push(
+            addr as u32,
+            (addr >> 32) as u32,
+            len as u32,
+            (TRB_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC,
+        );
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    write32(db, ep.slot_id as u64 * 4, ep.ep_dci as u32);
+}
+
+/// Bring up one parsed HID boot interface (stage 5d): SET_CONFIGURATION once
+/// per device, HID SET_IDLE(0) + SET_PROTOCOL(boot), Configure Endpoint, then
+/// arm the interrupt-IN ring. Any failure is returned to the caller, which
+/// logs it and keeps the other interfaces working.
+fn setup_hid_endpoint(info: &HidInterface) -> Result<HidEndpoint> {
+    let slot_id = info.slot_id;
+
+    // 1. Put the device in the Configured state (once per device).
+    let need_config = {
+        let guard = CONTROLLER.lock();
+        match guard
+            .as_ref()
+            .and_then(|c| c.devices.iter().find(|d| d.slot_id == slot_id))
+        {
+            Some(d) => !d.configured,
+            None => return Err(Error::missing("xhci: no such USB slot")),
+        }
+    };
+    if need_config {
+        control_no_data(slot_id, set_configuration_setup(info.config_value), 500_000)?;
+        let mut guard = CONTROLLER.lock();
+        if let Some(c) = guard.as_mut() {
+            if let Some(d) = c.devices.iter_mut().find(|d| d.slot_id == slot_id) {
+                d.configured = true;
+            }
+        }
+    }
+
+    // 2. HID class requests: boot protocol, idle 0 (report only on change).
+    control_no_data(
+        slot_id,
+        hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+        500_000,
+    )?;
+    control_no_data(
+        slot_id,
+        hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
+        500_000,
+    )?;
+
+    // 3. Interrupt-IN ring, report slots and the endpoint context.
+    let ring = TrbRing::new(HID_EP_TRBS)?;
+    let report_buf = DmaBuffer::alloc(1)?;
+    report_buf.zero();
+    configure_endpoint(slot_id, info, ring.phys)?;
+
+    let db = {
+        let guard = CONTROLLER.lock();
+        guard
+            .as_ref()
+            .map(|c| c.db)
+            .ok_or(Error::internal("xhci: controller vanished"))?
+    };
+    let mut ep = HidEndpoint {
+        slot_id,
+        interface: info.interface,
+        protocol: info.protocol,
+        ep_addr: info.ep_addr,
+        ep_dci: info.ep_dci,
+        mps: info.mps,
+        interval: info.interval,
+        ring,
+        report_buf,
+        kbd: HidKeyboardDecoder::new(),
+        mouse: HidMouseDecoder::new(),
+        report_count: 0,
+        errors: 0,
+        needs_reset: false,
+    };
+    arm_hid_ring(&mut ep, db);
+    Ok(ep)
+}
+
+/// Reset an errored interrupt-IN endpoint (Reset Endpoint + Set TR Dequeue
+/// Pointer back to ring entry 0), restart its software ring and re-arm all
+/// TRBs. Runs from `poll()` with the controller lock released.
+fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
+    let ring_phys = {
+        let guard = CONTROLLER.lock();
+        let c = guard
+            .as_ref()
+            .ok_or(Error::missing("xhci: controller not initialised"))?;
+        c.endpoints
+            .iter()
+            .find(|e| e.slot_id == slot_id && e.ep_dci == ep_dci)
+            .ok_or(Error::missing("xhci: no such HID endpoint"))?
+            .ring
+            .phys
+    };
+    // Stop the endpoint. Its completion may report a context-state error when
+    // the endpoint was already stopped; the dequeue update below is what
+    // actually restarts it.
+    let reset = send_command_ep(slot_id, ep_dci, 0, 0, 0, TRB_RESET_ENDPOINT, 1_000_000)?;
+    if reset.code != COMPLETION_SUCCESS {
+        kprintln!(
+            "[usb] HID ep slot {} dci {} reset completion code {}",
+            slot_id,
+            ep_dci,
+            reset.code
+        );
+    }
+    let ptr = ring_phys | 1; // DCS = 1
+    let comp = send_command_ep(
+        slot_id,
+        ep_dci,
+        ptr as u32,
+        (ptr >> 32) as u32,
+        0,
+        TRB_SET_TR_DEQUEUE,
+        1_000_000,
+    )?;
+    if comp.code != COMPLETION_SUCCESS {
+        return Err(Error::hardware("xhci: Set TR Dequeue Pointer command failed"));
+    }
+    let mut guard = CONTROLLER.lock();
+    let c = guard
+        .as_mut()
+        .ok_or(Error::missing("xhci: controller not initialised"))?;
+    let db = c.db;
+    let ep = c
+        .endpoints
+        .iter_mut()
+        .find(|e| e.slot_id == slot_id && e.ep_dci == ep_dci)
+        .ok_or(Error::missing("xhci: no such HID endpoint"))?;
+    ep.ring.reset();
+    arm_hid_ring(ep, db);
+    Ok(())
+}
+
 /// Enable a slot, allocate its contexts + EP0 ring and issue Address Device.
 fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
     let slot_id = enable_slot()?;
@@ -1126,7 +1646,7 @@ fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
     dev_ctx.zero();
     let in_ctx = DmaBuffer::alloc(1)?;
     in_ctx.zero();
-    let ep0 = TrbRing::new()?;
+    let ep0 = TrbRing::new(RING_TRBS - 1)?;
     let scratch = DmaBuffer::alloc(1)?;
     scratch.zero();
     let mps = ep0_mps_for_speed(speed);
@@ -1172,6 +1692,7 @@ fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
         ep0,
         ep0_mps: mps,
         scratch,
+        configured: false,
     })
 }
 
@@ -1391,23 +1912,113 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
         );
     }
     if !hids.is_empty() {
-        let mut guard = CONTROLLER.lock();
-        if let Some(c) = guard.as_mut() {
-            c.hids.extend_from_slice(&hids);
+        for h in &hids {
+            let kind = if h.protocol == HID_PROTOCOL_KEYBOARD {
+                "keyboard"
+            } else {
+                "mouse"
+            };
+            match setup_hid_endpoint(h) {
+                Ok(ep) => {
+                    kprintln!(
+                        "[usb] HID boot {} configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
+                        kind,
+                        ep.interface,
+                        ep.ep_addr,
+                        ep.ep_dci,
+                        ep.mps,
+                        ep.interval,
+                        HID_EP_TRBS
+                    );
+                    let mut guard = CONTROLLER.lock();
+                    if let Some(c) = guard.as_mut() {
+                        c.endpoints.push(ep);
+                    }
+                }
+                Err(e) => {
+                    kprintln!(
+                        "[usb] HID boot {} iface {} setup failed: {}",
+                        kind,
+                        h.interface,
+                        e
+                    );
+                }
+            }
         }
     }
     Ok(hids)
 }
 
-/// Consume pending events from the event ring (thread context, IF=1).
-/// Returns the number of event TRBs processed. The ISR only acknowledges the
-/// controller and sets a flag; all ring work happens here.
-#[allow(dead_code)] // called by the input loop from stage 5d
+/// Consume pending events from the event ring (thread context, IF=1): HID
+/// interrupt-IN reports are decoded and pushed into the unified input ring,
+/// and any endpoint marked by a failed transfer is reset and re-armed. The
+/// ISR only acknowledges the controller and sets a flag; all ring work
+/// happens here. Returns the number of event TRBs processed.
 pub fn poll() -> usize {
     let _ = EVENT_PENDING.swap(false, Ordering::AcqRel);
-    let mut guard = CONTROLLER.lock();
-    match guard.as_mut() {
-        Some(c) => c.poll_events(),
-        None => 0,
+    let mut processed = 0usize;
+    let mut broken: Vec<(u8, u8)> = Vec::new();
+    {
+        let mut guard = CONTROLLER.lock();
+        if let Some(c) = guard.as_mut() {
+            processed = c.poll_events();
+            for ep in c.endpoints.iter_mut() {
+                if ep.needs_reset {
+                    ep.needs_reset = false;
+                    broken.push((ep.slot_id, ep.ep_dci));
+                }
+            }
+        }
     }
+    for (slot_id, ep_dci) in broken {
+        match recover_hid_endpoint(slot_id, ep_dci) {
+            Ok(()) => kprintln!(
+                "[usb] HID ep slot {} dci {} reset and re-armed ({} TRBs)",
+                slot_id,
+                ep_dci,
+                HID_EP_TRBS
+            ),
+            Err(e) => kprintln!(
+                "[usb] HID ep slot {} dci {} reset failed: {}",
+                slot_id,
+                ep_dci,
+                e
+            ),
+        }
+    }
+    processed
+}
+
+/// Development self-test for the stage 5d protocol helpers (pure, no
+/// hardware): endpoint interval exponents and the control setup packets.
+pub fn selftest() -> Result<()> {
+    // High speed bInterval 7 -> 2^6 = 64 microframes (8 ms); full speed
+    // bInterval 10 -> 80 microframes rounded down to 2^6; low speed 1 -> 8.
+    let cases: [(u32, u8, u8); 6] = [
+        (3, 7, 6),
+        (4, 7, 6),
+        (5, 7, 6),
+        (1, 10, 6),
+        (1, 1, 3),
+        (2, 10, 6),
+    ];
+    for &(speed, b_interval, want) in cases.iter() {
+        if interval_exponent(speed, b_interval) != want {
+            return Err(Error::internal("xhci selftest: endpoint interval exponent mismatch"));
+        }
+    }
+    if set_configuration_setup(1) != [0x00, 0x09, 0x01, 0, 0, 0, 0, 0] {
+        return Err(Error::internal("xhci selftest: SET_CONFIGURATION setup packet mismatch"));
+    }
+    if hid_class_setup(HID_REQ_SET_IDLE, 0) != [0x21, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] {
+        return Err(Error::internal("xhci selftest: HID SET_IDLE setup packet mismatch"));
+    }
+    if hid_class_setup(HID_REQ_SET_PROTOCOL, 2) != [0x21, 0x0B, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00] {
+        return Err(Error::internal("xhci selftest: HID SET_PROTOCOL setup packet mismatch"));
+    }
+    kprintln!(
+        "[xhci] selftest ok (interval exponents, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
+    );
+    crate::report!("xhci.ep_selftest", "ok");
+    Ok(())
 }

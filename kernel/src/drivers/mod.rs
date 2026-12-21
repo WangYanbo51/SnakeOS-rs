@@ -20,13 +20,23 @@ pub fn register_all() -> Result<()> {
 }
 
 /// Device-level self-test: MSI delivery through QEMU `edu`, MSI-X table
-/// programming on the first unbound MSI-X capable device.
+/// programming on the first unbound MSI-X capable device, plus the xHCI
+/// protocol-helper checks (interval exponents, HID setup packets).
 pub fn selftest() -> Result<()> {
-    edu::selftest()
+    edu::selftest()?;
+    xhci::selftest()
 }
 
 /// Start drivers that were only probed (PCI-level) during `device::init`.
 /// Runs from thread context with interrupts enabled, after the self-tests.
 pub fn init() -> Result<()> {
     xhci::init()
+}
+
+/// Poll input-producing drivers from thread context (xHCI HID interrupt-IN
+/// completions). The kernel host calls this when the unified input ring is
+/// empty; decoded reports are pushed into that same ring. Returns the number
+/// of controller events processed.
+pub fn poll() -> usize {
+    xhci::poll()
 }
