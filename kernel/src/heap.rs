@@ -263,6 +263,20 @@ pub fn init(phys: PhysAllocator) {
     heap.phys = Some(phys);
 }
 
+/// Run `f` with exclusive access to the physical allocator, with interrupts
+/// disabled. Returns `None` if the heap was never initialised.
+///
+/// The closure must not allocate from the heap (it may only use the physical
+/// allocator and page tables); used by the thread layer to map/unmap stacks.
+pub fn with_phys<R>(f: impl FnOnce(&mut PhysAllocator) -> R) -> Option<R> {
+    let was = cpu::irq_save();
+    // SAFETY: IF=0 gives exclusive access; the closure must not touch the heap.
+    let heap = unsafe { &mut *HEAP.inner.get() };
+    let out = heap.phys.as_mut().map(f);
+    cpu::irq_restore(was);
+    out
+}
+
 /// Snapshot for logging and the status screen.
 #[derive(Clone, Copy)]
 pub struct HeapStats {

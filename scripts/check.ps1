@@ -253,8 +253,8 @@ try {
 
         # ---- kernel threads + cooperative scheduler (stage 3a) --------------
         [void]$checks.Add(@{
-            Name = "thread: scheduler ready (boot thread + idle, 32 KiB stacks)"
-            Pass = (Test-Marker $text "\[kernel\] thread: scheduler ready \(boot thread tid 1, idle tid 2, 32 KiB stacks\)")
+            Name = "thread: scheduler ready (boot thread + idle, 32 KiB stacks, guard pages)"
+            Pass = (Test-Marker $text "\[kernel\] thread: scheduler ready \(boot thread tid 1, idle tid 2, 32 KiB stacks, guard pages\)")
         })
         [void]$checks.Add(@{
             Name = "thread: context switch (4 workers, 4-way interleaving, stacks isolated, nested child)"
@@ -279,6 +279,14 @@ try {
         [void]$checks.Add(@{
             Name = "thread: preemptive scheduler active (slice 5 ms, fxsave, blocking sleep)"
             Pass = (Test-Marker $text "\[kernel\] thread: preemptive scheduler active \(slice 5 ms, per-thread fxsave, blocking sleep\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: stack guard page (non-present write fault caught, stack WB RW NX, unmapped on join)"
+            Pass = (Test-Marker $text "\[kernel\] thread: stack guard ok \(guard page non-present, write fault err=0x2 caught, stack WB RW NX, unmapped on join\)")
+        })
+        [void]$checks.Add(@{
+            Name = "thread: detach (auto-reap on exit, immediate reap after exit, misuse rejected)"
+            Pass = (Test-Marker $text "\[kernel\] thread: detach ok \(auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed\)")
         })
 
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------

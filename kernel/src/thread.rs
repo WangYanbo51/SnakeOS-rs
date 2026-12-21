@@ -1,9 +1,11 @@
 //! Kernel threads and a preemptive round-robin scheduler (stages 3a + 3b).
 //!
-//! - Every thread owns a 32 KiB kernel stack allocated from the kernel heap
-//!   (which itself grows from the physical bitmap allocator, accessed through
-//!   the high-half direct map), a `Thread` control block (TCB) and a 512-byte
-//!   16-aligned `fxsave` area for its FPU/SSE state.
+//! - Every thread owns a 32 KiB kernel stack mapped through `vmem` in a
+//!   dedicated stack window (`STACK_WINDOW_BASE`), with the 4 KiB page right
+//!   below it left non-present as a guard page: a stack overflow faults
+//!   instead of silently corrupting neighbouring heap memory. Stack slots are
+//!   recycled once a thread is reaped. Each thread also has a `Thread` control
+//!   block (TCB) and a 512-byte 16-aligned `fxsave` area for its FPU/SSE state.
 //! - `snake_context_switch` saves/restores the callee-saved registers
 //!   (`rbp`, `rbx`, `r12`..`r15`) plus `rsp`; a freshly created thread starts
 //!   on a hand-built frame that returns into `thread_trampoline`, which enables
@@ -31,8 +33,12 @@
 //!   `irq_restore`), and no `&mut` reference is held across `context_switch`
 //!   (raw pointers only). The boot thread (`kmain`) is tid 1; the idle thread
 //!   is tid 2; `spawn()` hands out tid 3, 4, ...
+//! - Threads are joinable by default: `join(tid)` waits for exit and reclaims
+//!   the TCB and stack. `detach(tid)` marks a thread detached instead; when it
+//!   exits its resources are reclaimed automatically on the next scheduler
+//!   pass (or immediately by `detach` itself if it already exited), and
+//!   `join` on a detached thread is rejected.
 
-use core::alloc::Layout;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::ptr;
@@ -41,13 +47,28 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::cpu;
-use crate::kprintln;
-use crate::time;
+use boot_abi::PAGE_SIZE;
 
-/// Kernel stack size per thread (heap-backed, direct-map contiguous).
+use crate::cpu;
+use crate::heap;
+use crate::kprintln;
+use crate::paging;
+use crate::time;
+use crate::vmem;
+
+/// Kernel stack size per thread (vmem-mapped, 8 pages).
 pub const STACK_SIZE: usize = 32 * 1024;
 const STACK_ALIGN: usize = 16;
+const STACK_PAGES: usize = STACK_SIZE / PAGE_SIZE as usize;
+/// One guard page below each stack plus the stack pages themselves.
+const STACK_SLOT_PAGES: usize = STACK_PAGES + 1;
+const STACK_SLOT_BYTES: u64 = STACK_SLOT_PAGES as u64 * PAGE_SIZE;
+/// Fixed virtual window for kernel stacks (PML4 slot 384). Each slot is
+/// `STACK_SLOT_BYTES`: an unmapped guard page followed by the mapped stack.
+const STACK_WINDOW_BASE: u64 = 0xFFFF_C000_0000_0000;
+const STACK_WINDOW_SIZE: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+/// Fixed-size recycled stack-slot list so reaping stays allocation-free.
+const MAX_FREE_STACK_SLOTS: usize = 64;
 /// Round-robin time slice in timer ticks (1 tick = 1 ms at `TICK_HZ`).
 pub const TIME_SLICE_TICKS: u32 = 5;
 
@@ -70,12 +91,19 @@ pub struct Thread {
     state: State,
     /// Saved stack pointer while the thread is not running.
     rsp: u64,
-    /// Stack allocation base (null for the boot thread, which uses the
-    /// linker-allocated 64 KiB kernel stack).
+    /// Stack base (lowest mapped address) for threads that own a stack; null
+    /// for the boot thread (which uses the linker-allocated 64 KiB kernel
+    /// stack).
     stack: *mut u8,
-    stack_layout: Option<Layout>,
+    /// Guard-page address (slot base, `stack - PAGE_SIZE`); 0 for boot.
+    stack_slot: u64,
+    /// Physical base of the 8 contiguous stack pages; 0 for boot.
+    stack_phys: u64,
     entry: Option<fn()>,
     is_idle: bool,
+    /// Set by `detach`: reclaim automatically on exit instead of waiting for
+    /// `join`.
+    detached: bool,
     /// Intrusive ready-queue link.
     ready_next: *mut Thread,
     /// Intrusive sleep-list link.
@@ -106,6 +134,16 @@ struct Scheduler {
     /// Set by `on_tick` (timer IRQ) and consumed by `preempt_point` on the
     /// IRQ return path.
     need_resched: bool,
+    /// Kernel PML4 physical address, used to map/unmap thread stacks.
+    root: u64,
+    /// Next never-used stack slot virtual address.
+    next_stack_va: u64,
+    /// Recycled stack slot virtual addresses (fixed array: no allocation).
+    free_stack_slots: [u64; MAX_FREE_STACK_SLOTS],
+    free_stack_count: usize,
+    /// Set when a detached thread exits; drives the reap pass in
+    /// `schedule_locked`.
+    has_detached_exited: bool,
 }
 
 impl Scheduler {
@@ -125,6 +163,11 @@ impl Scheduler {
             stack_bytes_live: 0,
             slice_left: TIME_SLICE_TICKS,
             need_resched: false,
+            root: 0,
+            next_stack_va: STACK_WINDOW_BASE,
+            free_stack_slots: [0; MAX_FREE_STACK_SLOTS],
+            free_stack_count: 0,
+            has_detached_exited: false,
         }
     }
 }
@@ -224,14 +267,94 @@ fn idle_entry() {
     }
 }
 
-fn alloc_stack() -> Option<(*mut u8, Layout)> {
-    let layout = Layout::from_size_align(STACK_SIZE, STACK_ALIGN).ok()?;
-    // SAFETY: valid non-zero layout; the returned pointer is checked below.
-    let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
-    if p.is_null() {
-        None
+/// Allocate a fresh stack: pick a stack slot (recycled or bumped), allocate
+/// 8 contiguous physical pages, zero them through the direct map and map them
+/// WB/RW/NX at `slot + PAGE_SIZE` through `vmem`. The guard page at `slot`
+/// stays non-present. Caller holds IF=0.
+///
+/// SAFETY: `s` is the scheduler and `s.root` is the live kernel PML4.
+unsafe fn alloc_stack(s: *mut Scheduler) -> Option<(*mut u8, u64, u64)> {
+    let from_free = (*s).free_stack_count > 0;
+    let slot = if from_free {
+        let c = (*s).free_stack_count - 1;
+        (*s).free_stack_count = c;
+        (*s).free_stack_slots[c]
     } else {
-        Some((p, layout))
+        let slot = (*s).next_stack_va;
+        let window_end = STACK_WINDOW_BASE + STACK_WINDOW_SIZE;
+        match slot.checked_add(STACK_SLOT_BYTES) {
+            Some(end) if slot >= STACK_WINDOW_BASE && end <= window_end => {}
+            _ => return None,
+        }
+        (*s).next_stack_va = slot + STACK_SLOT_BYTES;
+        slot
+    };
+    let stack_va = slot + PAGE_SIZE;
+    let root = (*s).root;
+    // The closure runs with IF=0 and must not allocate from the heap (it only
+    // touches the physical allocator and page tables).
+    let mapped = heap::with_phys(|phys| -> Result<u64, &'static str> {
+        let paddr = phys
+            .allocate(STACK_PAGES)
+            .ok_or("thread: out of memory for stack")?;
+        // Zero the pages through the direct map (they may hold stale data).
+        // SAFETY: fresh pages reachable via the direct map.
+        unsafe {
+            ptr::write_bytes(paging::phys_to_virt(paddr) as *mut u8, 0, STACK_SIZE);
+        }
+        if let Err(e) = vmem::map_at(
+            phys,
+            root,
+            stack_va,
+            paddr,
+            STACK_SIZE as u64,
+            vmem::MapFlags::new(vmem::MemType::Wb).write(true),
+        ) {
+            let _ = phys.deallocate(paddr, STACK_PAGES);
+            return Err(e);
+        }
+        Ok(paddr)
+    });
+    match mapped {
+        Some(Ok(paddr)) => Some((stack_va as *mut u8, slot, paddr)),
+        _ => {
+            // Roll back the slot selection so a failed spawn leaks nothing.
+            if from_free {
+                if (*s).free_stack_count < MAX_FREE_STACK_SLOTS {
+                    let c = (*s).free_stack_count;
+                    (*s).free_stack_slots[c] = slot;
+                    (*s).free_stack_count = c + 1;
+                }
+            } else {
+                (*s).next_stack_va = slot;
+            }
+            None
+        }
+    }
+}
+
+/// Unmap a stack, return its physical pages to the allocator and recycle its
+/// virtual slot. Runs with IF=0; performs no heap allocation.
+///
+/// SAFETY: `s` is the scheduler; `slot`/`stack_phys` describe a live stack
+/// that is no longer in use by any thread.
+unsafe fn free_stack(s: *mut Scheduler, slot: u64, stack_phys: u64) {
+    if slot == 0 || stack_phys == 0 {
+        return;
+    }
+    let stack_va = slot + PAGE_SIZE;
+    let root = (*s).root;
+    heap::with_phys(|phys| {
+        if let Ok(unmapped) = vmem::unmap(phys, root, stack_va, STACK_SIZE as u64) {
+            if unmapped == STACK_PAGES {
+                let _ = phys.deallocate(stack_phys, STACK_PAGES);
+            }
+        }
+    });
+    if (*s).free_stack_count < MAX_FREE_STACK_SLOTS {
+        let c = (*s).free_stack_count;
+        (*s).free_stack_slots[c] = slot;
+        (*s).free_stack_count = c + 1;
     }
 }
 
@@ -239,7 +362,14 @@ fn alloc_stack() -> Option<(*mut u8, Layout)> {
 /// `[sp+0..sp+48]` = saved r15..rbp (zero), `[sp+48]` = trampoline address,
 /// `sp = top - 64` so that after the 6 pops + `ret` the trampoline starts with
 /// `rsp = top - 8` (16-byte aligned minus 8, the normal function entry ABI).
-unsafe fn make_tcb(tid: u64, stack: *mut u8, layout: Layout, entry: fn(), is_idle: bool) -> *mut Thread {
+unsafe fn make_tcb(
+    tid: u64,
+    stack: *mut u8,
+    stack_slot: u64,
+    stack_phys: u64,
+    entry: fn(),
+    is_idle: bool,
+) -> *mut Thread {
     let top = ((stack as usize + STACK_SIZE) & !(STACK_ALIGN - 1)) as u64;
     let sp = top - 64;
     let frame = sp as *mut u64;
@@ -252,9 +382,11 @@ unsafe fn make_tcb(tid: u64, stack: *mut u8, layout: Layout, entry: fn(), is_idl
         state: State::Ready,
         rsp: sp,
         stack,
-        stack_layout: Some(layout),
+        stack_slot,
+        stack_phys,
         entry: Some(entry),
         is_idle,
+        detached: false,
         ready_next: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
         wake_tick: 0,
@@ -265,16 +397,19 @@ unsafe fn make_tcb(tid: u64, stack: *mut u8, layout: Layout, entry: fn(), is_idl
 }
 
 /// Register the boot thread (tid 1) and create the idle thread (tid 2).
-/// Call once with interrupts disabled after the heap is ready.
-pub fn init() -> Result<(), &'static str> {
+/// Call once with interrupts disabled after the heap is ready; `root` is the
+/// live kernel PML4 physical address used to map thread stacks.
+pub fn init(root: u64) -> Result<(), &'static str> {
     let main_tcb = Box::into_raw(Box::new(Thread {
         tid: 1,
         state: State::Running,
         rsp: 0,
         stack: ptr::null_mut(),
-        stack_layout: None,
+        stack_slot: 0,
+        stack_phys: 0,
         entry: None,
         is_idle: false,
+        detached: false,
         ready_next: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
         wake_tick: 0,
@@ -284,13 +419,18 @@ pub fn init() -> Result<(), &'static str> {
     unsafe {
         init_fx(fx_ptr(main_tcb));
     }
-    let (stack, layout) = alloc_stack().ok_or("thread: out of memory for idle stack")?;
+    let s = SCHED.0.get();
+    // SAFETY: single-threaded boot with IF=0.
+    unsafe {
+        (*s).root = root;
+    }
+    let (stack, slot, stack_phys) =
+        unsafe { alloc_stack(s) }.ok_or("thread: out of memory for idle stack")?;
     // SAFETY: fresh stack + TCB, interrupts are off during boot.
-    let idle_tcb = unsafe { make_tcb(2, stack, layout, idle_entry, true) };
+    let idle_tcb = unsafe { make_tcb(2, stack, slot, stack_phys, idle_entry, true) };
     // SAFETY: single-threaded boot with IF=0.
     unsafe {
         (*idle_tcb).state = State::Ready;
-        let s = SCHED.0.get();
         (*s).current = main_tcb;
         (*s).idle = idle_tcb;
         (*s).threads.push(main_tcb);
@@ -301,7 +441,7 @@ pub fn init() -> Result<(), &'static str> {
     }
     CURRENT_FX_PTR.store(fx_ptr(main_tcb), Ordering::Relaxed);
     kprintln!(
-        "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks)",
+        "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks, guard pages)",
         STACK_SIZE >> 10
     );
     Ok(())
@@ -346,6 +486,9 @@ unsafe fn ready_pop_front(s: *mut Scheduler) -> *mut Thread {
 /// SAFETY: caller holds IF=0 and `s` is the scheduler; no `&mut` to scheduler
 /// state may be alive across the switch.
 unsafe fn schedule_locked(s: *mut Scheduler) {
+    // Reclaim detached threads that exited earlier; they are no longer on the
+    // CPU, so their stacks and TCBs can be freed here. Allocation-free.
+    reap_detached(s);
     let cur = (*s).current;
     if (*cur).state == State::Running && !(*cur).is_idle {
         (*cur).state = State::Ready;
@@ -371,24 +514,28 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
 /// Create a new runnable thread. The entry function runs with interrupts
 /// enabled on its own stack; returning from it exits the thread.
 pub fn spawn(entry: fn()) -> Result<u64, &'static str> {
-    let (stack, layout) = alloc_stack().ok_or("thread: out of memory for stack")?;
     let was = cpu::irq_save();
     // SAFETY: scheduler state is protected by IF=0; the new TCB is not linked
     // until fully built.
-    let tid = unsafe {
+    let res = unsafe {
         let s = SCHED.0.get();
-        let tid = (*s).next_tid;
-        (*s).next_tid += 1;
-        let tcb = make_tcb(tid, stack, layout, entry, false);
-        (*s).threads.push(tcb);
-        ready_push_back(s, tcb);
-        (*s).live += 1;
-        (*s).spawned += 1;
-        (*s).stack_bytes_live += STACK_SIZE;
-        tid
+        match alloc_stack(s) {
+            None => Err("thread: out of memory for stack"),
+            Some((stack, slot, stack_phys)) => {
+                let tid = (*s).next_tid;
+                (*s).next_tid += 1;
+                let tcb = make_tcb(tid, stack, slot, stack_phys, entry, false);
+                (*s).threads.push(tcb);
+                ready_push_back(s, tcb);
+                (*s).live += 1;
+                (*s).spawned += 1;
+                (*s).stack_bytes_live += STACK_SIZE;
+                Ok(tid)
+            }
+        }
     };
     cpu::irq_restore(was);
-    Ok(tid)
+    res
 }
 
 /// Cooperatively give up the CPU: move the current thread to the back of the
@@ -497,7 +644,8 @@ pub fn preempt_point() {
 }
 
 /// Terminate the calling thread. Never returns; the TCB and stack stay
-/// allocated until another thread calls `join(tid)`.
+/// allocated until another thread calls `join(tid)`, or are reclaimed
+/// automatically on the next scheduler pass if the thread was detached.
 pub fn exit() -> ! {
     let _was = cpu::irq_save();
     // SAFETY: as in `yield_now`; this thread is never scheduled again.
@@ -506,6 +654,9 @@ pub fn exit() -> ! {
         let cur = (*s).current;
         (*cur).state = State::Exited;
         (*s).exited += 1;
+        if (*cur).detached {
+            (*s).has_detached_exited = true;
+        }
         schedule_locked(s);
     }
     cpu::halt_loop();
@@ -526,37 +677,110 @@ pub fn join(tid: u64) -> Result<(), &'static str> {
     }
 }
 
+/// Detach thread `tid`: when it exits, its TCB and stack are reclaimed
+/// automatically instead of waiting for `join`. If the thread already exited,
+/// it is reclaimed immediately. Joining a detached thread is rejected.
+pub fn detach(tid: u64) -> Result<(), &'static str> {
+    let was = cpu::irq_save();
+    // SAFETY: scheduler state is touched with IF=0.
+    let res = unsafe {
+        let s = SCHED.0.get();
+        if (*(*s).current).tid == tid {
+            Err("thread: detach on self")
+        } else {
+            match find_pos(s, tid) {
+                None => Err("thread: unknown thread id"),
+                Some(pos) => {
+                    let target = (&(*s).threads)[pos];
+                    if (*target).is_idle {
+                        Err("thread: cannot detach the idle thread")
+                    } else if (*target).detached {
+                        Err("thread: already detached")
+                    } else {
+                        (*target).detached = true;
+                        if (*target).state == State::Exited {
+                            (*s).has_detached_exited = true;
+                            reap_detached(s);
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
+    cpu::irq_restore(was);
+    res
+}
+
+/// SAFETY: caller must have interrupts disabled.
+unsafe fn find_pos(s: *mut Scheduler, tid: u64) -> Option<usize> {
+    let threads = &(*s).threads;
+    threads.iter().position(|&t| (*t).tid == tid)
+}
+
+/// Reclaim the thread at `pos` in `s.threads` (must be `Exited` and not the
+/// running thread). Frees the TCB, unmaps the stack, returns its physical
+/// pages and recycles its virtual slot. Performs no heap allocation.
+///
+/// SAFETY: caller holds IF=0; `pos` is valid and not `current`.
+unsafe fn reap_at(s: *mut Scheduler, pos: usize) {
+    let target = (&(*s).threads)[pos];
+    (*s).threads.swap_remove(pos);
+    (*s).live -= 1;
+    (*s).stack_bytes_live -= STACK_SIZE;
+    let slot = (*target).stack_slot;
+    let stack_phys = (*target).stack_phys;
+    drop(Box::from_raw(target));
+    free_stack(s, slot, stack_phys);
+}
+
+/// Reclaim every exited detached thread that is not currently running.
+///
+/// SAFETY: caller holds IF=0.
+unsafe fn reap_detached(s: *mut Scheduler) {
+    if !(*s).has_detached_exited {
+        return;
+    }
+    let cur = (*s).current;
+    let mut remaining = false;
+    let mut i = 0;
+    while i < (*s).threads.len() {
+        let t = (&(*s).threads)[i];
+        let dead_detached = (*t).detached && (*t).state == State::Exited && !(*t).is_idle;
+        if dead_detached && t != cur {
+            reap_at(s, i);
+        } else {
+            if dead_detached {
+                // The exiting thread itself is still running on its stack;
+                // keep the flag so a later scheduler pass reaps it.
+                remaining = true;
+            }
+            i += 1;
+        }
+    }
+    (*s).has_detached_exited = remaining;
+}
+
 /// SAFETY: caller must have interrupts disabled.
 unsafe fn try_reap(tid: u64) -> Result<bool, &'static str> {
     let s = SCHED.0.get();
     if (*(*s).current).tid == tid {
         return Err("thread: join on self");
     }
-    let pos = {
-        let threads = &(*s).threads;
-        threads.iter().position(|&t| (*t).tid == tid)
-    };
-    let Some(pos) = pos else {
+    let Some(pos) = find_pos(s, tid) else {
         return Err("thread: unknown thread id");
     };
     let target = (&(*s).threads)[pos];
     if (*target).is_idle {
         return Err("thread: cannot join the idle thread");
     }
+    if (*target).detached {
+        return Err("thread: cannot join a detached thread");
+    }
     if (*target).state != State::Exited {
         return Ok(false);
     }
-    (*s).threads.swap_remove(pos);
-    (*s).live -= 1;
-    (*s).stack_bytes_live -= STACK_SIZE;
-    let stack = (*target).stack;
-    let layout = (*target).stack_layout;
-    drop(Box::from_raw(target));
-    if let Some(layout) = layout {
-        if !stack.is_null() {
-            alloc::alloc::dealloc(stack, layout);
-        }
-    }
+    reap_at(s, pos);
     Ok(true)
 }
 
@@ -972,6 +1196,182 @@ pub fn selftest_preempt() -> Result<(), &'static str> {
     kprintln!(
         "[kernel] thread: preemptive scheduler active (slice {} ms, per-thread fxsave, blocking sleep)",
         TIME_SLICE_TICKS
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Self-test 3b extras: vmem-mapped stacks with a guard page below each stack,
+// and detached-thread auto-reclamation.
+// ---------------------------------------------------------------------------
+
+static GUARD_STACK_LO: AtomicU64 = AtomicU64::new(0);
+static GUARD_STACK_HI: AtomicU64 = AtomicU64::new(0);
+static GUARD_ADDR: AtomicU64 = AtomicU64::new(0);
+static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
+static GUARD_ERR: AtomicU64 = AtomicU64::new(0);
+static GUARD_CR2: AtomicU64 = AtomicU64::new(0);
+static GUARD_MAPPING_OK: AtomicU64 = AtomicU64::new(0);
+
+fn guard_worker() {
+    let Some((lo, hi)) = current_stack_range() else {
+        return;
+    };
+    let guard = lo - PAGE_SIZE as u64;
+    GUARD_STACK_LO.store(lo, Ordering::Relaxed);
+    GUARD_STACK_HI.store(hi, Ordering::Relaxed);
+    GUARD_ADDR.store(guard, Ordering::Relaxed);
+    // Page-table metadata: guard page absent, stack mapped WB RW NX kernel.
+    let root = unsafe { (*SCHED.0.get()).root };
+    let guard_absent = vmem::query(root, guard).is_none();
+    let stack_ok = match vmem::query(root, lo) {
+        Some(m) => m.mem == Some(vmem::MemType::Wb) && m.write && !m.exec && !m.user && !m.huge,
+        None => false,
+    };
+    GUARD_MAPPING_OK.store(u64::from(guard_absent && stack_ok), Ordering::Relaxed);
+    // Probe with IF=0 so the global probe slot cannot be disturbed by
+    // preemption while armed.
+    let was = cpu::irq_save();
+    let o = cpu::probe_write_byte(guard);
+    cpu::irq_restore(was);
+    GUARD_CAUGHT.store(u64::from(o.caught), Ordering::Relaxed);
+    GUARD_ERR.store(o.error_code, Ordering::Relaxed);
+    GUARD_CR2.store(o.cr2, Ordering::Relaxed);
+    // The caught fault must leave the thread healthy on its own stack.
+    let mut buf = [0u64; 16];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = 0x600D_0000 | i as u64;
+    }
+    for (i, slot) in buf.iter().enumerate() {
+        if *slot != (0x600D_0000 | i as u64) {
+            GUARD_MAPPING_OK.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+static DETACH_STARTED: AtomicU64 = AtomicU64::new(0);
+static DETACH_DONE: AtomicU64 = AtomicU64::new(0);
+static QUICK_RAN: AtomicU64 = AtomicU64::new(0);
+
+fn detach_worker() {
+    DETACH_STARTED.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..50 {
+        yield_now();
+    }
+    DETACH_DONE.store(1, Ordering::Relaxed);
+}
+
+fn quick_worker() {
+    QUICK_RAN.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn selftest_stack_and_detach() -> Result<(), &'static str> {
+    let base = stats();
+    if base.live != 2 {
+        return Err("thread extras selftest: expected 2 threads before test");
+    }
+    let root = unsafe { (*SCHED.0.get()).root };
+
+    // ---- 1. stack guard page ---------------------------------------------
+    GUARD_STACK_LO.store(0, Ordering::Relaxed);
+    GUARD_STACK_HI.store(0, Ordering::Relaxed);
+    GUARD_ADDR.store(0, Ordering::Relaxed);
+    GUARD_CAUGHT.store(0, Ordering::Relaxed);
+    GUARD_ERR.store(0, Ordering::Relaxed);
+    GUARD_CR2.store(0, Ordering::Relaxed);
+    GUARD_MAPPING_OK.store(0, Ordering::Relaxed);
+    let gtid =
+        spawn(guard_worker).map_err(|_| "thread extras selftest: spawn guard worker failed")?;
+    join(gtid).map_err(|_| "thread extras selftest: join guard worker failed")?;
+    let lo = GUARD_STACK_LO.load(Ordering::Relaxed);
+    let hi = GUARD_STACK_HI.load(Ordering::Relaxed);
+    let guard = GUARD_ADDR.load(Ordering::Relaxed);
+    if lo == 0 || hi != lo + STACK_SIZE as u64 || guard + PAGE_SIZE != lo {
+        return Err("thread extras selftest: guard worker stack range invalid");
+    }
+    if GUARD_MAPPING_OK.load(Ordering::Relaxed) == 0 {
+        return Err("thread extras selftest: stack/guard mapping metadata mismatch");
+    }
+    let caught = GUARD_CAUGHT.load(Ordering::Relaxed) != 0;
+    let err = GUARD_ERR.load(Ordering::Relaxed);
+    let cr2 = GUARD_CR2.load(Ordering::Relaxed);
+    if !(caught && cr2 == guard && (err & 0x1F) == 0x2) {
+        return Err("thread extras selftest: guard page write did not fault as non-present");
+    }
+    if vmem::query(root, guard).is_some() || vmem::query(root, lo).is_some() {
+        return Err("thread extras selftest: stack was not unmapped on join");
+    }
+    kprintln!(
+        "[kernel] thread: stack guard ok (guard page non-present, write fault err=0x2 caught, stack WB RW NX, unmapped on join)"
+    );
+
+    // ---- 2. detach --------------------------------------------------------
+    DETACH_STARTED.store(0, Ordering::Relaxed);
+    DETACH_DONE.store(0, Ordering::Relaxed);
+    let before = stats();
+    let dtid = spawn(detach_worker)
+        .map_err(|_| "thread extras selftest: spawn detach worker failed")?;
+    detach(dtid).map_err(|_| "thread extras selftest: detach failed")?;
+    // Misuse must be rejected.
+    if detach(dtid).is_ok() {
+        return Err("thread extras selftest: double detach was accepted");
+    }
+    if join(dtid).is_ok() {
+        return Err("thread extras selftest: join of a detached thread was accepted");
+    }
+    if detach(current_tid()).is_ok() {
+        return Err("thread extras selftest: detach on self was accepted");
+    }
+    if detach(2).is_ok() {
+        return Err("thread extras selftest: detach of idle thread was accepted");
+    }
+    if detach(999_999).is_ok() {
+        return Err("thread extras selftest: detach of unknown tid was accepted");
+    }
+    while DETACH_DONE.load(Ordering::Relaxed) == 0 {
+        yield_now();
+    }
+    // Auto-reap happens on the next scheduler pass (every yield_now).
+    let deadline = time::ticks() + 500;
+    loop {
+        let st = stats();
+        if st.live == before.live && st.stack_bytes_live == before.stack_bytes_live {
+            break;
+        }
+        if time::ticks() > deadline {
+            return Err("thread extras selftest: detached thread was not auto-reaped");
+        }
+        yield_now();
+    }
+    let after = stats();
+    if after.spawned != before.spawned + 1 || after.exited != before.exited + 1 {
+        return Err("thread extras selftest: detach accounting mismatch");
+    }
+    if join(dtid).is_ok() || detach(dtid).is_ok() {
+        return Err("thread extras selftest: reaped detached tid still accepted");
+    }
+    // Detaching an already-exited thread reaps it immediately.
+    let before2 = stats();
+    QUICK_RAN.store(0, Ordering::Relaxed);
+    let qtid = spawn(quick_worker)
+        .map_err(|_| "thread extras selftest: spawn quick worker failed")?;
+    let deadline = time::ticks() + 500;
+    while stats().exited != before2.exited + 1 {
+        if time::ticks() > deadline {
+            return Err("thread extras selftest: quick worker did not exit");
+        }
+        yield_now();
+    }
+    if QUICK_RAN.load(Ordering::Relaxed) != 1 {
+        return Err("thread extras selftest: quick worker did not run");
+    }
+    detach(qtid).map_err(|_| "thread extras selftest: detach of exited thread failed")?;
+    let after2 = stats();
+    if after2.live != before2.live || after2.stack_bytes_live != before2.stack_bytes_live {
+        return Err("thread extras selftest: detach of exited thread did not reap immediately");
+    }
+    kprintln!(
+        "[kernel] thread: detach ok (auto-reaped on exit, immediate reap after exit, misuse rejected, stack reclaimed)"
     );
     Ok(())
 }

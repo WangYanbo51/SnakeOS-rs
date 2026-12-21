@@ -267,9 +267,9 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     }
 
     // Kernel threads: register the boot thread as tid 1 and create the idle
-    // thread (tid 2). Still IF=0; no thread runs until the self-test after
-    // interrupts are enabled.
-    if let Err(e) = thread::init() {
+    // thread (tid 2) with a vmem-mapped stack (guard page below it). Still
+    // IF=0; no thread runs until the self-test after interrupts are enabled.
+    if let Err(e) = thread::init(paging.root) {
         fatal(e);
     }
 
@@ -314,6 +314,11 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // timer tick, FPU/SSE state preserved per thread, blocking sleep with the
     // idle thread running meanwhile.
     if let Err(e) = thread::selftest_preempt() {
+        fatal(e);
+    }
+    // Stack guard page (vmem-mapped stacks, non-present page below each
+    // stack) and detached-thread auto-reclamation self-test.
+    if let Err(e) = thread::selftest_stack_and_detach() {
         fatal(e);
     }
     run_demo(&mut gfx, cfg, &info)
