@@ -54,6 +54,12 @@ pub unsafe fn inl(port: u16) -> u32 {
     value
 }
 
+#[inline]
+pub unsafe fn outl(port: u16, value: u32) {
+    core::arch::asm!("out dx, eax", in("dx") port, in("eax") value,
+        options(nomem, nostack, preserves_flags));
+}
+
 // ---------------------------------------------------------------------------
 // Control registers / MSRs / TLB
 // ---------------------------------------------------------------------------

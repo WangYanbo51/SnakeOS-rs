@@ -319,6 +319,20 @@ try {
             Pass = (Test-Marker $text "\[kernel\] sync: misuse guards ok \(recursive spinlock, sleep-with-lock, mutex in IRQ context detected\)")
         })
 
+        # ---- PCI/PCIe configuration space and enumeration (stage 4a) ---------
+        [void]$checks.Add(@{
+            Name = "pci: ECAM config access selected from ACPI MCFG"
+            Pass = (Test-Marker $text "\[kernel\] pci: config access = ecam \(base 0x[0-9a-f]+, [1-9]\d* segment\(s\)\)")
+        })
+        [void]$checks.Add(@{
+            Name = "pci: devices enumerated (MSI/MSI-X capability counts)"
+            Pass = (Test-Marker $text "\[kernel\] pci: enumerated [1-9]\d* device\(s\) \(\d+ with MSI, \d+ with MSI-X\)")
+        })
+        [void]$checks.Add(@{
+            Name = "pci: config self-test (ECAM vs legacy, BAR/cap sane)"
+            Pass = (Test-Marker $text "\[kernel\] pci: config ok \(ecam vs legacy match, [1-9]\d* devices, BAR/cap sane\)")
+        })
+
         # ---- virtual memory wrapper: double map, PAT, RW/NX, SMEP/SMAP ------
         [void]$checks.Add(@{
             Name = "vmem: double mapping (direct map + 2 aliases)"

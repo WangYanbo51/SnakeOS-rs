@@ -31,6 +31,7 @@ mod input;
 mod interrupts;
 mod mem;
 mod paging;
+mod pci;
 mod serial;
 mod sync;
 mod thread;
@@ -274,6 +275,12 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         fatal(e);
     }
 
+    // PCI/PCIe bus: map ECAM (from ACPI MCFG) or fall back to legacy CAM,
+    // enumerate every function, probe BAR sizes and walk capability lists.
+    if let Err(e) = pci::init(paging.root, acpi) {
+        fatal(e);
+    }
+
     // Interrupt path: everything above ran with IF=0 (paging self-test relies
     // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
     // legacy PIC/PIT backend, log readiness, then enable interrupts and enter
@@ -328,6 +335,10 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // Synchronization primitives: IRQ-safe spinlock, mutex, semaphore,
     // completion with timeout, misuse detection, contention/PC stress.
     if let Err(e) = sync::selftest() {
+        fatal(e);
+    }
+    // PCI/PCIe config space: ECAM vs legacy cross-check, BAR/capability sanity.
+    if let Err(e) = pci::selftest() {
         fatal(e);
     }
     // Logged only once every self-test has finished, so test harnesses that
