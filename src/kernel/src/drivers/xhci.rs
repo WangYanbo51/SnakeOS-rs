@@ -25,26 +25,29 @@
 //!    Configuration 9 -> wTotalLength) and parse the HID boot interface plus
 //!    its Interrupt IN endpoint (stage 5c),
 //! 7. bring each HID interface up (stage 5d): SET_CONFIGURATION once per
-//!    device, HID SET_IDLE(0) + SET_PROTOCOL(boot) to its interface,
-//!    Configure Endpoint (Slot Context Context Entries = DCI, Interrupt IN
-//!    endpoint context), then arm 16 Normal TRBs pointing at 16 report slots
-//!    and ring the endpoint doorbell. Generic HID interfaces (class 0x03
-//!    subclass 0, e.g. VMware's virtual USB mouse) skip SET_PROTOCOL(boot):
-//!    their report descriptor is fetched (GET_DESCRIPTOR type 0x22) and
-//!    parsed into a pointer layout (`HidPointerLayout`, relative or
-//!    absolute), which the endpoint's `HidPointerDecoder` uses to turn
-//!    8-byte reports into `MouseEvent`s or `AbsPointerEvent`s.
+//!    device, HID SET_IDLE(0) and the protocol request, Configure Endpoint,
+//!    then arm 16 Normal TRBs pointing at 16 report slots (64 bytes each) and
+//!    ring the endpoint doorbell. Boot keyboard/mouse interfaces use
+//!    SET_PROTOCOL(boot) and the fixed boot report decoders. Generic HID
+//!    interfaces (class 0x03 subclass 0, e.g. VMware's virtual USB mouse) and
+//!    boot keyboards that also carry a pointer collection fetch their report
+//!    descriptor (GET_DESCRIPTOR type 0x22); `HidReportMap` parses it into
+//!    keyboard/pointer layouts per report ID (a composite keyboard+mouse
+//!    interface uses one report ID per collection) and `HidMapDecoder`
+//!    dispatches each report accordingly. A boot keyboard with a pointer
+//!    collection is switched to report protocol (SET_PROTOCOL wValue 1).
 //!
 //! The ISR only acknowledges `USBSTS.EINT` / `IMAN` and raises
 //! `EVENT_PENDING`; `poll()` (thread context, called by the main loop) consumes
 //! the event ring, clears EHB and advances ERDP. Transfer Events on EP0 fill
 //! `last_transfer` for the synchronous control-transfer waiters; Transfer
 //! Events on HID interrupt-IN endpoints are decoded right there: the report
-//! is read from its DMA slot, fed to the HID boot decoder in `input.rs`, the
+//! is read from its DMA slot, fed to the endpoint's decoder in `input.rs`, the
 //! resulting `InputEvent`s are pushed into the unified ring and the TRB is
 //! re-armed. A completion code other than Success / Short Packet marks the
-//! endpoint for recovery (Reset Endpoint + Set TR Dequeue Pointer + re-arm)
-//! on the next `poll()`.
+//! endpoint for recovery (Reset Endpoint for a halted endpoint or Stop
+//! Endpoint for a running one, then Set TR Dequeue Pointer + re-arm) on the
+//! next `poll()`.
 //!
 //! `send_command()` waits for its completion event by polling the event ring,
 //! so it works with or without interrupts. Control transfers use a per-device
@@ -64,8 +67,9 @@ use crate::drivers::device::{self, Device, DeviceState, Driver, MatchRule};
 use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Result};
 use crate::ui::input::{
-    self, HidKeyboardDecoder, HidMouseDecoder, HidPointerDecoder, HidPointerLayout, InputEvent,
-    Key, KeyEvent, HID_MAX_KEY_EVENTS,
+    self, HidKeyboardDecoder, HidMapDecoder, HidMouseDecoder, HidPointerLayout,
+    HidReportLayout, HidReportMap, InputEvent, Key, KeyEvent, HID_KBD_REPORT_LEN,
+    HID_MAX_KEY_EVENTS,
 };
 use crate::arch::interrupts;
 use crate::kprintln;
@@ -153,12 +157,13 @@ const TRB_TRANSFER: u32 = 32;
 const TRB_PORT_STATUS: u32 = 34;
 const LINK_TC: u32 = 1 << 1;
 
-// Command TRB types.
+// Command TRB types (xHCI spec table 6-91).
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVAL_CONTEXT: u32 = 13;
-const TRB_RESET_ENDPOINT: u32 = 15;
+const TRB_RESET_ENDPOINT: u32 = 14;
+const TRB_STOP_ENDPOINT: u32 = 15;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
 
 // Transfer TRB types and flags.
@@ -174,6 +179,7 @@ const TRT_IN_DATA: u32 = 3 << 16;
 // Completion codes (xHCI spec 6.4.2.1).
 const COMPLETION_SUCCESS: u32 = 1;
 const COMPLETION_SHORT_PACKET: u32 = 13;
+const COMPLETION_CONTEXT_STATE: u32 = 19;
 
 // Endpoint Context types and default control endpoint (EP0, DCI 1).
 const EP_TYPE_CONTROL: u32 = 4;
@@ -183,10 +189,12 @@ const CTX_SLOT: usize = 0;
 const CTX_EP0: usize = 1;
 
 /// TRBs armed per HID interrupt-IN endpoint; each one has its own report slot
-/// in the endpoint's report buffer (16 x 8 bytes fit in one DMA page).
+/// in the endpoint's report buffer (16 x 64 bytes = 1 KiB, one DMA page).
 const HID_EP_TRBS: usize = 16;
-/// Largest boot report we decode (keyboard 8 bytes, mouse 3-4 bytes).
-const HID_REPORT_SLOT: usize = 8;
+/// Largest HID input report (including a report ID byte) we buffer. Boot
+/// reports are 3-8 bytes; composite keyboard+mouse interfaces send 9+ byte
+/// reports prefixed with their report ID.
+const HID_REPORT_SLOT: usize = 64;
 
 // Standard / HID class control requests used by stage 5d.
 const USB_REQ_SET_CONFIGURATION: u8 = 0x09;
@@ -336,8 +344,9 @@ struct UsbDevice {
 }
 
 /// A HID interface found while parsing a configuration descriptor: either a
-/// boot interface (stage 5c) or a generic HID pointer whose layout comes from
-/// its report descriptor (e.g. VMware's virtual USB mouse, subclass 0).
+/// boot interface (stage 5c) or a generic HID interface whose report
+/// descriptor is fetched (e.g. VMware's virtual USB mouse, subclass 0, or a
+/// composite keyboard+mouse interface using report IDs).
 #[derive(Clone, Copy)]
 struct HidInterface {
     slot_id: u8,
@@ -348,13 +357,16 @@ struct HidInterface {
     /// True when the interface uses a report descriptor instead of the boot
     /// protocol (no SET_PROTOCOL(boot) request is sent).
     generic: bool,
+    /// Capabilities actually provided by the configured endpoint.
+    kbd: bool,
+    mouse: bool,
     /// Endpoint address (bit 7 = IN), e.g. 0x81.
     ep_addr: u8,
     /// Endpoint context index (DCI): 2*ep_num + 1 for IN endpoints.
     ep_dci: u8,
     mps: u16,
     interval: u8,
-    /// HID report descriptor length from the HID descriptor (generic only).
+    /// HID report descriptor length from the HID descriptor.
     report_len: u16,
 }
 
@@ -362,7 +374,9 @@ struct HidInterface {
 enum HidDecoder {
     Keyboard(HidKeyboardDecoder),
     BootMouse(HidMouseDecoder),
-    Pointer(HidPointerDecoder),
+    /// Report-map decoder for generic and composite interfaces (report IDs,
+    /// keyboard + pointer collections on one interrupt-IN endpoint).
+    Map(HidMapDecoder),
 }
 
 /// A configured HID interface (stage 5d): its interrupt-IN ring, report slots
@@ -373,11 +387,17 @@ struct HidEndpoint {
     ctrl: usize,
     slot_id: u8,
     interface: u8,
-    protocol: u8,
+    /// Capabilities provided by this endpoint (a composite keyboard+pointer
+    /// endpoint sets both).
+    kbd: bool,
+    mouse: bool,
     ep_addr: u8,
     ep_dci: u8,
     mps: u16,
     interval: u8,
+    /// Bytes requested per interrupt-IN TRB, sized so one complete report
+    /// fits and a short/full packet ends the TRB.
+    trb_len: usize,
     /// Transfer ring: `HID_EP_TRBS` Normal TRBs + Link TRB.
     ring: TrbRing,
     /// Report slots: `HID_EP_TRBS` slots of `HID_REPORT_SLOT` bytes each.
@@ -392,15 +412,18 @@ struct HidEndpoint {
 }
 
 impl HidEndpoint {
-    /// Bytes requested per interrupt-IN TRB: one report, capped by
-    /// wMaxPacketSize so a single USB transaction completes the TRB (a
-    /// larger length would make the controller chain two polls into one TRB).
+    /// Bytes requested per interrupt-IN TRB (computed once from the largest
+    /// report and the endpoint's wMaxPacketSize).
     fn trb_len(&self) -> usize {
-        (self.mps as usize).min(HID_REPORT_SLOT)
+        self.trb_len
     }
 
-    fn is_protocol(&self, protocol: u8) -> bool {
-        self.protocol == protocol
+    fn has_keyboard(&self) -> bool {
+        self.kbd
+    }
+
+    fn has_mouse(&self) -> bool {
+        self.mouse
     }
 }
 
@@ -1089,8 +1112,8 @@ fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         match guard.get(ci) {
             Some(c) => (
                 c.endpoints.len(),
-                c.endpoints.iter().any(|e| e.is_protocol(HID_PROTOCOL_KEYBOARD)),
-                c.endpoints.iter().any(|e| e.is_protocol(HID_PROTOCOL_MOUSE)),
+                c.endpoints.iter().any(|e| e.has_keyboard()),
+                c.endpoints.iter().any(|e| e.has_mouse()),
                 c.endpoints.len() * HID_EP_TRBS,
             ),
             None => (0, false, false, 0),
@@ -1247,13 +1270,14 @@ fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16, u8, u16) 
                 devices += 1;
                 for h in hids {
                     hid += 1;
-                    if h.protocol == HID_PROTOCOL_KEYBOARD {
+                    if h.kbd {
                         kbd += 1;
                         if kbd_ep == 0 {
                             kbd_ep = h.ep_addr;
                             kbd_mps = h.mps;
                         }
-                    } else {
+                    }
+                    if h.mouse {
                         mouse += 1;
                         if mouse_ep == 0 {
                             mouse_ep = h.ep_addr;
@@ -1450,8 +1474,18 @@ impl Controller {
                     }
                     ep.report_count += 1;
                 }
-                HidDecoder::Pointer(ptr) => {
-                    if let Some(ev) = ptr.feed(&buf[..actual]) {
+                HidDecoder::Map(map) => {
+                    let blank = KeyEvent {
+                        key: Key::Up,
+                        pressed: false,
+                        source: input::Source::Usb,
+                    };
+                    let mut out = [blank; HID_MAX_KEY_EVENTS];
+                    let (n, ptr_ev) = map.feed(&buf[..actual], &mut out);
+                    for ev in &out[..n] {
+                        input::push_event(InputEvent::Key(*ev));
+                    }
+                    if let Some(ev) = ptr_ev {
                         input::push_event(ev);
                     }
                     ep.report_count += 1;
@@ -1690,11 +1724,25 @@ fn set_configuration_setup(config_value: u8) -> [u8; 8] {
     [0x00, USB_REQ_SET_CONFIGURATION, config_value, 0, 0, 0, 0, 0]
 }
 
-/// HID class request to an interface with no data stage. `wValue` 0 means
-/// "indefinite" for SET_IDLE (report only on change) and "boot protocol" for
-/// SET_PROTOCOL.
+/// HID class request to an interface with no data stage and a `wValue`
+/// argument (SET_IDLE value 0 = indefinite; SET_PROTOCOL value 0 = boot
+/// protocol, 1 = report protocol).
+fn hid_class_setup_value(request: u8, value: u16, interface: u8) -> [u8; 8] {
+    [
+        0x21,
+        request,
+        value as u8,
+        (value >> 8) as u8,
+        interface,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// HID class request with `wValue` 0 (see `hid_class_setup_value`).
 fn hid_class_setup(request: u8, interface: u8) -> [u8; 8] {
-    [0x21, request, 0, 0, interface, 0, 0, 0]
+    hid_class_setup_value(request, 0, interface)
 }
 
 /// Standard GET_DESCRIPTOR setup packet (device-to-host, recipient device).
@@ -1865,15 +1913,37 @@ fn arm_hid_ring(ep: &mut HidEndpoint, db: u64) {
     write32(db, ep.slot_id as u64 * 4, ep.ep_dci as u32);
 }
 
-/// Bring up one parsed HID boot interface (stage 5d): SET_CONFIGURATION once
-/// per device, HID SET_IDLE(0) + SET_PROTOCOL(boot), Configure Endpoint, then
-/// arm the interrupt-IN ring. Any failure is returned to the caller, which
-/// logs it and keeps the other interfaces working.
-fn setup_hid_endpoint(
-    ci: usize,
-    info: &HidInterface,
-    pointer: Option<HidPointerLayout>,
-) -> Result<HidEndpoint> {
+/// How one HID interface is driven after classification.
+#[derive(Clone, Copy)]
+enum HidSetup {
+    BootKeyboard,
+    BootMouse,
+    /// Report-descriptor driven decoding. `boot_iface` is true when the
+    /// interface is a boot HID interface (subclass 1) switched to report
+    /// protocol so a secondary pointer collection can be read; false for
+    /// generic subclass-0 interfaces.
+    Map { map: HidReportMap, boot_iface: bool },
+}
+
+/// TRB transfer length for one report: one or more whole packets of
+/// `wMaxPacketSize`, so a short packet or an exact-length report ends the
+/// TRB after exactly one report, capped at the report slot size.
+fn hid_trb_len(mps: u16, max_report_len: usize) -> usize {
+    let mps = (mps as usize).max(1);
+    let need = max_report_len.max(1);
+    let len = if need <= mps {
+        mps
+    } else {
+        ((need + mps - 1) / mps) * mps
+    };
+    len.min(HID_REPORT_SLOT).max(1)
+}
+
+/// Bring up one parsed HID interface (stage 5d): SET_CONFIGURATION once per
+/// device, HID SET_IDLE(0) and the protocol request, Configure Endpoint,
+/// then arm the interrupt-IN ring. Any failure is returned to the caller,
+/// which logs it and keeps the other interfaces working.
+fn setup_hid_endpoint(ci: usize, info: &HidInterface, setup: HidSetup) -> Result<HidEndpoint> {
     let slot_id = info.slot_id;
 
     // 1. Put the device in the Configured state (once per device).
@@ -1899,29 +1969,75 @@ fn setup_hid_endpoint(
 
     // 2. HID class requests. Idle 0 = report only on change (boot devices
     //    require it; generic HID devices get it best-effort). Boot interfaces
-    //    also switch to the boot report format; generic interfaces keep
-    //    their report-descriptor format.
-    if info.generic {
-        let _ = control_no_data(
-            ci,
-            slot_id,
-            hid_class_setup(HID_REQ_SET_IDLE, info.interface),
-            500_000,
-        );
-    } else {
-        control_no_data(
-            ci,
-            slot_id,
-            hid_class_setup(HID_REQ_SET_IDLE, info.interface),
-            500_000,
-        )?;
-        control_no_data(
-            ci,
-            slot_id,
-            hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
-            500_000,
-        )?;
-    }
+    //    normally switch to the boot report format; a boot interface that
+    //    also exposes a pointer collection switches to report protocol
+    //    instead so its report descriptor (report IDs) is honoured. Generic
+    //    interfaces keep their report-descriptor format.
+    let (kbd, mouse, max_report_len, decoder) = match setup {
+        HidSetup::BootKeyboard => {
+            control_no_data(
+                ci,
+                slot_id,
+                hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+                500_000,
+            )?;
+            control_no_data(
+                ci,
+                slot_id,
+                hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
+                500_000,
+            )?;
+            (
+                true,
+                false,
+                HID_KBD_REPORT_LEN,
+                HidDecoder::Keyboard(HidKeyboardDecoder::new()),
+            )
+        }
+        HidSetup::BootMouse => {
+            control_no_data(
+                ci,
+                slot_id,
+                hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+                500_000,
+            )?;
+            control_no_data(
+                ci,
+                slot_id,
+                hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
+                500_000,
+            )?;
+            (
+                false,
+                true,
+                4,
+                HidDecoder::BootMouse(HidMouseDecoder::new()),
+            )
+        }
+        HidSetup::Map { map, boot_iface } => {
+            let _ = control_no_data(
+                ci,
+                slot_id,
+                hid_class_setup(HID_REQ_SET_IDLE, info.interface),
+                500_000,
+            );
+            if boot_iface {
+                // wValue 1 = report protocol (wValue 0 is boot protocol).
+                control_no_data(
+                    ci,
+                    slot_id,
+                    hid_class_setup_value(HID_REQ_SET_PROTOCOL, 1, info.interface),
+                    500_000,
+                )?;
+            }
+            (
+                map.has_keyboard(),
+                map.has_pointer(),
+                map.max_report_len(),
+                HidDecoder::Map(HidMapDecoder::new(map)),
+            )
+        }
+    };
 
     // 3. Interrupt-IN ring, report slots and the endpoint context.
     let ring = TrbRing::new(HID_EP_TRBS)?;
@@ -1936,22 +2052,17 @@ fn setup_hid_endpoint(
             .map(|c| c.db)
             .ok_or(Error::internal("xhci: controller vanished"))?
     };
-    let decoder = match pointer {
-        Some(layout) => HidDecoder::Pointer(HidPointerDecoder::new(layout)),
-        None if info.protocol == HID_PROTOCOL_KEYBOARD => {
-            HidDecoder::Keyboard(HidKeyboardDecoder::new())
-        }
-        None => HidDecoder::BootMouse(HidMouseDecoder::new()),
-    };
     let mut ep = HidEndpoint {
         ctrl: ci,
         slot_id,
         interface: info.interface,
-        protocol: info.protocol,
+        kbd,
+        mouse,
         ep_addr: info.ep_addr,
         ep_dci: info.ep_dci,
         mps: info.mps,
         interval: info.interval,
+        trb_len: hid_trb_len(info.mps, max_report_len),
         ring,
         report_buf,
         decoder,
@@ -1963,9 +2074,10 @@ fn setup_hid_endpoint(
     Ok(ep)
 }
 
-/// Reset an errored interrupt-IN endpoint (Reset Endpoint + Set TR Dequeue
-/// Pointer back to ring entry 0), restart its software ring and re-arm all
-/// TRBs. Runs from `poll()` with the controller lock released.
+/// Recover an errored interrupt-IN endpoint: put it in the Stopped state
+/// (Reset Endpoint for a Halted endpoint, Stop Endpoint for a Running one),
+/// Set TR Dequeue Pointer back to ring entry 0, restart the software ring
+/// and re-arm all TRBs. Runs from `poll()` with the controller lock released.
 fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
     let ring_phys = {
         let guard = CONTROLLERS.lock();
@@ -1979,9 +2091,10 @@ fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
             .ring
             .phys
     };
-    // Stop the endpoint. Its completion may report a context-state error when
-    // the endpoint was already stopped; the dequeue update below is what
-    // actually restarts it.
+    // After a transfer error the controller normally halts the endpoint, so
+    // Reset Endpoint (Halted -> Stopped, data toggle cleared) succeeds. If
+    // the endpoint is still Running, Reset Endpoint fails with Context State
+    // Error (19) and Stop Endpoint (Running -> Stopped) is the right command.
     let reset = send_command_ep(ci, slot_id, ep_dci, 0, 0, 0, TRB_RESET_ENDPOINT, 1_000_000)?;
     if reset.code != COMPLETION_SUCCESS {
         kprintln!(
@@ -1990,6 +2103,16 @@ fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
             ep_dci,
             reset.code
         );
+        let stop =
+            send_command_ep(ci, slot_id, ep_dci, 0, 0, 0, TRB_STOP_ENDPOINT, 1_000_000)?;
+        if stop.code != COMPLETION_SUCCESS && stop.code != COMPLETION_CONTEXT_STATE {
+            kprintln!(
+                "[usb] HID ep slot {} dci {} stop completion code {}",
+                slot_id,
+                ep_dci,
+                stop.code
+            );
+        }
     }
     let ptr = ring_phys | 1; // DCS = 1
     let comp = send_command_ep(
@@ -2003,6 +2126,12 @@ fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
         1_000_000,
     )?;
     if comp.code != COMPLETION_SUCCESS {
+        kprintln!(
+            "[usb] HID ep slot {} dci {} Set TR Dequeue Pointer completion code {}",
+            slot_id,
+            ep_dci,
+            comp.code
+        );
         return Err(Error::hardware("xhci: Set TR Dequeue Pointer command failed"));
     }
     let mut guard = CONTROLLERS.lock();
@@ -2165,9 +2294,7 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
             DESC_HID => {
                 if blen >= 9 {
                     if let Some(cur) = current.as_mut() {
-                        if cur.2 {
-                            cur.3 = (buf[off + 7] as u16) | ((buf[off + 8] as u16) << 8);
-                        }
+                        cur.3 = (buf[off + 7] as u16) | ((buf[off + 8] as u16) << 8);
                     }
                 }
             }
@@ -2181,12 +2308,22 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
                         let interval = buf[off + 6];
                         if addr & 0x80 != 0 && attr & 0x03 == 0x03 {
                             let ep_num = addr & 0x0F;
+                            let (kbd, mouse) = if generic {
+                                (false, false)
+                            } else {
+                                (
+                                    protocol == HID_PROTOCOL_KEYBOARD,
+                                    protocol == HID_PROTOCOL_MOUSE,
+                                )
+                            };
                             hids.push(HidInterface {
                                 slot_id,
                                 config_value,
                                 interface: iface,
                                 protocol,
                                 generic,
+                                kbd,
+                                mouse,
                                 ep_addr: addr,
                                 ep_dci: ep_num * 2 + 1,
                                 mps,
@@ -2302,90 +2439,143 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
     let hids = parse_config(slot_id, &cfg[..n]);
     let mut usable = Vec::new();
     for h in &hids {
-        if h.generic {
-            // Generic HID (no boot protocol): fetch the report descriptor
-            // and accept the interface only when it is a relative pointer
-            // that fits one report slot.
-            if h.report_len == 0 {
-                kprintln!(
-                    "[usb] HID generic iface {} skipped (no report descriptor)",
-                    h.interface
-                );
-                continue;
-            }
-            let want = (h.report_len as usize).min(REPORT_DESC_MAX);
+        let mut info = *h;
+        // Fetch and parse the report descriptor. Generic interfaces need it
+        // to know what they are; boot interfaces are checked too because a
+        // boot keyboard may carry an extra pointer collection (macro/mouse
+        // keys under a second report ID) that only report protocol exposes.
+        let mut map: Option<HidReportMap> = None;
+        if info.report_len != 0 {
+            let want = (info.report_len as usize).min(REPORT_DESC_MAX);
             let setup = [
                 0x81,
                 0x06,
                 0x00,
                 DESC_REPORT,
-                h.interface,
+                info.interface,
                 0x00,
-                (h.report_len & 0xFF) as u8,
-                (h.report_len >> 8) as u8,
+                (info.report_len & 0xFF) as u8,
+                (info.report_len >> 8) as u8,
             ];
             let mut rb = [0u8; REPORT_DESC_MAX];
-            let m = match control_in(ci, slot_id, setup, &mut rb[..want], 500_000) {
-                Ok(m) => m,
-                Err(e) => {
-                    kprintln!(
-                        "[usb] HID generic iface {} report descriptor read failed: {}",
-                        h.interface,
-                        e
-                    );
-                    continue;
+            match control_in(ci, slot_id, setup, &mut rb[..want], 500_000) {
+                Ok(m) => {
+                    if let Some(parsed) = HidReportMap::parse(&rb[..m]) {
+                        if parsed.max_report_len() <= HID_REPORT_SLOT {
+                            map = Some(parsed);
+                        } else {
+                            kprintln!(
+                                "[usb] HID iface {} report map too large ({} bytes > {} byte slot)",
+                                info.interface,
+                                parsed.max_report_len(),
+                                HID_REPORT_SLOT
+                            );
+                        }
+                    }
                 }
-            };
-            let Some(layout) = HidPointerLayout::parse(&rb[..m]) else {
-                kprintln!(
-                    "[usb] HID generic iface {} ep {:#04x} skipped (not a pointer)",
-                    h.interface,
-                    h.ep_addr
-                );
-                continue;
-            };
-            if layout.report_len() > HID_REPORT_SLOT {
-                kprintln!(
-                    "[usb] HID generic iface {} skipped (report {} bytes > slot)",
-                    h.interface,
-                    layout.report_len()
-                );
-                continue;
+                Err(e) => {
+                    if info.generic {
+                        kprintln!(
+                            "[usb] HID generic iface {} report descriptor read failed: {}",
+                            info.interface,
+                            e
+                        );
+                    }
+                }
             }
-            let mut info = *h;
-            info.protocol = HID_PROTOCOL_MOUSE;
-            let kind = if layout.absolute {
-                "absolute"
-            } else {
-                "relative"
+        }
+        if info.generic {
+            // Generic HID interface (subclass 0): keyboard, pointer or both,
+            // decoded from its report descriptor (with or without report IDs).
+            let Some(parsed) = map else {
+                if info.report_len == 0 {
+                    kprintln!(
+                        "[usb] HID generic iface {} skipped (no report descriptor)",
+                        info.interface
+                    );
+                } else {
+                    kprintln!(
+                        "[usb] HID generic iface {} ep {:#04x} skipped (no keyboard/pointer collection)",
+                        info.interface,
+                        info.ep_addr
+                    );
+                }
+                continue;
             };
-            kprintln!(
-                "[usb] HID generic pointer iface {} ep {:#04x} mps {} interval {} report {} bytes ({} buttons, {} X {} bits @{} {}..={}, Y {} bits @{} {}..={})",
-                info.interface,
-                info.ep_addr,
-                info.mps,
-                info.interval,
-                layout.report_len(),
-                layout.buttons_count,
-                kind,
-                layout.x_bits,
-                layout.x_bit,
-                layout.x_min,
-                layout.x_max,
-                layout.y_bits,
-                layout.y_bit,
-                layout.y_min,
-                layout.y_max
-            );
-            match setup_hid_endpoint(ci, &info, Some(layout)) {
+            info.kbd = parsed.has_keyboard();
+            info.mouse = parsed.has_pointer();
+            info.protocol = if info.kbd {
+                HID_PROTOCOL_KEYBOARD
+            } else {
+                HID_PROTOCOL_MOUSE
+            };
+            let mut first_ptr: Option<HidPointerLayout> = None;
+            for i in 0..parsed.len() {
+                if let Some(HidReportLayout::Pointer(p)) = parsed.get(i) {
+                    first_ptr = Some(p);
+                    break;
+                }
+            }
+            if let Some(layout) = first_ptr {
+                let kind = if layout.absolute {
+                    "absolute"
+                } else {
+                    "relative"
+                };
+                kprintln!(
+                    "[usb] HID generic pointer iface {} ep {:#04x} mps {} interval {} report {} bytes ({} buttons, {} X {} bits @{} {}..={}, Y {} bits @{} {}..={})",
+                    info.interface,
+                    info.ep_addr,
+                    info.mps,
+                    info.interval,
+                    layout.report_len(),
+                    layout.buttons_count,
+                    kind,
+                    layout.x_bits,
+                    layout.x_bit,
+                    layout.x_min,
+                    layout.x_max,
+                    layout.y_bits,
+                    layout.y_bit,
+                    layout.y_min,
+                    layout.y_max
+                );
+            } else {
+                kprintln!(
+                    "[usb] HID generic keyboard iface {} ep {:#04x} mps {} interval {} report map {} byte(s)",
+                    info.interface,
+                    info.ep_addr,
+                    info.mps,
+                    info.interval,
+                    parsed.max_report_len()
+                );
+            }
+            if parsed.len() > 1 || parsed.uses_report_ids() {
+                kprintln!(
+                    "[usb] HID generic iface {} report map: {} report(s), report IDs {}, max {} byte(s)",
+                    info.interface,
+                    parsed.len(),
+                    u8::from(parsed.uses_report_ids()),
+                    parsed.max_report_len()
+                );
+            }
+            match setup_hid_endpoint(
+                ci,
+                &info,
+                HidSetup::Map {
+                    map: parsed,
+                    boot_iface: false,
+                },
+            ) {
                 Ok(ep) => {
                     kprintln!(
-                        "[usb] HID generic pointer configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
+                        "[usb] HID generic iface {} configured: ep {:#04x} dci {} mps {} interval {} trb len {} ({} TRBs armed)",
                         ep.interface,
                         ep.ep_addr,
                         ep.ep_dci,
                         ep.mps,
                         ep.interval,
+                        ep.trb_len(),
                         HID_EP_TRBS
                     );
                     let mut guard = CONTROLLERS.lock();
@@ -2396,7 +2586,7 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                 }
                 Err(e) => {
                     kprintln!(
-                        "[usb] HID generic pointer iface {} setup failed: {}",
+                        "[usb] HID generic iface {} setup failed: {}",
                         info.interface,
                         e
                     );
@@ -2404,8 +2594,60 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
             }
             continue;
         }
-        // Boot HID interface (keyboard / mouse).
-        let kind = if h.protocol == HID_PROTOCOL_KEYBOARD {
+        // Boot HID interface (keyboard / mouse). A boot keyboard interface
+        // whose report descriptor also defines a pointer collection (gaming
+        // keyboard macro/mouse keys) is switched to report protocol and
+        // decoded through the report map so both collections work.
+        if info.protocol == HID_PROTOCOL_KEYBOARD {
+            if let Some(parsed) = map {
+                if parsed.has_pointer() {
+                    info.kbd = parsed.has_keyboard();
+                    info.mouse = true;
+                    kprintln!(
+                        "[usb] HID boot keyboard iface {} ep {:#04x} also has pointer collection: report protocol ({} report(s), max {} byte(s))",
+                        info.interface,
+                        info.ep_addr,
+                        parsed.len(),
+                        parsed.max_report_len()
+                    );
+                    match setup_hid_endpoint(
+                        ci,
+                        &info,
+                        HidSetup::Map {
+                            map: parsed,
+                            boot_iface: true,
+                        },
+                    ) {
+                        Ok(ep) => {
+                            kprintln!(
+                                "[usb] HID keyboard+pointer configured: iface {} ep {:#04x} dci {} mps {} interval {} trb len {} ({} TRBs armed)",
+                                ep.interface,
+                                ep.ep_addr,
+                                ep.ep_dci,
+                                ep.mps,
+                                ep.interval,
+                                ep.trb_len(),
+                                HID_EP_TRBS
+                            );
+                            let mut guard = CONTROLLERS.lock();
+                            if let Some(c) = guard.get_mut(ci) {
+                                c.endpoints.push(ep);
+                            }
+                            usable.push(info);
+                        }
+                        Err(e) => {
+                            kprintln!(
+                                "[usb] HID keyboard+pointer iface {} setup failed: {}",
+                                info.interface,
+                                e
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let kind = if info.protocol == HID_PROTOCOL_KEYBOARD {
             "keyboard"
         } else {
             "mouse"
@@ -2413,11 +2655,16 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
         kprintln!(
             "[usb] HID boot {} ep {:#04x} mps {} interval {}",
             kind,
-            h.ep_addr,
-            h.mps,
-            h.interval
+            info.ep_addr,
+            info.mps,
+            info.interval
         );
-        match setup_hid_endpoint(ci, h, None) {
+        let setup = if info.protocol == HID_PROTOCOL_KEYBOARD {
+            HidSetup::BootKeyboard
+        } else {
+            HidSetup::BootMouse
+        };
+        match setup_hid_endpoint(ci, &info, setup) {
             Ok(ep) => {
                 kprintln!(
                     "[usb] HID boot {} configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
@@ -2433,17 +2680,17 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                 if let Some(c) = guard.get_mut(ci) {
                     c.endpoints.push(ep);
                 }
+                usable.push(info);
             }
             Err(e) => {
                 kprintln!(
                     "[usb] HID boot {} iface {} setup failed: {}",
                     kind,
-                    h.interface,
+                    info.interface,
                     e
                 );
             }
         }
-        usable.push(*h);
     }
     Ok(usable)
 }
@@ -2516,9 +2763,31 @@ pub fn selftest() -> Result<()> {
     if hid_class_setup(HID_REQ_SET_PROTOCOL, 2) != [0x21, 0x0B, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00] {
         return Err(Error::internal("xhci selftest: HID SET_PROTOCOL setup packet mismatch"));
     }
+    if hid_class_setup_value(HID_REQ_SET_PROTOCOL, 1, 2)
+        != [0x21, 0x0B, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]
+    {
+        return Err(Error::internal(
+            "xhci selftest: HID SET_PROTOCOL(report) setup packet mismatch",
+        ));
+    }
     kprintln!(
         "[xhci] selftest ok (interval exponents, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
     );
     crate::report!("xhci.ep_selftest", "ok");
     Ok(())
+}
+
+/// Aggregate endpoint readiness across controllers for the boot-screen input
+/// summary: (configured endpoints, any keyboard, any mouse/pointer).
+pub fn ready_summary() -> (usize, bool, bool) {
+    let guard = CONTROLLERS.lock();
+    let mut configured = 0usize;
+    let mut kbd = false;
+    let mut mouse = false;
+    for c in guard.iter() {
+        configured += c.endpoints.len();
+        kbd |= c.endpoints.iter().any(|e| e.has_keyboard());
+        mouse |= c.endpoints.iter().any(|e| e.has_mouse());
+    }
+    (configured, kbd, mouse)
 }

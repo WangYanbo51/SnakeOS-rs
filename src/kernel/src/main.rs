@@ -441,6 +441,17 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
+    let (ps2_irq, ps2_kbd, ps2_mouse) = crate::ui::input::ps2_status();
+    let (usb_ep, usb_kbd, usb_mouse) = crate::drivers::xhci::ready_summary();
+    kprintln!(
+        "[input] ready: PS/2 irq {} scan-ack {} mouse {}; USB endpoints {} (keyboard {}, mouse {})",
+        u8::from(ps2_irq),
+        u8::from(ps2_kbd),
+        u8::from(ps2_mouse),
+        usb_ep,
+        u8::from(usb_kbd),
+        u8::from(usb_mouse)
+    );
     kprintln!();
     kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
     wait_for_demo();
@@ -455,7 +466,25 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 /// Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI event
 /// rings so USB keyboards work even without a working MSI/MSI-X interrupt.
 fn wait_for_demo() {
+    let mut ps2_seen = false;
     loop {
+        // One-shot diagnostic: show on the console as soon as the PS/2
+        // keyboard actually delivers a byte to IRQ1 (and which scancode),
+        // so a machine where the built-in keyboard fails can be diagnosed
+        // from the boot screen alone.
+        if !ps2_seen {
+            let hits = crate::ui::input::ps2_irq_hits();
+            if hits > 0 {
+                ps2_seen = true;
+                if let Some(byte) = crate::ui::input::ps2_first_byte() {
+                    kprintln!(
+                        "[input] PS/2 IRQ1 active: {} byte(s), first scancode {:#04x}",
+                        hits,
+                        byte
+                    );
+                }
+            }
+        }
         crate::drivers::poll();
         while let Some(ev) = crate::ui::input::pop() {
             if let crate::ui::input::InputEvent::Key(k) = ev {

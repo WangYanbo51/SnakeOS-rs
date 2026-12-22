@@ -20,14 +20,18 @@
 //! press-only queue are gone.
 //!
 //! USB HID specifics: the xHCI driver owns the interrupt-IN transfers and
-//! hands each completed boot report to `HidKeyboardDecoder` /
-//! `HidMouseDecoder` from `poll()` (thread context, IF=1). The keyboard
-//! decoder diffs the six keycodes against the previous report (make/break,
-//! no key repeat while held); the mouse decoder turns buttons + signed dx/dy
-//! into a `MouseEvent` and drops no-op reports. Both are pure state machines
-//! so the self-test can feed synthetic reports through them. `push_event()`
-//! is safe from either an interrupt gate or a thread context: the producer
-//! disables interrupts around the ring update.
+//! hands each completed report to a decoder from `poll()` (thread context,
+//! IF=1). Boot keyboard/mouse interfaces use `HidKeyboardDecoder` /
+//! `HidMouseDecoder`; generic and composite interfaces use `HidReportMap` +
+//! `HidMapDecoder`, which locates keyboard key arrays and pointer X/Y/button
+//! fields from the HID report descriptor and dispatches reports by report ID
+//! (so one endpoint can carry a keyboard collection and a mouse collection).
+//! The keyboard decoder diffs the key codes against the previous report
+//! (make/break, no key repeat while held); the mouse decoder turns buttons +
+//! signed dx/dy into a `MouseEvent` and drops no-op reports. All decoders are
+//! pure state machines so the self-test can feed synthetic reports through
+//! them. `push_event()` is safe from either an interrupt gate or a thread
+//! context: the producer disables interrupts around the ring update.
 //!
 //! `init(ps2: bool)` flushes stale bytes from the output buffer and makes sure
 //! the controller has port-1 interrupts enabled and translation to set-1
@@ -38,7 +42,7 @@
 //! only USB HID feeds the ring.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
@@ -158,36 +162,48 @@ impl HidKeyboardDecoder {
         let keys = [
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
-        let mut n = 0usize;
-        for &k in self.prev.iter() {
-            if k != 0 && !keys.contains(&k) {
-                if let Some(key) = map_hid_key(k) {
-                    out[n] = KeyEvent {
-                        key,
-                        pressed: false,
-                        source: Source::Usb,
-                    };
-                    n += 1;
-                }
-            }
-        }
-        for (i, &k) in keys.iter().enumerate() {
-            // Skip empty slots, keys that were already held, and duplicates
-            // inside the same report (a malformed device must not double-press).
-            if k != 0 && !self.prev.contains(&k) && !keys[..i].contains(&k) {
-                if let Some(key) = map_hid_key(k) {
-                    out[n] = KeyEvent {
-                        key,
-                        pressed: true,
-                        source: Source::Usb,
-                    };
-                    n += 1;
-                }
-            }
-        }
+        let n = diff_key_codes(&self.prev, &keys, out);
         self.prev = keys;
         n
     }
+}
+
+/// Diff two six-slot key-code arrays and emit make/break events for the
+/// mapped keys. Releases come before presses; returns the number of events
+/// written to `out` (at most `HID_MAX_KEY_EVENTS`). Empty slots (0) and
+/// duplicate usages inside one report are ignored; unmapped usages still
+/// take part in the diff so their release is tracked.
+fn diff_key_codes(
+    prev: &[u8; 6],
+    keys: &[u8; 6],
+    out: &mut [KeyEvent; HID_MAX_KEY_EVENTS],
+) -> usize {
+    let mut n = 0usize;
+    for &k in prev.iter() {
+        if k != 0 && !keys.contains(&k) {
+            if let Some(key) = map_hid_key(k) {
+                out[n] = KeyEvent {
+                    key,
+                    pressed: false,
+                    source: Source::Usb,
+                };
+                n += 1;
+            }
+        }
+    }
+    for (i, &k) in keys.iter().enumerate() {
+        if k != 0 && !prev.contains(&k) && !keys[..i].contains(&k) {
+            if let Some(key) = map_hid_key(k) {
+                out[n] = KeyEvent {
+                    key,
+                    pressed: true,
+                    source: Source::Usb,
+                };
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// USB HID boot mouse report decoder: buttons (bit 0 left, 1 right, 2 middle)
@@ -246,11 +262,14 @@ fn map_hid_key(usage: u8) -> Option<Key> {
 /// and X/Y fields with their size, logical minimum and logical maximum.
 /// X/Y may be relative deltas (mouse) or absolute positions (pointer/tablet,
 /// e.g. VMware interface 0 with logical range 0..=32767). Bit offsets are
-/// counted from the start of the input report; report IDs are not supported
-/// (the parser rejects descriptors that declare one).
+/// counted from the start of the report body; when the descriptor declares
+/// report IDs, `report_id` is the ID byte that prefixes the report and the
+/// body starts after it (a report ID of 0 means no ID prefix).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HidPointerLayout {
-    /// Total size of one input report in bits (rounded up to bytes).
+    /// HID report ID prefix, 0 when the descriptor declares none.
+    pub report_id: u8,
+    /// Total size of one input report body in bits (rounded up to bytes).
     pub report_bits: u16,
     pub buttons_bit: u8,
     pub buttons_count: u8,
@@ -266,6 +285,79 @@ pub struct HidPointerLayout {
     pub absolute: bool,
 }
 
+/// Layout of a keyboard input report parsed from a HID report descriptor:
+/// the key-code array (6 usages of 8 bits in the standard boot layout) and
+/// where it starts inside the report body. Used for generic HID keyboards
+/// and for composite interfaces whose keyboard and pointer collections live
+/// behind separate report IDs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HidKeyboardLayout {
+    /// HID report ID prefix, 0 when the descriptor declares none.
+    pub report_id: u8,
+    /// Total size of one input report body in bits.
+    pub report_bits: u16,
+    /// Bit offset of the first key code inside the report body.
+    pub keys_bit: u8,
+    /// Number of key-code slots (usually 6).
+    pub keys_count: u8,
+    /// Width of one key code in bits (8 in every keyboard seen so far).
+    pub keys_bits: u8,
+}
+
+/// One decoded input report layout: a keyboard or a pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HidReportLayout {
+    Keyboard(HidKeyboardLayout),
+    Pointer(HidPointerLayout),
+}
+
+/// How many report IDs one descriptor may define (keyboard + mouse + extra
+/// feature reports; real devices stay well below this).
+pub const HID_MAX_REPORTS: usize = 8;
+
+/// All decodable input reports of a HID interface, keyed by report ID.
+/// A composite keyboard+mouse interface has one entry per collection (e.g.
+/// report ID 1 = keyboard, report ID 2 = mouse); a plain mouse or keyboard
+/// has a single entry with `report_id == 0`.
+#[derive(Clone, Copy)]
+pub struct HidReportMap {
+    entries: [Option<HidReportLayout>; HID_MAX_REPORTS],
+    len: usize,
+}
+
+/// Working state for one report while parsing a descriptor.
+#[derive(Clone, Copy)]
+struct ReportBuild {
+    id: u8,
+    bits: u16,
+    buttons_bit: u8,
+    buttons_count: u8,
+    have_buttons: bool,
+    /// (bit offset, bit width, logical min, logical max, relative)
+    x: Option<(u8, u8, i32, i32, bool)>,
+    y: Option<(u8, u8, i32, i32, bool)>,
+    keys_bit: u8,
+    keys_count: u8,
+    keys_bits: u8,
+    have_keys: bool,
+}
+
+impl ReportBuild {
+    const EMPTY: Self = Self {
+        id: 0,
+        bits: 0,
+        buttons_bit: 0,
+        buttons_count: 0,
+        have_buttons: false,
+        x: None,
+        y: None,
+        keys_bit: 0,
+        keys_count: 0,
+        keys_bits: 0,
+        have_keys: false,
+    };
+}
+
 /// Largest value an absolute field of `bits` bits can report when the
 /// descriptor declares no usable logical maximum.
 fn abs_field_max(bits: u8, logical_max: i32) -> i32 {
@@ -278,30 +370,28 @@ fn abs_field_max(bits: u8, logical_max: i32) -> i32 {
     }
 }
 
-impl HidPointerLayout {
-    /// Parse a HID report descriptor (HID 1.11 section 6.2.2). Returns the
-    /// layout for a pointer whose X and Y are both relative (mouse) or both
-    /// absolute (pointer/tablet).
+impl HidReportMap {
+    /// Parse a HID report descriptor (HID 1.11 section 6.2.2) into the set of
+    /// decodable input reports. Supports descriptors without report IDs
+    /// (single mouse/keyboard) and composite descriptors with report IDs
+    /// where e.g. report ID 1 is a keyboard collection and report ID 2 a
+    /// pointer collection on the same interrupt-IN endpoint. Returns `None`
+    /// when no keyboard or pointer collection is found.
     pub fn parse(desc: &[u8]) -> Option<Self> {
+        let mut reports = [ReportBuild::EMPTY; HID_MAX_REPORTS];
+        let mut n_reports = 1usize;
+        let mut cur = 0usize;
         let mut i = 0usize;
         let mut usage_page: u16 = 0;
         let mut logical_min: i32 = 0;
         let mut logical_max: i32 = 0;
         let mut report_size: u32 = 0;
         let mut report_count: u32 = 0;
-        let mut report_id: u32 = 0;
         // Local items, reset after every Main item.
         let mut usages = [(0u16, 0u16); 16];
         let mut n_usages = 0usize;
         let mut usage_min: (u16, u16) = (0, 0);
         let mut has_range = false;
-        let mut bit_pos: u32 = 0;
-        let mut buttons_bit: u8 = 0;
-        let mut buttons_count: u8 = 0;
-        let mut have_buttons = false;
-        // (bit offset, bit width, logical min, logical max, relative)
-        let mut x: Option<(u8, u8, i32, i32, bool)> = None;
-        let mut y: Option<(u8, u8, i32, i32, bool)> = None;
 
         while i < desc.len() {
             let b = desc[i];
@@ -339,6 +429,9 @@ impl HidPointerLayout {
                         let data = raw & 1 == 0;
                         let variable = raw & 2 != 0;
                         let relative = raw & 4 != 0;
+                        if report_count > 1024 {
+                            return None;
+                        }
                         for k in 0..report_count {
                             let (page, usage) = if has_range {
                                 (usage_min.0, usage_min.1.wrapping_add(k as u16))
@@ -350,24 +443,26 @@ impl HidPointerLayout {
                                 (usage_page, 0)
                             };
                             let bits = report_size;
+                            let r = &mut reports[cur];
+                            let bit_pos = r.bits as u32;
                             if data && variable && bits > 0 {
                                 if page == 0x09 && (1..=16).contains(&usage) {
-                                    if !have_buttons {
+                                    if !r.have_buttons {
                                         if bit_pos > 255 {
                                             return None;
                                         }
-                                        buttons_bit = bit_pos as u8;
-                                        have_buttons = true;
+                                        r.buttons_bit = bit_pos as u8;
+                                        r.have_buttons = true;
                                     }
-                                    buttons_count =
-                                        buttons_count.saturating_add(bits as u8).min(16);
+                                    r.buttons_count =
+                                        r.buttons_count.saturating_add(bits as u8).min(16);
                                 } else if page == 0x01
                                     && usage == 0x30
-                                    && x.is_none()
+                                    && r.x.is_none()
                                     && bits <= 16
                                     && bit_pos <= 255
                                 {
-                                    x = Some((
+                                    r.x = Some((
                                         bit_pos as u8,
                                         bits as u8,
                                         logical_min,
@@ -376,11 +471,11 @@ impl HidPointerLayout {
                                     ));
                                 } else if page == 0x01
                                     && usage == 0x31
-                                    && y.is_none()
+                                    && r.y.is_none()
                                     && bits <= 16
                                     && bit_pos <= 255
                                 {
-                                    y = Some((
+                                    r.y = Some((
                                         bit_pos as u8,
                                         bits as u8,
                                         logical_min,
@@ -388,8 +483,30 @@ impl HidPointerLayout {
                                         relative,
                                     ));
                                 }
+                            } else if data
+                                && !variable
+                                && bits == 8
+                                && page == 0x07
+                                && !r.have_keys
+                            {
+                                // Keyboard key-code array (Usage Page 0x07,
+                                // Input Array, 8-bit usages). Key codes live
+                                // in the low byte of each field.
+                                if bit_pos > 255 {
+                                    return None;
+                                }
+                                r.keys_bit = bit_pos as u8;
+                                r.keys_count = report_count.min(8) as u8;
+                                r.keys_bits = 8;
+                                r.have_keys = true;
                             }
-                            bit_pos = bit_pos.checked_add(bits)?;
+                            let next = bit_pos.checked_add(bits)?;
+                            // One report body is capped at 64 bytes; larger
+                            // descriptors cannot be buffered by the xHCI slots.
+                            if next > 512 {
+                                return None;
+                            }
+                            r.bits = next as u16;
                         }
                     }
                     // Collection, End Collection, Output and Feature do not
@@ -403,7 +520,28 @@ impl HidPointerLayout {
                     0x01 => logical_min = sval,
                     0x02 => logical_max = sval,
                     0x07 => report_size = raw,
-                    0x08 => report_id = raw,
+                    0x08 => {
+                        // Report ID switches the report the following Input
+                        // items belong to; each ID has its own bit offset.
+                        if raw > 255 {
+                            return None;
+                        }
+                        let id = raw as u8;
+                        let idx = match (0..n_reports).find(|&j| reports[j].id == id) {
+                            Some(j) => j,
+                            None => {
+                                if n_reports >= HID_MAX_REPORTS {
+                                    return None;
+                                }
+                                reports[n_reports] = ReportBuild::EMPTY;
+                                reports[n_reports].id = id;
+                                let j = n_reports;
+                                n_reports += 1;
+                                j
+                            }
+                        };
+                        cur = idx;
+                    }
                     0x09 => report_count = raw,
                     0x0A | 0x0B => return None, // Push/Pop
                     _ => {}
@@ -430,36 +568,148 @@ impl HidPointerLayout {
                 _ => {}
             }
         }
-        if report_id != 0 || bit_pos == 0 || bit_pos > 128 {
-            return None;
-        }
-        let (x_bit, x_bits, x_min, x_lmax, x_rel) = x?;
-        let (y_bit, y_bits, y_min, y_lmax, y_rel) = y?;
-        if x_rel != y_rel || x_bits == 0 || y_bits == 0 {
-            return None;
-        }
-        let absolute = !x_rel;
-        let (x_max, y_max) = if absolute {
-            (abs_field_max(x_bits, x_lmax), abs_field_max(y_bits, y_lmax))
-        } else {
-            (x_lmax, y_lmax)
+
+        let mut map = Self {
+            entries: [None; HID_MAX_REPORTS],
+            len: 0,
         };
-        Some(Self {
-            report_bits: bit_pos as u16,
-            buttons_bit,
-            buttons_count,
-            x_bit,
-            x_bits,
-            x_min,
-            x_max,
-            y_bit,
-            y_bits,
-            y_min,
-            y_max,
-            absolute,
+        for r in reports.iter().take(n_reports) {
+            if r.bits == 0 {
+                continue;
+            }
+            let layout = if let (Some(x), Some(y)) = (r.x, r.y) {
+                if x.4 != y.4 || x.1 == 0 || y.1 == 0 {
+                    None
+                } else {
+                    let absolute = !x.4;
+                    let (x_max, y_max) = if absolute {
+                        (abs_field_max(x.1, x.3), abs_field_max(y.1, y.3))
+                    } else {
+                        (x.3, y.3)
+                    };
+                    Some(HidReportLayout::Pointer(HidPointerLayout {
+                        report_id: r.id,
+                        report_bits: r.bits,
+                        buttons_bit: r.buttons_bit,
+                        buttons_count: r.buttons_count,
+                        x_bit: x.0,
+                        x_bits: x.1,
+                        x_min: x.2,
+                        x_max,
+                        y_bit: y.0,
+                        y_bits: y.1,
+                        y_min: y.2,
+                        y_max,
+                        absolute,
+                    }))
+                }
+            } else if r.have_keys {
+                Some(HidReportLayout::Keyboard(HidKeyboardLayout {
+                    report_id: r.id,
+                    report_bits: r.bits,
+                    keys_bit: r.keys_bit,
+                    keys_count: r.keys_count,
+                    keys_bits: r.keys_bits,
+                }))
+            } else {
+                None
+            };
+            if let Some(layout) = layout {
+                if map.len < HID_MAX_REPORTS {
+                    map.entries[map.len] = Some(layout);
+                    map.len += 1;
+                }
+            }
+        }
+        if map.len == 0 {
+            None
+        } else {
+            Some(map)
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn get(&self, index: usize) -> Option<HidReportLayout> {
+        self.entries.get(index).copied().flatten()
+    }
+
+    pub fn has_keyboard(&self) -> bool {
+        (0..self.len).any(|i| matches!(self.entries[i], Some(HidReportLayout::Keyboard(_))))
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        (0..self.len).any(|i| matches!(self.entries[i], Some(HidReportLayout::Pointer(_))))
+    }
+
+    /// True when the descriptor uses report ID prefixes; reports then start
+    /// with the ID byte and the layout offsets apply to the bytes after it.
+    pub fn uses_report_ids(&self) -> bool {
+        (0..self.len).any(|i| match self.entries[i] {
+            Some(HidReportLayout::Keyboard(k)) => k.report_id != 0,
+            Some(HidReportLayout::Pointer(p)) => p.report_id != 0,
+            None => false,
         })
     }
 
+    /// Largest input report in bytes, including the report ID prefix byte
+    /// when the descriptor declares one.
+    pub fn max_report_len(&self) -> usize {
+        let mut max = 0usize;
+        for i in 0..self.len {
+            let (id, bits) = match self.entries[i] {
+                Some(HidReportLayout::Keyboard(k)) => (k.report_id, k.report_bits),
+                Some(HidReportLayout::Pointer(p)) => (p.report_id, p.report_bits),
+                None => continue,
+            };
+            let bytes = (bits as usize + 7) / 8 + if id != 0 { 1 } else { 0 };
+            if bytes > max {
+                max = bytes;
+            }
+        }
+        max
+    }
+
+    /// Split an input report into (entry index, report body). Reports with
+    /// report IDs are matched by their first byte; descriptors without IDs
+    /// use the single entry at index 0.
+    fn match_report<'a>(&self, report: &'a [u8]) -> Option<(usize, &'a [u8])> {
+        if self.uses_report_ids() {
+            let id = *report.first()?;
+            let idx = (0..self.len).find(|&i| match self.entries[i] {
+                Some(HidReportLayout::Keyboard(k)) => k.report_id == id,
+                Some(HidReportLayout::Pointer(p)) => p.report_id == id,
+                None => false,
+            })?;
+            Some((idx, &report[1..]))
+        } else {
+            Some((0, report))
+        }
+    }
+}
+
+impl HidPointerLayout {
+    /// Parse a HID report descriptor and return its first pointer layout
+    /// (mouse or tablet). Kept as a convenience wrapper for single-report
+    /// descriptors; composite descriptors go through `HidReportMap::parse`.
+    pub fn parse(desc: &[u8]) -> Option<Self> {
+        let map = HidReportMap::parse(desc)?;
+        for i in 0..map.len() {
+            if let Some(HidReportLayout::Pointer(p)) = map.get(i) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn report_len(&self) -> usize {
+        (self.report_bits as usize + 7) / 8
+    }
+}
+
+impl HidKeyboardLayout {
     pub fn report_len(&self) -> usize {
         (self.report_bits as usize + 7) / 8
     }
@@ -488,88 +738,171 @@ fn read_report_field(report: &[u8], bit: usize, bits: usize, signed: bool) -> i3
     }
 }
 
-/// Decoder for a generic HID pointer report (see `HidPointerLayout`).
-/// Relative layouts produce `InputEvent::Mouse` (same `MouseEvent` as the
-/// boot mouse decoder); absolute layouts produce `InputEvent::PointerAbs`
-/// and only emit when the position or buttons actually change, so a device
-/// that reports continuously at its polling interval does not flood the ring.
+/// State of one generic pointer decoder (relative or absolute).
 #[derive(Clone, Copy)]
-pub struct HidPointerDecoder {
-    layout: HidPointerLayout,
+struct PointerState {
     prev_buttons: u8,
     prev_x: i32,
     prev_y: i32,
     have_pos: bool,
 }
 
-impl HidPointerDecoder {
-    pub const fn new(layout: HidPointerLayout) -> Self {
+impl PointerState {
+    const fn new() -> Self {
         Self {
-            layout,
             prev_buttons: 0,
             prev_x: 0,
             prev_y: 0,
             have_pos: false,
         }
     }
+}
 
-    pub fn feed(&mut self, report: &[u8]) -> Option<InputEvent> {
-        if report.len() < self.layout.report_len() {
+/// Decode one pointer report body according to `layout`. Relative layouts
+/// produce `InputEvent::Mouse`; absolute layouts produce
+/// `InputEvent::PointerAbs` and only emit when the position or buttons
+/// actually change, so a device that reports continuously at its polling
+/// interval does not flood the ring.
+fn decode_pointer(
+    layout: &HidPointerLayout,
+    state: &mut PointerState,
+    report: &[u8],
+) -> Option<InputEvent> {
+    if report.len() < layout.report_len() {
+        return None;
+    }
+    let buttons = (read_report_bits(
+        report,
+        layout.buttons_bit as usize,
+        layout.buttons_count as usize,
+    ) as u8)
+        & 0x07;
+    let x = read_report_field(
+        report,
+        layout.x_bit as usize,
+        layout.x_bits as usize,
+        layout.x_min < 0,
+    );
+    let y = read_report_field(
+        report,
+        layout.y_bit as usize,
+        layout.y_bits as usize,
+        layout.y_min < 0,
+    );
+    if layout.absolute {
+        let x = (x - layout.x_min).clamp(0, layout.x_max);
+        let y = (y - layout.y_min).clamp(0, layout.y_max);
+        if state.have_pos
+            && x == state.prev_x
+            && y == state.prev_y
+            && buttons == state.prev_buttons
+        {
             return None;
         }
-        let buttons = (read_report_bits(
-            report,
-            self.layout.buttons_bit as usize,
-            self.layout.buttons_count as usize,
-        ) as u8)
-            & 0x07;
-        let x = read_report_field(
-            report,
-            self.layout.x_bit as usize,
-            self.layout.x_bits as usize,
-            self.layout.x_min < 0,
-        );
-        let y = read_report_field(
-            report,
-            self.layout.y_bit as usize,
-            self.layout.y_bits as usize,
-            self.layout.y_min < 0,
-        );
-        if self.layout.absolute {
-            let x = (x - self.layout.x_min).clamp(0, self.layout.x_max);
-            let y = (y - self.layout.y_min).clamp(0, self.layout.y_max);
-            if self.have_pos
-                && x == self.prev_x
-                && y == self.prev_y
-                && buttons == self.prev_buttons
-            {
-                return None;
-            }
-            self.prev_x = x;
-            self.prev_y = y;
-            self.prev_buttons = buttons;
-            self.have_pos = true;
-            return Some(InputEvent::PointerAbs(AbsPointerEvent {
-                x,
-                y,
-                x_max: self.layout.x_max,
-                y_max: self.layout.y_max,
-                buttons,
-                source: Source::Usb,
-            }));
-        }
-        let dx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let dy = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        if dx == 0 && dy == 0 && buttons == self.prev_buttons {
-            return None;
-        }
-        self.prev_buttons = buttons;
-        Some(InputEvent::Mouse(MouseEvent {
-            dx,
-            dy,
+        state.prev_x = x;
+        state.prev_y = y;
+        state.prev_buttons = buttons;
+        state.have_pos = true;
+        return Some(InputEvent::PointerAbs(AbsPointerEvent {
+            x,
+            y,
+            x_max: layout.x_max,
+            y_max: layout.y_max,
             buttons,
             source: Source::Usb,
-        }))
+        }));
+    }
+    let dx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let dy = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    if dx == 0 && dy == 0 && buttons == state.prev_buttons {
+        return None;
+    }
+    state.prev_buttons = buttons;
+    Some(InputEvent::Mouse(MouseEvent {
+        dx,
+        dy,
+        buttons,
+        source: Source::Usb,
+    }))
+}
+
+/// Decoder for a single generic HID pointer report (see `HidPointerLayout`).
+#[derive(Clone, Copy)]
+pub struct HidPointerDecoder {
+    layout: HidPointerLayout,
+    state: PointerState,
+}
+
+impl HidPointerDecoder {
+    pub const fn new(layout: HidPointerLayout) -> Self {
+        Self {
+            layout,
+            state: PointerState::new(),
+        }
+    }
+
+    pub fn feed(&mut self, report: &[u8]) -> Option<InputEvent> {
+        decode_pointer(&self.layout, &mut self.state, report)
+    }
+}
+
+/// Decoder for a HID interface described by a `HidReportMap`: dispatches
+/// each report by its report ID and decodes keyboard collections into key
+/// events and pointer collections into mouse/pointer events. This is what
+/// lets a composite keyboard+mouse endpoint (report ID 1 = keyboard, report
+/// ID 2 = mouse) drive both input paths from one interrupt-IN endpoint.
+#[derive(Clone, Copy)]
+pub struct HidMapDecoder {
+    map: HidReportMap,
+    kbd_prev: [[u8; 6]; HID_MAX_REPORTS],
+    ptr_state: [PointerState; HID_MAX_REPORTS],
+}
+
+impl HidMapDecoder {
+    pub const fn new(map: HidReportMap) -> Self {
+        Self {
+            map,
+            kbd_prev: [[0; 6]; HID_MAX_REPORTS],
+            ptr_state: [PointerState::new(); HID_MAX_REPORTS],
+        }
+    }
+
+    /// Feed one raw input report (including the report ID byte when the
+    /// descriptor declares report IDs). Key events are written to `out` and
+    /// the count is returned; a pointer event, if any, is returned in the
+    /// second tuple element.
+    pub fn feed(
+        &mut self,
+        report: &[u8],
+        out: &mut [KeyEvent; HID_MAX_KEY_EVENTS],
+    ) -> (usize, Option<InputEvent>) {
+        let Some((idx, body)) = self.map.match_report(report) else {
+            return (0, None);
+        };
+        match self.map.get(idx) {
+            Some(HidReportLayout::Keyboard(layout)) => {
+                if body.len() < layout.report_len() || layout.keys_count == 0 {
+                    return (0, None);
+                }
+                let mut keys = [0u8; 6];
+                let slots = layout.keys_count.min(6) as usize;
+                for i in 0..slots {
+                    keys[i] = read_report_bits(
+                        body,
+                        layout.keys_bit as usize + i * layout.keys_bits as usize,
+                        layout.keys_bits as usize,
+                    ) as u8;
+                }
+                let n = diff_key_codes(&self.kbd_prev[idx], &keys, out);
+                self.kbd_prev[idx] = keys;
+                (n, None)
+            }
+            Some(HidReportLayout::Pointer(layout)) => {
+                let ev = decode_pointer(&layout, &mut self.ptr_state[idx], body);
+                (0, ev)
+            }
+            None => (0, None),
+        }
     }
 }
 
@@ -691,6 +1024,40 @@ static RING: RingCell = RingCell(UnsafeCell::new(Ring {
 /// none`), the IRQ handlers ignore any PS/2 traffic so only USB HID feeds the
 /// ring.
 static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// PS/2 bring-up outcome, kept for the boot-screen input summary (the same
+/// values are reported as `input.ps2_*` keys).
+static PS2_IRQ_OK: AtomicBool = AtomicBool::new(false);
+static PS2_KBD_ACK: AtomicBool = AtomicBool::new(false);
+static PS2_MOUSE_OK: AtomicBool = AtomicBool::new(false);
+/// Diagnostic counters: port-1 bytes delivered to IRQ1 and the first raw
+/// byte, so the console can show whether the 8042 is actually interrupting.
+static PS2_IRQ_HITS: AtomicU32 = AtomicU32::new(0);
+static PS2_FIRST_BYTE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// (irq routed, keyboard scan-enable acknowledged, PS/2 mouse answered).
+pub fn ps2_status() -> (bool, bool, bool) {
+    (
+        PS2_IRQ_OK.load(Ordering::Relaxed),
+        PS2_KBD_ACK.load(Ordering::Relaxed),
+        PS2_MOUSE_OK.load(Ordering::Relaxed),
+    )
+}
+
+/// Number of port-1 bytes handled by the PS/2 keyboard IRQ handler.
+pub fn ps2_irq_hits() -> u32 {
+    PS2_IRQ_HITS.load(Ordering::Relaxed)
+}
+
+/// First raw scancode byte received on IRQ1, if any.
+pub fn ps2_first_byte() -> Option<u8> {
+    let v = PS2_FIRST_BYTE.load(Ordering::Relaxed);
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v as u8)
+    }
+}
 
 /// True once a USB pointer (boot mouse, generic relative pointer or generic
 /// absolute pointer such as VMware's virtual USB mouse) has produced an
@@ -831,26 +1198,43 @@ fn kbd_write_data(byte: u8) -> bool {
 /// (`0xD4` prefix) and check for its ACK (`0xFA`). Every wait is bounded, so
 /// a missing mouse or wedged controller cannot hang boot.
 fn mouse_command(cmd: u8) -> bool {
-    if !kbd_write_cmd(0xD4) || !kbd_write_data(cmd) {
-        return false;
+    for _ in 0..3 {
+        if !kbd_write_cmd(0xD4) || !kbd_write_data(cmd) {
+            return false;
+        }
+        if !wait_output_full() {
+            return false;
+        }
+        let resp = unsafe { inb(KB_DATA) };
+        if resp == 0xFA {
+            return true;
+        }
+        if resp != 0xFE {
+            return false;
+        }
     }
-    if !wait_output_full() {
-        return false;
-    }
-    let resp = unsafe { inb(KB_DATA) };
-    resp == 0xFA
+    false
 }
 
 /// Send one command byte to the keyboard (port 1) and check for its ACK
-/// (`0xFA`). Bounded like `mouse_command`.
+/// (`0xFA`). Bounded like `mouse_command`; a `0xFE` (resend) is retried.
 fn kbd_command(cmd: u8) -> bool {
-    if !kbd_write_data(cmd) {
-        return false;
+    for _ in 0..3 {
+        if !kbd_write_data(cmd) {
+            return false;
+        }
+        if !wait_output_full() {
+            return false;
+        }
+        let resp = unsafe { inb(KB_DATA) };
+        if resp == 0xFA {
+            return true;
+        }
+        if resp != 0xFE {
+            return false;
+        }
     }
-    if !wait_output_full() {
-        return false;
-    }
-    (unsafe { inb(KB_DATA) }) == 0xFA
+    false
 }
 
 /// Prepare the 8042 (keyboard + mouse) and the event ring before IRQ1/IRQ12
@@ -858,6 +1242,11 @@ fn kbd_command(cmd: u8) -> bool {
 /// (`BootConfig::ps2_mode == none`) the controller is left untouched and the
 /// PS/2 IRQ handlers stay inert, simulating a machine without PS/2 devices.
 pub fn init(ps2: bool) {
+    PS2_IRQ_OK.store(false, Ordering::Relaxed);
+    PS2_KBD_ACK.store(false, Ordering::Relaxed);
+    PS2_MOUSE_OK.store(false, Ordering::Relaxed);
+    PS2_IRQ_HITS.store(0, Ordering::Relaxed);
+    PS2_FIRST_BYTE.store(u32::MAX, Ordering::Relaxed);
     if !ps2 {
         reset_ring();
         PS2_ACTIVE.store(false, Ordering::Relaxed);
@@ -880,7 +1269,8 @@ pub fn init(ps2: bool) {
         return;
     }
 
-    // Read-modify-write the 8042 command byte:
+    // Read-modify-write the 8042 command byte and read it back to verify the
+    // write took (some EC-emulated controllers need a retry):
     //   bit 0 = enable IRQ1 (first PS/2 port interrupt) -> set
     //   bit 1 = enable IRQ12 (second PS/2 port interrupt) -> set
     //   bit 4 = disable keyboard clock -> clear
@@ -888,12 +1278,20 @@ pub fn init(ps2: bool) {
     //   bit 6 = translate scancodes to set 1 -> set
     // Every step is bounded; if the controller does not answer we simply move
     // on (no PS/2 devices on this machine).
-    let mut cmd_ok = false;
-    if kbd_write_cmd(0x20) && wait_output_full() {
+    for _ in 0..3 {
+        if !(kbd_write_cmd(0x20) && wait_output_full()) {
+            break;
+        }
         let cmd = unsafe { inb(KB_DATA) };
         let new = (cmd | 0x43) & !0x30;
-        if kbd_write_cmd(0x60) && kbd_write_data(new) {
-            cmd_ok = true;
+        if !(kbd_write_cmd(0x60) && kbd_write_data(new)) {
+            continue;
+        }
+        if kbd_write_cmd(0x20) && wait_output_full() {
+            let back = unsafe { inb(KB_DATA) };
+            if back & 0x43 == 0x43 && back & 0x30 == 0 {
+                break;
+            }
         }
     }
     drain_output();
@@ -902,23 +1300,30 @@ pub fn init(ps2: bool) {
     // from USB may have left the first PS/2 port disabled/clock-stopped.
     // Then enable scanning (0xF4): UEFI firmware can hand off with the
     // keyboard's scan-enable bit cleared, in which case no scancodes ever
-    // arrive even though IRQ1 is wired correctly.
-    let mut kbd_ack = false;
-    if cmd_ok {
-        let _ = kbd_write_cmd(0xAE);
-        let _ = wait_input_empty();
-        drain_output();
-        kbd_ack = kbd_command(0xF4);
-        drain_output();
+    // arrive even though IRQ1 is wired correctly. Attempted even when the
+    // command-byte readback failed: some EC-emulated 8042s accept 0xAE/0xF4
+    // without answering 0x20.
+    let _ = kbd_write_cmd(0xAE);
+    let _ = wait_input_empty();
+    drain_output();
+    let mut kbd_ack = kbd_command(0xF4);
+    if !kbd_ack {
+        // 0xF6 (set defaults) also enables scanning on keyboards that
+        // answer it when 0xF4 is ignored.
+        kbd_ack = kbd_command(0xF6);
     }
+    drain_output();
 
     // Enable the aux port and start mouse data reporting (0xF4). Defaults
     // (100 Hz, 4 counts/mm, 1:1 scaling) are fine for the demo.
-    let mouse_ok = cmd_ok && kbd_write_cmd(0xA8) && mouse_command(0xF4);
+    let mouse_ok = kbd_write_cmd(0xA8) && mouse_command(0xF4);
     drain_output();
 
     reset_ring();
     PS2_ACTIVE.store(true, Ordering::Relaxed);
+    PS2_IRQ_OK.store(true, Ordering::Relaxed);
+    PS2_KBD_ACK.store(kbd_ack, Ordering::Relaxed);
+    PS2_MOUSE_OK.store(mouse_ok, Ordering::Relaxed);
 
     if mouse_ok {
         kprintln!(
@@ -952,6 +1357,13 @@ pub fn on_irq() {
         // Aux byte: handled by IRQ12 (`on_mouse_irq`); drop it here.
         return;
     }
+    PS2_IRQ_HITS.fetch_add(1, Ordering::Relaxed);
+    let _ = PS2_FIRST_BYTE.compare_exchange(
+        u32::MAX,
+        byte as u32,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 
     // Feed the state machine with IF=0, then release the ring borrow before
     // pushing the decoded event (never two live `&mut Ring`).
@@ -1029,7 +1441,7 @@ pub fn selftest() -> Result<()> {
         "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
     );
     kprintln!(
-        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative/absolute pointer layout)"
+        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative/absolute pointer layout, composite report-ID keyboard+pointer map)"
     );
     kprintln!(
         "[kernel] input: PS/2 mouse decoder ok (3-byte packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
@@ -1361,6 +1773,100 @@ fn selftest_inner() -> Result<()> {
     }
     if ptr.feed(&[0x00, 0x00, 0x01, 0x80, 0xff, 0x7f]).is_some() {
         return Err(Error::corrupt("input selftest: short pointer report accepted"));
+    }
+
+    // 5b. Composite keyboard + mouse report descriptor with report IDs
+    //     (e.g. a gaming keyboard whose macro keys report as a mouse):
+    //     report ID 1 = keyboard collection, report ID 2 = mouse collection
+    //     on the same interface. The map parser must find both collections
+    //     and the decoder must dispatch by report ID.
+    let combo_desc: [u8; 111] = [
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15,
+        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+        0x95, 0x05, 0x75, 0x01, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75,
+        0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0, 0x05,
+        0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
+        0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75,
+        0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
+        0x95, 0x02, 0x81, 0x06, 0xc0, 0xc0,
+    ];
+    let combo = match HidReportMap::parse(&combo_desc) {
+        Some(m) => m,
+        None => return Err(Error::corrupt("input selftest: composite descriptor rejected")),
+    };
+    if combo.len() != 2
+        || !combo.has_keyboard()
+        || !combo.has_pointer()
+        || !combo.uses_report_ids()
+        || combo.max_report_len() != 9
+    {
+        return Err(Error::corrupt("input selftest: composite report map mismatch"));
+    }
+    let mut combo_dec = HidMapDecoder::new(combo);
+    let mut kout = [usb_key(Key::Up, false); HID_MAX_KEY_EVENTS];
+    // Report ID 1: modifier 0, reserved 0, W (0x1A) + A (0x04).
+    let (n, ptr) = combo_dec.feed(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0], &mut kout);
+    if n != 2
+        || ptr.is_some()
+        || kout[0] != usb_key(Key::Up, true)
+        || kout[1] != usb_key(Key::Left, true)
+    {
+        return Err(Error::corrupt("input selftest: composite keyboard decode mismatch"));
+    }
+    // Same report again: held keys do not repeat.
+    if combo_dec.feed(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0], &mut kout).0 != 0 {
+        return Err(Error::corrupt("input selftest: composite keyboard repeated a key"));
+    }
+    // Release both keys.
+    let (n, ptr) = combo_dec.feed(&[0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0], &mut kout);
+    if n != 2
+        || ptr.is_some()
+        || kout[0] != usb_key(Key::Up, false)
+        || kout[1] != usb_key(Key::Left, false)
+    {
+        return Err(Error::corrupt("input selftest: composite keyboard release mismatch"));
+    }
+    // Report ID 2: left button, dx = +5, dy = -5.
+    let (n, ptr) = combo_dec.feed(&[0x02, 0x01, 0x05, 0xfb], &mut kout);
+    let want = InputEvent::Mouse(MouseEvent {
+        dx: 5,
+        dy: -5,
+        buttons: 0x1,
+        source: Source::Usb,
+    });
+    if n != 0 || ptr != Some(want) {
+        return Err(Error::corrupt("input selftest: composite pointer decode mismatch"));
+    }
+    // No-op mouse report and an unknown report ID produce nothing.
+    if combo_dec.feed(&[0x02, 0x01, 0x00, 0x00], &mut kout).1.is_some() {
+        return Err(Error::corrupt("input selftest: composite pointer no-op produced an event"));
+    }
+    if combo_dec.feed(&[0x03, 0x01, 0x05, 0xfb], &mut kout) != (0, None) {
+        return Err(Error::corrupt("input selftest: unknown report ID accepted"));
+    }
+    // A single generic keyboard descriptor (no report ID) also parses.
+    let kbd_desc: [u8; 45] = [
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25,
+        0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06,
+        0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
+    ];
+    let kbd_map = match HidReportMap::parse(&kbd_desc) {
+        Some(m) => m,
+        None => return Err(Error::corrupt("input selftest: generic keyboard descriptor rejected")),
+    };
+    if kbd_map.len() != 1 || !kbd_map.has_keyboard() || kbd_map.has_pointer()
+        || kbd_map.uses_report_ids() || kbd_map.max_report_len() != 8
+    {
+        return Err(Error::corrupt("input selftest: generic keyboard map mismatch"));
+    }
+    let mut kbd_map_dec = HidMapDecoder::new(kbd_map);
+    let (n, ptr) = kbd_map_dec.feed(&[0x00, 0x00, 0x16, 0x07, 0, 0, 0, 0], &mut kout);
+    if n != 2
+        || ptr.is_some()
+        || kout[0] != usb_key(Key::Down, true)
+        || kout[1] != usb_key(Key::Right, true)
+    {
+        return Err(Error::corrupt("input selftest: generic keyboard decode mismatch"));
     }
 
     // 6. PS/2 mouse 3-byte packets: 9-bit signed deltas, Y inverted to
