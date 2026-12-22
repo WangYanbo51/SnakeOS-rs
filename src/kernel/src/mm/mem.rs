@@ -298,6 +298,24 @@ pub struct PhysStats {
     pub max_phys_end: u64,
 }
 
+impl crate::arch::paging::PageAlloc for PhysAllocator {
+    fn allocate(&mut self, pages: usize) -> Option<u64> {
+        PhysAllocator::allocate(self, pages)
+    }
+
+    fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64> {
+        PhysAllocator::allocate_aligned(self, pages, align)
+    }
+
+    fn deallocate(&mut self, addr: u64, pages: usize) -> bool {
+        PhysAllocator::deallocate(self, addr, pages)
+    }
+
+    fn free_pages(&self) -> usize {
+        self.stats().free_pages
+    }
+}
+
 impl PhysAllocator {
     /// Build the allocator from the UEFI memory map. Only
     /// `EfiConventionalMemory` becomes usable; `LoaderCode`/`LoaderData`

@@ -34,6 +34,7 @@ mod entry;
 mod error;
 mod fs;
 mod input;
+mod log;
 mod mm;
 mod serial;
 mod task;
@@ -61,16 +62,17 @@ use ui::demo_host::{Info, KernelHost};
 use ui::gfx::Gfx;
 
 // ---------------------------------------------------------------------------
-// Serial logging macros
+// Logging macros
 // ---------------------------------------------------------------------------
+//
+// The macros only call the `log` base (which depends on `core` alone); serial
+// and console output are sinks registered in `kmain`. No layer is forced to
+// reference `ui` because it logs.
 
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let _serial_guard = $crate::serial::SerialGuard::acquire();
-        let _ = core::write!($crate::serial::Serial, $($arg)*);
-        let _ = core::write!($crate::ui::console::ConsoleWriter, $($arg)*);
+        $crate::log::write_fmt(core::format_args!($($arg)*));
     }};
 }
 
@@ -78,10 +80,7 @@ macro_rules! kprint {
 macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
     ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let _serial_guard = $crate::serial::SerialGuard::acquire();
-        let _ = core::writeln!($crate::serial::Serial, $($arg)*);
-        let _ = core::writeln!($crate::ui::console::ConsoleWriter, $($arg)*);
+        $crate::log::write_line(core::format_args!($($arg)*));
     }};
 }
 
@@ -94,20 +93,7 @@ macro_rules! kprintln {
 #[macro_export]
 macro_rules! report {
     ($key:literal, $($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let _serial_guard = $crate::serial::SerialGuard::acquire();
-        let _ = core::writeln!(
-            $crate::serial::Serial,
-            "[report] {}={}",
-            $key,
-            format_args!($($arg)*)
-        );
-        let _ = core::writeln!(
-            $crate::ui::console::ConsoleWriter,
-            "[report] {}={}",
-            $key,
-            format_args!($($arg)*)
-        );
+        $crate::log::report($key, core::format_args!($($arg)*));
     }};
 }
 
@@ -140,6 +126,12 @@ fn fatal(msg: impl core::fmt::Display) -> ! {
 #[no_mangle]
 pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     serial::init();
+    // Log base wiring: IF=0 critical section from the arch layer, then the
+    // two output sinks (serial first, framebuffer console second). Early
+    // lines are buffered by the console grid until `attach()`.
+    log::set_irq_guard(cpu::irq_save, cpu::irq_restore);
+    let _ = log::register_sink(serial::sink);
+    let _ = log::register_sink(ui::console::sink);
     kprintln!();
     kprintln!("==============================================");
     kprintln!(" SnakeOS-rs kernel  (Rust / x86-64 / no_std)");
@@ -355,9 +347,25 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     }
 
     // Interrupt path: everything above ran with IF=0 (paging self-tests rely
-    // on it). Now bring up either the APIC/IOAPIC/LAPIC-timer backend or the
-    // legacy PIC/PIT backend according to `BootConfig::irq_mode`, then enable
-    // interrupts and enter the 60 fps loop.
+    // on it). Wire the consumers to the interrupt layer (assembly point):
+    // timer tick -> monotonic clock + scheduler, IRQ1/IRQ12 -> PS/2 input,
+    // IRQ exit -> scheduler preemption point. `arch` only owns the
+    // controllers, vector pool and EOI. Then bring up either the
+    // APIC/IOAPIC/LAPIC-timer backend or the legacy PIC/PIT backend according
+    // to `BootConfig::irq_mode`, enable interrupts and enter the 60 fps loop.
+    input::init(ps2);
+    if let Err(e) = interrupts::set_timer_hook(on_timer_tick) {
+        fatal(e);
+    }
+    if let Err(e) = interrupts::set_keyboard_handler(input::on_irq) {
+        fatal(e);
+    }
+    if let Err(e) = interrupts::set_mouse_handler(input::on_mouse_irq) {
+        fatal(e);
+    }
+    if let Err(e) = interrupts::set_preempt_hook(thread::preempt_point) {
+        fatal(e);
+    }
     interrupts::init(acpi, interrupts::ModeHint::from_boot(cfg.irq_mode), ps2);
 
     // Optional post-boot action from the boot config (filled in by the loader
@@ -452,6 +460,14 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     ui::console::hide();
     let mut host = KernelHost::new(&mut gfx, cfg, &info);
     snake_demo::run(&mut host)
+}
+
+/// Timer IRQ hook registered with `arch::interrupts`: advance the monotonic
+/// clock, then hand the new tick to the scheduler (wakes sleepers, accounts
+/// time slices). Runs in interrupt context with IF=0.
+fn on_timer_tick() {
+    let now = task::time::advance_tick();
+    thread::on_tick(now);
 }
 
 /// Hold on the boot log (Linux-tty style) until the user presses Enter.

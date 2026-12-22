@@ -11,11 +11,11 @@
 //! screen on demand (F1 in the demo toggles it).
 //!
 //! All entry points are safe to call with interrupts enabled or disabled; the
-//! state is protected by the single-core `irq_save` critical section. Log
-//! macros call it while already holding `SerialGuard` (IF=0).
+//! state is protected by the single-core `irq_save` critical section. The log
+//! layer calls the registered `sink` while already holding its own IF=0
+//! critical section.
 
 use core::cell::UnsafeCell;
-use core::fmt;
 
 use crate::arch::cpu;
 use crate::ui::gfx::Gfx;
@@ -436,12 +436,7 @@ pub fn hide() {
     cpu::irq_restore(was);
 }
 
-/// `fmt::Write` adapter used by `kprint!`/`kprintln!`/`report!`.
-pub struct ConsoleWriter;
-
-impl fmt::Write for ConsoleWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_str(s);
-        Ok(())
-    }
+/// `log` sink: mirror one formatted log piece onto the framebuffer console.
+pub fn sink(s: &str) {
+    write_str(s);
 }

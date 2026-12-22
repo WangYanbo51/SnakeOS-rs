@@ -5,7 +5,7 @@
 这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、没有自己的页表与保护等问题，并把整个工程放进一个 Cargo workspace。
 
 > 文档：
-> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.1，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
+> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.3，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
 > - [docs/REVIEW.md](docs/REVIEW.md)：代码评审与债务清单（P0–P3，基线 `f4e41cf`）
 > - [docs/ROADMAP.md](docs/ROADMAP.md)：路线图、能力对照与逐提交记录
 
@@ -21,9 +21,9 @@ SnakeOS-rs
 │  │             fs/（block/block_cache/partition/vfs/fat32/runtime）
 │  │             input/（PS/2 + USB HID 统一输入核心）
 │  │             mm/（mem/heap/dma） task/（thread/sync/time） ui/（gfx/console/demo_host）
-│  │             serial.rs、entry.rs、error.rs、diag.rs（启动/运行期诊断汇总）、main.rs
+│  │             log.rs（日志/报告底座，仅依赖 core）、serial.rs、entry.rs、error.rs、diag.rs（启动/运行期诊断汇总）、main.rs
 │  └─ demo/      与内核解耦的演示程序 crate（snake-demo，只依赖 Host/Canvas trait）
-├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线）、run-qemu.py（打包 + 启动 + 截图 + 断言）
+├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线）、check_layers.py（模块依赖图守卫）、run-qemu.py（打包 + 启动 + 截图 + 断言）
 ├─ tools/        mkfat.py（纯 Python FAT12/FAT16/FAT32 镜像生成）、mkdisk.py（GPT/MBR 数据盘）、mkbios.py（组装 BIOS stage2 镜像）、mkiso.py（纯 Python ISO-9660 + El Torito + hybrid MBR/GPT）、ppm2png.py、gen_font.py、fetch_qemu.py、fonts/
 ├─ docs/         DESIGN.md、REVIEW.md、ROADMAP.md
 ├─ build/        构建产物（gitignore）：target/、esp.img、SnakeOS.iso、数据盘、报告、截图、日志
@@ -86,7 +86,7 @@ python scripts\run-qemu.py --keys
 
 `scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 跳过 cargo，`-Timeout 45` 调超时）：
 
-- 构建前先跑 **layering guard**：扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录，不得出现 `crate::ui`，`input/` 不得出现 `crate::drivers`，违反立即 FAIL（见 `docs/DESIGN.md` C-LAYER-1）；
+- 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；
 - 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest,disk-write`：自测与写盘是两个正交特性）；
 - 依次跑 **15 条 QEMU 链路**并逐项断言（断言数据只取 `report.json` 的 key/value、退出码、解码事件与截图差，不断言自由日志文案）：
   1. `uefi-disk`：UEFI 磁盘（OVMF + virtio-blk），legacy PIC/PIT
@@ -148,11 +148,11 @@ build/SnakeOS.iso  (ISO-9660 + El Torito + hybrid MBR/GPT)
    - `Gfx::new()`：按 `width × height × 4` 从物理分配器申请 back buffer，`present()` 按 stride 行拷贝；`ui::console` 提供启动日志/控制台文本网格，demo 中按 F1 回放；
    - `heap::init()`：把物理分配器交给内核堆（`alloc` 全局分配器），`Box`/`Vec`/`String` 可用；
    - `thread::init()` + `task::time`：抢占式轮转调度器，每线程 32 KiB 内核栈（`vmem` 专用窗口映射 + guard 页）与 512 字节 `fxsave` 区，支持 `spawn`/`join`/`detach`/`sleep_ms`；60 fps 定时器 tick 驱动抢占；`task::sync` 提供 `SpinLock`/`Mutex`/`Semaphore`/`Completion`；
-   - `arch::acpi` + `arch::apic` + `arch::hpet` + `arch::interrupts`：解析 RSDP→RSDT/XSDT→FADT/MADT/MCFG/HPET 与 DSDT `_S5_`；按 `irq_mode`（`legacy`/`apic`/`auto`）选择 8259 PIC + PIT 或 LAPIC（xAPIC/x2APIC）+ IOAPIC + LAPIC timer；向量 48..=63 为设备/MSI 池，由 `interrupts` 统一分配与注册 handler；ACPI 关机/复位可用；
+   - `arch::acpi` + `arch::apic` + `arch::hpet` + `arch::interrupts`：解析 RSDP→RSDT/XSDT→FADT/MADT/MCFG/HPET 与 DSDT `_S5_`；按 `irq_mode`（`legacy`/`apic`/`auto`）选择 8259 PIC + PIT 或 LAPIC（xAPIC/x2APIC）+ IOAPIC + LAPIC timer；向量 48..=63 为设备/MSI 池，由 `interrupts` 统一分配与注册 handler；timer/PS/2/抢占点由 `main.rs` 注册的 hook 接入（`arch` 不引用 `input`/`task`），ISR 未处理向量只计数（`irq.unhandled`）；ACPI 关机/复位可用；
    - `drivers::pci` + `drivers::device`：PCI 配置空间走 ACPI MCFG ECAM，缺失时回退 legacy 0xCF8/0xCFC；枚举 256 bus × 32 dev × 8 fn，探测 BAR 大小并保存/恢复 command 寄存器，按 `MatchRule` 匹配驱动并统一映射 MMIO BAR（UC/RW/NX）；
    - 内置驱动：`nvme`（NVMe 命名空间读写/flush）、`ahci`（SATA 盘）、`xhci`（xHCI 控制器、端口复位、地址分配、EP0 控制传输、USB 2.0 Hub 枚举与 route string/TT、HID 中断 IN 端点与 boot/report 描述符解码、MSI/MSI-X，USB 大容量存储仅枚举不驱动）、`edu`（QEMU 测试设备，MSI/MSI-X 自测与 DMA 往返）；
    - `input/`：统一输入核心（顶层模块，只依赖 `arch`）：PS/2 8042（IRQ1/IRQ12）与 USB HID 端点把报告解码为统一 `InputEvent`（`KeyEvent`/`MouseEvent`/`AbsPointerEvent`，带 `Source::{Ps2, Usb}`），进入 64 槽有界事件环；PS/2 可在 `ps2_mode = none` 时完全不触碰 8042；
-   - `fs/`：`block`（块设备注册表）→ `block_cache`（写回缓存）→ `partition`（MBR 主分区 / GPT + CRC32）→ `vfs`（路径规范化、`Vfs` trait、`MountTable`）→ `fat32`（只读/读写 FAT32 卷）→ `runtime`（挂载首个 FAT32 卷，提供路径 API；生产构建严格只读，`WRITE_ENABLED = cfg!(feature = "selftest")`）；
+   - `fs/`：`block`（块设备注册表）→ `block_cache`（写回缓存）→ `partition`（MBR 主分区 / GPT + CRC32）→ `vfs`（路径规范化、`Vfs` trait、`MountTable`）→ `fat32`（只读/读写 FAT32 卷）→ `runtime`（挂载首个 FAT32 卷，提供路径 API；生产构建严格只读，`WRITE_ENABLED = cfg!(feature = "disk-write")`）；
    - `kmain` 收尾：开中断 → （仅 `selftest` 构建）跑各子系统自测 → `drivers::init()` 启动 NVMe/AHCI/xHCI → `partition::probe_all()` → `runtime::mount()` → 打印启动控制台并等待 Enter → 进入 `snake-demo` 主循环（F1 切回启动日志控制台）。
 
 ## Boot ABI（`src/boot-abi/`）
@@ -180,7 +180,7 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 
 ## 已验证
 
-- `scripts\check.ps1`：layering guard 通过；`selftest` 与生产 kernel 0 警告；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
+- `scripts\check.ps1`：layering guard（`check_layers.py`：42 文件、13 模块、38 边、无环）通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
 - `scripts\make-iso.ps1`：生成生产 ISO `build/SnakeOS.iso`（无 `selftest` 特性，严格只读挂载 FAT32，不写盘、不 flush；ISO 内不含自测报告）；
 - 真机验证：UEFI 路径已在实机上启动并进入 demo（PS/2 与 USB 键盘；USB Hub 下游鼠标枚举已在 QEMU 回归覆盖，实机复测待确认，日志线索见 `docs/ROADMAP.md`）；`docs/REVIEW.md` 记录了当前代码评审的遗留债务与修复顺序。
 
@@ -193,4 +193,4 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 - 输入：键码模型只有 `Up/Down/Left/Right/Enter/F1`（无修饰键、LED 与完整 usage 表，P3-6）；USB Hub 最深 3 级，SuperSpeed Hub 下游端口跳过；无 HIDI2C 触控板与 USB 大容量存储驱动（后者仅枚举）。
 - I/O 等待：NVMe/AHCI/xHCI 目前以 `device::wait_until` 的 1 ms 轮询为主，MSI/MSI-X 与 `Completion` 尚未接入等待闭环（P1-3）；同步原语等待队列与 `join` 仍可优化（P1-4）。
 - 内存：`PhysAllocator` 最多 64 个区域，超限静默丢弃（P1-8）；back buffer 等连续物理页分配无分块降级；页清零责任未统一（P2-3）；`heap::with_phys` 与堆分配共享 `UnsafeCell<Heap>`（P1-1）。
-- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6）与 `docs/REVIEW.md`（P0–P3）；下一步按 REVIEW 的修复顺序推进：P0-2（写盘策略解耦、诊断/`edu` 门控）→ P0-1（独立 `log` 底座 + 加固 layering guard）→ P1-1/P1-2 → P0-4（拆 `xhci.rs`/`input/mod.rs`）等，之后进入用户态与系统调用阶段。
+- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6）与 `docs/REVIEW.md`（P0–P3）；P0-1 已修复（独立 `log` 底座、中断注册 hook、`PageAlloc` trait、真实依赖图守卫），P0-2 已部分修复（剩余 crate 级 `allow(dead_code)` 与生产诊断输出）；下一步按 REVIEW 的修复顺序推进：P0-2 剩余项 → P1-1/P1-2 → P0-4（拆 `xhci.rs`/`input/mod.rs`）等，之后进入用户态与系统调用阶段。

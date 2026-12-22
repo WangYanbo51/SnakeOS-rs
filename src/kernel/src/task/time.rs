@@ -4,56 +4,31 @@
 //! - modern backend: LAPIC timer (periodic, 1000 Hz) on vector 32, calibrated
 //!   against the HPET main counter (or the ACPI PM timer as fallback).
 //!
-//! Both backends call `on_tick()` from their interrupt handler, which bumps an
-//! `AtomicU64` and hands the new tick count to the scheduler (`thread::on_tick`
-//! wakes expired sleepers and accounts the running thread's time slice; no
-//! printing, no allocation). `sleep_ticks`/`sleep_ms`/`wait_until_us` block the
-//! calling thread on the scheduler's sleep list instead of busy-waiting, so
-//! other threads (or the idle thread) run while it waits.
+//! Both backends are programmed by `arch::interrupts` (PIC/PIT or
+//! LAPIC/IOAPIC) and call a registered timer hook with IF=0, which bumps an
+//! `AtomicU64` (`advance_tick`) and hands the new tick count to the scheduler
+//! (`thread::on_tick` wakes expired sleepers and accounts the running
+//! thread's time slice; no printing, no allocation).
+//! `sleep_ticks`/`sleep_ms`/`wait_until_us` block the calling thread on the
+//! scheduler's sleep list instead of busy-waiting, so other threads (or the
+//! idle thread) run while it waits.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::apic::{self, TimerInfo};
-use crate::arch::cpu::outb;
-use crate::error::Result;
-
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
-/// LAPIC timer calibrated to 1000 interrupts/s).
-pub const TICK_HZ: u64 = 1_000;
-/// PIT input clock (14.31818 MHz / 12).
-const PIT_BASE_HZ: u64 = 1_193_182;
+/// LAPIC timer calibrated to 1000 interrupts/s). Owned by the interrupt layer.
+pub use crate::arch::interrupts::TICK_HZ;
+
 const US_PER_TICK: u64 = 1_000_000 / TICK_HZ;
 
 /// Main loop cadence: 60 frames per second.
 pub const FRAME_HZ: u64 = 60;
 
-const PIT_CH0: u16 = 0x40;
-const PIT_CMD: u16 = 0x43;
-
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Program PIT channel 0 in mode 3 (square wave) at `TICK_HZ`. IRQ0 must be
-/// unmasked on the PIC for ticks to arrive; interrupts may still be disabled
-/// here because the pending IRQ stays latched until `sti`.
-pub fn init_pit() {
-    let divisor = (PIT_BASE_HZ + TICK_HZ / 2) / TICK_HZ;
-    // SAFETY: port I/O in ring 0 during single-threaded init.
-    unsafe {
-        outb(PIT_CMD, 0x36); // channel 0, lobyte/hibyte, mode 3, binary
-        outb(PIT_CH0, (divisor & 0xFF) as u8);
-        outb(PIT_CH0, ((divisor >> 8) & 0xFF) as u8);
-    }
-}
-
-/// Start the LAPIC timer in periodic mode at `TICK_HZ`. Calibration and
-/// programming live in `apic.rs`; this is the clock abstraction's entry point.
-pub fn init_lapic_timer() -> Result<TimerInfo> {
-    apic::start_periodic_timer(TICK_HZ)
-}
-
-/// Advance the monotonic tick counter once (called from the timer IRQ with
-/// IF=0) and return the new tick count. The scheduler hook is invoked by the
-/// interrupt layer, keeping the clock free of scheduler dependencies.
+/// Advance the monotonic tick counter once (called from the timer hook with
+/// IF=0) and return the new tick count. The scheduler is woken by the same
+/// hook, keeping the clock free of scheduler dependencies.
 #[inline]
 pub fn advance_tick() -> u64 {
     TICKS.fetch_add(1, Ordering::Relaxed) + 1

@@ -25,9 +25,8 @@ use boot_abi::PAGE_SIZE;
 use crate::arch::cpu;
 use crate::error::{Error, Result};
 use crate::kprintln;
-use crate::mm::mem::PhysAllocator;
 use crate::arch::paging::{
-    self, phys_to_virt, PTE_HUGE_PAT, PTE_NX, PTE_PAT, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
+    self, phys_to_virt, PageAlloc, PTE_HUGE_PAT, PTE_NX, PTE_PAT, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
     PTE_USER, PTE_WRITABLE,
 };
 
@@ -179,7 +178,7 @@ fn alloc_va(pages: usize) -> Option<u64> {
 /// Map `len` bytes at a fixed page-aligned virtual address `va` to page-aligned
 /// physical `paddr` with `flags`.
 pub fn map_at(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     va: u64,
     paddr: u64,
@@ -207,7 +206,7 @@ pub fn map_at(
 /// the virtual address corresponding to `paddr` (handles non-page-aligned
 /// `paddr` by returning the matching offset inside the mapped pages).
 pub fn map_mmio(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     paddr: u64,
     len: u64,
@@ -240,7 +239,7 @@ pub fn map_mmio(
 
 /// Unmap a range previously mapped with `map_mmio` / `map_at`.
 pub fn unmap(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     va: u64,
     len: u64,
@@ -284,7 +283,7 @@ pub fn query(root: u64, va: u64) -> Option<Mapping> {
 // Self-test
 // ---------------------------------------------------------------------------
 
-pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<()> {
+pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
     // ---- 1. Double mapping ------------------------------------------------
     let p = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: page alloc failed"))?;
     let va1 = VM_TEST_BASE;
@@ -539,11 +538,11 @@ pub fn selftest(phys: &mut PhysAllocator, root: u64) -> Result<()> {
     if !phys.deallocate(sub_phys, 1) {
         return Err(Error::corrupt("vmem selftest: sub page free failed"));
     }
-    let before_free = phys.stats().free_pages;
+    let before_free = phys.free_pages();
     if !paging::merge_2m(phys, root, va_huge) {
         return Err(Error::corrupt("vmem selftest: merge_2m failed"));
     }
-    let after_free = phys.stats().free_pages;
+    let after_free = phys.free_pages();
     if after_free != before_free + 1 {
         return Err(Error::corrupt("vmem selftest: merge did not reclaim page-table page"));
     }

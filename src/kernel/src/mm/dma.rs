@@ -353,11 +353,19 @@ pub fn selftest() -> Result<()> {
     kprintln!("[kernel] dma: buffer ok (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)");
     crate::report!("dma.buffer", "ok");
 
-    // ---- Real DMA round-trip through QEMU edu (skipped if absent) ---------
-    crate::drivers::edu::dma_selftest()?;
-
+    // The device DMA round-trip through QEMU edu lives in
+    // `drivers::edu::dma_selftest()` and is invoked from `drivers::selftest()`
+    // (keeps `mm` free of any `drivers` dependency, even in selftest builds).
     if free_pages()? != baseline {
-        return Err(Error::corrupt("dma: pool not balanced after edu DMA test"));
+        return Err(Error::corrupt("dma: pool not balanced after self-test"));
     }
     Ok(())
+}
+
+/// Snapshot of the DMA pool accounting: `(free physical pages, live buffers)`.
+/// Used by `drivers::selftest()` to verify the edu DMA round-trip returns
+/// every page and buffer it took.
+#[cfg(feature = "selftest")]
+pub(crate) fn pool_snapshot() -> Result<(usize, usize)> {
+    Ok((free_pages()?, live_buffers()))
 }

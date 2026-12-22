@@ -17,10 +17,12 @@ param(
 # compared by key/value), plus QEMU/runner exit codes, decoded key events and
 # screenshot pixel diffs. Free-form `[kernel]` log prose is never asserted on.
 #
-# Before building, a layering guard scans the kernel sources: arch/, drivers/,
-# fs/, mm/, task/ and input/ must not reference `crate::ui`, and input/ must
-# not reference `crate::drivers` (dependency direction is one-way; see
-# docs/DESIGN.md). A violation fails the run immediately.
+# Before building, a layering guard (`scripts/check_layers.py`) builds the
+# top-level module dependency graph from crate::/$crate:: paths, brace
+# imports, crate-root `use mod::` imports and macro bodies, then checks it
+# against the dependency table in docs/DESIGN.md (C-LAYER-1): allowed edges
+# only, drivers -> fs limited to fs::block, macros only expand to $crate::log,
+# and the graph must be acyclic. A violation fails the run immediately.
 #
 # Modes:
 #   1. uefi-disk    : UEFI disk image (OVMF + virtio-blk), legacy PIC/PIT
@@ -169,29 +171,19 @@ $timeoutText = $Timeout.ToString([System.Globalization.CultureInfo]::InvariantCu
 
 Push-Location $root
 try {
-    # Layering guard: lower layers must not depend on the UI layer, and the
-    # input core must not depend on drivers or UI (drivers feed it events, UI
-    # consumes them). Keeps the module DAG one-way as described in
-    # docs/DESIGN.md.
-    $layerViolations = @()
-    foreach ($layer in @("arch", "drivers", "fs", "mm", "task", "input")) {
-        $dir = Join-Path $root "src\kernel\src\$layer"
-        Get-ChildItem -Path $dir -Recurse -Filter *.rs | ForEach-Object {
-            $rel = $_.FullName.Substring($root.Length + 1)
-            if (Select-String -Path $_.FullName -Pattern 'crate::ui\b' -Quiet) {
-                $layerViolations += "$rel -> ui"
-            }
-            if ($layer -eq "input" -and (Select-String -Path $_.FullName -Pattern 'crate::drivers\b' -Quiet)) {
-                $layerViolations += "$rel -> drivers"
-            }
-        }
-    }
-    if ($layerViolations.Count -gt 0) {
-        Write-Host "[baseline] FAIL: source layering violations:"
-        $layerViolations | ForEach-Object { Write-Host ("  " + $_) }
+    # Layering guard: build the real top-level module dependency graph
+    # (crate::/$crate:: paths, brace imports, crate-root `use mod::`, macro
+    # bodies) and check it against the dependency table in docs/DESIGN.md
+    # (C-LAYER-1): allowed edges only, drivers -> fs limited to fs::block,
+    # macros may only expand to $crate::log, and the graph must be acyclic.
+    $layerScript = Join-Path $root "scripts\check_layers.py"
+    $layerOut = & $pyExe @($layerScript) 2>&1 | ForEach-Object { "$_" }
+    $layerCode = $LASTEXITCODE
+    $layerOut | ForEach-Object { Write-Host $_ }
+    if ($layerCode -ne 0) {
+        Write-Host "[baseline] FAIL: source layering violations (see above)"
         exit 1
     }
-    Write-Host "[baseline] layering ok: no arch/drivers/fs/mm/task/input -> ui references"
 
     if (-not $SkipBuild) {
         Write-Host "[baseline] building snake-loader (x86_64-unknown-uefi)..."

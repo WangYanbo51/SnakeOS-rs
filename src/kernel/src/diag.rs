@@ -63,6 +63,13 @@ pub fn boot_summary(acpi: &AcpiInfo) {
         crate::arch::apic::lapic_id()
     );
     xhci::dump_input();
+    let dropped = crate::log::dropped();
+    if dropped != 0 {
+        kprintln!(
+            "[kernel] log: {} line(s) dropped before a sink was registered",
+            dropped
+        );
+    }
 }
 
 /// Print any new HID samples once. Cheap when nothing new arrived.

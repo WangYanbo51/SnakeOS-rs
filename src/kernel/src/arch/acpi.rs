@@ -19,8 +19,7 @@ use boot_abi::PAGE_SIZE;
 
 use crate::arch::cpu;
 use crate::arch::hpet;
-use crate::mm::mem::PhysAllocator;
-use crate::arch::paging;
+use crate::arch::paging::{self, PageAlloc};
 use crate::kprintln;
 use crate::error::{Error, Result};
 
@@ -205,7 +204,7 @@ unsafe fn checksum_ok(addr: u64, len: usize) -> bool {
     sum == 0
 }
 
-fn map_range(phys: &mut PhysAllocator, root: u64, addr: u64, len: u64) -> Result<()> {
+fn map_range(phys: &mut dyn PageAlloc, root: u64, addr: u64, len: u64) -> Result<()> {
     let end = addr.checked_add(len).ok_or(Error::corrupt("ACPI table address overflow"))?;
     paging::map_extra(phys, root, addr, end, false)?;
     Ok(())
@@ -414,7 +413,7 @@ fn parse_aml_int(bytes: &[u8], i: &mut usize) -> Option<u8> {
 /// Discover and parse ACPI tables. Never fails the boot: a missing or corrupt
 /// RSDP simply leaves `info().present == false` (and the legacy PIC/PIT path
 /// remains available). With `IF=0` during the whole call.
-pub fn init(phys: &mut PhysAllocator, rsdp_addr: u64, root: u64) -> &'static AcpiInfo {
+pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static AcpiInfo {
     // SAFETY: single-threaded init with interrupts disabled.
     let info = unsafe { &mut *INFO.0.get() };
     *info = AcpiInfo::EMPTY;

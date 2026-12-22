@@ -17,25 +17,40 @@
 //!
 //! Both backends share the IDT gates 32..63 and the `irq_dispatch` entry
 //! point; the stubs in `cpu.rs` save the full register + FPU state and
-//! handlers must not draw, print normal logs or allocate. Vectors 48..=63 form
-//! the device/MSI pool: this module owns both the allocation bitmap and the
+//! handlers must not draw, print or allocate. Vectors 48..=63 form the
+//! device/MSI pool: this module owns both the allocation bitmap and the
 //! handler table, and drivers take a vector with `alloc_vector_with_handler`
 //! / give it back with `free_vector_with_handler`. The IDT gates 48..63 are
 //! installed by `cpu::init` next to the legacy lines.
 //!
-//! The timer IRQ advances `time::advance_tick()` and then calls
-//! `thread::on_tick(now)` from here, so `time` never depends on `thread`.
+//! Dispatch is registration-only: the timer tick, PS/2 keyboard/mouse lines
+//! and the IRQ-exit preemption point are hooks registered by the assembly
+//! point (`main.rs`) via `set_timer_hook` / `set_keyboard_handler` /
+//! `set_mouse_handler` / `set_preempt_hook`. `arch` only owns the interrupt
+//! controllers, the vector pool and EOI; it does not reference `input` or
+//! `task`. Unhandled vectors are counted (never printed from an ISR) and can
+//! be inspected through `unhandled_irqs` / `last_unhandled_vector`.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::apic;
 use crate::arch::cpu::{self, inb, outb, ExceptionFrame};
-use crate::input;
-use crate::task::sync::SpinLock;
-use crate::task::time;
-use crate::kprintln;
 use crate::error::{Error, Result};
+use crate::kprintln;
+
+/// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
+/// LAPIC timer calibrated to 1000 interrupts/s). The monotonic clock in
+/// `task::time` shares this constant.
+pub const TICK_HZ: u64 = 1_000;
+/// PIT input clock (14.31818 MHz / 12).
+const PIT_BASE_HZ: u64 = 1_193_182;
+const PIT_CH0: u16 = 0x40;
+const PIT_CMD: u16 = 0x43;
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -63,11 +78,142 @@ pub const VECTOR_BASE: u8 = 48;
 /// Number of vectors in the device/MSI pool (48..=63).
 pub const VECTOR_COUNT: u8 = 16;
 
+/// Small IRQ-safe lock owned by `arch` (the task layer's `SpinLock` tracks
+/// scheduler lock depth, which is an upper-layer concern). Interrupts are
+/// disabled for the critical section; on a single core contention cannot
+/// happen, the flag only documents the exclusion.
+struct IrqLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the value is only reachable through a guard that holds IF=0 and the
+// lock flag.
+unsafe impl<T> Sync for IrqLock<T> {}
+
+impl<T> IrqLock<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    fn lock(&self) -> IrqLockGuard<'_, T> {
+        let was_enabled = cpu::irq_save();
+        while self.locked.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        IrqLockGuard {
+            lock: self,
+            was_enabled,
+        }
+    }
+}
+
+struct IrqLockGuard<'a, T> {
+    lock: &'a IrqLock<T>,
+    was_enabled: bool,
+}
+
+impl<T> Deref for IrqLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: lock flag held with IF=0.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for IrqLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: lock flag held with IF=0.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for IrqLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        cpu::irq_restore(self.was_enabled);
+    }
+}
+
 /// Device handlers indexed by vector number; only 48..=63 are ever populated.
-static VECTOR_HANDLERS: SpinLock<[Option<fn()>; 64]> = SpinLock::new([None; 64]);
+static VECTOR_HANDLERS: IrqLock<[Option<fn()>; 64]> = IrqLock::new([None; 64]);
 /// Bit `i` set = vector `VECTOR_BASE + i` is allocated (owned by `interrupts`,
 /// never by drivers or the device model).
-static VECTOR_BITS: SpinLock<u16> = SpinLock::new(0);
+static VECTOR_BITS: IrqLock<u16> = IrqLock::new(0);
+
+// Registered consumers (0 = not registered yet). `arch` never names `input`
+// or `task`; the assembly point wires them in before interrupts are enabled.
+static TIMER_HOOK: AtomicUsize = AtomicUsize::new(0);
+static KEYBOARD_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static PREEMPT_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Unexpected / unhandled vectors seen by the ISR (no printing in ISR).
+static UNHANDLED_IRQS: AtomicU32 = AtomicU32::new(0);
+static LAST_UNHANDLED: AtomicU64 = AtomicU64::new(0);
+
+fn register_hook(slot: &AtomicUsize, hook: fn(), conflict: &'static str) -> Result<()> {
+    slot.compare_exchange(0, hook as usize, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| Error::conflict(conflict))
+}
+
+/// Register the timer tick hook (called on vector 32 / IRQ0 before EOI).
+pub fn set_timer_hook(hook: fn()) -> Result<()> {
+    register_hook(&TIMER_HOOK, hook, "irq: timer hook already registered")
+}
+
+/// Register the PS/2 keyboard handler (vector 33 on APIC, IRQ1 on PIC).
+pub fn set_keyboard_handler(handler: fn()) -> Result<()> {
+    register_hook(
+        &KEYBOARD_HANDLER,
+        handler,
+        "irq: keyboard handler already registered",
+    )
+}
+
+/// Register the PS/2 mouse handler (vector 34 on APIC, IRQ12 on PIC).
+pub fn set_mouse_handler(handler: fn()) -> Result<()> {
+    register_hook(
+        &MOUSE_HANDLER,
+        handler,
+        "irq: mouse handler already registered",
+    )
+}
+
+/// Register the hook run at the end of every IRQ (after EOI, IF=0), used by
+/// the scheduler as its preemption point.
+pub fn set_preempt_hook(hook: fn()) -> Result<()> {
+    register_hook(&PREEMPT_HOOK, hook, "irq: preempt hook already registered")
+}
+
+#[inline]
+fn call_hook(slot: &AtomicUsize) {
+    let raw = slot.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: slots only ever receive `fn()` pointers from the setters.
+        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(raw) };
+        hook();
+    }
+}
+
+#[inline]
+fn note_unhandled(vector: u64) {
+    UNHANDLED_IRQS.fetch_add(1, Ordering::Relaxed);
+    LAST_UNHANDLED.store(vector, Ordering::Relaxed);
+}
+
+/// Number of unexpected or unhandled interrupt vectors seen so far.
+pub fn unhandled_irqs() -> u32 {
+    UNHANDLED_IRQS.load(Ordering::Relaxed)
+}
+
+/// Vector of the most recent unexpected/unhandled interrupt.
+pub fn last_unhandled_vector() -> u64 {
+    LAST_UNHANDLED.load(Ordering::Relaxed)
+}
 
 /// Requested interrupt backend, carried in `BootConfig::irq_mode`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,20 +432,24 @@ fn pic_eoi(irq: u64) {
     }
 }
 
-/// One timer interrupt: advance the monotonic clock, then hand the new tick
-/// to the scheduler (`on_tick` wakes sleepers and accounts time slices).
-#[inline]
-fn on_timer_irq() {
-    let now = time::advance_tick();
-    crate::task::thread::on_tick(now);
+/// Program PIT channel 0 in mode 3 (square wave) at [`TICK_HZ`]. IRQ0 must be
+/// unmasked on the PIC for ticks to arrive; interrupts may still be disabled
+/// here because the pending IRQ stays latched until `sti`.
+fn init_pit() {
+    let divisor = (PIT_BASE_HZ + TICK_HZ / 2) / TICK_HZ;
+    // SAFETY: port I/O in ring 0 during single-threaded init.
+    unsafe {
+        outb(PIT_CMD, 0x36); // channel 0, lobyte/hibyte, mode 3, binary
+        outb(PIT_CH0, (divisor & 0xFF) as u8);
+        outb(PIT_CH0, ((divisor >> 8) & 0xFF) as u8);
+    }
 }
 
-/// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask
-/// IRQ0 (+ IRQ1/IRQ12 when PS/2 is enabled).
+/// Legacy backend: PIC remap -> PIT -> unmask IRQ0 (+ IRQ1/IRQ12 when PS/2
+/// is enabled).
 fn init_legacy(ps2: bool) {
     remap_pic();
-    time::init_pit();
-    input::init(ps2);
+    init_pit();
     unmask(0); // IRQ0: 8254 PIT
     if ps2 {
         unmask(1); // IRQ1: PS/2 keyboard
@@ -309,17 +459,17 @@ fn init_legacy(ps2: bool) {
     if ps2 {
         kprintln!(
             "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0/IRQ1/IRQ12",
-            time::TICK_HZ
+            TICK_HZ
         );
     } else {
         kprintln!(
             "[kernel] irq: PIC remapped to 0x20/0x28, PIT {} Hz, unmask IRQ0 (PS/2 disabled)",
-            time::TICK_HZ
+            TICK_HZ
         );
     }
     crate::report!("irq.backend", "pic");
     crate::report!("irq.pic_remap", "1");
-    crate::report!("irq.pit_hz", "{}", time::TICK_HZ);
+    crate::report!("irq.pit_hz", "{}", TICK_HZ);
 }
 
 /// Modern backend: mask 8259 -> LAPIC + IOAPIC -> route ISA IRQ1/IRQ12 (when
@@ -357,14 +507,13 @@ fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
     } else {
         (None, None)
     };
-    let timer = match time::init_lapic_timer() {
+    let timer = match apic::start_periodic_timer(TICK_HZ) {
         Ok(t) => t,
         Err(e) => {
             apic::shutdown();
             return Err(e);
         }
     };
-    input::init(ps2);
     BACKEND.store(BACKEND_APIC, Ordering::Relaxed);
 
     kprintln!(
@@ -394,7 +543,7 @@ fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
         "[kernel] apic: LAPIC timer calibrated {} counts/ms via {}, divider 16, periodic {} Hz on vector {}",
         timer.counts_per_ms,
         timer.source,
-        time::TICK_HZ,
+        TICK_HZ,
         apic::TIMER_VECTOR
     );
     crate::report!("irq.backend", "apic");
@@ -410,7 +559,7 @@ fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
     }
     crate::report!("irq.timer_counts_per_ms", "{}", timer.counts_per_ms);
     crate::report!("irq.timer_source", "{}", timer.source);
-    crate::report!("irq.timer_hz", "{}", time::TICK_HZ);
+    crate::report!("irq.timer_hz", "{}", TICK_HZ);
     Ok(())
 }
 
@@ -462,24 +611,25 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
         Backend::Pic => dispatch_pic(vector),
     }
     // Preemption point: the EOI has been sent and IF is still 0 (interrupt
-    // gate). If the timer tick asked for a reschedule, switch threads here;
-    // the interrupted thread's IRQ frame stays on its own stack.
-    crate::task::thread::preempt_point();
+    // gate). If the timer tick asked for a reschedule, the scheduler hook
+    // switches threads here; the interrupted thread's IRQ frame stays on its
+    // own stack.
+    call_hook(&PREEMPT_HOOK);
 }
 
 /// APIC backend dispatch: the vector identifies the source directly.
 fn dispatch_apic(vector: u64) {
     match vector {
         VECTOR_TIMER => {
-            on_timer_irq();
+            call_hook(&TIMER_HOOK);
             apic::eoi();
         }
         VECTOR_KEYBOARD => {
-            input::on_irq();
+            call_hook(&KEYBOARD_HANDLER);
             apic::eoi();
         }
         VECTOR_MOUSE => {
-            input::on_mouse_irq();
+            call_hook(&MOUSE_HANDLER);
             apic::eoi();
         }
         VECTOR_SPURIOUS => {
@@ -492,18 +642,12 @@ fn dispatch_apic(vector: u64) {
             };
             match handler {
                 Some(f) => f(),
-                None => kprintln!(
-                    "[kernel] irq: no handler registered for vector {} (APIC), ignoring",
-                    v
-                ),
+                None => note_unhandled(v),
             }
             apic::eoi();
         }
         _ => {
-            kprintln!(
-                "[kernel] irq: unexpected vector {} (APIC), ignoring",
-                vector
-            );
+            note_unhandled(vector);
             apic::eoi();
         }
     }
@@ -517,15 +661,15 @@ fn dispatch_pic(vector: u64) {
     let irq = vector - IRQ_BASE;
     match irq {
         0 => {
-            on_timer_irq();
+            call_hook(&TIMER_HOOK);
             pic_eoi(0);
         }
         1 => {
-            input::on_irq();
+            call_hook(&KEYBOARD_HANDLER);
             pic_eoi(1);
         }
         12 => {
-            input::on_mouse_irq();
+            call_hook(&MOUSE_HANDLER);
             pic_eoi(12);
         }
         7 => {
@@ -552,13 +696,9 @@ fn dispatch_pic(vector: u64) {
             }
         }
         _ => {
-            // Unexpected vector: report, mask the line, acknowledge. This is
-            // the only place an IRQ handler prints anything.
-            kprintln!(
-                "[kernel] irq: unexpected vector {} (IRQ{}), masking line",
-                vector,
-                irq
-            );
+            // Unexpected vector: count it, mask the line, acknowledge. No
+            // printing from interrupt context (C-LAYER-3).
+            note_unhandled(vector);
             mask(irq);
             pic_eoi(irq);
         }
@@ -628,5 +768,9 @@ pub fn selftest() -> Result<()> {
     crate::report!("irq.vectors", "ok");
     crate::report!("irq.vector_base", "{}", VECTOR_BASE);
     crate::report!("irq.vector_count", "{}", VECTOR_COUNT);
+    crate::report!("irq.unhandled", "{}", unhandled_irqs());
+    if unhandled_irqs() != 0 {
+        crate::report!("irq.last_unhandled_vector", "{}", last_unhandled_vector());
+    }
     Ok(())
 }

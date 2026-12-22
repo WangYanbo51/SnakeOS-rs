@@ -5,6 +5,7 @@
 > 规模：`src/` 约 29,800 行（内核约 25,850 行、40 个 `.rs` 文件；整个 `src/` 共 49 个 `.rs` 文件）。
 > 方法：阅读模块顶层结构，扫描模块间 `use crate::` 依赖边、全局 `static`、`unsafe`/`UnsafeCell`、`selftest` 分布、宏展开路径与回归脚本守卫。
 > 文档同步（2026-12-22）：与 `docs/DESIGN.md` v0.2.1 及代码现状对齐——修正对 DESIGN 的引用与统计口径（15 条 QEMU 链路 + 2 条 ACPI 动作、日志宏 242 处、`let _`/`unwrap_or` 94 处、局部 `allow(dead_code)` 26 处），P1-10 随 README/DESIGN 重写关闭。
+> 修复同步（2026-12-22）：P0-2 部分修复（`disk-write` 独立特性、测试设施门控、`diag.rs`）；P0-1 已修复（`log.rs` 底座、中断注册 hook、`PageAlloc` trait、`scripts/check_layers.py` 真实依赖图守卫）；P1-7 部分修复。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 
 ## 总评
 
@@ -51,6 +52,8 @@
 ## P0 — 高（结构性 / 正确性 / 安全策略）
 
 ### P0-1 模块依赖图存在环，日志宏绕过分层守卫
+
+**状态（2026-12-22）**：已修复。新增顶层 `src/kernel/src/log.rs`（只依赖 `core`）：固定 sink 表 `register_sink`，`set_irq_guard` 注入 `arch::cpu::irq_save/irq_restore`，`write_fmt`/`write_line`/`report` 在 IF=0 临界区内把格式化片段直接扇出到已注册 sink（不分配、不截断），无 sink 时丢弃并计入 `log::dropped()`。`kprint!`/`kprintln!`/`report!` 只调用 `log`；`serial::sink` 与 `ui::console::sink` 由 `main.rs` 注册，`SerialGuard`/`ConsoleWriter` 删除。`arch/interrupts.rs` 去硬编码：`set_timer_hook`/`set_keyboard_handler`/`set_mouse_handler`/`set_preempt_hook` 由 `main.rs` 注册（timer hook = `advance_tick` + `thread::on_tick`，PS/2 = `input::on_irq`/`on_mouse_irq`，抢占点 = `thread::preempt_point`）；PIT/LAPIC timer 编程与 `TICK_HZ` 归 `arch::interrupts`，`task::time` 只保留单调时钟并重导出 `TICK_HZ`；`arch` 自持 `IrqLock`（不再依赖 `task::sync`）；ISR 未处理/意外向量只计 `unhandled_irqs()`/`last_unhandled_vector()`（`interrupts::selftest` 报 `irq.unhandled`）。`arch↔mm` 由 `arch::paging::PageAlloc` trait 断开（`PhysAllocator` 在 `mm/mem.rs` 实现，`paging`/`vmem`/`acpi` 收 `&mut dyn PageAlloc`）；`mm→drivers` 的 selftest 边改为 `drivers::selftest()` 调 `edu::dma_selftest()` 并用 `dma::pool_snapshot()` 校验平衡。守卫改为 `scripts/check_layers.py`：扫描全部内核 `.rs` 的 `crate::`/`$crate::`、`crate::{...}`、crate 根 `use mod::` 与 `macro_rules!` 体，按 DESIGN 依赖表白名单逐边校验（`drivers→fs` 仅 `fs::block`，宏仅 `$crate::log`）并做环检测；当前 42 个文件、13 个模块、38 条边、无环。剩余：`arch/cpu.rs` 异常处理仍有 `kprintln!`（P1-7 部分修复）。以下为基线记录。
 
 **问题**
 `docs/DESIGN.md`（v0.2 C-LAYER-1）已不再声称依赖图是 DAG，而是承认“部分强制”并列出 `arch↔mm`、`arch↔task`、`arch↔input` 三个常驻环（`mm→drivers` 仅在 `selftest` 构建存在）；但 `scripts/check.ps1` 的 layering guard 只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录里的字面量 `crate::ui` 与 `input/` 里的 `crate::drivers`，不扫描 `serial.rs`/`diag.rs`/`main.rs`，也查不出宏展开与 `use crate::{...}` 花括号导入。实际情况：
@@ -223,6 +226,8 @@
 二选一：让 `runtime` 真正使用 `MountTable`（为多卷和统一路径解析做准备），或删除 `MountTable` 只保留 `Vfs` trait。`probe_all` 产出并缓存分区表，`runtime::mount` 从缓存中挑卷。
 
 ### P1-7 中断/异常上下文调用 `kprintln!`，违反内核自定规则
+
+**状态（2026-12-22）**：部分修复。`arch/interrupts.rs` 的 IRQ 分发不再 `kprintln!`（未注册/意外向量改为 `unhandled_irqs()`/`last_unhandled_vector()` 计数）；`arch/cpu.rs` 的 `exception_handler`（#PF/异常上下文）仍调用 `kprintln!`。以下为基线记录。
 
 **问题**
 `main.rs:13` 写明“interrupt handlers never draw, print normal logs or allocate”。但：
@@ -412,7 +417,7 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ## 建议的修复顺序
 
-1. **P0-1** 日志/报告从 `ui` 解耦 + 加固 layering guard（成本低，止住结构继续劣化）。
+1. **P0-1** 日志/报告从 `ui` 解耦 + 加固 layering guard（已完成，2026-12-22：独立 `log` 底座、中断注册 hook、`PageAlloc` trait、真实依赖图守卫；剩余异常打印见 P1-7）。
 2. **P0-2** `WRITE_ENABLED` 与 `selftest` 解耦，诊断钩子与 `edu` 纳入 feature 门控（部分完成：写盘策略拆为 `disk-write`、`edu`/自测入口门控、诊断收敛到 `diag`；剩余 crate 级 `allow(dead_code)`）。
 3. **P1-1、P1-2** 拆 `heap::with_phys` 的共享 `&mut Heap`；理清 `Gfx`/console 所有权，去掉 `Box::leak`。
 4. **P0-4** 拆 `xhci.rs`、`input/mod.rs`，把 `diag`/`selftest` 移出产品文件。

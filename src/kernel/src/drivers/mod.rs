@@ -20,6 +20,8 @@ pub mod pci;
 pub mod xhci;
 
 use crate::error::Result;
+#[cfg(feature = "selftest")]
+use crate::error::Error;
 
 /// Register every built-in driver (names must be unique in the registry).
 pub fn register_all() -> Result<()> {
@@ -37,6 +39,13 @@ pub fn register_all() -> Result<()> {
 #[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     edu::selftest()?;
+    // Real DMA round-trip through QEMU edu (skipped if absent). The pool
+    // snapshot proves the transfer returned every page and DMA buffer.
+    let before = crate::mm::dma::pool_snapshot()?;
+    edu::dma_selftest()?;
+    if crate::mm::dma::pool_snapshot()? != before {
+        return Err(Error::corrupt("dma: pool not balanced after edu DMA test"));
+    }
     xhci::selftest()
 }
 

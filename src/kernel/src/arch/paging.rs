@@ -29,9 +29,24 @@ use core::ptr;
 use boot_abi::{BootConfig, PAGE_SIZE, PHYS_MAP_BASE};
 
 use crate::arch::cpu;
-use crate::mm::mem::PhysAllocator;
 use crate::kprintln;
 use crate::error::{Error, Result};
+
+/// Physical page source for the arch layer (page tables, ACPI table pages,
+/// MMIO window mappings). Defined here and implemented by
+/// `mm::mem::PhysAllocator`, so `arch` never names `mm` and the dependency
+/// only runs `mm -> arch`.
+pub trait PageAlloc {
+    /// Allocate `pages` contiguous physical pages; returns the physical base.
+    fn allocate(&mut self, pages: usize) -> Option<u64>;
+    /// Allocate `pages` contiguous pages aligned to `align` bytes.
+    fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64>;
+    /// Release `pages` pages previously returned by `allocate`; false on
+    /// invalid/double free.
+    fn deallocate(&mut self, addr: u64, pages: usize) -> bool;
+    /// Currently free pages (diagnostics / self-tests).
+    fn free_pages(&self) -> usize;
+}
 
 const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
 const HUGE_SIZE: u64 = 0x20_0000;
@@ -150,7 +165,7 @@ fn is_ram_like(ty: u32) -> bool {
 }
 
 struct Mapper<'a> {
-    alloc: &'a mut PhysAllocator,
+    alloc: &'a mut dyn PageAlloc,
     root: u64,
     table_pages: usize,
     mapped_2m: usize,
@@ -158,7 +173,7 @@ struct Mapper<'a> {
 }
 
 impl<'a> Mapper<'a> {
-    fn new(alloc: &'a mut PhysAllocator) -> Result<Self> {
+    fn new(alloc: &'a mut dyn PageAlloc) -> Result<Self> {
         let root = alloc.allocate(1).ok_or(Error::exhausted("out of physical memory for PML4"))?;
         // SAFETY: fresh page from conventional RAM, reachable through the
         // direct map (bootstrap tables map phys 0..4 GiB high before this).
@@ -506,7 +521,7 @@ unsafe fn symbol_addr(symbol: *const u8) -> u64 {
 /// Build the kernel address space, enable NX/WP (and PCID when supported),
 /// switch CR3, and return facts for logging.
 pub fn init(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     cfg: &BootConfig,
     boot_cfg_addr: u64,
 ) -> Result<PagingInfo> {
@@ -650,7 +665,7 @@ pub fn init(
 /// pages are invalidated in the TLB afterwards. Returns the number of 4 KiB
 /// leaves written.
 pub fn map_extra(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     start: u64,
     end: u64,
@@ -673,7 +688,7 @@ pub fn map_extra(
 
 /// Map one 4 KiB page at `vaddr` -> `paddr` with `flags` (without PRESENT).
 pub fn map_4k(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     vaddr: u64,
     paddr: u64,
@@ -700,7 +715,7 @@ pub fn map_4k(
 /// `flags` (without PRESENT/PS). Returns `Ok(false)` when a 4 KiB table
 /// already exists in that slot.
 pub fn map_2m(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     vaddr: u64,
     paddr: u64,
@@ -726,7 +741,7 @@ pub fn map_2m(
 /// Unmap one 4 KiB page (splitting a huge leaf if needed). Returns whether a
 /// present mapping was removed.
 pub fn unmap_page(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     vaddr: u64,
 ) -> Result<bool> {
@@ -744,7 +759,7 @@ pub fn unmap_page(
 /// Unmap `len` bytes starting at `vaddr`. Whole 2 MiB aligned huge leaves are
 /// dropped in one step; otherwise pages are cleared individually.
 pub fn unmap_range(
-    phys: &mut PhysAllocator,
+    phys: &mut dyn PageAlloc,
     root: u64,
     vaddr: u64,
     len: u64,
@@ -762,7 +777,7 @@ pub fn unmap_range(
 
 /// Merge 512 contiguous identical 4 KiB mappings at a 2 MiB aligned `vaddr`
 /// back into one 2 MiB leaf and return the page-table page to `phys`.
-pub fn merge_2m(phys: &mut PhysAllocator, root: u64, vaddr: u64) -> bool {
+pub fn merge_2m(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> bool {
     let mut m = Mapper {
         alloc: phys,
         root,

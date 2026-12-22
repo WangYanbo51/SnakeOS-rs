@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-2 首批修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -70,7 +70,7 @@
 | 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测与 `edu` 不编译不运行；诊断汇总 `diag` 仍在产品路径 → P0-2） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
-| 不在中断里打印、绘制或分配 | 评审约定 | **违反**：`interrupts.rs`/`cpu.rs` 仍有 `kprintln!`（P1-7） |
+| 不在中断里打印、绘制或分配 | 评审约定 | 部分：中断分发已改为只计数不打印（C-LAYER-3）；`cpu.rs` 异常处理仍有 `kprintln!`（P1-7） |
 | 现阶段不引入 SMP、用户态、POSIX 兼容层 | 全局前提 G1 | 符合（声明） |
 
 ## 5. 契约清单
@@ -108,47 +108,49 @@
 #### C-LAYER-1 依赖方向
 
 - **边界**：`src/kernel/src` 内各顶层模块
-- **承诺**：模块依赖只允许下表方向；`ui/` 与 `diag.rs` 是消费层；`input/` 不得依赖 `drivers/`；除 `ui/`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`。
+- **承诺**：模块依赖只允许下表方向；`ui/` 与 `diag.rs` 是消费层；`input/` 不得依赖 `drivers/`；除 `ui/`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`；依赖图无环。
 - **失败语义**：违反即回归 FAIL。
-- **强制**：`check.ps1` layering guard（只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录的字面量 `crate::ui` 与 `input/` 中的 `crate::drivers`；不扫描 `serial.rs`、`diag.rs`、`main.rs`，且对宏展开与 `use crate::{...}` 花括号导入有盲区）。
-- **状态**：部分强制；实际存在 `arch↔mm`、`arch↔task`、`arch↔input` 环（`mm→drivers` 仅在 `selftest` 构建存在：`mm/dma.rs` 自测调用 `drivers::edu::dma_selftest`）→ REVIEW P0-1。
+- **强制**：`check.ps1` 调用 `scripts/check_layers.py`：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 展开，按下方依赖表逐边白名单校验（`drivers → fs` 仅允许 `fs::block`，宏只允许展开到 `$crate::log`），并对模块图做环检测；任何越界或环即 FAIL。
+- **状态**：已强制（模块图为 DAG：`arch` 只依赖 `error` 与 `log`，`mm`/`task`/`input` 单向依赖 `arch`，`mm` 不再依赖 `drivers`，`arch` 不依赖 `input`/`task`/`mm`）。
 
 | 模块 | 允许依赖 |
 | --- | --- |
+| `log.rs` | 无（仅 core） |
+| `error.rs`、`entry.rs` | 无（仅 core/asm） |
 | `serial.rs` | `arch/` |
-| `arch/` | `error`（及 core/alloc） |
-| `mm/` | `arch/`、`error` |
-| `task/` | `arch/`、`mm/`、`error` |
-| `input/` | `arch/`、`error` |
-| `drivers/` | `arch/`、`mm/`、`task/`、`input/`、`fs/`（仅 `block` 接口）、`error` |
-| `fs/` | `task/`、`error` |
-| `diag.rs` | `arch/`、`drivers/`、`input/`、`error`（`kprintln!` 宏暂经 `ui`，P0-1） |
-| `ui/` | 以上全部 |
-| `main.rs`、`drivers/mod.rs` | 组装点，允许全部 |
+| `arch/` | `error`、`log`（经日志宏；及 core/alloc） |
+| `mm/` | `arch/`、`error`、`log` |
+| `task/` | `arch/`、`mm/`、`error`、`log` |
+| `input/` | `arch/`、`error`、`log` |
+| `fs/` | `task/`、`error`、`log` |
+| `drivers/` | `arch/`、`mm/`、`task/`、`input/`、`fs/`（仅 `block` 接口）、`error`、`log` |
+| `diag.rs` | `arch/`、`drivers/`、`input/`、`error`、`log` |
+| `ui/` | 以上全部 + `log` |
+| `main.rs` | 组装点，允许全部（`drivers/mod.rs` 属于 `drivers/`，按 `drivers/` 约束） |
 
 #### C-LAYER-2 日志/报告底座独立于 `ui`
 
 - **边界**：`kprint!`/`kprintln!`/`report!` → 所有模块
-- **承诺**：宏只调用独立 `log` 底座的写入函数；serial / console 等 sink 由上层注册；宏展开不得引用 `ui::console` 或任何具体 UI 类型。
+- **承诺**：宏只调用独立 `log` 底座的写入函数；serial / console 等 sink 由上层注册；宏展开不得引用 `ui::console` 或任何具体 UI 类型；写入不分配、不截断，格式化直接扇出到已注册 sink。
 - **失败语义**：无 sink 时丢弃并计数，不 panic；写入不分配。
-- **强制**：无（当前宏展开直接引用 `$crate::ui::console::ConsoleWriter`）。
-- **状态**：未强制 → REVIEW P0-1。
+- **强制**：`scripts/check_layers.py` 禁止 `macro_rules!` 展开到 `$crate::log` 以外的模块；`log.rs` 只依赖 core，`main.rs` 在启动最早阶段注册 `serial::sink` / `ui::console::sink` 并注入 `arch::cpu::irq_save/irq_restore`。
+- **状态**：已强制（`kprint!`/`kprintln!`/`report!` 只调 `log::write_fmt`/`write_line`/`report`；无 sink 时计入 `log::dropped()`，`diag::boot_summary` 仅在非零时打印告警）。
 
 #### C-LAYER-3 中断分发只有注册机制
 
 - **边界**：`arch::interrupts` ↔ 设备驱动 / 调度器 / 输入
-- **承诺**：`arch` 只负责中断控制器、向量分配与 EOI；timer/keyboard/mouse/设备向量一律经注册的 handler 或 hook 接入，`arch` 不引用 `input`、`task::thread` 等上层模块。
+- **承诺**：`arch` 只负责中断控制器、向量分配与 EOI；timer/keyboard/mouse/设备向量一律经注册的 handler 或 hook 接入，`arch` 不引用 `input`、`task` 等上层模块。
 - **失败语义**：未注册向量只计数/置标志，不在 ISR 打印；注册冲突返回 `Error`。
-- **强制**：无（当前硬编码 `match vector` 路由与 `VECTOR_HANDLERS` 注册表并存）。
-- **状态**：未强制 → REVIEW P0-1。
+- **强制**：`scripts/check_layers.py` 依赖表白名单禁止 `arch → input/task/mm`；`arch::interrupts` 只暴露 `set_timer_hook`/`set_keyboard_handler`/`set_mouse_handler`/`set_preempt_hook` 与向量池注册；`interrupts::selftest` 报告 `irq.unhandled`（非零时附 `irq.last_unhandled_vector`）。
+- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch` 自持 `IrqLock`，不依赖 `task::sync`；异常处理（`cpu.rs`）仍有打印，见 C-IRQ-1/P1-7）。
 
 #### C-LAYER-4 组装点集中
 
 - **边界**：具体驱动/后端 ↔ 子系统
 - **承诺**：只有 `main.rs` 与 `drivers/mod.rs` 负责把具体驱动与后端接起来；子系统之间通过接口/注册表交互，不直接探测对方内部状态。
 - **失败语义**：组装失败经 `fatal` 停机并说明阶段。
-- **强制**：评审约定。
-- **状态**：未强制（`arch/interrupts.rs` 直接连接 `input`/`thread` → REVIEW P0-1）。
+- **强制**：评审约定；`scripts/check_layers.py` 的依赖表强制下层不反向依赖组装点。
+- **状态**：部分强制（日志 sink、PS/2 初始化、中断 hook 与 `input` 初始化已集中在 `main.rs`；驱动/子系统接口注入仍为评审约定）。
 
 ### 5.3 内存与所有权
 
@@ -207,8 +209,8 @@
 - **边界**：所有 ISR / exception handler → 内核其余部分
 - **承诺**：中断与异常处理不绘制、不打印普通日志、不分配；只做清中断、置标志、计数与投递事件；异常路径必须输出时只走不经过 console 的最小裸串口或内存缓冲。
 - **失败语义**：违反视为契约破坏（可能二次故障或延迟失控）。
-- **强制**：无自动检查（`arch/interrupts.rs`、`arch/cpu.rs` 仍有 `kprintln!`）。
-- **状态**：未强制 → REVIEW P1-7。
+- **强制**：`interrupts::selftest` 报 `irq.unhandled`（ISR 未处理向量只计数）；异常路径打印无自动检查。
+- **状态**：部分强制（中断分发路径已无 `kprintln!`，改为 `unhandled_irqs()`/`last_unhandled_vector()` 计数；`arch/cpu.rs` 异常处理仍有 `kprintln!` → REVIEW P1-7）。
 
 #### C-IRQ-2 中断向量与 handler 所有权单一
 
@@ -216,7 +218,7 @@
 - **承诺**：向量占用与 handler 注册一步完成（`alloc/free_vector_with_handler`）；向量位图与 handler 表由 `interrupts` 独占；驱动不得绕过注册表直接改 IDT。
 - **失败语义**：分配失败返回 `Error`（`Exhausted`/`Conflict`）；释放未占用向量返回错误。
 - **强制**：`edu` MSI/MSI-X 自测（两次送达计数、表项回读）；`interrupts::selftest`。
-- **状态**：已强制（硬编码路由并存问题归 C-LAYER-3）。
+- **状态**：已强制（硬编码路由已随 P0-1 改为注册 hook，见 C-LAYER-3）。
 
 #### C-IRQ-3 I/O 完成由事件唤醒
 
@@ -373,17 +375,17 @@
 | C-ABI-1 | 引导交接布局与版本固定 | `boot-abi` 编译期断言 + 入口检查 | 已强制 | P1-9（双份断言） |
 | C-ABI-2 | 自持运行时 | 评审约定 | 未强制 | — |
 | C-ABI-3 | 启动模式显式传入且可强制选择 | `ModeHint` 分支 + `check.ps1` 链路 | 部分强制 | P1-9 |
-| C-LAYER-1 | 依赖方向 | layering guard（字面量正则） | 部分强制 | P0-1 |
-| C-LAYER-2 | 日志/报告底座独立于 `ui` | 无 | 未强制 | P0-1 |
-| C-LAYER-3 | 中断分发只有注册机制 | 无 | 未强制 | P0-1 |
-| C-LAYER-4 | 组装点集中 | 评审约定 | 未强制 | P0-1 |
+| C-LAYER-1 | 依赖方向 | `check_layers.py` 模块图（白名单 + 环检测） | 已强制 | — |
+| C-LAYER-2 | 日志/报告底座独立于 `ui` | `log` 底座 + layering guard | 已强制 | — |
+| C-LAYER-3 | 中断分发只有注册机制 | 注册 hook + layering guard | 已强制 | — |
+| C-LAYER-4 | 组装点集中 | 评审约定 + 依赖表 | 部分强制 | — |
 | C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` | 部分强制 | P1-8 |
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | 仅注释 | 未强制 | P1-1 |
 | C-MEM-3 | 页清零责任明确 | 接口注释 | 未强制 | P2-3 |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
 | C-OWN-1 | 渲染目标唯一所有权 | 无 | 未强制 | P1-2 |
 | C-OWN-2 | 挂载生命周期不泄漏 | 无 | 未强制 | P1-2、P1-6 |
-| C-IRQ-1 | 中断/异常上下文不做慢操作 | 无 | 未强制 | P1-7 |
+| C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` | 部分强制 | P1-7（异常打印） |
 | C-IRQ-2 | 中断向量与 handler 所有权单一 | `interrupts`/`edu` selftest | 已强制 | — |
 | C-IRQ-3 | I/O 完成由事件唤醒 | 无 | 未强制 | P1-3 |
 | C-CONC-1 | 同步原语等待路径可预测 | `sync::selftest` | 部分强制 | P1-4 |
@@ -430,6 +432,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.3（2026-12-22）**：随 REVIEW P0-1 修复更新：新增 `log.rs` 日志/报告底座（仅依赖 core，sink 与 IRQ 守卫由 `main.rs` 注册），宏不再引用 `ui`（C-LAYER-2）；`arch::interrupts` 改为 timer/keyboard/mouse/preempt 注册 hook、ISR 未处理向量只计数，PIT/LAPIC timer 编程与 `TICK_HZ` 归 `arch`（C-LAYER-3）；`arch::paging::PageAlloc` trait 断开 `arch↔mm`，`mm→drivers` 的 selftest 边移除，依赖图成为 DAG；C-LAYER-1 依赖表新增 `log.rs` 并更新守卫方式；C-LAYER-4、C-IRQ-1、C-IRQ-2、§4 与 §6 同步。
 - **v0.2.2（2026-12-22）**：随 REVIEW P0-2 首批修复更新：C-FS-1 写盘策略改为独立 `disk-write` feature（与 `selftest` 正交）；`edu` 与各驱动/运行时自测入口 `cfg(feature = "selftest")`；诊断收敛到顶层 `diag.rs`（C-LAYER-1 依赖表新增 `diag.rs` 行、消费层与守卫说明更新）；§4 两行与 §6 表（C-FS-1、C-TEST-2）同步。
 - **v0.2.1（2026-12-22）**：与 `docs/REVIEW.md` 及代码现状同步：修正 C-TEST-3 可强制选择范围、C-TEST-2 状态、C-DEV-1 债务链接、C-IN-1 类型名 `AbsPointerEvent`、C-LAYER-1 `serial.rs` 与守卫扫描范围、C-MEM-4 SMEP/SMAP 措辞；§4 补充自测门控说明；§6 补充未映射结构债。
 - **v0.2（2026-12-22）**：重写为“规范 + 编号契约 + 状态汇总”。原“实现依据”拆为证据指针与债务链接；新增全局前提 G1–G5、反目标检验表、范围与限制表、契约状态汇总；契约编号与 `docs/REVIEW.md` 的 P0–P3 对齐。
