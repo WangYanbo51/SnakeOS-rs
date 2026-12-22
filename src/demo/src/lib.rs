@@ -102,6 +102,16 @@ pub struct Snapshot {
     pub vectors_in_use: u32,
     pub dma_buffers: usize,
     pub ticks: u64,
+    pub blk_devices: usize,
+    pub blk_name: &'static str,
+    pub blk_blocks: u64,
+    pub blk_block_size: usize,
+    pub fs_mounted: bool,
+    pub fs_device: &'static str,
+    pub fs_label: &'static str,
+    pub fs_cluster_bytes: u32,
+    pub fs_clusters: u32,
+    pub fs_free_clusters: u32,
 }
 
 /// Drawing surface. Mirrors the kernel's `Gfx` primitive set; a future user
@@ -128,6 +138,47 @@ pub trait Host {
     fn on_mouse(&mut self, ev: MouseInfo);
     fn on_pointer_abs(&mut self, ev: AbsPointerInfo);
     fn on_timer_alive(&mut self, ticks: u64);
+
+    /// Optional file services: read a whole file into `buf`, returning the
+    /// number of bytes read. Hosts without a filesystem keep the default and
+    /// return `None`.
+    fn read_file(&mut self, _path: &str, _buf: &mut [u8]) -> Option<usize> {
+        None
+    }
+    /// Optional file services: create/truncate `path` and write `data`.
+    /// Returns `true` on success.
+    fn write_file(&mut self, _path: &str, _data: &[u8]) -> bool {
+        false
+    }
+    /// High-score facts for the host log / report contract: the value loaded
+    /// at start, the best score so far, and the value just persisted (when a
+    /// new record was written this frame).
+    fn on_high_score(&mut self, _loaded: u32, _best: u32, _saved: Option<u32>) {}
+    /// Boot-log facts: the counter written to `/SNAKE.LOG` and whether the
+    /// write succeeded.
+    fn on_boot_log(&mut self, _boots: u32, _saved: bool) {}
+}
+
+/// Parse the first run of ASCII digits in `bytes` (0 when none). Used for the
+/// tiny text files the demo persists (`/SNAKE.HI`, `/SNAKE.LOG`).
+fn parse_first_u32(bytes: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as u32);
+        i += 1;
+    }
+    if i == start {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 // Palette (0x00RRGGBB)
@@ -161,7 +212,7 @@ impl Layout {
         let top_h = 42;
         let panel_x = 20;
         let panel_y = top_h + 12;
-        let panel_h = 248;
+        let panel_h = 280;
         let footer_h = 34;
         let pf_x = 20;
         let pf_y = panel_y + panel_h + 12;
@@ -269,6 +320,12 @@ const CURSOR_ART: [&str; 23] = [
 const CURSOR_W: i32 = 17;
 const CURSOR_H: i32 = CURSOR_ART.len() as i32;
 
+/// Files the demo persists on the host filesystem (when the host provides
+/// one): `/SNAKE.HI` holds the best score as decimal text, `/SNAKE.LOG` the
+/// boot counter.
+const HISCORE_PATH: &str = "/SNAKE.HI";
+const BOOTLOG_PATH: &str = "/SNAKE.LOG";
+
 /// Run the interactive demo forever.
 pub fn run(host: &mut dyn Host) -> ! {
     let (w, h) = {
@@ -278,6 +335,30 @@ pub fn run(host: &mut dyn Host) -> ! {
     let l = Layout::new(w, h);
     let inner_w = l.pf_w - 4;
     let inner_h = l.pf_h - 4;
+
+    // Load the persisted high score and bump the boot counter. Both are
+    // optional: a host without file services returns None/false and the demo
+    // simply starts from zero.
+    let mut hi_buf = [0u8; 32];
+    let loaded_best = match host.read_file(HISCORE_PATH, &mut hi_buf) {
+        Some(n) => parse_first_u32(&hi_buf[..n]).unwrap_or(0),
+        None => 0,
+    };
+    let mut best = loaded_best;
+    let mut score: u32 = 0;
+    host.on_high_score(loaded_best, best, None);
+
+    let mut log_buf = [0u8; 32];
+    let boots = match host.read_file(BOOTLOG_PATH, &mut log_buf) {
+        Some(n) => parse_first_u32(&log_buf[..n])
+            .unwrap_or(0)
+            .saturating_add(1),
+        None => 1,
+    };
+    let mut log_line = Line::new();
+    let _ = write!(log_line, "{}\n", boots);
+    let log_saved = host.write_file(BOOTLOG_PATH, log_line.as_str().as_bytes());
+    host.on_boot_log(boots, log_saved);
 
     let mut bx = (inner_w - l.box_size) / 2;
     let mut by = (inner_h - l.box_size) / 2;
@@ -309,6 +390,21 @@ pub fn run(host: &mut dyn Host) -> ! {
                             Key::Right => bx = (bx + step).min(inner_w - l.box_size),
                             Key::Up => by = (by - step).max(0),
                             Key::Down => by = (by + step).min(inner_h - l.box_size),
+                        }
+                        // Every key press is one point; a new record is
+                        // written straight through to `/SNAKE.HI`.
+                        score = score.saturating_add(1);
+                        if score > best {
+                            best = score;
+                            let mut hi_line = Line::new();
+                            let _ = write!(hi_line, "{}\n", best);
+                            let saved =
+                                host.write_file(HISCORE_PATH, hi_line.as_str().as_bytes());
+                            host.on_high_score(
+                                loaded_best,
+                                best,
+                                if saved { Some(best) } else { None },
+                            );
                         }
                     }
                     last_source = k.source;
@@ -548,6 +644,45 @@ fn draw_scene(
         s.vectors_in_use,
         s.dma_buffers
     );
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "blk");
+    if s.blk_devices > 0 {
+        text!(
+            canvas,
+            value_x,
+            y as usize,
+            1,
+            TEXT,
+            "{} device(s)   {}   {} blocks x {} B",
+            s.blk_devices,
+            s.blk_name,
+            s.blk_blocks,
+            s.blk_block_size
+        );
+    } else {
+        canvas.draw_text(value_x, y as usize, 1, TEXT, "no block device");
+    }
+    y += row_step;
+
+    canvas.draw_text(label_x, y as usize, 1, MUTED, "fs");
+    if s.fs_mounted {
+        text!(
+            canvas,
+            value_x,
+            y as usize,
+            1,
+            TEXT,
+            "FAT32 \"{}\" on {}   {} clusters x {} B   {} free",
+            s.fs_label,
+            s.fs_device,
+            s.fs_clusters,
+            s.fs_cluster_bytes,
+            s.fs_free_clusters
+        );
+    } else {
+        canvas.draw_text(value_x, y as usize, 1, TEXT, "not mounted");
+    }
 
     // ---- play field -------------------------------------------------------
     canvas.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);

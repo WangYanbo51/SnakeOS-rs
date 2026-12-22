@@ -38,6 +38,7 @@ mod ui;
 use arch::{acpi, cpu, interrupts, paging, vmem};
 use drivers::{device, pci};
 use fs::partition;
+use fs::runtime;
 #[cfg(feature = "selftest")]
 use fs::{block, block_cache, fat32, vfs};
 use mm::heap;
@@ -418,6 +419,14 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     // FAT32 runtime read/write exercise on the data disk (stage 6d).
     selftest!(fat32::selftest_disk());
+
+    // Runtime filesystem (stage 6e): keep the first FAT32 volume mounted so
+    // the demo loop can read/write files, then exercise the path-based API
+    // (selftest builds only).
+    if let Err(e) = runtime::mount() {
+        kprintln!("[fs] runtime mount failed: {}", e);
+    }
+    selftest!(runtime::selftest_api());
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);

@@ -15,6 +15,7 @@ use crate::ui::gfx::Gfx;
 use crate::ui::input;
 use crate::arch::interrupts;
 use crate::drivers::device;
+use crate::fs::{block, runtime};
 use crate::mm::{dma, heap};
 use crate::task::{sync, thread, time};
 
@@ -99,6 +100,27 @@ impl Host for KernelHost<'_> {
             interrupts::Backend::Apic => "APIC: LAPIC timer + IOAPIC GSI1 (PIC/PIT unused)",
             interrupts::Backend::Pic => "PIC 8259 + PIT 1000 Hz (compatibility backend)",
         };
+        let blk_devices = block::count();
+        let (mut blk_name, mut blk_blocks, mut blk_block_size) = ("-", 0u64, 0usize);
+        if blk_devices > 0 {
+            if let Some((name, block_size, num_blocks)) = block::info(0) {
+                blk_name = name;
+                blk_blocks = num_blocks;
+                blk_block_size = block_size;
+            }
+        }
+        let (fs_mounted, fs_device, fs_label, fs_cluster_bytes, fs_clusters, fs_free_clusters) =
+            match runtime::info() {
+                Some(i) => (
+                    true,
+                    i.device,
+                    i.label,
+                    i.cluster_bytes,
+                    i.clusters,
+                    i.free_clusters,
+                ),
+                None => (false, "-", "-", 0, 0, 0),
+            };
         Snapshot {
             boot_subtitle: match self.cfg.boot_source {
                 boot_abi::BOOT_SOURCE_BIOS => "BIOS boot / Rust kernel",
@@ -138,6 +160,16 @@ impl Host for KernelHost<'_> {
             vectors_in_use: ds.vectors_in_use,
             dma_buffers: dma::live_buffers(),
             ticks: time::ticks(),
+            blk_devices,
+            blk_name,
+            blk_blocks,
+            blk_block_size,
+            fs_mounted,
+            fs_device,
+            fs_label,
+            fs_cluster_bytes,
+            fs_clusters,
+            fs_free_clusters,
         }
     }
 
@@ -258,5 +290,53 @@ impl Host for KernelHost<'_> {
     fn on_timer_alive(&mut self, ticks: u64) {
         crate::kprintln!("[kernel] timer: ticks alive (tick={})", ticks);
         crate::report!("timer.alive", "{}", ticks);
+    }
+
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Option<usize> {
+        runtime::read_file(path, buf).ok()
+    }
+
+    fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
+        match runtime::write_file(path, data) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::kprintln!("[kernel] fs: write {} failed: {}", path, e);
+                false
+            }
+        }
+    }
+
+    fn on_high_score(&mut self, loaded: u32, best: u32, saved: Option<u32>) {
+        match saved {
+            Some(v) => {
+                crate::kprintln!(
+                    "[kernel] fs: high score loaded={} best={} saved={}",
+                    loaded,
+                    best,
+                    v
+                );
+                crate::report!("fs.hiscore.saved", "{}", v);
+            }
+            None => {
+                crate::kprintln!(
+                    "[kernel] fs: high score loaded={} best={} saved=none",
+                    loaded,
+                    best
+                );
+                crate::report!("fs.hiscore.saved", "none");
+            }
+        }
+        crate::report!("fs.hiscore.loaded", "{}", loaded);
+        crate::report!("fs.hiscore.best", "{}", best);
+    }
+
+    fn on_boot_log(&mut self, boots: u32, saved: bool) {
+        crate::kprintln!(
+            "[kernel] fs: boot log count={} saved={}",
+            boots,
+            if saved { "ok" } else { "failed" }
+        );
+        crate::report!("fs.bootlog", "{}", boots);
+        crate::report!("fs.bootlog.saved", "{}", if saved { "ok" } else { "failed" });
     }
 }

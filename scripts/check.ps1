@@ -24,8 +24,10 @@ param(
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
 #   9. storage-apic : UEFI disk, APIC-only, NVMe namespace with GPT partition
 #  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
-#                     (9-10 also cover stage 6c partition scan + VFS self-tests
-#                      and stage 6d FAT32 mount/read/write/persist on the disk)
+#                     (9-10 also cover stage 6c partition scan + VFS self-tests,
+#                      stage 6d FAT32 mount/read/write/persist on the disk and
+#                      stage 6e runtime filesystem API + demo high-score/boot-log
+#                      persistence on the mounted volume)
 #  11. bios-hdd     : BIOS SATA disk, hybrid ISO on AHCI ide.0 (MBR boot code +
 #                     512-byte stage 2 path), legacy PIC/PIT
 #  12. uefi-hdd     : UEFI SATA disk, hybrid ISO on AHCI ide.0 (GPT ESP +
@@ -282,7 +284,7 @@ try {
         },
         @{
             Name = "storage-apic"
-            Label = "UEFI disk, APIC-only, NVMe namespace (GPT + FAT32) attached (block + NVMe + partition scan + VFS + FAT32)"
+            Label = "UEFI disk, APIC-only, NVMe namespace (GPT + FAT32) attached (block + NVMe + partition scan + VFS + FAT32 + runtime fs API)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -295,7 +297,7 @@ try {
         },
         @{
             Name = "storage-sata"
-            Label = "UEFI disk, APIC-only, SATA disk (MBR + FAT32) on AHCI (block + AHCI + partition scan + VFS + FAT32)"
+            Label = "UEFI disk, APIC-only, SATA disk (MBR + FAT32) on AHCI (block + AHCI + partition scan + VFS + FAT32 + runtime fs API)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -489,6 +491,10 @@ try {
                 ((Rep $rep "fs.write") -eq "ok" -and (Rep $rep "fs.mkdir") -eq "ok")
             Add-Check $checks "fs: persistence marker on NVMe disk (created on first boot, ok after remount)" `
                 (@("created", "ok") -contains (Rep $rep "fs.persist"))
+            Add-Check $checks "fs: runtime volume mounted on NVMe (fs.runtime=mounted, nvme0, SNAKEOS-RS, 30183 clusters)" `
+                ((Rep $rep "fs.runtime") -eq "mounted" -and (Rep $rep "fs.runtime.device") -eq "nvme0" -and (Rep $rep "fs.runtime.label") -eq "SNAKEOS-RS" -and (Rep $rep "fs.runtime.clusters") -eq "30183")
+            Add-Check $checks "fs: runtime API self-test ok (read_file HELLO.TXT, write/read/stat/list/unlink API.TXT)" `
+                ((Rep $rep "fs.api") -eq "ok")
         } else {
             Add-Check $checks "nvme: no controller attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "nvme.present") -eq "0" -and (Rep $rep "nvme.identify") -eq "skipped")
@@ -510,6 +516,10 @@ try {
                 ((Rep $rep "fs.write") -eq "ok" -and (Rep $rep "fs.mkdir") -eq "ok")
             Add-Check $checks "fs: persistence marker on SATA disk (created on first boot, ok after remount)" `
                 (@("created", "ok") -contains (Rep $rep "fs.persist"))
+            Add-Check $checks "fs: runtime volume mounted on SATA (fs.runtime=mounted, ahci0, SNAKEOS-RS, 30214 clusters)" `
+                ((Rep $rep "fs.runtime") -eq "mounted" -and (Rep $rep "fs.runtime.device") -eq "ahci0" -and (Rep $rep "fs.runtime.label") -eq "SNAKEOS-RS" -and (Rep $rep "fs.runtime.clusters") -eq "30214")
+            Add-Check $checks "fs: runtime API self-test ok (read_file HELLO.TXT, write/read/stat/list/unlink API.TXT)" `
+                ((Rep $rep "fs.api") -eq "ok")
         } elseif ($mode.HddIso) {
             Add-Check $checks "ahci: hybrid ISO boot disk present, identify + read/write/flush selftest ok" `
                 ((Rep $rep "ahci.present") -eq "1" -and (Rep $rep "ahci.identify") -eq "ok" -and (Rep $rep "ahci.type") -eq "sata" -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512" -and (Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
@@ -522,6 +532,27 @@ try {
         if (-not $mode.Nvme -and -not $mode.Sata) {
             Add-Check $checks "fs: no FAT32 data volume on the boot medium -> skipped (present=0)" `
                 ((Rep $rep "fs.present") -eq "0" -and (Rep $rep "fs.volume") -eq "none" -and (Rep $rep "fs.label") -eq "-" -and (Rep $rep "fs.cluster_bytes") -eq "0" -and (Rep $rep "fs.clusters") -eq "0" -and (Rep $rep "fs.readdir") -eq "skipped" -and (Rep $rep "fs.hello") -eq "skipped" -and (Rep $rep "fs.subdir") -eq "skipped" -and (Rep $rep "fs.write") -eq "skipped" -and (Rep $rep "fs.mkdir") -eq "skipped" -and (Rep $rep "fs.persist") -eq "skipped")
+            Add-Check $checks "fs: runtime volume not mounted (fs.runtime=none, fs.api=skipped)" `
+                ((Rep $rep "fs.runtime") -eq "none" -and (Rep $rep "fs.runtime.device") -eq "-" -and (Rep $rep "fs.runtime.label") -eq "-" -and (Rep $rep "fs.runtime.clusters") -eq "0" -and (Rep $rep "fs.api") -eq "skipped")
+            Add-Check $checks "demo: no filesystem -> high score not persisted (loaded 0, saved none), boot log not saved (count 1)" `
+                ((Rep $rep "fs.hiscore.loaded") -eq "0" -and (RepNum $rep "fs.hiscore.best") -ge 4 -and (Rep $rep "fs.hiscore.saved") -eq "none" -and (Rep $rep "fs.bootlog") -eq "1" -and (Rep $rep "fs.bootlog.saved") -eq "failed")
+        } else {
+            $hiBest = RepNum $rep "fs.hiscore.best"
+            $hiLoaded = RepNum $rep "fs.hiscore.loaded"
+            $hiSaved = Rep $rep "fs.hiscore.saved"
+            $hiConsistent = $false
+            if ($null -ne $hiBest -and $null -ne $hiLoaded) {
+                if ($hiSaved -eq "none") {
+                    $hiConsistent = ($hiBest -eq $hiLoaded)
+                } else {
+                    $savedNum = RepNum $rep "fs.hiscore.saved"
+                    $hiConsistent = ($null -ne $savedNum -and $savedNum -eq $hiBest -and $hiBest -gt $hiLoaded)
+                }
+            }
+            Add-Check $checks "demo: high score persisted to /SNAKE.HI (4 key presses scored, loaded/best/saved consistent)" `
+                ($null -ne $hiBest -and $hiBest -ge 4 -and $hiConsistent)
+            Add-Check $checks "demo: boot counter persisted to /SNAKE.LOG (count >= 1, saved ok)" `
+                ((RepNum $rep "fs.bootlog") -ge 1 -and (Rep $rep "fs.bootlog.saved") -eq "ok")
         }
 
         # ---- ACPI ------------------------------------------------------------
