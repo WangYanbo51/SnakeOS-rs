@@ -150,12 +150,19 @@ pub trait Host {
     fn write_file(&mut self, _path: &str, _data: &[u8]) -> bool {
         false
     }
+    /// Whether `write_file` may be used. Read-only hosts (the real-hardware
+    /// kernel build never writes disks) keep the default; the demo then only
+    /// reads persisted state and never attempts a write.
+    fn fs_writable(&mut self) -> bool {
+        false
+    }
     /// High-score facts for the host log / report contract: the value loaded
     /// at start, the best score so far, and the value just persisted (when a
     /// new record was written this frame).
     fn on_high_score(&mut self, _loaded: u32, _best: u32, _saved: Option<u32>) {}
-    /// Boot-log facts: the counter written to `/SNAKE.LOG` and whether the
-    /// write succeeded.
+    /// Boot-log facts: the boot counter in effect (incremented and written
+    /// back to `/SNAKE.LOG` when the host allows writes, otherwise the value
+    /// read from disk) and whether the write succeeded.
     fn on_boot_log(&mut self, _boots: u32, _saved: bool) {}
 }
 
@@ -336,9 +343,12 @@ pub fn run(host: &mut dyn Host) -> ! {
     let inner_w = l.pf_w - 4;
     let inner_h = l.pf_h - 4;
 
-    // Load the persisted high score and bump the boot counter. Both are
-    // optional: a host without file services returns None/false and the demo
-    // simply starts from zero.
+    // Load the persisted high score and boot counter. Both are optional: a
+    // host without file services returns None/false and the demo simply
+    // starts from zero. A read-only host (real-hardware build) is never asked
+    // to write: persisted state is only read, and the session score stays in
+    // memory.
+    let writable = host.fs_writable();
     let mut hi_buf = [0u8; 32];
     let loaded_best = match host.read_file(HISCORE_PATH, &mut hi_buf) {
         Some(n) => parse_first_u32(&hi_buf[..n]).unwrap_or(0),
@@ -349,15 +359,22 @@ pub fn run(host: &mut dyn Host) -> ! {
     host.on_high_score(loaded_best, best, None);
 
     let mut log_buf = [0u8; 32];
-    let boots = match host.read_file(BOOTLOG_PATH, &mut log_buf) {
-        Some(n) => parse_first_u32(&log_buf[..n])
-            .unwrap_or(0)
-            .saturating_add(1),
-        None => 1,
+    let loaded_boots = match host.read_file(BOOTLOG_PATH, &mut log_buf) {
+        Some(n) => parse_first_u32(&log_buf[..n]).unwrap_or(0),
+        None => 0,
     };
-    let mut log_line = Line::new();
-    let _ = write!(log_line, "{}\n", boots);
-    let log_saved = host.write_file(BOOTLOG_PATH, log_line.as_str().as_bytes());
+    let boots = if writable {
+        loaded_boots.saturating_add(1)
+    } else {
+        loaded_boots
+    };
+    let log_saved = if writable {
+        let mut log_line = Line::new();
+        let _ = write!(log_line, "{}\n", boots);
+        host.write_file(BOOTLOG_PATH, log_line.as_str().as_bytes())
+    } else {
+        false
+    };
     host.on_boot_log(boots, log_saved);
 
     let mut bx = (inner_w - l.box_size) / 2;
@@ -392,19 +409,23 @@ pub fn run(host: &mut dyn Host) -> ! {
                             Key::Down => by = (by + step).min(inner_h - l.box_size),
                         }
                         // Every key press is one point; a new record is
-                        // written straight through to `/SNAKE.HI`.
+                        // written straight through to `/SNAKE.HI` when the
+                        // host allows writes (read-only hosts keep it in
+                        // memory only).
                         score = score.saturating_add(1);
                         if score > best {
                             best = score;
-                            let mut hi_line = Line::new();
-                            let _ = write!(hi_line, "{}\n", best);
-                            let saved =
-                                host.write_file(HISCORE_PATH, hi_line.as_str().as_bytes());
-                            host.on_high_score(
-                                loaded_best,
-                                best,
-                                if saved { Some(best) } else { None },
-                            );
+                            if writable {
+                                let mut hi_line = Line::new();
+                                let _ = write!(hi_line, "{}\n", best);
+                                let saved =
+                                    host.write_file(HISCORE_PATH, hi_line.as_str().as_bytes());
+                                host.on_high_score(
+                                    loaded_best,
+                                    best,
+                                    if saved { Some(best) } else { None },
+                                );
+                            }
                         }
                     }
                     last_source = k.source;

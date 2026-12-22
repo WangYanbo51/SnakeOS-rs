@@ -7,7 +7,9 @@ param(
 # Builds loader + kernel (kernel with `--features selftest`, so the
 # development self-tests run and emit `[report] key=value` lines), boots
 # every mode under QEMU and asserts on the structured report written by
-# `scripts/run-qemu.py` to `build\report.json`.
+# `scripts/run-qemu.py` to `build\report.json`. The selftest build is the only
+# one allowed to write disks (disposable QEMU test images); production builds
+# (`scripts\make-iso.ps1`) mount FAT32 read-only and never write or flush.
 #
 # The contract checked here is `[report] key=value` data (parsed into JSON and
 # compared by key/value), plus QEMU/runner exit codes, decoded key events and
@@ -472,6 +474,8 @@ try {
             ((Rep $rep "vfs.path") -eq "ok" -and (Rep $rep "vfs.mount") -eq "ok" -and (Rep $rep "vfs.io") -eq "ok" -and (Rep $rep "vfs.dir") -eq "ok" -and (Rep $rep "vfs.partition") -eq "ok" -and (Rep $rep "vfs.selftest") -eq "ok")
         Add-Check $checks "fat32: BPB/FSInfo/chain/IO/dir/VFS self-test on in-memory volume" `
             ((Rep $rep "fs.bpb") -eq "ok" -and (Rep $rep "fs.chain") -eq "ok" -and (Rep $rep "fs.io") -eq "ok" -and (Rep $rep "fs.dir") -eq "ok" -and (Rep $rep "fs.vfs") -eq "ok" -and (Rep $rep "fs.selftest") -eq "ok")
+        Add-Check $checks "fs: runtime write policy = read-write (selftest build; production build is read-only)" `
+            ((Rep $rep "fs.runtime.mode") -eq "read-write")
         if (-not $mode.Nvme -and -not $mode.Sata -and -not $mode.HddIso) {
             Add-Check $checks "partition: no data disk attached -> 0 devices, scheme none" `
                 ((Rep $rep "partition.devices") -eq "0" -and (Rep $rep "partition.scheme") -eq "none" -and (Rep $rep "partition.count") -eq "0")
@@ -534,8 +538,8 @@ try {
                 ((Rep $rep "fs.present") -eq "0" -and (Rep $rep "fs.volume") -eq "none" -and (Rep $rep "fs.label") -eq "-" -and (Rep $rep "fs.cluster_bytes") -eq "0" -and (Rep $rep "fs.clusters") -eq "0" -and (Rep $rep "fs.readdir") -eq "skipped" -and (Rep $rep "fs.hello") -eq "skipped" -and (Rep $rep "fs.subdir") -eq "skipped" -and (Rep $rep "fs.write") -eq "skipped" -and (Rep $rep "fs.mkdir") -eq "skipped" -and (Rep $rep "fs.persist") -eq "skipped")
             Add-Check $checks "fs: runtime volume not mounted (fs.runtime=none, fs.api=skipped)" `
                 ((Rep $rep "fs.runtime") -eq "none" -and (Rep $rep "fs.runtime.device") -eq "-" -and (Rep $rep "fs.runtime.label") -eq "-" -and (Rep $rep "fs.runtime.clusters") -eq "0" -and (Rep $rep "fs.api") -eq "skipped")
-            Add-Check $checks "demo: no filesystem -> high score not persisted (loaded 0, saved none), boot log not saved (count 1)" `
-                ((Rep $rep "fs.hiscore.loaded") -eq "0" -and (RepNum $rep "fs.hiscore.best") -ge 4 -and (Rep $rep "fs.hiscore.saved") -eq "none" -and (Rep $rep "fs.bootlog") -eq "1" -and (Rep $rep "fs.bootlog.saved") -eq "failed")
+            Add-Check $checks "demo: no filesystem -> high score not persisted (loaded 0, best 0, saved none), boot log not saved (count 0)" `
+                ((Rep $rep "fs.hiscore.loaded") -eq "0" -and (Rep $rep "fs.hiscore.best") -eq "0" -and (Rep $rep "fs.hiscore.saved") -eq "none" -and (Rep $rep "fs.bootlog") -eq "0" -and (Rep $rep "fs.bootlog.saved") -eq "failed")
         } else {
             $hiBest = RepNum $rep "fs.hiscore.best"
             $hiLoaded = RepNum $rep "fs.hiscore.loaded"

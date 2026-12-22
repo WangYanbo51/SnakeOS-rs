@@ -12,6 +12,13 @@
 //! cache and filesystem can hold a `'static` borrow; the volume is never
 //! unmounted.
 //!
+//! **Write policy:** production (real-hardware) builds are strictly read-only
+//! (`WRITE_ENABLED = false`): mounting, reading and listing work, but every
+//! mutating call is rejected before touching the disk and the mount path does
+//! not even issue a device flush. Only the development `selftest` build (used
+//! by `scripts/check.ps1` against disposable QEMU disk images) may write.
+//! Callers can query [`writable`] to skip write attempts altogether.
+//!
 //! All calls run from thread context with interrupts enabled (the block
 //! registry and the mount slot both use blocking mutexes). With no FAT32
 //! volume attached the API reports `fs.runtime=none`, `fs.api=skipped` and
@@ -28,6 +35,26 @@ use crate::fs::fat32::Fat32;
 use crate::fs::partition;
 use crate::fs::vfs::{DirEntry, FileStat, OpenFlags, Vfs};
 use crate::task::sync::Mutex;
+
+/// Whether this build may write to the mounted volume.
+///
+/// `false` in production builds (real-hardware safety: no disk writes, at
+/// most reads), `true` only when the development `selftest` feature is on.
+pub const WRITE_ENABLED: bool = cfg!(feature = "selftest");
+
+/// Whether write operations are compiled in for this build.
+pub fn writable() -> bool {
+    WRITE_ENABLED
+}
+
+/// Human-readable write policy for logs / reports.
+pub fn mode_name() -> &'static str {
+    if WRITE_ENABLED {
+        "read-write"
+    } else {
+        "read-only"
+    }
+}
 
 /// A partition view over a registered block device.
 ///
@@ -165,8 +192,11 @@ fn find_and_mount() -> Result<Option<Mounted>> {
             let label: &'static str = Box::leak(fs.label().into_boxed_str());
             let cluster_bytes = fs.cluster_bytes();
             let clusters = fs.cluster_count();
-            // Make sure the volume is coherent before exposing it.
-            fs.flush()?;
+            // Make sure the volume is coherent before exposing it. A read-only
+            // build never issues a flush: nothing was dirtied by mounting.
+            if WRITE_ENABLED {
+                fs.flush()?;
+            }
             return Ok(Some(Mounted {
                 fs,
                 device: name,
@@ -180,6 +210,7 @@ fn find_and_mount() -> Result<Option<Mounted>> {
 }
 
 fn report_mount(info: Option<FsInfo>) {
+    crate::report!("fs.runtime.mode", "{}", mode_name());
     match info {
         Some(i) => {
             crate::report!("fs.runtime", "mounted");
@@ -208,11 +239,12 @@ pub fn mount() -> Result<bool> {
     match find_and_mount()? {
         Some(m) => {
             crate::kprintln!(
-                "[fs] runtime mounted {}: FAT32 \"{}\", {} clusters x {} B",
+                "[fs] runtime mounted {}: FAT32 \"{}\", {} clusters x {} B ({})",
                 m.device,
                 m.label,
                 m.clusters,
-                m.cluster_bytes
+                m.cluster_bytes,
+                mode_name()
             );
             *MOUNT.lock() = Some(m);
             report_mount(info());
@@ -275,7 +307,11 @@ pub fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
 }
 
 /// Create or truncate `path`, write `data` and flush the volume.
+/// Read-only builds reject this without touching the disk.
 pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
+    if !WRITE_ENABLED {
+        return Err(Error::unsupported("fs: runtime volume is read-only"));
+    }
     with_mounted(|m| {
         let handle = m.fs.open(path, OpenFlags::CREATE_TRUNCATE)?;
         let mut total = 0usize;
@@ -308,15 +344,21 @@ pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     with_mounted(|m| m.fs.readdir(path, out))
 }
 
-/// Create a directory.
+/// Create a directory. Rejected on read-only builds.
 #[allow(dead_code)]
 pub fn mkdir(path: &str) -> Result<()> {
+    if !WRITE_ENABLED {
+        return Err(Error::unsupported("fs: runtime volume is read-only"));
+    }
     with_mounted(|m| m.fs.mkdir(path))
 }
 
-/// Remove a regular file.
+/// Remove a regular file. Rejected on read-only builds.
 #[allow(dead_code)]
 pub fn remove(path: &str) -> Result<()> {
+    if !WRITE_ENABLED {
+        return Err(Error::unsupported("fs: runtime volume is read-only"));
+    }
     with_mounted(|m| m.fs.unlink(path))
 }
 

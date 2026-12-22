@@ -306,6 +306,10 @@ impl Host for KernelHost<'_> {
         }
     }
 
+    fn fs_writable(&mut self) -> bool {
+        runtime::is_mounted() && runtime::writable()
+    }
+
     fn on_high_score(&mut self, loaded: u32, best: u32, saved: Option<u32>) {
         match saved {
             Some(v) => {

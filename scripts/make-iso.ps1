@@ -5,6 +5,9 @@
 # boot code (src/bios/mbr.rs) + GPT ESP entry point at the same EFIBOOT.IMG
 # extent, so the same file can be written to a USB stick or hard disk and
 # booted by BIOS or UEFI (512-byte sectors).
+# This is the real-hardware build: no `selftest` feature, so no self-tests or
+# driver write/flush tests run and the runtime filesystem is strictly
+# read-only (mounts FAT32 and reads files, never writes to disks).
 # Usage: scripts\make-iso.ps1
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot
