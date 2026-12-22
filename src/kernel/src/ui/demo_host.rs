@@ -13,7 +13,7 @@ use snake_demo::{AbsPointerInfo, Canvas, Event, Host, KeyInfo, MouseInfo, Snapsh
 
 use crate::ui::console;
 use crate::ui::gfx::Gfx;
-use crate::ui::input;
+use crate::input;
 use crate::arch::interrupts;
 use crate::drivers::device;
 use crate::fs::{block, runtime};

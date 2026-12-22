@@ -68,7 +68,7 @@ use crate::arch::apic;
 use crate::drivers::device::{self, Device, DeviceState, Driver, MatchRule};
 use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Result};
-use crate::ui::input::{
+use crate::input::{
     self, HidKeyboardDecoder, HidMapDecoder, HidMouseDecoder, HidPointerLayout,
     HidReportLayout, HidReportMap, InputEvent, Key, KeyEvent, HID_KBD_REPORT_LEN,
     HID_MAX_KEY_EVENTS,

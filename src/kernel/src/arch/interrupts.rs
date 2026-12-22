@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::apic;
 use crate::arch::cpu::{self, inb, outb, ExceptionFrame};
-use crate::ui::input;
+use crate::input;
 use crate::task::sync::SpinLock;
 use crate::task::time;
 use crate::kprintln;

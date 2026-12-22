@@ -30,6 +30,7 @@ mod drivers;
 mod entry;
 mod error;
 mod fs;
+mod input;
 mod mm;
 mod serial;
 mod task;
@@ -47,8 +48,6 @@ use mm::{dma, mem};
 use task::thread;
 #[cfg(feature = "selftest")]
 use task::sync;
-#[cfg(feature = "selftest")]
-use ui::input;
 
 use core::panic::PanicInfo;
 
@@ -441,7 +440,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
-    let (ps2_irq, ps2_kbd, ps2_mouse) = crate::ui::input::ps2_status();
+    let (ps2_irq, ps2_kbd, ps2_mouse) = crate::input::ps2_status();
     let (usb_ep, usb_kbd, usb_mouse) = crate::drivers::xhci::ready_summary();
     kprintln!(
         "[input] ready: PS/2 irq {} scan-ack {} mouse {}; USB endpoints {} (keyboard {}, mouse {})",
@@ -456,8 +455,8 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // init lines scroll away): 8042 status/command byte and the IOAPIC GSI
     // used for ISA IRQ1, then one line per USB HID endpoint describing its
     // decoder and report map.
-    let (cmd_before, cmd_want, cmd_after) = crate::ui::input::ps2_cmd_debug();
-    let ps2_st = crate::ui::input::ps2_port_status();
+    let (cmd_before, cmd_want, cmd_after) = crate::input::ps2_cmd_debug();
+    let ps2_st = crate::input::ps2_port_status();
     let (gsi_kbd, gsi_flags) = acpi.isa_gsi(1);
     let (cb, cw, ca) = (
         cmd_before.unwrap_or(0xFF),
@@ -502,16 +501,16 @@ fn wait_for_demo() {
     let mut abs_seen = false;
     loop {
         // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
-        crate::ui::input::poll_ps2();
+        crate::input::poll_ps2();
         // One-shot diagnostic: show on the console as soon as the PS/2
         // keyboard actually delivers a byte to IRQ1 (and which scancode),
         // so a machine where the built-in keyboard fails can be diagnosed
         // from the boot screen alone.
         if !ps2_seen {
-            let hits = crate::ui::input::ps2_irq_hits();
+            let hits = crate::input::ps2_irq_hits();
             if hits > 0 {
                 ps2_seen = true;
-                if let Some(byte) = crate::ui::input::ps2_first_byte() {
+                if let Some(byte) = crate::input::ps2_first_byte() {
                     kprintln!(
                         "[input] PS/2 IRQ1 active: {} byte(s), first scancode {:#04x}",
                         hits,
@@ -521,10 +520,10 @@ fn wait_for_demo() {
             }
         }
         if !ps2_poll_seen {
-            let hits = crate::ui::input::ps2_poll_hits();
+            let hits = crate::input::ps2_poll_hits();
             if hits > 0 {
                 ps2_poll_seen = true;
-                if let Some(byte) = crate::ui::input::ps2_poll_first() {
+                if let Some(byte) = crate::input::ps2_poll_first() {
                     kprintln!(
                         "[input] PS/2 data via polling (IRQ1 not delivered): {} byte(s), first scancode {:#04x}",
                         hits,
@@ -535,16 +534,16 @@ fn wait_for_demo() {
         }
         crate::drivers::poll();
         crate::drivers::xhci::dump_new_samples();
-        while let Some(ev) = crate::ui::input::pop() {
+        while let Some(ev) = crate::input::pop() {
             match ev {
-                crate::ui::input::InputEvent::Key(k) => {
-                    if k.pressed && k.key == crate::ui::input::Key::Enter {
+                crate::input::InputEvent::Key(k) => {
+                    if k.pressed && k.key == crate::input::Key::Enter {
                         // Forward nothing: Enter just dismisses the console.
                         // Swallow the matching release too by draining later.
                         return;
                     }
                 }
-                crate::ui::input::InputEvent::Mouse(m) => {
+                crate::input::InputEvent::Mouse(m) => {
                     if !mouse_seen {
                         mouse_seen = true;
                         kprintln!(
@@ -557,7 +556,7 @@ fn wait_for_demo() {
                     }
                     crate::ui::console::pointer_move(m.dx as i32, m.dy as i32);
                 }
-                crate::ui::input::InputEvent::PointerAbs(a) => {
+                crate::input::InputEvent::PointerAbs(a) => {
                     if !abs_seen {
                         abs_seen = true;
                         kprintln!(
