@@ -1,0 +1,734 @@
+//! AHCI (SATA) driver (stage 6b): HBA port bring-up + block device.
+//!
+//! Matches PCI class `01:06:01` (mass storage / SATA / AHCI 1.0). `probe()`
+//! runs with interrupts disabled during `device::init`: it enables memory
+//! decoding + bus mastering and validates the HBA capability/version
+//! registers. `init()` runs from a thread context with interrupts enabled
+//! (after the self-tests, so DMA buffers allocated here stay out of the
+//! allocator-balance checks):
+//!
+//! 1. scan the implemented ports (`PI`) for a SATA disk (`PxSSTS.DET = 3`,
+//!    `IPM = 1`, `PxSIG = 0x00000101`; ATAPI ports such as a CD-ROM are
+//!    ignored), leaving the controller untouched when no disk is attached,
+//! 2. stop the port's command/FIS engines, allocate the command list, FIS
+//!    receive buffer, command table and a one-page bounce buffer
+//!    (`DmaBuffer`), program `PxCLB`/`PxFB`,
+//! 3. clear `PxIS`/`PxSERR`, enable `PxCMD.FRE` then `PxCMD.ST`,
+//! 4. `IDENTIFY DEVICE` -> model/serial/sector count/LBA48/sector size,
+//! 5. register the drive as a `BlockDevice` ("ahci0").
+//!
+//! I/O uses one page-sized bounce buffer (8 sectors at 512 B) with a single
+//! PRDT entry and polls `PxCI` for completion (no interrupts, `PxIE = 0`).
+//! `READ DMA EXT`, `WRITE DMA EXT` and `FLUSH CACHE EXT` use 48-bit LBA.
+//!
+//! Self-test (only with `--features selftest`): reads the last LBA, writes a
+//! pattern, reads it back, flushes, then restores the original sector so the
+//! disk content is unchanged.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+
+use crate::block::{self, BlockDevice};
+use crate::device::{self, Device, DeviceState, MmioRegion};
+use crate::dma::DmaBuffer;
+use crate::error::{Error, Kind, Result};
+use crate::kprintln;
+use crate::pci;
+
+pub const DRIVER: device::Driver = device::Driver {
+    name: "ahci",
+    rule: device::MatchRule::ClassProgIf(0x01, 0x06, 0x01),
+    probe,
+};
+
+// Generic host control registers (offsets from ABAR / BAR5).
+const REG_CAP: u64 = 0x00;
+const REG_GHC: u64 = 0x04;
+const REG_PI: u64 = 0x0C;
+const REG_VS: u64 = 0x10;
+
+const GHC_IE: u32 = 1 << 1;
+const GHC_AE: u32 = 1 << 31;
+
+// Port register block: 0x100 + port * 0x80.
+const PORT_BASE: u64 = 0x100;
+const PORT_STRIDE: u64 = 0x80;
+const PX_CLB: u64 = 0x00;
+const PX_CLBU: u64 = 0x04;
+const PX_FB: u64 = 0x08;
+const PX_FBU: u64 = 0x0C;
+const PX_IS: u64 = 0x10;
+const PX_IE: u64 = 0x14;
+const PX_CMD: u64 = 0x18;
+const PX_TFD: u64 = 0x20;
+const PX_SIG: u64 = 0x24;
+const PX_SSTS: u64 = 0x28;
+const PX_SERR: u64 = 0x30;
+const PX_CI: u64 = 0x38;
+
+const CMD_ST: u32 = 1 << 0;
+const CMD_FRE: u32 = 1 << 4;
+const CMD_FR: u32 = 1 << 14;
+const CMD_CR: u32 = 1 << 15;
+
+const TFD_ERR: u32 = 1 << 0;
+const TFD_DRQ: u32 = 1 << 3;
+const TFD_BSY: u32 = 1 << 7;
+
+/// `PxIS` error bits: INFS (26), IFS (27), HBDS (28), HBFS (29), TFES (30).
+const IS_ERR_MASK: u32 = (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
+
+/// `PxSIG` of an ATA/SATA disk (ATAPI is 0xEB140101 and is ignored).
+const SIG_ATA: u32 = 0x0000_0101;
+
+/// `PxSSTS`: device detected and Phy communication established.
+const SSTS_DET_OK: u32 = 3;
+/// `PxSSTS`: interface in active state.
+const SSTS_IPM_ACTIVE: u32 = 1;
+
+const ATA_CMD_IDENTIFY: u8 = 0xEC;
+const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
+
+const CMD_TIMEOUT_US: u64 = 2_000_000;
+/// Bounce buffer size (one page = 8 sectors at 512 B).
+const BOUNCE_BYTES: usize = 4096;
+/// Command table offset of the first PRDT entry (CFIS 64 B + ACMD 32 B + pad).
+const PRDT_OFFSET: usize = 0x80;
+
+fn read32(bar: u64, off: u64) -> u32 {
+    // SAFETY: ABAR is mapped UC; all HBA registers are 32-bit aligned.
+    unsafe { core::ptr::read_volatile((bar + off) as *const u32) }
+}
+
+fn write32(bar: u64, off: u64, value: u32) {
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile((bar + off) as *mut u32, value) };
+}
+
+fn port_base(port: u32) -> u64 {
+    PORT_BASE + (port as u64) * PORT_STRIDE
+}
+
+// ---------------------------------------------------------------------------
+// Probe (IF=0, device::init) and controller lookup
+// ---------------------------------------------------------------------------
+
+/// Bind probe: enable memory decoding + bus mastering and validate CAP/VS.
+/// Ports are inspected and initialised later in `init()`.
+pub fn probe(dev: &mut Device) -> Result<()> {
+    let bar = *dev
+        .find_mmio(5)
+        .ok_or(Error::missing("ahci: ABAR (BAR5) MMIO not mapped"))?;
+    if bar.len < PORT_BASE + PORT_STRIDE {
+        return Err(Error::corrupt("ahci: ABAR too small for port registers"));
+    }
+    pci::enable_mem(dev.pci);
+    pci::enable_bus_master(dev.pci);
+
+    let cap = read32(bar.va, REG_CAP);
+    let ports = ((cap & 0x1F) + 1) as u64;
+    if bar.len < PORT_BASE + ports * PORT_STRIDE {
+        return Err(Error::corrupt("ahci: ABAR does not cover implemented ports"));
+    }
+    let vs = read32(bar.va, REG_VS);
+    if (vs >> 16) == 0 {
+        return Err(Error::corrupt("ahci: invalid version register"));
+    }
+    Ok(())
+}
+
+struct Target {
+    pci: pci::PciAddr,
+    vendor: u16,
+    device: u16,
+    state: DeviceState,
+    bar5: Option<MmioRegion>,
+}
+
+fn find_controller() -> Option<Target> {
+    device::with_devices(|devs| {
+        let d = devs.iter().find(|d| d.driver == Some("ahci"))?;
+        Some(Target {
+            pci: d.pci,
+            vendor: d.vendor,
+            device: d.device,
+            state: d.state,
+            bar5: d.find_mmio(5).copied(),
+        })
+    })
+}
+
+/// True when an implemented port reports a detected, active device
+/// (`PxSSTS.DET = 3`, `IPM = 1`). The device type is checked later from
+/// `PxSIG`, which is only valid once the port engine runs.
+fn port_has_device(bar: u64, port: u32) -> bool {
+    let ssts = read32(bar, port_base(port) + PX_SSTS);
+    (ssts & 0xF) == SSTS_DET_OK && ((ssts >> 8) & 0xF) == SSTS_IPM_ACTIVE
+}
+
+fn rd_u8(p: *const u8, off: usize) -> u8 {
+    // SAFETY: caller guarantees `off` is inside the identify buffer.
+    unsafe { core::ptr::read_volatile(p.add(off)) }
+}
+
+fn rd_u16(p: *const u8, off: usize) -> u16 {
+    rd_u8(p, off) as u16 | ((rd_u8(p, off + 1) as u16) << 8)
+}
+
+/// Decode an ATA identify string (words are big-endian byte pairs, padded
+/// with spaces); non-printable bytes become '?'.
+fn ata_string(p: *const u8, first_word: usize, words: usize) -> String {
+    let mut s = String::new();
+    for w in 0..words {
+        for k in 0..2 {
+            let off = (first_word + w) * 2 + (1 - k);
+            let b = rd_u8(p, off);
+            let ch = if b == 0 {
+                ' '
+            } else if (0x20..0x7F).contains(&b) {
+                b as char
+            } else {
+                '?'
+            };
+            s.push(ch);
+        }
+    }
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    s
+}
+
+fn version_string(vs: u32) -> String {
+    let major = (vs >> 16) & 0xFFFF;
+    let minor_hi = (vs >> 8) & 0xFF;
+    let minor_lo = vs & 0xFF;
+    if minor_lo != 0 {
+        alloc::format!("{}.{}.{}", major, minor_hi, minor_lo)
+    } else {
+        alloc::format!("{}.{}", major, minor_hi)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Controller
+// ---------------------------------------------------------------------------
+
+struct AhciInfo {
+    version: String,
+    port: u32,
+    speed: u32,
+    serial: String,
+    model: String,
+    sectors: u64,
+    lba_size: u32,
+}
+
+struct AhciCtrl {
+    bar: u64,
+    port: u32,
+    cmd_list: DmaBuffer,
+    fis: DmaBuffer,
+    cmd_table: DmaBuffer,
+    io_data: DmaBuffer,
+    lba_size: usize,
+    num_blocks: u64,
+}
+
+impl AhciCtrl {
+    fn read_port(&self, off: u64) -> u32 {
+        read32(self.bar, port_base(self.port) + off)
+    }
+
+    fn write_port(&self, off: u64, value: u32) {
+        write32(self.bar, port_base(self.port) + off, value);
+    }
+
+    /// Stop the port command engine and FIS receive engine.
+    fn stop_engines(&mut self) -> Result<()> {
+        let cmd = self.read_port(PX_CMD);
+        if cmd & CMD_ST != 0 {
+            self.write_port(PX_CMD, cmd & !CMD_ST);
+            if !device::wait_until(CMD_TIMEOUT_US, || self.read_port(PX_CMD) & CMD_CR == 0) {
+                return Err(Error::timeout("ahci: command engine did not stop"));
+            }
+        }
+        let cmd = self.read_port(PX_CMD);
+        if cmd & CMD_FRE != 0 {
+            self.write_port(PX_CMD, cmd & !CMD_FRE);
+            if !device::wait_until(CMD_TIMEOUT_US, || self.read_port(PX_CMD) & CMD_FR == 0) {
+                return Err(Error::timeout("ahci: FIS receive did not stop"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the FIS receive engine, then the command engine.
+    fn start_engines(&mut self) -> Result<()> {
+        let cmd = self.read_port(PX_CMD) | CMD_FRE;
+        self.write_port(PX_CMD, cmd);
+        if !device::wait_until(CMD_TIMEOUT_US, || self.read_port(PX_CMD) & CMD_FR != 0) {
+            return Err(Error::timeout("ahci: FIS receive did not start"));
+        }
+        let cmd = self.read_port(PX_CMD) | CMD_ST;
+        self.write_port(PX_CMD, cmd);
+        Ok(())
+    }
+
+    /// Issue one ATA command through command slot 0 and poll `PxCI` until it
+    /// completes. `data_bytes == 0` means no data transfer (e.g. flush);
+    /// otherwise the transfer goes through `io_data` (one PRDT entry).
+    fn issue(
+        &mut self,
+        cmd: u8,
+        device: u8,
+        lba: u64,
+        count: u16,
+        write: bool,
+        data_bytes: usize,
+    ) -> Result<()> {
+        if !device::wait_until(CMD_TIMEOUT_US, || {
+            let tfd = self.read_port(PX_TFD);
+            tfd & (TFD_BSY | TFD_DRQ) == 0
+        }) {
+            return Err(Error::timeout("ahci: device stayed busy"));
+        }
+        self.write_port(PX_IS, 0xFFFF_FFFF);
+        self.write_port(PX_SERR, 0xFFFF_FFFF);
+
+        // Command FIS (H2D register FIS, 64 bytes; only the first 16 used).
+        let p = self.cmd_table.virt_ptr();
+        for i in 0..64usize {
+            // SAFETY: `cmd_table` owns a zeroed page.
+            unsafe { core::ptr::write_volatile(p.add(i), 0) };
+        }
+        let lb = lba.to_le_bytes();
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile(p.add(0), 0x27); // FIS type: register H2D
+            core::ptr::write_volatile(p.add(1), 0x80); // C = 1 (command)
+            core::ptr::write_volatile(p.add(2), cmd);
+            core::ptr::write_volatile(p.add(3), 0); // features low
+            core::ptr::write_volatile(p.add(4), lb[0]);
+            core::ptr::write_volatile(p.add(5), lb[1]);
+            core::ptr::write_volatile(p.add(6), lb[2]);
+            core::ptr::write_volatile(p.add(7), device);
+            core::ptr::write_volatile(p.add(8), lb[3]);
+            core::ptr::write_volatile(p.add(9), lb[4]);
+            core::ptr::write_volatile(p.add(10), lb[5]);
+            core::ptr::write_volatile(p.add(11), 0); // features high
+            core::ptr::write_volatile(p.add(12), (count & 0xFF) as u8);
+            core::ptr::write_volatile(p.add(13), (count >> 8) as u8);
+            core::ptr::write_volatile(p.add(14), 0);
+            core::ptr::write_volatile(p.add(15), 0);
+        }
+
+        let prdtl: u32 = if data_bytes > 0 {
+            let pr = unsafe { p.add(PRDT_OFFSET) };
+            let phys = self.io_data.phys();
+            // PRDT entry: DBA (0..7), reserved (8..11), DBC (12..15).
+            // SAFETY: PRDT entry lives at 0x80 inside the command table page.
+            unsafe {
+                core::ptr::write_volatile(pr as *mut u32, phys as u32);
+                core::ptr::write_volatile(pr.add(4) as *mut u32, (phys >> 32) as u32);
+                core::ptr::write_volatile(pr.add(8) as *mut u32, 0);
+                core::ptr::write_volatile(pr.add(12) as *mut u32, (data_bytes - 1) as u32);
+            }
+            1
+        } else {
+            0
+        };
+
+        // Command header slot 0: CFL=5 dwords, W=host->device, PRDTL.
+        let ct_phys = self.cmd_table.phys();
+        let hdr = 5u32 | if write { 1 << 6 } else { 0 } | (prdtl << 16);
+        let cl = self.cmd_list.virt_ptr();
+        // SAFETY: `cmd_list` owns a page; slot 0 is 32 bytes.
+        unsafe {
+            core::ptr::write_volatile(cl as *mut u32, hdr);
+            core::ptr::write_volatile(cl.add(4) as *mut u32, 0); // PRDBC
+            core::ptr::write_volatile(cl.add(8) as *mut u32, ct_phys as u32);
+            core::ptr::write_volatile(cl.add(12) as *mut u32, (ct_phys >> 32) as u32);
+            for i in 4..8usize {
+                core::ptr::write_volatile(cl.add(i * 4) as *mut u32, 0);
+            }
+        }
+
+        self.write_port(PX_CI, 1);
+        let done = device::wait_until(CMD_TIMEOUT_US, || self.read_port(PX_CI) & 1 == 0);
+        let is = self.read_port(PX_IS);
+        let tfd = self.read_port(PX_TFD);
+        self.write_port(PX_IS, 0xFFFF_FFFF);
+        if !done {
+            return Err(Error::timeout("ahci: command timed out"));
+        }
+        if is & IS_ERR_MASK != 0 || tfd & TFD_ERR != 0 {
+            let serr = self.read_port(PX_SERR);
+            kprintln!(
+                "[ahci] command {:#x} failed: is {:#x} tfd {:#x} serr {:#x}",
+                cmd,
+                is,
+                tfd,
+                serr
+            );
+            self.write_port(PX_SERR, 0xFFFF_FFFF);
+            return Err(Error::hardware("ahci: command failed"));
+        }
+        Ok(())
+    }
+
+    fn bring_up(bar: u64, port: u32) -> Result<(Self, AhciInfo)> {
+        let vs = read32(bar, REG_VS);
+        let ghc = read32(bar, REG_GHC);
+        // Enable AHCI mode and keep interrupts disabled (we poll).
+        let want = (ghc | GHC_AE) & !GHC_IE;
+        if want != ghc {
+            write32(bar, REG_GHC, want);
+        }
+        let ssts = read32(bar, port_base(port) + PX_SSTS);
+        let speed = (ssts >> 4) & 0xF;
+
+        let cmd_list = DmaBuffer::alloc(1)?;
+        cmd_list.zero();
+        let fis = DmaBuffer::alloc(1)?;
+        fis.zero();
+        let cmd_table = DmaBuffer::alloc(1)?;
+        cmd_table.zero();
+        let io_data = DmaBuffer::alloc(1)?;
+        io_data.zero();
+
+        let mut ctrl = AhciCtrl {
+            bar,
+            port,
+            cmd_list,
+            fis,
+            cmd_table,
+            io_data,
+            lba_size: block::SECTOR_SIZE,
+            num_blocks: 0,
+        };
+
+        ctrl.stop_engines()?;
+        ctrl.write_port(PX_IE, 0);
+        ctrl.write_port(PX_IS, 0xFFFF_FFFF);
+        ctrl.write_port(PX_SERR, 0xFFFF_FFFF);
+        ctrl.write_port(PX_CLB, ctrl.cmd_list.phys() as u32);
+        ctrl.write_port(PX_CLBU, (ctrl.cmd_list.phys() >> 32) as u32);
+        ctrl.write_port(PX_FB, ctrl.fis.phys() as u32);
+        ctrl.write_port(PX_FBU, (ctrl.fis.phys() >> 32) as u32);
+        ctrl.start_engines()?;
+        // PxSIG is only valid while the port engine is running: reject ATAPI
+        // (CD-ROM) and other non-ATA devices before issuing any command.
+        if ctrl.read_port(PX_SIG) != SIG_ATA {
+            let _ = ctrl.stop_engines();
+            return Err(Error::missing("ahci: port holds a non-ATA device"));
+        }
+
+        // IDENTIFY DEVICE (512 bytes into the bounce buffer).
+        ctrl.issue(ATA_CMD_IDENTIFY, 0xA0, 0, 0, false, 512)?;
+        let p = ctrl.io_data.virt_ptr() as *const u8;
+        let word0 = rd_u16(p, 0);
+        if word0 & 0x8000 != 0 {
+            return Err(Error::unsupported("ahci: ATAPI device is not a disk"));
+        }
+        let w83 = rd_u16(p, 83 * 2);
+        if w83 & (1 << 10) == 0 {
+            return Err(Error::unsupported("ahci: LBA48 not supported"));
+        }
+        let sectors = rd_u16(p, 100 * 2) as u64
+            | ((rd_u16(p, 101 * 2) as u64) << 16)
+            | ((rd_u16(p, 102 * 2) as u64) << 32)
+            | ((rd_u16(p, 103 * 2) as u64) << 48);
+        if sectors == 0 {
+            return Err(Error::corrupt("ahci: identify reports zero sectors"));
+        }
+        // Word 106: valid logical sector size (bits 15:14 = 01b).
+        let w106 = rd_u16(p, 106 * 2);
+        let mut lba_size = block::SECTOR_SIZE;
+        if (w106 & 0xC000) == 0x4000 {
+            let exp = (w106 & 0xF) as u32;
+            if exp > 3 {
+                return Err(Error::unsupported("ahci: unsupported logical sector size"));
+            }
+            lba_size = 512usize << exp;
+        }
+        if lba_size > BOUNCE_BYTES || BOUNCE_BYTES % lba_size != 0 {
+            return Err(Error::unsupported("ahci: sector size incompatible with 4 KiB page"));
+        }
+        let serial = ata_string(p, 10, 10);
+        let model = ata_string(p, 27, 20);
+        ctrl.lba_size = lba_size;
+        ctrl.num_blocks = sectors;
+
+        let info = AhciInfo {
+            version: version_string(vs),
+            port,
+            speed,
+            serial,
+            model,
+            sectors,
+            lba_size: lba_size as u32,
+        };
+        Ok((ctrl, info))
+    }
+}
+
+impl BlockDevice for AhciCtrl {
+    fn name(&self) -> &'static str {
+        "ahci0"
+    }
+
+    fn block_size(&self) -> usize {
+        self.lba_size
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
+        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let remain = ((buf.len() - done) / self.lba_size) as u64;
+            let n = core::cmp::min(remain, chunk_blocks) as u32;
+            let bytes = (n as usize) * self.lba_size;
+            let cur_lba = lba + (done / self.lba_size) as u64;
+            self.issue(
+                ATA_CMD_READ_DMA_EXT,
+                0x40,
+                cur_lba,
+                n as u16,
+                false,
+                bytes,
+            )?;
+            let src = self.io_data.virt_ptr();
+            for (i, b) in buf[done..done + bytes].iter_mut().enumerate() {
+                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
+                *b = unsafe { core::ptr::read_volatile(src.add(i)) };
+            }
+            done += bytes;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
+        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let remain = ((buf.len() - done) / self.lba_size) as u64;
+            let n = core::cmp::min(remain, chunk_blocks) as u32;
+            let bytes = (n as usize) * self.lba_size;
+            let cur_lba = lba + (done / self.lba_size) as u64;
+            let dst = self.io_data.virt_ptr();
+            for i in 0..bytes {
+                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
+                unsafe { core::ptr::write_volatile(dst.add(i), buf[done + i]) };
+            }
+            self.issue(
+                ATA_CMD_WRITE_DMA_EXT,
+                0x40,
+                cur_lba,
+                n as u16,
+                true,
+                bytes,
+            )?;
+            done += bytes;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.issue(ATA_CMD_FLUSH_CACHE_EXT, 0x40, 0, 0, false, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver entry point
+// ---------------------------------------------------------------------------
+
+fn report_absent() {
+    crate::report!("ahci.present", "0");
+    crate::report!("ahci.port", "0");
+    crate::report!("ahci.type", "none");
+    crate::report!("ahci.sectors", "0");
+    crate::report!("ahci.lba_size", "0");
+    crate::report!("ahci.identify", "skipped");
+    crate::report!("ahci.read", "skipped");
+    crate::report!("ahci.write", "skipped");
+    crate::report!("ahci.flush", "skipped");
+    crate::report!("ahci.selftest", "skipped");
+}
+
+fn report_failed(port: u32) {
+    crate::report!("ahci.present", "1");
+    crate::report!("ahci.port", "{}", port);
+    crate::report!("ahci.type", "sata");
+    crate::report!("ahci.sectors", "0");
+    crate::report!("ahci.lba_size", "0");
+    crate::report!("ahci.identify", "failed");
+    crate::report!("ahci.read", "skipped");
+    crate::report!("ahci.write", "skipped");
+    crate::report!("ahci.flush", "skipped");
+    crate::report!("ahci.selftest", "failed");
+}
+
+fn speed_text(spd: u32) -> &'static str {
+    match spd {
+        1 => "1.5 Gb/s",
+        2 => "3 Gb/s",
+        3 => "6 Gb/s",
+        _ => "unknown speed",
+    }
+}
+
+/// Bring up the first SATA disk on the AHCI controller and register it as a
+/// block device. Runs from a thread context with interrupts enabled, after
+/// the self-tests.
+pub fn init() -> Result<()> {
+    let Some(t) = find_controller() else {
+        kprintln!("[ahci] skipped (no AHCI controller)");
+        report_absent();
+        return Ok(());
+    };
+    if t.state != DeviceState::Bound {
+        kprintln!("[ahci] skipped (controller not bound)");
+        report_absent();
+        return Ok(());
+    }
+    let bar5 = t
+        .bar5
+        .ok_or(Error::missing("ahci: ABAR (BAR5) MMIO not mapped"))?;
+
+    let cap = read32(bar5.va, REG_CAP);
+    let pi = read32(bar5.va, REG_PI);
+    let count = ((cap & 0x1F) + 1).min(32);
+    let mut chosen: Option<(AhciCtrl, AhciInfo)> = None;
+    let mut failed: Option<u32> = None;
+    for p in 0..count {
+        if pi & (1 << p) == 0 || !port_has_device(bar5.va, p) {
+            continue;
+        }
+        match AhciCtrl::bring_up(bar5.va, p) {
+            Ok(pair) => {
+                chosen = Some(pair);
+                break;
+            }
+            // A non-ATA device (e.g. the boot CD-ROM) is simply not our disk.
+            Err(e) if e.kind() == Kind::Missing => {}
+            Err(e) => {
+                kprintln!("[ahci] port {} init failed: {}", p, e);
+                failed = Some(p);
+            }
+        }
+    }
+    let Some((ctrl, info)) = chosen else {
+        if let Some(p) = failed {
+            report_failed(p);
+        } else {
+            kprintln!("[ahci] skipped (no SATA disk attached)");
+            report_absent();
+        }
+        return Ok(());
+    };
+    let port = info.port;
+
+    let idx = match block::register(Box::new(ctrl)) {
+        Ok(i) => i,
+        Err(e) => {
+            kprintln!("[ahci] register failed: {}", e);
+            report_failed(port);
+            return Ok(());
+        }
+    };
+
+    kprintln!(
+        "[ahci] {:02x}:{:02x}.{} {:04x}:{:04x} AHCI {} ready: port {}, {} block(s) x {} B, {}, serial \"{}\", model \"{}\", block index {}",
+        t.pci.bus,
+        t.pci.dev,
+        t.pci.func,
+        t.vendor,
+        t.device,
+        info.version,
+        info.port,
+        info.sectors,
+        info.lba_size,
+        speed_text(info.speed),
+        info.serial,
+        info.model,
+        idx
+    );
+    crate::report!("ahci.present", "1");
+    crate::report!("ahci.version", "{}", info.version);
+    crate::report!("ahci.port", "{}", info.port);
+    crate::report!("ahci.type", "sata");
+    crate::report!("ahci.speed", "{}", info.speed);
+    crate::report!("ahci.sectors", "{}", info.sectors);
+    crate::report!("ahci.lba_size", "{}", info.lba_size);
+    crate::report!("ahci.serial", "{}", info.serial);
+    crate::report!("ahci.model", "{}", info.model);
+    crate::report!("ahci.identify", "ok");
+
+    #[cfg(feature = "selftest")]
+    {
+        selftest(idx)?;
+    }
+    #[cfg(not(feature = "selftest"))]
+    {
+        let _ = idx;
+        crate::report!("ahci.read", "skipped");
+        crate::report!("ahci.write", "skipped");
+        crate::report!("ahci.flush", "skipped");
+        crate::report!("ahci.selftest", "skipped");
+    }
+    Ok(())
+}
+
+/// Read/write/flush round-trip on the last LBA, restoring the original sector
+/// afterwards so the disk content is unchanged.
+#[cfg(feature = "selftest")]
+fn selftest(index: usize) -> Result<()> {
+    use alloc::vec;
+    let (name, bs, blocks) = block::info(index)
+        .ok_or(Error::missing("ahci selftest: device not registered"))?;
+    if bs < block::SECTOR_SIZE || blocks < 4 {
+        return Err(Error::corrupt("ahci selftest: disk too small"));
+    }
+    let last = blocks - 1;
+    let mut orig = vec![0u8; bs];
+    block::read_blocks(index, last, &mut orig)?;
+    let mut pattern = vec![0u8; bs];
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31) ^ 0x5A;
+    }
+    block::write_blocks(index, last, &pattern)?;
+    let mut back = vec![0u8; bs];
+    block::read_blocks(index, last, &mut back)?;
+    if back != pattern {
+        return Err(Error::corrupt("ahci selftest: readback mismatch after write"));
+    }
+    block::flush(index)?;
+    block::write_blocks(index, last, &orig)?;
+    block::flush(index)?;
+    let mut restored = vec![0u8; bs];
+    block::read_blocks(index, last, &mut restored)?;
+    if restored != orig {
+        return Err(Error::corrupt("ahci selftest: restore failed"));
+    }
+    kprintln!(
+        "[ahci] block io ok ({}: {} B blocks, {} blocks, read/write/flush round-trip on LBA {}, restored)",
+        name,
+        bs,
+        blocks,
+        last
+    );
+    crate::report!("ahci.read", "ok");
+    crate::report!("ahci.write", "ok");
+    crate::report!("ahci.flush", "ok");
+    crate::report!("ahci.selftest", "ok");
+    Ok(())
+}

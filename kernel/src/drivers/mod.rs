@@ -6,6 +6,7 @@
 //! `init` brings up drivers that need a thread context with interrupts
 //! enabled; it runs after the self-tests, which expect an empty vector pool.
 
+pub mod ahci;
 pub mod edu;
 pub mod nvme;
 pub mod xhci;
@@ -17,6 +18,7 @@ use crate::error::Result;
 pub fn register_all() -> Result<()> {
     device::register_driver(edu::DRIVER)?;
     device::register_driver(nvme::DRIVER)?;
+    device::register_driver(ahci::DRIVER)?;
     device::register_driver(xhci::DRIVER)?;
     Ok(())
 }
@@ -33,6 +35,7 @@ pub fn selftest() -> Result<()> {
 /// Runs from thread context with interrupts enabled, after the self-tests.
 pub fn init() -> Result<()> {
     nvme::init()?;
+    ahci::init()?;
     xhci::init()
 }
 

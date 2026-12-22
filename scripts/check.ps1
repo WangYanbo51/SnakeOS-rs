@@ -23,7 +23,8 @@ param(
 #   7. usb-apic     : UEFI disk, APIC-only, USB kbd+mouse only (no PS/2)
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
 #   9. storage-apic : UEFI disk, APIC-only, raw NVMe namespace attached
-#  10. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  10. storage-sata : UEFI disk, APIC-only, raw SATA disk attached (AHCI)
+#  11. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
@@ -276,6 +277,19 @@ try {
             HighMem = $false
             Nvme = $true
             RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "apic", "--nvme")
+        },
+        @{
+            Name = "storage-sata"
+            Label = "UEFI disk, APIC-only, SATA disk on AHCI attached (block API + AHCI identify/read/write/flush)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            Sata = $true
+            RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "apic", "--sata-disk")
         }
     )
 
@@ -391,6 +405,19 @@ try {
         } else {
             Add-Check $checks "nvme: no controller attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "nvme.present") -eq "0" -and (Rep $rep "nvme.identify") -eq "skipped")
+        }
+
+        # ---- AHCI / SATA (stage 6b) -----------------------------------------
+        if ($mode.Sata) {
+            Add-Check $checks "ahci: controller + SATA disk present, identify ok, version/model reported" `
+                ((Rep $rep "ahci.present") -eq "1" -and (Rep $rep "ahci.identify") -eq "ok" -and (Rep $rep "ahci.type") -eq "sata" -and (Rep $rep "ahci.version") -ne $null -and (Rep $rep "ahci.model") -ne $null)
+            Add-Check $checks "ahci: geometry (port >= 0, sectors > 0, lba 512 B)" `
+                ((RepNum $rep "ahci.port") -ge 0 -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512")
+            Add-Check $checks "ahci: read/write/flush round-trip self-test (sector restored)" `
+                ((Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
+        } else {
+            Add-Check $checks "ahci: no SATA disk attached -> skipped (present=0, identify=skipped)" `
+                ((Rep $rep "ahci.present") -eq "0" -and (Rep $rep "ahci.identify") -eq "skipped")
         }
 
         # ---- ACPI ------------------------------------------------------------

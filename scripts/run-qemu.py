@@ -5,7 +5,7 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
                    [--iso] [--bios] [--keys] [--mouse] [--interactive]
                    [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
-                   [--nvme] [--nvme-disk PATH]
+                   [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
 Firmware:
@@ -238,6 +238,15 @@ def main():
         default=None,
         help="attach the given raw image as an NVMe namespace (implies --nvme; created zero-filled 16 MiB if missing)",
     )
+    ap.add_argument(
+        "--sata-disk",
+        nargs="?",
+        const=os.path.join(BUILD, "sata.img"),
+        default=None,
+        metavar="PATH",
+        help="attach a raw image as a SATA disk on the q35 AHCI controller "
+             "(default build/sata.img, created zero-filled 16 MiB if missing)",
+    )
     args = ap.parse_args()
     if args.nvme_disk:
         args.nvme = True
@@ -257,6 +266,7 @@ def main():
         "no_ps2": bool(args.no_ps2),
         "mouse": bool(args.mouse),
         "nvme": bool(args.nvme),
+        "sata": bool(args.sata_disk),
         "qemu_exit": None,
         "ready": False,
         "keys_ok": True,
@@ -352,6 +362,18 @@ def main():
         cmd += [
             "-drive", f"id=nvme0,if=none,format=raw,file={nvme_path}",
             "-device", "nvme,drive=nvme0,serial=snakeos",
+        ]
+    if args.sata_disk:
+        # Raw SATA disk on the q35 AHCI controller (stage 6b): port 0
+        # (ide.0) is free in every mode; the boot CD-ROM uses ide.2.
+        sata_path = args.sata_disk
+        if not os.path.exists(sata_path):
+            with open(sata_path, "wb") as f:
+                f.truncate(16 * 1024 * 1024)
+        print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB)")
+        cmd += [
+            "-drive", f"id=sata0,if=none,format=raw,file={sata_path}",
+            "-device", "ide-hd,drive=sata0,bus=ide.0",
         ]
     for spec in args.extra_device:
         cmd += ["-device", spec]
