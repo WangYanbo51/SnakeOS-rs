@@ -235,6 +235,7 @@ impl Host for KernelHost<'_> {
                     // delivered) plus one xHCI event-ring drain.
                     input::poll_ps2();
                     crate::drivers::poll();
+                    crate::drivers::xhci::dump_new_samples();
                     match input::pop() {
                         Some(ev) => ev,
                         None => return None,

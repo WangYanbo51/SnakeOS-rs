@@ -888,6 +888,16 @@ impl HidMapDecoder {
         )
     }
 
+    /// Number of decodable input reports in the map (boot-screen diagnostics).
+    pub fn map_len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Layout of the `index`-th decodable input report (diagnostics).
+    pub fn map_get(&self, index: usize) -> Option<HidReportLayout> {
+        self.map.get(index)
+    }
+
     /// Feed one raw input report (including the report ID byte when the
     /// descriptor declares report IDs). Key events are written to `out` and
     /// the count is returned; a pointer event, if any, is returned in the
