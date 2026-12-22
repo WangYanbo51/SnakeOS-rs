@@ -28,8 +28,8 @@ Boot media (mutually exclusive; all use the same hybrid SnakeOS.iso):
   --hdd-iso  SATA disk on AHCI ide.0 (hybrid MBR/GPT; 512-byte sectors)
 
 What it does
-  1. stages target/.../snake-loader.efi as /EFI/BOOT/BOOTX64.EFI and
-     target/.../snake-kernel as /kernel.elf,
+  1. stages build/target/.../snake-loader.efi as /EFI/BOOT/BOOTX64.EFI and
+     build/target/.../snake-kernel as /kernel.elf,
   2. packs build/esp.img (FAT16, see tools/mkfat.py) or build/SnakeOS.iso
      (dual-boot hybrid ISO-9660, see tools/mkiso.py + tools/mkbios.py); on
      the ISO the kernel lives once in the ISO-9660 tree and the FAT ESP image
@@ -60,8 +60,8 @@ import mkfat  # noqa: E402
 import mkiso  # noqa: E402
 import ppm2png  # noqa: E402
 
-LOADER_EFI = os.path.join(ROOT, "target", "x86_64-unknown-uefi", "release", "snake-loader.efi")
-KERNEL_ELF = os.path.join(ROOT, "target", "x86_64-unknown-none", "release", "snake-kernel")
+LOADER_EFI = os.path.join(ROOT, "build", "target", "x86_64-unknown-uefi", "release", "snake-loader.efi")
+KERNEL_ELF = os.path.join(ROOT, "build", "target", "x86_64-unknown-none", "release", "snake-kernel")
 OVMF_DIR = os.path.join(ROOT, ".tools", "ovmf", "edk2-stable202611-r1-bin", "x64")
 DEFAULT_QEMU = os.path.join(ROOT, ".tools", "qemu", "mingw64", "bin", "qemu-system-x86_64.exe")
 BUILD = os.path.join(ROOT, "build")

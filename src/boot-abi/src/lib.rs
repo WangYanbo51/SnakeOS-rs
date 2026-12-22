@@ -165,7 +165,7 @@ pub struct BootConfig {
     pub reserved: u32,
 }
 
-/// Compile-time guard: the BIOS boot loader (`bios/stage2.rs`) writes this
+/// Compile-time guard: the BIOS boot loader (`src/bios/stage2.rs`) writes this
 /// struct with hard-coded offsets, so any layout drift must fail the build.
 const _: () = {
     assert!(core::mem::offset_of!(BootConfig, boot_source) == 12);

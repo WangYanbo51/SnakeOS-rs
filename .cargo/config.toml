@@ -1,3 +1,7 @@
+[build]
+# Keep cargo build artifacts inside build/ (all generated outputs live there).
+target-dir = "build/target"
+
 [target.x86_64-unknown-none]
 # no-redzone: an interrupt/exception frame is pushed below RSP by the CPU, so
 # the kernel must never keep live data in the SysV red zone (stage 1a).

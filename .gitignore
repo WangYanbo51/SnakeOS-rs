@@ -1,13 +1,9 @@
-# Rust build artifacts
-/target/
-
-# Generated images, ISO, screenshots, serial logs and QEMU captures
+# Build outputs: images, ISO, screenshots, serial logs, QEMU captures, cargo target
 /build/
 *.ppm
 *.log
 
-# Project-local toolchains and firmware (large binaries, never commit)
-/.toolchain/
+# Project-local toolchain, QEMU and OVMF firmware (large binaries, never commit)
 /.tools/
 
 # Local caches

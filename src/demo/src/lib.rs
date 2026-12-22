@@ -3,7 +3,7 @@
 //! This crate is deliberately a *program*, not part of the kernel: it only
 //! talks to the outside world through the [`Host`] / [`Canvas`] traits. Today
 //! the kernel links it in-process and provides a thin adapter
-//! (`kernel/src/demo_host.rs`); once ring 3 and syscalls exist, the same crate
+//! (`src/kernel/src/demo_host.rs`); once ring 3 and syscalls exist, the same crate
 //! becomes a user-mode binary whose host is a syscall wrapper. Nothing in this
 //! file may assume kernel privileges.
 

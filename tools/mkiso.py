@@ -23,7 +23,7 @@ and runs \\EFI\\BOOT\\BOOTX64.EFI from the FAT ESP image; the loader reads
 
 Hybrid image (the same file can be written to a USB stick or hard disk):
   the first 32 KiB ISO system area and an appended tail carry
-    * LBA 0 (512 B): the hybrid MBR boot sector (bios/mbr.rs) patched with
+    * LBA 0 (512 B): the hybrid MBR boot sector (src/bios/mbr.rs) patched with
       the 512-byte LBA and sector count of BIOSBOOT.IMG, plus a hybrid
       partition table: entry 1 protective 0xEE covering the image, entry 2
       type 0xEF pointing at the EFIBOOT.IMG extent;

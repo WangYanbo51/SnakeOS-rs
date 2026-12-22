@@ -2,15 +2,15 @@
 # and pack build\SnakeOS.iso (dual-boot ISO-9660: legacy BIOS via El Torito
 # no-emulation + UEFI via the EFI section; /KERNEL.ELF is stored once in the
 # ISO-9660 tree and read by both boot paths). The ISO is also hybrid: MBR
-# boot code (bios/mbr.rs) + GPT ESP entry point at the same EFIBOOT.IMG
+# boot code (src/bios/mbr.rs) + GPT ESP entry point at the same EFIBOOT.IMG
 # extent, so the same file can be written to a USB stick or hard disk and
 # booted by BIOS or UEFI (512-byte sectors).
 # Usage: scripts\make-iso.ps1
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot
-$env:RUSTUP_HOME = Join-Path $root ".toolchain\rustup"
-$env:CARGO_HOME = Join-Path $root ".toolchain\cargo"
-$cargo = Join-Path $root ".toolchain\cargo\bin\cargo.exe"
+$env:RUSTUP_HOME = Join-Path $root ".tools\toolchain\rustup"
+$env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
+$cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
 
 $pyExe = $null
 $pyArgs = @()
@@ -34,9 +34,9 @@ try {
     $stage = Join-Path $root "build\esp"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "EFI\BOOT") | Out-Null
-    Copy-Item (Join-Path $root "target\x86_64-unknown-uefi\release\snake-loader.efi") `
+    Copy-Item (Join-Path $root "build\target\x86_64-unknown-uefi\release\snake-loader.efi") `
         (Join-Path $stage "EFI\BOOT\BOOTX64.EFI")
-    Copy-Item (Join-Path $root "target\x86_64-unknown-none\release\snake-kernel") `
+    Copy-Item (Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel") `
         (Join-Path $stage "kernel.elf")
 
     $iso = Join-Path $root "build\SnakeOS.iso"

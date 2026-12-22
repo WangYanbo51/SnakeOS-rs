@@ -9,9 +9,9 @@ $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 # Build loader + kernel and boot them under QEMU (OVMF/UEFI by default, SeaBIOS with -Bios).
 # Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-Timeout 45]
 $root = Split-Path -Parent $PSScriptRoot
-$env:RUSTUP_HOME = Join-Path $root ".toolchain\rustup"
-$env:CARGO_HOME = Join-Path $root ".toolchain\cargo"
-$cargo = Join-Path $root ".toolchain\cargo\bin\cargo.exe"
+$env:RUSTUP_HOME = Join-Path $root ".tools\toolchain\rustup"
+$env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
+$cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
 
 # The helper scripts only need the Python standard library; any Python 3 works.
 $pyExe = $null

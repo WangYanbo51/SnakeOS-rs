@@ -3,13 +3,13 @@
 
 The image holds only stage 2: a real-mode / 32-bit / 64-bit trampoline linked
 at 0x8000 that reads the kernel from the ISO-9660 volume (see
-bios/stage2.rs). The El Torito no-emulation entry loads it at load segment
+src/bios/stage2.rs). The El Torito no-emulation entry loads it at load segment
 0x0800 (linear 0x8000); the image is padded to a 2048-byte CD sector boundary
 and the catalog's sector count is its length in 512-byte units.
 
-stage 2 is a Rust `global_asm!` block (bios/stage2.rs) assembled with the
+stage 2 is a Rust `global_asm!` block (src/bios/stage2.rs) assembled with the
 project-local rustc + rust-lld + rust-objcopy, so no external assembler is
-required. `bios/mbr.rs` is the 512-byte hybrid-MBR boot sector that reads
+required. `src/bios/mbr.rs` is the 512-byte hybrid-MBR boot sector that reads
 stage 2 from its fixed LBA when the same ISO is written to a USB stick or a
 hard disk; mkiso.py patches its LBA/sector-count fields and appends the
 partition table.
@@ -23,13 +23,13 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIOS_DIR = os.path.join(ROOT, "bios")
+BIOS_DIR = os.path.join(ROOT, "src", "bios")
 SECTOR = 512
 ALIGN = 2048                    # CD sector size / no-emulation alignment
 STAGE2_BASE = 0x8000
 STAGE2_MAX_BYTES = 0x18000 - STAGE2_BASE   # program headers are copied to 0x18000
 
-# Hybrid MBR boot sector (bios/mbr.rs): the code+data must stay below the
+# Hybrid MBR boot sector (src/bios/mbr.rs): the code+data must stay below the
 # partition table at offset 446 (440 leaves room for the disk signature).
 MBR_MAX_BYTES = 440
 # Marker at the start of the patch block: magic (8 B), bios_lba (u32, 512-byte
@@ -41,7 +41,7 @@ MBR_SECTORS_OFFSET = len(MBR_MAGIC) + 4
 
 def _tools():
     """Locate rustc, rust-lld and rust-objcopy inside the project toolchain."""
-    tc_root = os.path.join(ROOT, ".toolchain", "rustup", "toolchains")
+    tc_root = os.path.join(ROOT, ".tools", "toolchain", "rustup", "toolchains")
     if not os.path.isdir(tc_root):
         raise RuntimeError(f"project toolchain not found at {tc_root}")
     exe = ".exe" if os.name == "nt" else ""
@@ -62,8 +62,8 @@ def _tools():
 def _compile(src_name: str, ld_name: str, out_dir: str, externs=None) -> bytes:
     rustc, lld, objcopy = _tools()
     env = dict(os.environ)
-    env["RUSTUP_HOME"] = os.path.join(ROOT, ".toolchain", "rustup")
-    env["CARGO_HOME"] = os.path.join(ROOT, ".toolchain", "cargo")
+    env["RUSTUP_HOME"] = os.path.join(ROOT, ".tools", "toolchain", "rustup")
+    env["CARGO_HOME"] = os.path.join(ROOT, ".tools", "toolchain", "cargo")
     src = os.path.join(BIOS_DIR, src_name)
     ld = os.path.join(BIOS_DIR, ld_name)
     obj = os.path.join(out_dir, src_name + ".o")
@@ -100,13 +100,13 @@ def build_image(out_path=None) -> bytes:
         # the real boot-abi definitions, so the ABI crate is built first.
         rustc, _, _ = _tools()
         env = dict(os.environ)
-        env["RUSTUP_HOME"] = os.path.join(ROOT, ".toolchain", "rustup")
-        env["CARGO_HOME"] = os.path.join(ROOT, ".toolchain", "cargo")
+        env["RUSTUP_HOME"] = os.path.join(ROOT, ".tools", "toolchain", "rustup")
+        env["CARGO_HOME"] = os.path.join(ROOT, ".tools", "toolchain", "cargo")
         abi_rlib = os.path.join(tmp, "libboot_abi.rlib")
         r = subprocess.run(
             [rustc, "--target", "x86_64-unknown-none", "--edition", "2021",
              "--crate-type", "rlib", "--crate-name", "boot_abi", "-O",
-             "-o", abi_rlib, os.path.join(ROOT, "boot-abi", "src", "lib.rs")],
+             "-o", abi_rlib, os.path.join(ROOT, "src", "boot-abi", "src", "lib.rs")],
             env=env, capture_output=True, text=True,
         )
         if r.returncode != 0:
