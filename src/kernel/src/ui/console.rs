@@ -29,6 +29,16 @@ const PRE_BUF: usize = 16 * 1024;
 
 const BG: u32 = 0x000B0F14;
 const FG: u32 = 0x00D8DEE9;
+/// Software mouse pointer shown over the console grid so pointer input can be
+/// verified on the boot screen (the demo draws its own cursor). 11 x 18
+/// pixels at scale 1, one bit per column (bit 10 = leftmost).
+const PTR_W: usize = 11;
+const PTR_H: usize = 18;
+const PTR_ROWS: [u16; PTR_H] = [
+    0x400, 0x600, 0x500, 0x480, 0x440, 0x420, 0x410, 0x408, 0x404, 0x402, 0x41E, 0x490, 0x488,
+    0x508, 0x608, 0x404, 0x004, 0x006,
+];
+const PTR_COLOR: u32 = 0x00FFFFFF;
 
 struct Console {
     /// Kernel `Gfx` surface; null until `attach()`.
@@ -42,6 +52,10 @@ struct Console {
     pre: [u8; PRE_BUF],
     pre_len: usize,
     visible: bool,
+    /// Software pointer state (pixels in the framebuffer).
+    ptr_on: bool,
+    ptr_x: i32,
+    ptr_y: i32,
 }
 
 struct ConsoleCell(UnsafeCell<Console>);
@@ -61,6 +75,9 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     pre: [0u8; PRE_BUF],
     pre_len: 0,
     visible: false,
+    ptr_on: false,
+    ptr_x: 0,
+    ptr_y: 0,
 }));
 
 #[inline]
@@ -164,23 +181,101 @@ impl Console {
         if self.gfx.is_null() || self.cols == 0 || self.rows == 0 {
             return;
         }
-        let g = unsafe { &mut *self.gfx };
-        g.clear(BG);
-        for y in 0..self.rows {
-            for x in 0..self.cols {
-                let ch = self.cells[y][x];
-                if ch != 0 {
-                    g.draw_char(
-                        (x * self.char_w()) as i32,
-                        (y * self.line_h()) as i32,
-                        ch,
-                        self.scale,
-                        FG,
-                    );
+        {
+            let g = unsafe { &mut *self.gfx };
+            g.clear(BG);
+            for y in 0..self.rows {
+                for x in 0..self.cols {
+                    let ch = self.cells[y][x];
+                    if ch != 0 {
+                        g.draw_char(
+                            (x * self.char_w()) as i32,
+                            (y * self.line_h()) as i32,
+                            ch,
+                            self.scale,
+                            FG,
+                        );
+                    }
                 }
             }
         }
+        self.draw_pointer();
+        let g = unsafe { &mut *self.gfx };
         g.present();
+    }
+
+    /// Repaint the character cells under the software pointer (erases it from
+    /// the back buffer without presenting).
+    fn erase_pointer(&mut self) {
+        if !self.ptr_on || self.gfx.is_null() || !self.visible || self.cols == 0 || self.rows == 0
+        {
+            return;
+        }
+        let s = self.scale as i32;
+        let cw = self.char_w();
+        let lh = self.line_h();
+        let x0 = self.ptr_x.max(0) as usize;
+        let y0 = self.ptr_y.max(0) as usize;
+        let x1 = (self.ptr_x + PTR_W as i32 * s).max(0) as usize;
+        let y1 = (self.ptr_y + PTR_H as i32 * s).max(0) as usize;
+        let cx0 = (x0 / cw).min(self.cols - 1);
+        let cx1 = ((x1 + cw - 1) / cw).min(self.cols);
+        let cy0 = (y0 / lh).min(self.rows - 1);
+        let cy1 = ((y1 + lh - 1) / lh).min(self.rows);
+        let g = unsafe { &mut *self.gfx };
+        for cy in cy0..cy1 {
+            for cx in cx0..cx1 {
+                let px = (cx * cw) as i32;
+                let py = (cy * lh) as i32;
+                g.fill_rect(px, py, cw as i32, lh as i32, BG);
+                let ch = self.cells[cy][cx];
+                if ch != 0 {
+                    g.draw_char(px, py, ch, self.scale, FG);
+                }
+            }
+        }
+    }
+
+    /// Draw the software pointer into the back buffer (caller presents).
+    fn draw_pointer(&mut self) {
+        if !self.ptr_on || self.gfx.is_null() || !self.visible {
+            return;
+        }
+        let s = self.scale as i32;
+        let g = unsafe { &mut *self.gfx };
+        for row in 0..PTR_H {
+            let bits = PTR_ROWS[row];
+            let mut col = 0usize;
+            while col < PTR_W {
+                if bits & (1 << (PTR_W - 1 - col)) != 0 {
+                    let start = col;
+                    while col < PTR_W && bits & (1 << (PTR_W - 1 - col)) != 0 {
+                        col += 1;
+                    }
+                    g.fill_rect(
+                        self.ptr_x + start as i32 * s,
+                        self.ptr_y + row as i32 * s,
+                        (col - start) as i32 * s,
+                        s,
+                        PTR_COLOR,
+                    );
+                } else {
+                    col += 1;
+                }
+            }
+        }
+    }
+
+    fn clamp_pointer(&mut self) {
+        if self.gfx.is_null() {
+            return;
+        }
+        let g = unsafe { &*self.gfx };
+        let s = self.scale as i32;
+        let max_x = (g.width() as i32 - PTR_W as i32 * s).max(0);
+        let max_y = (g.height() as i32 - PTR_H as i32 * s).max(0);
+        self.ptr_x = self.ptr_x.clamp(0, max_x);
+        self.ptr_y = self.ptr_y.clamp(0, max_y);
     }
 
     fn pre_push(&mut self, bytes: &[u8]) {
@@ -217,6 +312,9 @@ pub fn attach(gfx: &mut Gfx) {
     c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
     c.gfx = gfx as *mut Gfx;
     c.visible = true;
+    c.ptr_on = false;
+    c.ptr_x = 0;
+    c.ptr_y = 0;
 
     // Replay early logs into the grid without drawing, then paint once.
     let len = c.pre_len;
@@ -241,6 +339,9 @@ pub fn write_str(s: &str) {
         cpu::irq_restore(was);
         return;
     }
+    // Lift the software pointer off the back buffer before new text lands on
+    // top of it, then put it back after the characters were drawn.
+    c.erase_pointer();
     let mut newline = false;
     for &b in s.as_bytes() {
         if b == b'\n' {
@@ -248,8 +349,67 @@ pub fn write_str(s: &str) {
         }
         c.put(b);
     }
-    if newline && c.visible && !c.gfx.is_null() {
-        let g = unsafe { &mut *c.gfx };
+    if c.visible && !c.gfx.is_null() {
+        c.draw_pointer();
+        if newline {
+            let g = unsafe { &mut *c.gfx };
+            g.present();
+        }
+    }
+    cpu::irq_restore(was);
+}
+
+/// Move the console's software mouse pointer by a relative delta (framebuffer
+/// pixels). The pointer starts at the screen centre on first use and is
+/// clamped to the screen. Only drawn while the console is visible.
+pub fn pointer_move(dx: i32, dy: i32) {
+    let was = cpu::irq_save();
+    // SAFETY: single-core critical section.
+    let c = unsafe { &mut *CONSOLE.0.get() };
+    if c.visible && !c.gfx.is_null() && c.cols > 0 && c.rows > 0 {
+        if !c.ptr_on {
+            let g = unsafe { &*c.gfx };
+            c.ptr_x = g.width() as i32 / 2;
+            c.ptr_y = g.height() as i32 / 2;
+            c.ptr_on = true;
+        } else {
+            c.erase_pointer();
+        }
+        c.ptr_x += dx;
+        c.ptr_y += dy;
+        c.clamp_pointer();
+        c.draw_pointer();
+        let g = unsafe { &*c.gfx };
+        g.present();
+    }
+    cpu::irq_restore(was);
+}
+
+/// Place the console's software mouse pointer from an absolute pointer report
+/// (e.g. tablet / VMware virtual mouse): `x`/`y` in `0..=x_max`/`0..=y_max`.
+pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
+    let was = cpu::irq_save();
+    // SAFETY: single-core critical section.
+    let c = unsafe { &mut *CONSOLE.0.get() };
+    if c.visible && !c.gfx.is_null() && c.cols > 0 && c.rows > 0 {
+        if c.ptr_on {
+            c.erase_pointer();
+        }
+        let s = c.scale as i32;
+        let (w, h) = {
+            let g = unsafe { &*c.gfx };
+            (g.width() as i32, g.height() as i32)
+        };
+        let sw = (w - PTR_W as i32 * s).max(0) as i64;
+        let sh = (h - PTR_H as i32 * s).max(0) as i64;
+        let xm = x_max.max(1) as i64;
+        let ym = y_max.max(1) as i64;
+        c.ptr_x = ((x.clamp(0, x_max.max(1)) as i64 * sw) / xm) as i32;
+        c.ptr_y = ((y.clamp(0, y_max.max(1)) as i64 * sh) / ym) as i32;
+        c.ptr_on = true;
+        c.clamp_pointer();
+        c.draw_pointer();
+        let g = unsafe { &*c.gfx };
         g.present();
     }
     cpu::irq_restore(was);

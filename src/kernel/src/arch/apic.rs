@@ -69,6 +69,11 @@ pub fn lapic_id() -> u8 {
     LAPIC_ID.load(Ordering::Relaxed) as u8
 }
 
+/// True when the local APIC is running in x2APIC mode (MSR access).
+pub fn x2apic_enabled() -> bool {
+    is_x2()
+}
+
 fn lapic_read(offset: u32) -> u32 {
     if is_x2() {
         // SAFETY: x2APIC mode maps APIC registers at MSR 0x800 + (offset >> 4).
@@ -172,7 +177,12 @@ pub fn init(acpi: &AcpiInfo) -> Result<ApicInfo> {
         lapic_write(reg, LVT_MASKED);
     }
 
-    let lapic_id = (lapic_read(REG_ID) >> 24) as u8;
+    // In x2APIC mode REG_ID (MSR 0x802) returns the full 32-bit x2APIC ID in
+    // bits 31:0; in xAPIC mode the 8-bit ID sits in bits 31:24 of the MMIO
+    // register. Shifting unconditionally would read 0 for every x2APIC ID
+    // below 2^24 and send all IOAPIC / MSI interrupts to the wrong LAPIC.
+    let raw_id = lapic_read(REG_ID);
+    let lapic_id = if x2 { raw_id as u8 } else { (raw_id >> 24) as u8 };
     LAPIC_ID.store(lapic_id as u32, Ordering::Relaxed);
 
     // IOAPIC: learn the number of redirection entries and mask them all.

@@ -452,6 +452,32 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         u8::from(usb_kbd),
         u8::from(usb_mouse)
     );
+    // Persistent diagnostics at the bottom of the boot screen (the earlier
+    // init lines scroll away): 8042 status/command byte and the IOAPIC GSI
+    // used for ISA IRQ1, then one line per USB HID endpoint describing its
+    // decoder and report map.
+    let (cmd_before, cmd_want, cmd_after) = crate::ui::input::ps2_cmd_debug();
+    let ps2_st = crate::ui::input::ps2_port_status();
+    let (gsi_kbd, gsi_flags) = acpi.isa_gsi(1);
+    let (cb, cw, ca) = (
+        cmd_before.unwrap_or(0xFF),
+        cmd_want.unwrap_or(0xFF),
+        cmd_after.unwrap_or(0xFF),
+    );
+    let cmd_ok = cmd_before.is_some() && cmd_after.is_some() && cmd_after == cmd_want;
+    kprintln!(
+        "[input] ps2: 8042 status {:#04x}, cmd {:#04x} -> {:#04x} -> readback {:#04x} ({}), ISA IRQ1 -> GSI{} flags {:#06x}, x2apic {} lapic id {}",
+        ps2_st,
+        cb,
+        cw,
+        ca,
+        if cmd_ok { "ok" } else { "mismatch" },
+        gsi_kbd,
+        gsi_flags,
+        u8::from(crate::arch::apic::x2apic_enabled()),
+        crate::arch::apic::lapic_id()
+    );
+    crate::drivers::xhci::dump_input();
     kprintln!();
     kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
     wait_for_demo();
@@ -465,9 +491,18 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 /// Hold on the boot log (Linux-tty style) until the user presses Enter.
 /// Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI event
 /// rings so USB keyboards work even without a working MSI/MSI-X interrupt.
+/// PS/2 is also polled here: if the 8042 raises OBF but IRQ1 never reaches
+/// the CPU, the scancode is still read, decoded and reported. Mouse events
+/// move a software pointer over the console so pointer input can be checked
+/// without entering the demo.
 fn wait_for_demo() {
     let mut ps2_seen = false;
+    let mut ps2_poll_seen = false;
+    let mut mouse_seen = false;
+    let mut abs_seen = false;
     loop {
+        // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
+        crate::ui::input::poll_ps2();
         // One-shot diagnostic: show on the console as soon as the PS/2
         // keyboard actually delivers a byte to IRQ1 (and which scancode),
         // so a machine where the built-in keyboard fails can be diagnosed
@@ -485,13 +520,55 @@ fn wait_for_demo() {
                 }
             }
         }
+        if !ps2_poll_seen {
+            let hits = crate::ui::input::ps2_poll_hits();
+            if hits > 0 {
+                ps2_poll_seen = true;
+                if let Some(byte) = crate::ui::input::ps2_poll_first() {
+                    kprintln!(
+                        "[input] PS/2 data via polling (IRQ1 not delivered): {} byte(s), first scancode {:#04x}",
+                        hits,
+                        byte
+                    );
+                }
+            }
+        }
         crate::drivers::poll();
+        crate::drivers::xhci::dump_new_samples();
         while let Some(ev) = crate::ui::input::pop() {
-            if let crate::ui::input::InputEvent::Key(k) = ev {
-                if k.pressed && k.key == crate::ui::input::Key::Enter {
-                    // Forward nothing: Enter just dismisses the console.
-                    // Swallow the matching release too by draining later.
-                    return;
+            match ev {
+                crate::ui::input::InputEvent::Key(k) => {
+                    if k.pressed && k.key == crate::ui::input::Key::Enter {
+                        // Forward nothing: Enter just dismisses the console.
+                        // Swallow the matching release too by draining later.
+                        return;
+                    }
+                }
+                crate::ui::input::InputEvent::Mouse(m) => {
+                    if !mouse_seen {
+                        mouse_seen = true;
+                        kprintln!(
+                            "[input] mouse: dx {} dy {} buttons {} ({})",
+                            m.dx,
+                            m.dy,
+                            m.buttons,
+                            m.source.as_str()
+                        );
+                    }
+                    crate::ui::console::pointer_move(m.dx as i32, m.dy as i32);
+                }
+                crate::ui::input::InputEvent::PointerAbs(a) => {
+                    if !abs_seen {
+                        abs_seen = true;
+                        kprintln!(
+                            "[input] pointer: x {} y {} buttons {} ({})",
+                            a.x,
+                            a.y,
+                            a.buttons,
+                            a.source.as_str()
+                        );
+                    }
+                    crate::ui::console::pointer_abs(a.x, a.y, a.x_max, a.y_max);
                 }
             }
         }

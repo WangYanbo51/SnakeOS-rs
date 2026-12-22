@@ -867,6 +867,27 @@ impl HidMapDecoder {
         }
     }
 
+    /// Boot-screen diagnostics: (decodable reports, report IDs used, largest
+    /// report in bytes, keyboard collection present, pointer present).
+    pub fn summary(&self) -> (usize, bool, usize, bool, bool) {
+        (
+            self.map.len(),
+            self.map.uses_report_ids(),
+            self.map.max_report_len(),
+            self.map.has_keyboard(),
+            self.map.has_pointer(),
+        )
+    }
+
+    /// True when this raw report (including its report ID byte, if any)
+    /// belongs to a pointer collection of the map.
+    pub fn is_pointer_report(&self, report: &[u8]) -> bool {
+        matches!(
+            self.map.match_report(report),
+            Some((idx, _)) if matches!(self.map.get(idx), Some(HidReportLayout::Pointer(_)))
+        )
+    }
+
     /// Feed one raw input report (including the report ID byte when the
     /// descriptor declares report IDs). Key events are written to `out` and
     /// the count is returned; a pointer event, if any, is returned in the
@@ -1034,6 +1055,15 @@ static PS2_MOUSE_OK: AtomicBool = AtomicBool::new(false);
 /// byte, so the console can show whether the 8042 is actually interrupting.
 static PS2_IRQ_HITS: AtomicU32 = AtomicU32::new(0);
 static PS2_FIRST_BYTE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Polling fallback diagnostics: bytes read from the 8042 output buffer in
+/// thread context because no IRQ1 arrived for them, and the first such byte.
+static PS2_POLL_HITS: AtomicU32 = AtomicU32::new(0);
+static PS2_POLL_FIRST: AtomicU32 = AtomicU32::new(u32::MAX);
+/// 8042 command-byte read/modify/write diagnostics (`u32::MAX` = not read):
+/// value read before, value written (wanted), value read back.
+static PS2_CMD_BEFORE: AtomicU32 = AtomicU32::new(u32::MAX);
+static PS2_CMD_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
+static PS2_CMD_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// (irq routed, keyboard scan-enable acknowledged, PS/2 mouse answered).
 pub fn ps2_status() -> (bool, bool, bool) {
@@ -1057,6 +1087,44 @@ pub fn ps2_first_byte() -> Option<u8> {
     } else {
         Some(v as u8)
     }
+}
+
+/// Number of port-1 bytes read by `poll_ps2()` (no IRQ1 delivered for them).
+pub fn ps2_poll_hits() -> u32 {
+    PS2_POLL_HITS.load(Ordering::Relaxed)
+}
+
+/// First raw scancode byte read by polling, if any.
+pub fn ps2_poll_first() -> Option<u8> {
+    let v = PS2_POLL_FIRST.load(Ordering::Relaxed);
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v as u8)
+    }
+}
+
+fn opt_u8(v: u32) -> Option<u8> {
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v as u8)
+    }
+}
+
+/// 8042 command-byte diagnostics: (read before, wanted, read back).
+pub fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
+    (
+        opt_u8(PS2_CMD_BEFORE.load(Ordering::Relaxed)),
+        opt_u8(PS2_CMD_WANT.load(Ordering::Relaxed)),
+        opt_u8(PS2_CMD_AFTER.load(Ordering::Relaxed)),
+    )
+}
+
+/// Current 8042 status register (port 0x64), for boot-screen diagnostics.
+pub fn ps2_port_status() -> u8 {
+    // SAFETY: port I/O in ring 0.
+    unsafe { inb(KB_STATUS) }
 }
 
 /// True once a USB pointer (boot mouse, generic relative pointer or generic
@@ -1247,6 +1315,11 @@ pub fn init(ps2: bool) {
     PS2_MOUSE_OK.store(false, Ordering::Relaxed);
     PS2_IRQ_HITS.store(0, Ordering::Relaxed);
     PS2_FIRST_BYTE.store(u32::MAX, Ordering::Relaxed);
+    PS2_POLL_HITS.store(0, Ordering::Relaxed);
+    PS2_POLL_FIRST.store(u32::MAX, Ordering::Relaxed);
+    PS2_CMD_BEFORE.store(u32::MAX, Ordering::Relaxed);
+    PS2_CMD_AFTER.store(u32::MAX, Ordering::Relaxed);
+    PS2_CMD_WANT.store(u32::MAX, Ordering::Relaxed);
     if !ps2 {
         reset_ring();
         PS2_ACTIVE.store(false, Ordering::Relaxed);
@@ -1284,11 +1357,14 @@ pub fn init(ps2: bool) {
         }
         let cmd = unsafe { inb(KB_DATA) };
         let new = (cmd | 0x43) & !0x30;
+        PS2_CMD_BEFORE.store(cmd as u32, Ordering::Relaxed);
+        PS2_CMD_WANT.store(new as u32, Ordering::Relaxed);
         if !(kbd_write_cmd(0x60) && kbd_write_data(new)) {
             continue;
         }
         if kbd_write_cmd(0x20) && wait_output_full() {
             let back = unsafe { inb(KB_DATA) };
+            PS2_CMD_AFTER.store(back as u32, Ordering::Relaxed);
             if back & 0x43 == 0x43 && back & 0x30 == 0 {
                 break;
             }
@@ -1341,6 +1417,21 @@ pub fn init(ps2: bool) {
     crate::report!("input.ps2_kbd", "{}", u8::from(kbd_ack));
 }
 
+/// Feed one port-1 (keyboard) byte through the PS/2 set-1 decoder and push
+/// the resulting key event. Must stay allocation-free and print-free.
+fn feed_keyboard_byte(byte: u8) {
+    // Feed the state machine with IF=0, then release the ring borrow before
+    // pushing the decoded event (never two live `&mut Ring`).
+    let decoded = {
+        // SAFETY: runs with IF=0 (IRQ1 or poll_ps2's critical section).
+        let r = unsafe { &mut *RING.0.get() };
+        r.ps2.feed(byte)
+    };
+    if let Some((key, pressed)) = decoded {
+        push_key(key, pressed, Source::Ps2);
+    }
+}
+
 /// IRQ1 handler: read one byte from the controller and decode make/break into
 /// a `KeyEvent`. Must stay allocation-free, print-free and fast.
 pub fn on_irq() {
@@ -1364,17 +1455,50 @@ pub fn on_irq() {
         Ordering::Relaxed,
         Ordering::Relaxed,
     );
+    feed_keyboard_byte(byte);
+}
 
-    // Feed the state machine with IF=0, then release the ring borrow before
-    // pushing the decoded event (never two live `&mut Ring`).
-    let decoded = {
-        // SAFETY: runs inside IRQ1, IF=0.
-        let r = unsafe { &mut *RING.0.get() };
-        r.ps2.feed(byte)
-    };
-    if let Some((key, pressed)) = decoded {
-        push_key(key, pressed, Source::Ps2);
+/// Poll the 8042 output buffer from thread context. This is a fallback for
+/// machines whose 8042 raises OBF but whose IRQ1 never reaches the LAPIC /
+/// IOAPIC: the byte is still decoded and delivered (and counted separately
+/// so the boot console can tell "no IRQ" from "no keyboard data at all").
+/// Returns true when a byte was consumed.
+pub fn poll_ps2() -> bool {
+    if !PS2_ACTIVE.load(Ordering::Relaxed) {
+        return false;
     }
+    let was = crate::arch::cpu::irq_save();
+    let status = unsafe { inb(KB_STATUS) };
+    let mut got = false;
+    if status & ST_OBF != 0 {
+        let byte = unsafe { inb(KB_DATA) };
+        if status & ST_AUX != 0 {
+            // Aux (mouse) byte: decode it like IRQ12 would, unless a USB
+            // pointer already owns the cursor.
+            let decoded = {
+                // SAFETY: IF=0 critical section.
+                let r = unsafe { &mut *RING.0.get() };
+                r.ps2_mouse.feed(byte)
+            };
+            if let Some(ev) = decoded {
+                if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
+                    push_event(InputEvent::Mouse(ev));
+                }
+            }
+        } else {
+            PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
+            let _ = PS2_POLL_FIRST.compare_exchange(
+                u32::MAX,
+                byte as u32,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            feed_keyboard_byte(byte);
+        }
+        got = true;
+    }
+    crate::arch::cpu::irq_restore(was);
+    got
 }
 
 /// IRQ12 handler: read one aux (mouse) byte and feed the 3-byte packet
@@ -1803,6 +1927,12 @@ fn selftest_inner() -> Result<()> {
         return Err(Error::corrupt("input selftest: composite report map mismatch"));
     }
     let mut combo_dec = HidMapDecoder::new(combo);
+    if combo_dec.summary() != (2, true, 9, true, true)
+        || !combo_dec.is_pointer_report(&[0x02, 0x01, 0x05, 0xfb])
+        || combo_dec.is_pointer_report(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0])
+    {
+        return Err(Error::corrupt("input selftest: composite map diagnostics mismatch"));
+    }
     let mut kout = [usb_key(Key::Up, false); HID_MAX_KEY_EVENTS];
     // Report ID 1: modifier 0, reserved 0, W (0x1A) + A (0x04).
     let (n, ptr) = combo_dec.feed(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0], &mut kout);

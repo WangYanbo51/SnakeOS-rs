@@ -405,10 +405,20 @@ struct HidEndpoint {
     decoder: HidDecoder,
     /// Reports decoded from this endpoint.
     report_count: u32,
+    /// Pointer-collection reports seen on this endpoint (whether or not they
+    /// produced a movement event).
+    ptr_reports: u32,
     /// Transfer completions with an error code.
     errors: u32,
     /// A transfer failed; `poll()` resets and re-arms the endpoint.
     needs_reset: bool,
+    /// First few non-empty raw reports (hex samples for the boot console):
+    /// `samples[i]` holds `sample_len[i]` bytes; `sample_printed` tracks how
+    /// many of them have already been shown by `dump_new_samples()`.
+    samples: [[u8; 12]; 3],
+    sample_len: [u8; 3],
+    sample_n: u8,
+    sample_printed: u8,
 }
 
 impl HidEndpoint {
@@ -1454,6 +1464,26 @@ impl Controller {
                 let src = ep.report_buf.virt_ptr().add(index * HID_REPORT_SLOT);
                 core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), actual);
             }
+            // Keep a few raw samples for the boot-screen diagnostics so a
+            // mouse/keyboard collection that produces reports without a
+            // decoded event can be told apart from one that stays silent.
+            // On map endpoints prefer pointer-collection reports (plus the
+            // very first report seen) so keyboard traffic does not fill the
+            // samples before the mouse is moved.
+            let want_sample = match &ep.decoder {
+                HidDecoder::Keyboard(_) => false,
+                HidDecoder::BootMouse(_) => true,
+                HidDecoder::Map(map) => {
+                    map.is_pointer_report(&buf[..actual]) || ep.sample_n == 0
+                }
+            };
+            if want_sample && (ep.sample_n as usize) < ep.samples.len() {
+                let slot = ep.sample_n as usize;
+                let n = actual.min(ep.samples[slot].len());
+                ep.samples[slot][..n].copy_from_slice(&buf[..n]);
+                ep.sample_len[slot] = n as u8;
+                ep.sample_n += 1;
+            }
             match &mut ep.decoder {
                 HidDecoder::Keyboard(kbd) => {
                     let blank = KeyEvent {
@@ -1473,6 +1503,7 @@ impl Controller {
                         input::push_event(InputEvent::Mouse(ev));
                     }
                     ep.report_count += 1;
+                    ep.ptr_reports += 1;
                 }
                 HidDecoder::Map(map) => {
                     let blank = KeyEvent {
@@ -1487,6 +1518,9 @@ impl Controller {
                     }
                     if let Some(ev) = ptr_ev {
                         input::push_event(ev);
+                    }
+                    if map.is_pointer_report(&buf[..actual]) {
+                        ep.ptr_reports += 1;
                     }
                     ep.report_count += 1;
                 }
@@ -1828,14 +1862,21 @@ fn write_ep_input_context(
     info: &HidInterface,
     ring_phys: u64,
     interval: u8,
+    context_entries: u8,
 ) {
     let va = buf.virt_ptr() as u64;
     // Input Control Context: Drop = none, Add = Slot Context + endpoint.
     write32(va, 0x00, 0);
     write32(va, 0x04, (1 << CTX_SLOT) | (1 << info.ep_dci));
-    // Slot Context: route 0, speed, Context Entries = highest DCI, root port.
+    // Slot Context: route 0, speed, Context Entries = highest DCI of every
+    // endpoint that should exist on this device (a composite device with two
+    // HID interfaces keeps both endpoint contexts), root port.
     let s = ((1 + CTX_SLOT) * ctx_size) as u64;
-    write32(va, s + 0x00, (speed << 20) | ((info.ep_dci as u32) << 27));
+    write32(
+        va,
+        s + 0x00,
+        (speed << 20) | ((context_entries as u32) << 27),
+    );
     write32(va, s + 0x04, (port_num as u32) << 16);
     // Endpoint Context (index = DCI): Interval exponent, CErr=3, EP type
     // Interrupt IN, max packet size, ring dequeue pointer with DCS=1, average
@@ -1868,6 +1909,18 @@ fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u6
             .ok_or(Error::missing("xhci: no such USB slot"))?;
         dev.in_ctx.zero();
         let interval = interval_exponent(dev.speed, info.interval);
+        // Keep the slot's Context Entries at the highest DCI across all HID
+        // endpoints already configured for this device (composite devices
+        // expose several interfaces; a later interface with a lower DCI must
+        // not truncate the endpoint context set).
+        let existing_max = c
+            .endpoints
+            .iter()
+            .filter(|e| e.ctrl == ci && e.slot_id == slot_id)
+            .map(|e| e.ep_dci)
+            .max()
+            .unwrap_or(0);
+        let context_entries = existing_max.max(info.ep_dci);
         write_ep_input_context(
             &dev.in_ctx,
             ctx_size,
@@ -1876,6 +1929,7 @@ fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u6
             info,
             ring_phys,
             interval,
+            context_entries,
         );
         core::sync::atomic::fence(Ordering::SeqCst);
         dev.in_ctx.phys()
@@ -2067,8 +2121,13 @@ fn setup_hid_endpoint(ci: usize, info: &HidInterface, setup: HidSetup) -> Result
         report_buf,
         decoder,
         report_count: 0,
+        ptr_reports: 0,
         errors: 0,
         needs_reset: false,
+        samples: [[0; 12]; 3],
+        sample_len: [0; 3],
+        sample_n: 0,
+        sample_printed: 0,
     };
     arm_hid_ring(&mut ep, db);
     Ok(ep)
@@ -2790,4 +2849,145 @@ pub fn ready_summary() -> (usize, bool, bool) {
         mouse |= c.endpoints.iter().any(|e| e.has_mouse());
     }
     (configured, kbd, mouse)
+}
+
+/// One endpoint's diagnostic snapshot (collected under the controller lock,
+/// printed after it is released).
+struct EpDiag {
+    ctrl: usize,
+    slot_id: u8,
+    interface: u8,
+    ep_addr: u8,
+    ep_dci: u8,
+    mps: u16,
+    trb_len: usize,
+    kbd: bool,
+    mouse: bool,
+    kind: &'static str,
+    map: Option<(usize, bool, usize, bool, bool)>,
+    reports: u32,
+    ptr_reports: u32,
+    errors: u32,
+}
+
+/// Boot-screen HID endpoint summary: one `[input] usb ...` line per endpoint
+/// with the decoder kind, report-map shape and report/error counters, printed
+/// near the end of boot so it stays visible instead of scrolling away with
+/// the enumeration logs.
+pub fn dump_input() {
+    let mut list: Vec<EpDiag> = Vec::new();
+    {
+        let guard = CONTROLLERS.lock();
+        for (ci, c) in guard.iter().enumerate() {
+            for ep in c.endpoints.iter() {
+                let (kind, map) = match &ep.decoder {
+                    HidDecoder::Keyboard(_) => ("boot-kbd", None),
+                    HidDecoder::BootMouse(_) => ("boot-mouse", None),
+                    HidDecoder::Map(m) => ("map", Some(m.summary())),
+                };
+                list.push(EpDiag {
+                    ctrl: ci,
+                    slot_id: ep.slot_id,
+                    interface: ep.interface,
+                    ep_addr: ep.ep_addr,
+                    ep_dci: ep.ep_dci,
+                    mps: ep.mps,
+                    trb_len: ep.trb_len(),
+                    kbd: ep.kbd,
+                    mouse: ep.mouse,
+                    kind,
+                    map,
+                    reports: ep.report_count,
+                    ptr_reports: ep.ptr_reports,
+                    errors: ep.errors,
+                });
+            }
+        }
+    }
+    for e in list.iter() {
+        match e.map {
+            Some((nrep, ids, max_len, mk, mp)) => kprintln!(
+                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} trb {} {} kbd {} mouse {} map {} report(s) ids {} max {} B kbd {} ptr {} reports {} ptr_reports {} errors {}",
+                e.ctrl,
+                e.slot_id,
+                e.interface,
+                e.ep_addr,
+                e.ep_dci,
+                e.mps,
+                e.trb_len,
+                e.kind,
+                u8::from(e.kbd),
+                u8::from(e.mouse),
+                nrep,
+                u8::from(ids),
+                max_len,
+                u8::from(mk),
+                u8::from(mp),
+                e.reports,
+                e.ptr_reports,
+                e.errors
+            ),
+            None => kprintln!(
+                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} trb {} {} kbd {} mouse {} reports {} ptr_reports {} errors {}",
+                e.ctrl,
+                e.slot_id,
+                e.interface,
+                e.ep_addr,
+                e.ep_dci,
+                e.mps,
+                e.trb_len,
+                e.kind,
+                u8::from(e.kbd),
+                u8::from(e.mouse),
+                e.reports,
+                e.ptr_reports,
+                e.errors
+            ),
+        }
+    }
+}
+
+/// Print any raw HID reports sampled since the last call (first reports per
+/// endpoint, pointer-collection reports preferred). Lets the boot screen show
+/// what a mouse endpoint actually sends when a macro/mouse key is pressed.
+pub fn dump_new_samples() {
+    let mut rows: Vec<(u8, u8, usize, u8, [u8; 12])> = Vec::new();
+    {
+        let mut guard = CONTROLLERS.lock();
+        for c in guard.iter_mut() {
+            for ep in c.endpoints.iter_mut() {
+                while ep.sample_printed < ep.sample_n {
+                    let i = ep.sample_printed as usize;
+                    rows.push((
+                        ep.slot_id,
+                        ep.ep_dci,
+                        i + 1,
+                        ep.sample_len[i],
+                        ep.samples[i],
+                    ));
+                    ep.sample_printed += 1;
+                }
+            }
+        }
+    }
+    for (slot_id, ep_dci, nth, len, bytes) in rows {
+        let mut hex = [b' '; 36];
+        let mut pos = 0usize;
+        for &b in bytes.iter().take(len as usize) {
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            hex[pos] = DIGITS[(b >> 4) as usize];
+            hex[pos + 1] = DIGITS[(b & 0x0F) as usize];
+            hex[pos + 2] = b' ';
+            pos += 3;
+        }
+        let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
+        kprintln!(
+            "[usb] ep slot {} dci {} report sample #{} ({} B): {}",
+            slot_id,
+            ep_dci,
+            nth,
+            len,
+            text
+        );
+    }
 }
