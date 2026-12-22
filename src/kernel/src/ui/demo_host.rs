@@ -11,6 +11,7 @@ use boot_abi::{BootConfig, PixelFormat};
 
 use snake_demo::{AbsPointerInfo, Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
 
+use crate::ui::console;
 use crate::ui::gfx::Gfx;
 use crate::ui::input;
 use crate::arch::interrupts;
@@ -57,10 +58,35 @@ impl Canvas for Gfx {
     }
 }
 
+/// Canvas that discards every draw call while the boot console is shown; the
+/// demo keeps running (and pacing) underneath but does not overwrite the log.
+struct NullCanvas {
+    w: usize,
+    h: usize,
+}
+
+impl Canvas for NullCanvas {
+    fn width(&self) -> usize {
+        self.w
+    }
+    fn height(&self) -> usize {
+        self.h
+    }
+    fn clear(&mut self, _rgb: u32) {}
+    fn fill_rect(&mut self, _x: i32, _y: i32, _w: i32, _h: i32, _rgb: u32) {}
+    fn frame_rect(&mut self, _x: i32, _y: i32, _w: i32, _h: i32, _t: i32, _rgb: u32) {}
+    fn draw_text(&mut self, _x: usize, _y: usize, _scale: usize, _rgb: u32, _text: &str) {}
+    fn present(&mut self) {}
+}
+
 pub struct KernelHost<'a> {
     gfx: &'a mut Gfx,
     cfg: &'a BootConfig,
     info: &'a Info,
+    /// True while the boot log console is shown on top of the demo (F1).
+    console_on: bool,
+    /// Discard canvas handed to `snake-demo` while the console is visible.
+    null: NullCanvas,
     /// Uptime when the demo started. Frame deadlines are anchored here so
     /// boot/self-test time never turns into catch-up frames (the box would
     /// otherwise jump forward for one frame per elapsed boot millisecond).
@@ -73,10 +99,16 @@ pub struct KernelHost<'a> {
 
 impl<'a> KernelHost<'a> {
     pub fn new(gfx: &'a mut Gfx, cfg: &'a BootConfig, info: &'a Info) -> Self {
+        let null = NullCanvas {
+            w: gfx.width(),
+            h: gfx.height(),
+        };
         Self {
             gfx,
             cfg,
             info,
+            console_on: false,
+            null,
             frame_origin_us: time::uptime_us(),
             abs_events: 0,
             abs_buttons: 0,
@@ -84,9 +116,24 @@ impl<'a> KernelHost<'a> {
     }
 }
 
+impl KernelHost<'_> {
+    fn toggle_console(&mut self) {
+        self.console_on = !self.console_on;
+        if self.console_on {
+            console::show();
+        } else {
+            console::hide();
+        }
+    }
+}
+
 impl Host for KernelHost<'_> {
     fn canvas(&mut self) -> &mut dyn Canvas {
-        self.gfx
+        if self.console_on {
+            &mut self.null
+        } else {
+            self.gfx
+        }
     }
 
     fn snapshot(&mut self) -> Snapshot {
@@ -177,13 +224,30 @@ impl Host for KernelHost<'_> {
         // The unified ring is fed by the PS/2 IRQ and by `drivers::poll()`
         // (xHCI HID reports decoded in thread context). When the ring is
         // empty, give the USB backend one chance to drain its event ring
-        // before reporting "no event" to the program.
-        let ev = match input::pop() {
-            Some(ev) => ev,
-            None => {
-                crate::drivers::poll();
-                input::pop()?
+        // before reporting "no event" to the program. F1 toggles the boot
+        // console; while it is shown every other event is swallowed so the
+        // hidden demo does not move.
+        let ev = loop {
+            let ev = match input::pop() {
+                Some(ev) => ev,
+                None => {
+                    crate::drivers::poll();
+                    match input::pop() {
+                        Some(ev) => ev,
+                        None => return None,
+                    }
+                }
+            };
+            if let input::InputEvent::Key(k) = ev {
+                if k.pressed && (k.key == input::Key::F1 || (self.console_on && k.key == input::Key::Enter)) {
+                    self.toggle_console();
+                    continue;
+                }
             }
+            if self.console_on {
+                continue;
+            }
+            break ev;
         };
         Some(match ev {
             input::InputEvent::Key(k) => Event::Key(KeyInfo {
@@ -192,6 +256,8 @@ impl Host for KernelHost<'_> {
                     input::Key::Down => snake_demo::Key::Down,
                     input::Key::Left => snake_demo::Key::Left,
                     input::Key::Right => snake_demo::Key::Right,
+                    // Enter/F1 are consumed above; they never reach the demo.
+                    input::Key::Enter | input::Key::F1 => return None,
                 },
                 pressed: k.pressed,
                 source: k.source.as_str(),

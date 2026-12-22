@@ -612,7 +612,9 @@ try {
             ((RepNum $rep "xhci.slots") -gt 0 -and (RepNum $rep "xhci.ports") -gt 0 -and (RepNum $rep "xhci.intrs") -gt 0 -and ((Rep $rep "xhci.ctx_size") -eq "32" -or (Rep $rep "xhci.ctx_size") -eq "64") -and (Rep $rep "xhci.version") -ne $null)
         if ($mode.Backend -eq "legacy") {
             Add-Check $checks "xhci: polled mode on legacy PIC backend (no MSI/MSI-X)" `
-                ((Rep $rep "xhci.irq") -eq "none" -and (RepNum $rep "xhci.irq_hits") -eq 0)
+                ((Rep $rep "xhci.irq") -eq "poll" -and (RepNum $rep "xhci.irq_hits") -eq 0)
+            Add-Check $checks "xhci: firmware handover + scratchpad count reported" `
+                ($null -ne (Rep $rep "xhci.legacy") -and (RepNum $rep "xhci.scratchpads") -eq 0)
         } else {
             Add-Check $checks "xhci: MSI-X/MSI vector delivered (vector in 48..63, irq hits > 0)" `
                 (((Rep $rep "xhci.irq") -eq "msix" -or (Rep $rep "xhci.irq") -eq "msi") -and (RepNum $rep "xhci.vector") -ge 48 -and (RepNum $rep "xhci.vector") -le 63 -and (RepNum $rep "xhci.irq_hits") -gt 0)

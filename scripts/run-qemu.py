@@ -202,6 +202,11 @@ def main():
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
+        "--console",
+        action="store_true",
+        help="keep the boot log console on screen instead of sending Enter to start the demo",
+    )
+    ap.add_argument(
         "--irq",
         choices=["auto", "legacy", "apic"],
         default="auto",
@@ -506,9 +511,21 @@ def main():
         if saw_ready and not ok:
             print(f"[run] kernel reached demo loop but reported boot.source={rep.get('boot.source')!r}, expected {expected_source!r}")
 
+        if ok:
+            # The kernel stops on the boot-log console (Linux tty style) and
+            # waits for Enter before entering the demo; send one through the
+            # monitor, exactly like a user pressing Enter on a real machine.
+            mon = Monitor(MON_PORT)
+            if not args.console:
+                mon.cmd("sendkey ret")
+                time.sleep(0.4)
+            else:
+                print("[run] boot console left on screen (--console)")
+
         if ok and not args.no_capture:
             time.sleep(1.5)
-            mon = Monitor(MON_PORT)
+            if mon is None:
+                mon = Monitor(MON_PORT)
             ppm1 = os.path.join(BUILD, "screen-1.ppm")
             mon.cmd(f"screendump {ppm1}")
             for _ in range(40):

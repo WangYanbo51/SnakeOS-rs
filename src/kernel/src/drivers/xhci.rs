@@ -75,9 +75,22 @@ use crate::task::sync::SpinLock;
 // Capability registers (BAR0 offsets).
 const CAP_CAPLENGTH: u64 = 0x00;
 const CAP_HCSPARAMS1: u64 = 0x04;
+const CAP_HCSPARAMS2: u64 = 0x08;
 const CAP_HCCPARAMS1: u64 = 0x10;
 const CAP_DBOFF: u64 = 0x14;
 const CAP_RTSOFF: u64 = 0x18;
+
+// Extended capabilities (xHCI spec 7): dword-offset chain starting at
+// HCCPARAMS1.xECP << 2 from the BAR0 base. The Legacy Support capability's
+// first dword doubles as USBLEGSUP (BIOS/OS ownership semaphores), the
+// second dword is the legacy control/status register (SMI enables/events).
+const EXT_CAP_LEGACY: u32 = 1;
+const EXT_CAP_ID_MASK: u32 = 0xFF;
+const EXT_CAP_NEXT_SHIFT: u32 = 8;
+const LEGACY_BIOS_OWNED: u32 = 1 << 16;
+const LEGACY_OS_OWNED: u32 = 1 << 24;
+const LEGACY_DISABLE_SMI: u32 = (0x7 << 1) | (0xFF << 5) | (0x7 << 17);
+const LEGACY_SMI_EVENTS: u32 = 0x7 << 29;
 
 // Operational registers (relative to BAR0 + CAPLENGTH).
 const OP_USBCMD: u64 = 0x00;
@@ -402,6 +415,10 @@ struct Controller {
     /// Event Ring Segment Table (1 entry).
     _erst: DmaBuffer,
     event_ring: DmaBuffer,
+    /// Scratchpad Buffer Array (DCBAA[0]) and the scratchpad pages it points
+    /// to. Real controllers require them (`HCSPARAMS2`); kept alive here.
+    _sp_array: Option<DmaBuffer>,
+    _scratch: Vec<DmaBuffer>,
     cmd_enqueue: usize,
     cmd_cycle: u32,
     ev_dequeue: usize,
@@ -559,6 +576,62 @@ fn find_controller() -> Option<Target> {
     })
 }
 
+/// Take the controller away from firmware (BIOS/SMM) through the Legacy
+/// Support extended capability. Returns a short status for the report:
+/// "absent" (no capability), "handover" (BIOS released it), "forced" (1 s
+/// timeout, BIOS ownership cleared by hand), or "owned" (firmware did not
+/// claim it). Firmware SMIs are disabled in every case.
+fn legacy_handover(bar0_va: u64, bar0_len: u64, hccparams1: u32) -> &'static str {
+    let xecp = (hccparams1 >> 16) & 0xFFFF;
+    if xecp == 0 {
+        return "absent";
+    }
+    let mut off = (xecp as u64) << 2;
+    let mut guard = 0u32;
+    let legacy = loop {
+        if off == 0 || off + 8 > bar0_len || guard >= 64 {
+            break None;
+        }
+        let hdr = read32(bar0_va, off);
+        if hdr == 0xFFFF_FFFF {
+            break None;
+        }
+        if hdr & EXT_CAP_ID_MASK == EXT_CAP_LEGACY {
+            break Some(off);
+        }
+        let next = ((hdr >> EXT_CAP_NEXT_SHIFT) & 0xFF) as u64;
+        if next == 0 {
+            break None;
+        }
+        off += next << 2;
+        guard += 1;
+    };
+    let Some(off) = legacy else {
+        return "absent";
+    };
+
+    let val = read32(bar0_va, off);
+    let status = if val & LEGACY_BIOS_OWNED != 0 {
+        write32(bar0_va, off, val | LEGACY_OS_OWNED);
+        if device::wait_until(1_000_000, || read32(bar0_va, off) & LEGACY_BIOS_OWNED == 0) {
+            "handover"
+        } else {
+            // Buggy firmware: take ownership anyway (same fallback as Linux).
+            let now = read32(bar0_va, off);
+            write32(bar0_va, off, (now | LEGACY_OS_OWNED) & !LEGACY_BIOS_OWNED);
+            "forced"
+        }
+    } else {
+        write32(bar0_va, off, val | LEGACY_OS_OWNED);
+        "owned"
+    };
+
+    // Disable BIOS SMIs and clear pending SMI events.
+    let ctrl = read32(bar0_va, off + 4);
+    write32(bar0_va, off + 4, (ctrl & LEGACY_DISABLE_SMI) | LEGACY_SMI_EVENTS);
+    status
+}
+
 /// Reset and start the xHCI controller, then run a No-Op command. Runs from
 /// a thread context with interrupts enabled, after the self-tests.
 pub fn init() -> Result<()> {
@@ -599,6 +672,15 @@ pub fn init() -> Result<()> {
     EVENT_PENDING.store(false, Ordering::Release);
     IRQ_COUNT.store(0, Ordering::Release);
 
+    // ---- firmware handover + wait for CNR ----------------------------------
+    let legacy_status = legacy_handover(bar0.va, bar0.len, hccparams1);
+    if legacy_status == "absent" {
+        kprintln!("[xhci] no legacy support capability (firmware handover not applicable)");
+    } else {
+        kprintln!("[xhci] legacy support handover: {}", legacy_status);
+    }
+    let _ = device::wait_until(5_000_000, || read32(op, OP_USBSTS) & STS_CNR == 0);
+
     // ---- halt + reset ------------------------------------------------------
     let usbcmd = read32(op, OP_USBCMD) & !(CMD_RS | CMD_INTE);
     write32(op, OP_USBCMD, usbcmd);
@@ -616,6 +698,34 @@ pub fn init() -> Result<()> {
     // ---- rings (kept alive in Controller) ----------------------------------
     let dcbaa = DmaBuffer::alloc_bytes((max_slots + 1) * 8)?;
     dcbaa.zero();
+    // Scratchpad buffers: bits 31:27 are the low 5 bits of the count, bits
+    // 25:21 the high 5 bits. The controller expects an array of 64-bit page
+    // pointers at DCBAA[0]. QEMU needs 0; most real xHCI controllers need >0
+    // and fail Address Device without them.
+    let hcsparams2 = read32(bar0.va, CAP_HCSPARAMS2);
+    let num_sp = (((hcsparams2 >> 27) & 0x1F) | (((hcsparams2 >> 21) & 0x1F) << 5)) as usize;
+    let mut sp_array: Option<DmaBuffer> = None;
+    let mut scratch: Vec<DmaBuffer> = Vec::new();
+    if num_sp > 0 {
+        let arr = DmaBuffer::alloc_bytes(num_sp * 8)?;
+        arr.zero();
+        scratch.reserve(num_sp);
+        for i in 0..num_sp {
+            let page = DmaBuffer::alloc(1)?;
+            page.zero();
+            // SAFETY: `arr` covers num_sp u64 entries; the ptr is the direct map.
+            unsafe {
+                core::ptr::write_volatile((arr.virt_ptr() as *mut u64).add(i), page.phys());
+            }
+            scratch.push(page);
+        }
+        // SAFETY: DCBAA entry 0 is reserved for the scratchpad buffer array.
+        unsafe {
+            core::ptr::write_volatile(dcbaa.virt_ptr() as *mut u64, arr.phys());
+        }
+        sp_array = Some(arr);
+    }
+    kprintln!("[xhci] scratchpad buffers: {}", num_sp);
     let cmd_ring = DmaBuffer::alloc(1)?;
     cmd_ring.zero();
     let erst = DmaBuffer::alloc(1)?;
@@ -643,27 +753,47 @@ pub fn init() -> Result<()> {
     write64(ir0, IR_ERDP, ev_phys | (1 << 3)); // dequeue pointer, clear EHB
 
     // ---- interrupt delivery (APIC backend only; PIC has no MSI/MSI-X) -----
+    // If MSI/MSI-X programming fails on a real controller, keep running and
+    // fall back to polling (`drivers::poll()` drains the event ring) instead
+    // of failing the whole input stack.
     let mut vector: Option<u8> = None;
-    let mut irq_mode = "none";
+    let mut irq_mode = "poll";
     if interrupts::backend() == interrupts::Backend::Apic {
         let dest = apic::lapic_id();
+        let mut done = false;
         if let Some(table_va) = t.msix_table {
-            let v = interrupts::alloc_vector_with_handler(isr)?;
-            if let Err(e) = pci::enable_msix(t.pci, table_va, 0, dest, v) {
-                let _ = interrupts::free_vector_with_handler(v);
-                return Err(e);
+            match interrupts::alloc_vector_with_handler(isr) {
+                Ok(v) => match pci::enable_msix(t.pci, table_va, 0, dest, v) {
+                    Ok(()) => {
+                        vector = Some(v);
+                        irq_mode = "msix";
+                        done = true;
+                    }
+                    Err(e) => {
+                        let _ = interrupts::free_vector_with_handler(v);
+                        kprintln!("[xhci] MSI-X setup failed ({}), trying MSI/polling", e);
+                    }
+                },
+                Err(e) => kprintln!("[xhci] MSI-X vector allocation failed ({}), trying MSI/polling", e),
             }
-            vector = Some(v);
-            irq_mode = "msix";
-        } else if pci::cap_offset(t.pci, pci::CAP_MSI).is_some() {
-            let v = interrupts::alloc_vector_with_handler(isr)?;
-            if let Err(e) = pci::enable_msi(t.pci, dest, v) {
-                let _ = interrupts::free_vector_with_handler(v);
-                return Err(e);
-            }
-            vector = Some(v);
-            irq_mode = "msi";
         }
+        if !done && pci::cap_offset(t.pci, pci::CAP_MSI).is_some() {
+            match interrupts::alloc_vector_with_handler(isr) {
+                Ok(v) => match pci::enable_msi(t.pci, dest, v) {
+                    Ok(()) => {
+                        vector = Some(v);
+                        irq_mode = "msi";
+                        done = true;
+                    }
+                    Err(e) => {
+                        let _ = interrupts::free_vector_with_handler(v);
+                        kprintln!("[xhci] MSI setup failed ({}), falling back to polling", e);
+                    }
+                },
+                Err(e) => kprintln!("[xhci] MSI vector allocation failed ({}), falling back to polling", e),
+            }
+        }
+        let _ = done;
     }
     // ---- start -------------------------------------------------------------
     let usbcmd = read32(op, OP_USBCMD);
@@ -694,6 +824,8 @@ pub fn init() -> Result<()> {
         cmd_ring,
         _erst: erst,
         event_ring,
+        _sp_array: sp_array,
+        _scratch: scratch,
         cmd_enqueue: 0,
         cmd_cycle: 1,
         ev_dequeue: 0,
@@ -769,6 +901,8 @@ pub fn init() -> Result<()> {
         events,
         irq_hits
     );
+    crate::report!("xhci.legacy", "{}", legacy_status);
+    crate::report!("xhci.scratchpads", "{}", num_sp);
     crate::report!("xhci.present", "1");
     crate::report!("xhci.version", "{}.{}", (version >> 8) & 0xFF, version & 0xFF);
     crate::report!("xhci.slots", "{}", slots);

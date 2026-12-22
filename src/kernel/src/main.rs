@@ -68,6 +68,7 @@ macro_rules! kprint {
         use core::fmt::Write as _;
         let _serial_guard = $crate::serial::SerialGuard::acquire();
         let _ = core::write!($crate::serial::Serial, $($arg)*);
+        let _ = core::write!($crate::ui::console::ConsoleWriter, $($arg)*);
     }};
 }
 
@@ -78,6 +79,7 @@ macro_rules! kprintln {
         use core::fmt::Write as _;
         let _serial_guard = $crate::serial::SerialGuard::acquire();
         let _ = core::writeln!($crate::serial::Serial, $($arg)*);
+        let _ = core::writeln!($crate::ui::console::ConsoleWriter, $($arg)*);
     }};
 }
 
@@ -94,6 +96,12 @@ macro_rules! report {
         let _serial_guard = $crate::serial::SerialGuard::acquire();
         let _ = core::writeln!(
             $crate::serial::Serial,
+            "[report] {}={}",
+            $key,
+            format_args!($($arg)*)
+        );
+        let _ = core::writeln!(
+            $crate::ui::console::ConsoleWriter,
             "[report] {}={}",
             $key,
             format_args!($($arg)*)
@@ -305,6 +313,9 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         Ok(g) => g,
         Err(e) => fatal(e),
     };
+    // Mirror kernel logs on the screen from here on (early logs were buffered
+    // in the console's static grid and are replayed now).
+    ui::console::attach(&mut gfx);
     report!("gfx.back_buffer_kib", "{}", gfx.back_buffer_pages() * 4);
     report!("gfx.back_buffer_addr", "{:#x}", gfx.back_buffer_addr());
     kprintln!(
@@ -430,6 +441,31 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
+    kprintln!();
+    kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
+    wait_for_demo();
+    // The demo owns the framebuffer now; the console keeps buffering logs and
+    // F1 in the demo brings this screen back.
+    ui::console::hide();
     let mut host = KernelHost::new(&mut gfx, cfg, &info);
     snake_demo::run(&mut host)
+}
+
+/// Hold on the boot log (Linux-tty style) until the user presses Enter.
+/// Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI event
+/// rings so USB keyboards work even without a working MSI/MSI-X interrupt.
+fn wait_for_demo() {
+    loop {
+        crate::drivers::poll();
+        while let Some(ev) = crate::ui::input::pop() {
+            if let crate::ui::input::InputEvent::Key(k) = ev {
+                if k.pressed && k.key == crate::ui::input::Key::Enter {
+                    // Forward nothing: Enter just dismisses the console.
+                    // Swallow the matching release too by draining later.
+                    return;
+                }
+            }
+        }
+        thread::sleep_ms(10);
+    }
 }

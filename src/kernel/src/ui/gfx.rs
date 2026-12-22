@@ -209,6 +209,23 @@ impl Gfx {
         }
     }
 
+    /// Scroll the back buffer up by `pixel_rows` scanlines and fill the newly
+    /// exposed rows at the bottom with `rgb` (used by the text console).
+    pub fn scroll_up(&mut self, pixel_rows: usize, rgb: u32) {
+        if pixel_rows == 0 || pixel_rows >= self.height {
+            return;
+        }
+        let color = self.native(rgb);
+        let shift = pixel_rows * self.width;
+        let total = self.width * self.height;
+        // SAFETY: both ranges lie inside the width*height back buffer (`back`);
+        // `copy` handles overlap like memmove.
+        unsafe {
+            core::ptr::copy(self.back.add(shift), self.back, total - shift);
+            core::slice::from_raw_parts_mut(self.back.add(total - shift), shift).fill(color);
+        }
+    }
+
     /// Copy the back buffer to the real framebuffer, row by row, honouring the
     /// firmware stride. Uses `rep movsl` per row: fast in TCG and safe for
     /// linear framebuffers.

@@ -63,6 +63,10 @@ pub enum Key {
     Down,
     Left,
     Right,
+    /// Enter/Return: starts the demo from the boot console.
+    Enter,
+    /// F1: toggles the boot console in the demo.
+    F1,
 }
 
 /// Which input backend produced an event.
@@ -229,6 +233,8 @@ fn map_hid_key(usage: u8) -> Option<Key> {
         0x51 | 0x16 => Some(Key::Down),
         0x50 | 0x04 => Some(Key::Left),
         0x4F | 0x07 => Some(Key::Right),
+        0x28 => Some(Key::Enter), // Return/Enter
+        0x3A => Some(Key::F1),
         _ => None,
     }
 }
@@ -849,6 +855,16 @@ pub fn init(ps2: bool) {
         return;
     }
     drain_output();
+    // A missing 8042 controller reads 0xFF on the status port. Treat that as
+    // "no PS/2 hardware" instead of claiming IRQ1 works on every machine.
+    if unsafe { inb(KB_STATUS) } == 0xFF {
+        reset_ring();
+        PS2_ACTIVE.store(false, Ordering::Relaxed);
+        kprintln!("[kernel] input: no 8042 controller (no PS/2 keyboard/mouse)");
+        crate::report!("input.ps2_irq", "0");
+        crate::report!("input.ps2_mouse", "0");
+        return;
+    }
 
     // Read-modify-write the 8042 command byte:
     //   bit 0 = enable IRQ1 (first PS/2 port interrupt) -> set
@@ -867,6 +883,13 @@ pub fn init(ps2: bool) {
         }
     }
     drain_output();
+
+    // Explicitly enable the keyboard interface (0xAE): firmware that booted
+    // from USB may have left the first PS/2 port disabled/clock-stopped.
+    if cmd_ok {
+        let _ = kbd_write_cmd(0xAE);
+        let _ = wait_input_empty();
+    }
 
     // Enable the aux port and start mouse data reporting (0xF4). Defaults
     // (100 Hz, 4 counts/mm, 1:1 scaling) are fine for the demo.
@@ -949,6 +972,8 @@ fn map_make(sc: u8) -> Option<Key> {
         0x1F => Some(Key::Down),  // S
         0x1E => Some(Key::Left),  // A
         0x20 => Some(Key::Right), // D
+        0x1C => Some(Key::Enter), // Enter
+        0x3B => Some(Key::F1),    // F1
         _ => None,
     }
 }
