@@ -1,5 +1,7 @@
-# Build loader + kernel, assemble BIOSBOOT.IMG, and pack build\SnakeOS.iso
-# (dual-boot ISO-9660: legacy BIOS via El Torito floppy emulation + UEFI via EFI section).
+# Build loader + kernel, assemble BIOSBOOT.IMG (stage 2 no-emulation image),
+# and pack build\SnakeOS.iso (dual-boot ISO-9660: legacy BIOS via El Torito
+# no-emulation + UEFI via the EFI section; /KERNEL.ELF is stored once in the
+# ISO-9660 tree and read by both boot paths).
 # Usage: scripts\make-iso.ps1
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot

@@ -2,7 +2,9 @@
 //!
 //! Responsibilities, in order:
 //!   1. find a usable linear graphics mode and remember its framebuffer,
-//!   2. read `\kernel.elf`, strictly validate it (fixed-address `ET_EXEC`),
+//!   2. read the kernel (`\kernel.elf` from the ESP image on disk boots, or
+//!      `/KERNEL.ELF` from the ISO-9660 volume on CD boots, where the kernel
+//!      is stored once), strictly validate it (fixed-address `ET_EXEC`),
 //!   3. allocate the kernel's physical range (`AllocateAddress`) and copy it,
 //!   4. exit Boot Services (the library implements the spec-mandated
 //!      `GetMemoryMap` / `ExitBootServices` retry loop),
@@ -19,6 +21,7 @@ extern crate alloc;
 
 mod elf;
 mod fwcfg;
+mod iso9660;
 
 use alloc::vec::Vec;
 use boot_abi::{
@@ -39,6 +42,7 @@ enum LoaderError {
     Uefi(uefi::Error),
     Fs(uefi::fs::Error),
     Elf(elf::ElfError),
+    Iso(iso9660::IsoError),
     Message(&'static str),
 }
 
@@ -60,12 +64,19 @@ impl From<elf::ElfError> for LoaderError {
     }
 }
 
+impl From<iso9660::IsoError> for LoaderError {
+    fn from(e: iso9660::IsoError) -> Self {
+        Self::Iso(e)
+    }
+}
+
 impl fmt::Display for LoaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Uefi(e) => write!(f, "UEFI error ({e:?})"),
             Self::Fs(e) => write!(f, "file system error ({e})"),
             Self::Elf(e) => write!(f, "ELF rejected: {}", e.describe()),
+            Self::Iso(e) => write!(f, "ISO-9660 error: {}", e.describe()),
             Self::Message(m) => f.write_str(m),
         }
     }
@@ -371,7 +382,23 @@ fn configure_video() -> Result<VideoConfig, LoaderError> {
 }
 
 /// Read `\kernel.elf` from the volume the loader was started from.
+///
+/// Disk boots keep the kernel in the FAT volume (ESP); ISO-9660 boots keep it
+/// once in the ISO tree (`/KERNEL.ELF`) and the ESP image only holds the
+/// loader, so fall back to reading the ISO-9660 volume through BlockIO.
 fn read_kernel_file() -> Result<Vec<u8>, LoaderError> {
+    match read_esp_kernel() {
+        Ok(data) => Ok(data),
+        Err(e) => {
+            println!(
+                "[loader] \\kernel.elf not in the ESP image ({e}); reading /KERNEL.ELF from ISO-9660"
+            );
+            iso9660::read_kernel_from_cd().map_err(LoaderError::from)
+        }
+    }
+}
+
+fn read_esp_kernel() -> Result<Vec<u8>, LoaderError> {
     let fs = boot::get_image_file_system(boot::image_handle())?;
     let mut fs = FileSystem::new(fs);
     let path = CString16::try_from("\\kernel.elf")

@@ -1,14 +1,16 @@
 //! SnakeOS-rs BIOS stage 2: real-mode setup, then 32-bit and 64-bit trampoline.
 //!
-//! Linked at 0x8000 and loaded there by stage 1 (sectors 1..31 of the boot
-//! image). It performs the same job as the UEFI loader, using only BIOS
-//! services and its own page tables:
+//! Built as the El Torito no-emulation boot image (BIOSBOOT.IMG) and loaded
+//! by the BIOS at load segment 0x0800 (linear 0x8000). It performs the same
+//! job as the UEFI loader, using only BIOS services and its own page tables:
 //!
 //!   1. real mode: serial init, A20, E820 memory map, ACPI RSDP scan,
-//!      VBE 32-bpp linear framebuffer selection, read `kernel.elf` from the
-//!      boot image (sector 32 onwards) to 0x10000,
-//!   2. 32-bit protected mode: copy PT_LOAD segments to their physical
-//!      addresses, zero BSS, build identity page tables for the first 4 GiB
+//!      VBE 32-bpp linear framebuffer selection, locate `/KERNEL.ELF` in the
+//!      ISO-9660 volume (primary volume descriptor at CD LBA 16), stream its
+//!      PT_LOAD segments to high memory through a 64 KiB bounce buffer
+//!      (INT 13h extended CD reads of 2048-byte sectors + 32-bit protected-mode
+//!      copies) and zero BSS,
+//!   2. 32-bit protected mode: build identity page tables for the first 4 GiB
 //!      with 2 MiB pages, enable PAE + LME + paging,
 //!   3. 64-bit long mode: convert the E820 map into UEFI-style
 //!      `EFI_MEMORY_DESCRIPTOR`s (carving the kernel image out as LoaderCode),
@@ -18,15 +20,17 @@
 //! Memory map used while booting (all below 1 MiB, identity mapped):
 //!   0x5000 VBE controller info      0x5200 VBE mode info
 //!   0x5400 E820 entries (24 B each) 0x6000 BootConfig
-//!   0x8000 stage 2                  0x10000 kernel ELF staging (up to 0x9E000)
-//!   0x90000 page tables (24 KiB)    0x96000 UEFI-format memory map
-//!   0x9F000 64-bit stack top
+//!   0x8000 stage 2                  0x18000 program header copy
+//!   0x20000 bounce buffer (64 KiB)  0x90000 page tables (24 KiB)
+//!   0x96000 UEFI-format memory map  0x9F000 64-bit stack top
 //!
-//! The kernel staging area overlaps the page tables and the memory map
-//! buffer: both are only zeroed/filled after the ELF segments have been
-//! copied to their final physical addresses, when staging is dead. That
-//! gives the kernel image 1136 sectors (568 KiB) instead of 512 KiB; the
-//! 64-bit stack keeps 4 KiB of headroom below 0x9F000.
+//! The kernel is not stored in the boot image: it is read from the ISO-9660
+//! filesystem at run time (the same single copy UEFI reads), so the kernel
+//! size is no longer limited by low-memory staging. Only the ELF header and
+//! program headers must fit in the first 2048-byte CD sector (the copy of the
+//! table at 0x18000 holds up to that sector); segments are streamed in chunks
+//! through the bounce buffer. The 64-bit stack keeps 4 KiB of headroom below
+//! 0x9F000.
 
 #![no_std]
 #![allow(dead_code)]
@@ -65,8 +69,6 @@ const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
 const OFF_PS2_MODE: u32 = offset_of!(BootConfig, ps2_mode) as u32;
 const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
 const ABI_PHYS_MAP_BASE: u64 = PHYS_MAP_BASE;
-/// Maximum kernel ELF staging size at 0x10000 (sectors; ends at 0x9E000).
-const KERNEL_STAGING_SECTORS: u32 = 1136;
 // Sanity: the asm defaults above must stay in sync with the ABI constants.
 const _: () = {
     assert!(IRQ_MODE_AUTO == 0);
@@ -88,6 +90,13 @@ global_asm!(
     .code16
     .global stage2_entry
 stage2_entry:
+    # El Torito no-emulation enters at 0x0800:0000 (CS=0x0800); normalize CS
+    # to 0 with an absolute far jump to the linked address (this also works if
+    # firmware enters at 0x0000:0x8000).
+    .byte 0xEA
+    .word stage2_rm
+    .word 0x0000
+stage2_rm:
     cli
     xor ax, ax
     mov ds, ax
@@ -473,16 +482,128 @@ setup_vbe:
     jmp halt
 
 # ---------------------------------------------------------------------------
-# Read kernel.elf (sector 32 onwards) to 0x10000 and inspect its headers
+# ISO-9660: locate /KERNEL.ELF through the primary volume descriptor (LBA 16)
+# ---------------------------------------------------------------------------
+# Uses the 64 KiB bounce buffer at 0x20000 (segment 0x2000). Sets
+# kernel_cd_lba and kernel_size; halts on error.
+iso_find_kernel:
+    pushad
+    mov eax, 16
+    mov edi, 0x20000
+    mov ecx, 1
+    call cd_read
+    mov ax, 0x2000
+    mov es, ax
+    cmp byte ptr es:[0], 1
+    jne .Liso_bad
+    cmp dword ptr es:[1], 0x30304443     # "CD00"
+    jne .Liso_bad
+    cmp byte ptr es:[5], '1'
+    jne .Liso_bad
+    cmp word ptr es:[128], 2048          # logical block size (both-endian u16)
+    jne .Liso_bad
+    cmp byte ptr es:[156], 34            # root directory record length
+    jb .Liso_bad
+    mov eax, dword ptr es:[158]          # root extent (LE)
+    mov dword ptr [iso_dir_lba], eax
+    mov eax, dword ptr es:[166]          # root data length (LE)
+    mov dword ptr [iso_dir_size], eax
+    test eax, eax
+    jz .Liso_bad
+    mov dword ptr [iso_dir_off], 0
+.Ldir_sector:
+    mov eax, dword ptr [iso_dir_off]
+    cmp eax, dword ptr [iso_dir_size]
+    jae .Liso_bad
+    shr eax, 11
+    add eax, dword ptr [iso_dir_lba]
+    mov edi, 0x20000
+    mov ecx, 1
+    call cd_read
+    mov ax, 0x2000
+    mov es, ax
+    xor bx, bx
+.Ldir_rec:
+    cmp bx, 2048
+    jae .Ldir_next_sector
+    movzx eax, byte ptr es:[bx]
+    test eax, eax
+    jz .Ldir_next_sector
+    mov cx, bx
+    add cx, ax
+    cmp cx, 2048
+    ja .Liso_bad
+    cmp ax, 34
+    jb .Ldir_next_rec
+    mov dl, byte ptr es:[bx + 32]        # identifier length
+    cmp dl, 10
+    je .Ldir_cmp
+    cmp dl, 12
+    jne .Ldir_next_rec
+    cmp byte ptr es:[bx + 43], ';'
+    jne .Ldir_next_rec
+    cmp byte ptr es:[bx + 44], '1'
+    jne .Ldir_next_rec
+.Ldir_cmp:
+    # compare 10 bytes "KERNEL.ELF" case-insensitively
+    mov si, offset str_kernel_iso
+    lea di, [bx + 33]
+    mov cx, 10
+.Ldir_cmp_loop:
+    mov al, [si]
+    inc si
+    mov ah, byte ptr es:[di]
+    inc di
+    cmp ah, 'a'
+    jb .Ldir_cmp_up
+    cmp ah, 'z'
+    ja .Ldir_cmp_up
+    sub ah, 0x20
+.Ldir_cmp_up:
+    cmp al, ah
+    jne .Ldir_next_rec
+    loop .Ldir_cmp_loop
+    test byte ptr es:[bx + 25], 0x02     # skip directories
+    jnz .Ldir_next_rec
+    mov eax, dword ptr es:[bx + 2]
+    mov dword ptr [kernel_cd_lba], eax
+    mov eax, dword ptr es:[bx + 10]
+    mov dword ptr [kernel_size], eax
+    test eax, eax
+    jz .Liso_bad
+    xor ax, ax
+    mov es, ax
+    mov si, offset msg_iso
+    call puts
+    popad
+    ret
+.Ldir_next_rec:
+    movzx eax, byte ptr es:[bx]
+    add bx, ax
+    jmp .Ldir_rec
+.Ldir_next_sector:
+    add dword ptr [iso_dir_off], 2048
+    jmp .Ldir_sector
+.Liso_bad:
+    mov si, offset msg_isobad
+    call puts
+    jmp halt
+
+# ---------------------------------------------------------------------------
+# Read kernel.elf from the ISO-9660 volume: parse the ELF header from the
+# first CD sector, copy the program header table to 0x18000, then stream each
+# PT_LOAD segment through the bounce buffer (0x20000) into high memory.
 # ---------------------------------------------------------------------------
 load_kernel_elf:
     pushad
-    mov eax, 32
-    mov edi, 0x10000
-    mov ecx, 1
-    call read_lba_phys
+    call iso_find_kernel
 
-    mov ax, 0x1000
+    mov eax, dword ptr [kernel_cd_lba]
+    mov edi, 0x20000
+    mov ecx, 1
+    call cd_read
+
+    mov ax, 0x2000
     mov es, ax
     cmp dword ptr es:[0], 0x464C457F
     jne .Lelf_bad
@@ -501,7 +622,7 @@ load_kernel_elf:
     cmp eax, 0xFFFF8000
     jne .Lelf_bad
 
-    mov eax, dword ptr es:[0x24]
+    mov eax, dword ptr es:[0x24]         # high dword of e_phoff
     test eax, eax
     jnz .Lelf_bad
     mov eax, dword ptr es:[0x20]
@@ -510,13 +631,36 @@ load_kernel_elf:
     mov word ptr [phentsize], ax
     movzx eax, word ptr es:[0x38]
     mov word ptr [phnum], ax
+    cmp word ptr [phnum], 0
+    je .Lelf_bad
+    cmp word ptr [phnum], 64
+    ja .Lelf_bad
+    cmp word ptr [phentsize], 32
+    jb .Lelf_bad
+    cmp word ptr [phentsize], 1024
+    ja .Lelf_bad
 
     movzx eax, word ptr [phentsize]
     movzx ecx, word ptr [phnum]
     imul eax, ecx
+    mov edx, eax
     add eax, dword ptr [phoff]
-    cmp eax, 0x10000
+    cmp eax, 2048
     ja .Lelf_bad
+
+    # copy the program header table from the bounce buffer to 0x18000
+    mov cx, dx
+    mov si, word ptr [phoff]
+    mov dx, ds
+    mov ax, 0x2000
+    mov ds, ax
+    mov ax, 0x1800
+    mov es, ax
+    xor di, di
+    rep movsb
+    mov ds, dx
+    xor ax, ax
+    mov es, ax
 
     mov dword ptr [max_file_end], 0
     mov dword ptr [kernel_mem_end], 0
@@ -528,41 +672,45 @@ load_kernel_elf:
     movzx eax, ax
     movzx edx, word ptr [phentsize]
     imul eax, edx
-    add eax, dword ptr [phoff]
     mov bx, ax
+    mov ax, 0x1800
+    mov es, ax
     cmp dword ptr es:[bx], 1
     jne .Lph_next
+    cmp dword ptr es:[bx + 28], 0       # p_paddr high dword must be 0
+    jne .Lelf_bad
     mov eax, dword ptr es:[bx + 8]
-    add eax, dword ptr es:[bx + 0x20]
+    add eax, dword ptr es:[bx + 32]
     cmp eax, dword ptr [max_file_end]
     jbe .Lph_mem
     mov dword ptr [max_file_end], eax
 .Lph_mem:
-    mov eax, dword ptr es:[bx + 0x18]
-    add eax, dword ptr es:[bx + 0x28]
+    mov eax, dword ptr es:[bx + 24]
+    add eax, dword ptr es:[bx + 40]
     cmp eax, dword ptr [kernel_mem_end]
-    jbe .Lph_next
+    jbe .Lph_load
     mov dword ptr [kernel_mem_end], eax
+.Lph_load:
+    mov eax, dword ptr es:[bx + 8]
+    mov dword ptr [seg_off], eax
+    mov eax, dword ptr es:[bx + 24]
+    mov dword ptr [seg_dst], eax
+    mov eax, dword ptr es:[bx + 32]
+    mov dword ptr [seg_filesz], eax
+    mov eax, dword ptr es:[bx + 40]
+    mov dword ptr [seg_memsz], eax
+    xor ax, ax
+    mov es, ax
+    call load_segment
 .Lph_next:
     inc word ptr [ph_index]
     jmp .Lph_loop
 .Lph_done:
     xor ax, ax
     mov es, ax
-
     mov eax, dword ptr [max_file_end]
-    add eax, 511
-    shr eax, 9
-    mov dword ptr [kernel_sectors], eax
-    cmp eax, {KERNEL_STAGING_SECTORS}
+    cmp eax, dword ptr [kernel_size]
     ja .Lelf_bad
-    mov ecx, eax
-    dec ecx
-    jz .Lelf_loaded
-    mov eax, 33
-    mov edi, 0x10200
-    call read_lba_phys
-.Lelf_loaded:
     mov eax, dword ptr [kernel_mem_end]
     add eax, 0xFFF
     and eax, 0xFFFFF000
@@ -576,55 +724,173 @@ load_kernel_elf:
     call puts
     jmp halt
 
-# EAX = start LBA, EDI = destination physical address, ECX = sector count
-read_lba_phys:
+# ---------------------------------------------------------------------------
+# Stream one PT_LOAD segment: read the file range [seg_off, seg_off+filesz)
+# from the ISO in 2048-byte CD sectors into the bounce buffer, copy each chunk
+# to seg_dst with high_op, then zero the BSS tail (memsz - filesz).
+# ---------------------------------------------------------------------------
+load_segment:
+    pushad
+    mov eax, dword ptr [seg_off]
+    mov dword ptr [cur_file_pos], eax
+    mov eax, dword ptr [seg_dst]
+    mov dword ptr [cur_dst], eax
+    mov eax, dword ptr [seg_filesz]
+    mov dword ptr [cur_remain], eax
+.Lls_loop:
+    cmp dword ptr [cur_remain], 0
+    je .Lls_zero
+    mov eax, dword ptr [cur_file_pos]
+    mov edx, eax
+    shr eax, 11
+    add eax, dword ptr [kernel_cd_lba]
+    and edx, 2047
+    mov ecx, 65536
+    sub ecx, edx
+    cmp ecx, dword ptr [cur_remain]
+    jbe .Lls_want
+    mov ecx, dword ptr [cur_remain]
+.Lls_want:
+    mov dword ptr [cur_want], ecx
+    mov dword ptr [cur_insec], edx
+    mov ebx, edx
+    add ebx, ecx
+    add ebx, 2047
+    shr ebx, 11
+    mov edi, 0x20000
+    mov ecx, ebx
+    call cd_read
+    mov esi, dword ptr [cur_insec]
+    add esi, 0x20000
+    mov edi, dword ptr [cur_dst]
+    mov ecx, dword ptr [cur_want]
+    mov byte ptr [hop_zero], 0
+    call high_op
+    mov eax, dword ptr [cur_want]
+    add dword ptr [cur_file_pos], eax
+    add dword ptr [cur_dst], eax
+    sub dword ptr [cur_remain], eax
+    jmp .Lls_loop
+.Lls_zero:
+    mov ecx, dword ptr [seg_memsz]
+    sub ecx, dword ptr [seg_filesz]
+    jz .Lls_done
+    mov edi, dword ptr [cur_dst]
+    mov byte ptr [hop_zero], 1
+    call high_op
+.Lls_done:
+    popad
+    ret
+
+# ---------------------------------------------------------------------------
+# EAX = CD LBA (2048-byte sectors), EDI = destination physical address,
+# ECX = sector count (1..32). INT 13h AH=42h extended read on the El Torito
+# no-emulation drive; halts on error.
+# ---------------------------------------------------------------------------
+cd_read:
     pushad
     mov dword ptr [rd_cur_lba], eax
     mov dword ptr [rd_dest], edi
     mov dword ptr [rd_count], ecx
-.Lrd_loop:
+.Lcd_loop:
     cmp dword ptr [rd_count], 0
-    je .Lrd_done
-    mov byte ptr [rd_tries], 4
-.Lrd_retry:
-    mov eax, dword ptr [rd_cur_lba]
-    xor edx, edx
-    mov ecx, 18
-    div ecx
-    mov ebx, edx
-    xor edx, edx
-    mov ecx, 2
-    div ecx
-    mov ch, al
-    mov dh, dl
-    mov cl, bl
-    inc cl
-    mov dl, byte ptr [boot_drive]
-    mov eax, dword ptr [rd_dest]
-    mov bx, ax
+    je .Lcd_done
+    mov eax, dword ptr [rd_count]
+    cmp eax, 32
+    jbe .Lcd_batch_ok
+    mov eax, 32
+.Lcd_batch_ok:
+    mov dword ptr [rd_batch], eax
+    mov word ptr [dap_buf + 0], 16
+    mov word ptr [dap_buf + 2], ax
+    mov edx, dword ptr [rd_dest]
+    mov bx, dx
     and bx, 0xF
-    shr eax, 4
-    mov es, ax
-    mov ax, 0x0201
+    mov word ptr [dap_buf + 4], bx
+    shr edx, 4
+    mov word ptr [dap_buf + 6], dx
+    mov edx, dword ptr [rd_cur_lba]
+    mov dword ptr [dap_buf + 8], edx
+    mov dword ptr [dap_buf + 12], 0
+    mov byte ptr [rd_tries], 4
+.Lcd_retry:
+    mov ah, 0x42
+    mov dl, byte ptr [boot_drive]
+    mov si, offset dap_buf
     int 0x13
-    jnc .Lrd_ok
+    jnc .Lcd_ok
     xor ah, ah
     mov dl, byte ptr [boot_drive]
     int 0x13
     dec byte ptr [rd_tries]
-    jnz .Lrd_retry
+    jnz .Lcd_retry
     mov si, offset msg_diskerr
     call puts
     jmp halt
-.Lrd_ok:
-    inc dword ptr [rd_cur_lba]
-    add dword ptr [rd_dest], 512
-    dec dword ptr [rd_count]
-    jmp .Lrd_loop
-.Lrd_done:
-    xor ax, ax
-    mov es, ax
+.Lcd_ok:
+    mov eax, dword ptr [rd_batch]
+    add dword ptr [rd_cur_lba], eax
+    shl eax, 11
+    add dword ptr [rd_dest], eax
+    mov eax, dword ptr [rd_batch]
+    sub dword ptr [rd_count], eax
+    jmp .Lcd_loop
+.Lcd_done:
     popad
+    ret
+
+# ---------------------------------------------------------------------------
+# High-memory copy/zero through 32-bit protected mode.
+#   EDI = destination physical address, ECX = byte count;
+#   ESI = source physical address when hop_zero == 0 (when 1, fill zeroes).
+# Returns to real mode with the caller's registers preserved.
+# ---------------------------------------------------------------------------
+high_op:
+    cli
+    pushad
+    lgdt [gdt_desc]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    .byte 0x66, 0xEA
+    .long .Lhop_pm32
+    .word 0x08
+    .code32
+.Lhop_pm32:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    cmp byte ptr [hop_zero], 0
+    jne .Lhop_zero
+    rep movsb
+    jmp .Lhop_out
+.Lhop_zero:
+    xor eax, eax
+    rep stosb
+.Lhop_out:
+    mov ax, 0x30
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    .byte 0xEA
+    .long .Lhop_pm16
+    .word 0x28
+    .code16
+.Lhop_pm16:
+    mov eax, cr0
+    and eax, 0xFFFFFFFE
+    mov cr0, eax
+    .byte 0xEA
+    .word .Lhop_rm
+    .word 0x0000
+.Lhop_rm:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    popad
+    sti
     ret
 
 # ---------------------------------------------------------------------------
@@ -832,32 +1098,6 @@ pm32_entry:
     mov ss, ax
     mov esp, 0x9F000
     cld
-
-    mov dword ptr [seg_index], 0
-    mov ebp, dword ptr [phoff]
-    add ebp, 0x10000
-.Lseg_loop:
-    mov eax, dword ptr [seg_index]
-    cmp ax, word ptr [phnum]
-    jae .Lseg_done
-    movzx edx, word ptr [phentsize]
-    imul eax, edx
-    lea ebx, [ebp + eax]
-    cmp dword ptr [ebx], 1
-    jne .Lseg_next
-    mov edi, dword ptr [ebx + 0x18]
-    mov eax, dword ptr [ebx + 0x08]
-    lea esi, [eax + 0x10000]
-    mov ecx, dword ptr [ebx + 0x20]
-    rep movsb
-    mov ecx, dword ptr [ebx + 0x28]
-    sub ecx, dword ptr [ebx + 0x20]
-    xor eax, eax
-    rep stosb
-.Lseg_next:
-    inc dword ptr [seg_index]
-    jmp .Lseg_loop
-.Lseg_done:
 
     # zero the page tables (0x90000..0x95FFF)
     mov edi, 0x90000
@@ -1142,6 +1382,8 @@ gdt:
     .quad 0x00CF92000000FFFF
     .quad 0x00AF9A000000FFFF
     .quad 0x00CF92000000FFFF
+    .quad 0x00009A000000FFFF
+    .quad 0x000092000000FFFF
 gdt_end:
 gdt_desc:
     .word gdt_end - gdt - 1
@@ -1179,25 +1421,44 @@ fb_height: .long 0
 fb_format: .long 0
 phoff: .long 0
 max_file_end: .long 0
-kernel_sectors: .long 0
 kernel_mem_end: .long 0
-seg_index: .long 0
+kernel_cd_lba: .long 0
+kernel_size: .long 0
+iso_dir_lba: .long 0
+iso_dir_size: .long 0
+iso_dir_off: .long 0
 rd_cur_lba: .long 0
 rd_dest: .long 0
 rd_count: .long 0
+rd_batch: .long 0
+cur_file_pos: .long 0
+cur_dst: .long 0
+cur_remain: .long 0
+cur_want: .long 0
+cur_insec: .long 0
+seg_off: .long 0
+seg_dst: .long 0
+seg_filesz: .long 0
+seg_memsz: .long 0
 rd_tries: .byte 0
+hop_zero: .byte 0
+.balign 4
+dap_buf: .space 16
 .balign 8
 acpi_rsdp: .quad 0
 kernel_entry: .quad 0
+str_kernel_iso: .ascii "KERNEL.ELF"
 
 msg_boot: .asciz "\r\n[bios] SnakeOS-rs BIOS loader (stage2)\r\n"
 msg_e820: .asciz "[bios] e820 map collected, rsdp scan done\r\n"
 msg_vbe: .asciz "[bios] vbe linear framebuffer set\r\n"
-msg_elf: .asciz "[bios] kernel.elf staged\r\n"
+msg_iso: .asciz "[bios] kernel.elf found in ISO-9660 volume\r\n"
+msg_elf: .asciz "[bios] kernel.elf loaded\r\n"
 msg_pm: .asciz "[bios] entering 32-bit protected mode\r\n"
 msg_lm: .asciz "[bios] long mode, boot config ready; entering kernel\r\n"
 msg_vbefail: .asciz "[bios] FATAL: no usable VBE 32-bpp linear mode\r\n"
 msg_elfbad: .asciz "[bios] FATAL: bad kernel.elf header\r\n"
+msg_isobad: .asciz "[bios] FATAL: kernel.elf not found in ISO-9660 volume\r\n"
 msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     BOOTCFG_QWORDS = const BOOTCFG_QWORDS,
     ABI_MAGIC = const ABI_MAGIC,
@@ -1223,7 +1484,6 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     OFF_PS2_MODE = const OFF_PS2_MODE,
     ABI_KERNEL_BASE = const ABI_KERNEL_BASE,
     ABI_PHYS_MAP_BASE = const ABI_PHYS_MAP_BASE,
-    KERNEL_STAGING_SECTORS = const KERNEL_STAGING_SECTORS,
 );
 
 #[panic_handler]

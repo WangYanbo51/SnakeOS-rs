@@ -190,7 +190,7 @@ try {
         },
         @{
             Name = "bios-iso"
-            Label = "BIOS ISO (SeaBIOS + El Torito floppy, legacy PIC/PIT)"
+            Label = "BIOS ISO (SeaBIOS + El Torito no-emulation, legacy PIC/PIT)"
             Source = "BIOS"
             Kind = "BIOS"
             Backend = "legacy"
@@ -202,7 +202,7 @@ try {
         },
         @{
             Name = "bios-apic"
-            Label = "BIOS ISO (SeaBIOS + El Torito floppy, auto -> APIC)"
+            Label = "BIOS ISO (SeaBIOS + El Torito no-emulation, auto -> APIC)"
             Source = "BIOS"
             Kind = "BIOS"
             Backend = "apic"

@@ -12,7 +12,8 @@ Two entry points:
 
 The FAT type (12 or 16) is chosen from the cluster count, as the spec
 requires. Only 8.3 names are supported (UPPERCASE); that is deliberate: the
-ESP layout is fixed and small (EFI/BOOT/BOOTX64.EFI + KERNEL.ELF).
+ESP layout is fixed and small (EFI/BOOT/BOOTX64.EFI on the ISO ESP image,
+which excludes KERNEL.ELF; disk images also carry KERNEL.ELF).
 
 Usage: mkfat.py <staging_dir> <out.img>
 """
@@ -161,11 +162,12 @@ class FatBuilder:
         self.write_chain_data(cluster, raw)
         return cluster
 
-    def write_fs(self, stage: str) -> None:
+    def write_fs(self, stage: str, exclude=()) -> None:
+        skip = {name.lower() for name in exclude}
         root = []
         for item in sorted(os.listdir(stage)):
             full = os.path.join(stage, item)
-            if item.startswith("."):
+            if item.startswith(".") or item.lower() in skip:
                 continue
             base, ext = name83(item)
             if os.path.isdir(full):
@@ -228,10 +230,15 @@ class FatBuilder:
 
 def build_volume_bytes(stage: str, total_sectors: int = VOLUME_TOTAL_SECTORS,
                        spc: int = VOLUME_SPC, hidden_sectors: int = 0,
-                       root_entries: int = VOLUME_ROOT_ENTRIES):
-    """Return (raw FAT volume bytes, cluster count)."""
+                       root_entries: int = VOLUME_ROOT_ENTRIES, exclude=()):
+    """Return (raw FAT volume bytes, cluster count).
+
+    `exclude` lists root-level staging names to leave out of the volume (the
+    ISO builder uses it to keep the kernel out of the ESP image so it is
+    stored only once, in the ISO-9660 tree).
+    """
     b = FatBuilder(total_sectors, spc, hidden_sectors, root_entries)
-    b.write_fs(stage)
+    b.write_fs(stage, exclude)
     b.write_meta()
     return bytes(b.img), b.cluster_count
 

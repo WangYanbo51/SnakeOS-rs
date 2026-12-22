@@ -17,14 +17,18 @@ Storage disks (default images are 16 MiB; see tools/mkdisk.py):
 
 Firmware:
   default   OVMF (UEFI): pflash code + writable vars copy
-  --bios    SeaBIOS (legacy BIOS): boots the ISO's El Torito floppy-emulation
-            entry (BIOSBOOT.IMG: stage1 + stage2 + kernel), implies --iso
+  --bios    SeaBIOS (legacy BIOS): boots the ISO's El Torito no-emulation
+            entry (BIOSBOOT.IMG = stage 2), which reads /KERNEL.ELF from the
+            ISO-9660 volume; implies --iso
 
 What it does
   1. stages target/.../snake-loader.efi as /EFI/BOOT/BOOTX64.EFI and
      target/.../snake-kernel as /kernel.elf,
   2. packs build/esp.img (FAT16, see tools/mkfat.py) or build/SnakeOS.iso
-     (dual-boot ISO-9660, see tools/mkiso.py + tools/mkbios.py),
+     (dual-boot ISO-9660, see tools/mkiso.py + tools/mkbios.py); on the ISO
+     the kernel lives once in the ISO-9660 tree and the FAT ESP image carries
+     only the UEFI loader, so BIOS stage 2 and the UEFI loader read the same
+     file,
   3. launches QEMU with COM1 logged to build/serial.log and a monitor on TCP
      for screendump/sendkey,
   4. waits until the kernel prints its "entering demo loop" line (or timeout),
@@ -319,7 +323,7 @@ def main():
     if args.no_ps2:
         cmd += ["-fw_cfg", "name=opt/snakeos/ps2,string=none"]
     if args.bios:
-        print("[run] firmware: SeaBIOS (legacy BIOS boot, El Torito floppy emulation)")
+        print("[run] firmware: SeaBIOS (legacy BIOS boot, El Torito no-emulation)")
     else:
         vars_src = os.path.join(OVMF_DIR, "vars.fd")
         code_fd = os.path.join(OVMF_DIR, "code.fd")

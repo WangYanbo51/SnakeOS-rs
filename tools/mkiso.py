@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """Build a dual-boot (BIOS + UEFI) ISO-9660 image from a staging directory (pure Python).
 
-Layout
+Layout (the kernel is stored exactly once, in the ISO-9660 tree)
   ISO-9660 (ECMA-119) volume with:
     /EFI/BOOT/BOOTX64.EFI   the UEFI loader (visible in the ISO tree)
-    /KERNEL.ELF             the kernel (visible in the ISO tree)
-    /EFIBOOT.IMG            a 1.44 MiB FAT12 ESP image holding the same files
-    /BIOSBOOT.IMG           a 1.44 MiB floppy image: BIOS stage1 + stage2 + kernel
+    /KERNEL.ELF             the kernel (single copy, visible in the ISO tree)
+    /EFIBOOT.IMG            a 1.44 MiB FAT12 ESP image holding only the loader
+    /BIOSBOOT.IMG           the BIOS stage 2 no-emulation boot image
   and an El Torito boot catalog with two platforms:
     validation entry (platform 0x00 = 80x86 BIOS) + initial entry pointing at
-    BIOSBOOT.IMG with 1.44 MB floppy emulation;
+    BIOSBOOT.IMG with no emulation (loaded at load segment 0x0800 = 0x8000);
     section header (platform 0xEF = EFI) + section entry pointing at
     EFIBOOT.IMG with no emulation.
 
-Legacy BIOS (SeaBIOS included) boots the floppy-emulation entry: it maps
-BIOSBOOT.IMG as drive 0, loads its boot sector at 0x7C00, and stage 1/2 do the
-rest (VBE, E820, ELF load, long mode, BootConfig). UEFI firmware (OVMF
-included) scans the EFI section and runs \\EFI\\BOOT\\BOOTX64.EFI from the FAT
-image as before.
+This is the standard live-ISO layout used by Linux distributions: both boot
+paths read the kernel from the ISO-9660 filesystem itself. Legacy BIOS
+(SeaBIOS included) loads BIOSBOOT.IMG (stage 2 only, linked at 0x8000); stage
+2 parses the PVD at LBA 16 and streams /KERNEL.ELF over INT 13h extended CD
+reads (2048-byte sectors). UEFI firmware (OVMF included) scans the EFI section
+and runs \\EFI\\BOOT\\BOOTX64.EFI from the FAT ESP image; the loader reads
+/KERNEL.ELF from the ISO-9660 volume through EFI_BLOCK_IO_PROTOCOL.
 
 Usage: mkiso.py <staging_dir> <out.iso> [esp_mib]
 """
@@ -223,11 +225,15 @@ def _boot_catalog(bios_lba: int, bios_image: bytes,
     struct.pack_into("<H", val, 28, checksum)
     cat[0:32] = val
 
-    # Initial/Default entry: bootable, 1.44 MB floppy emulation.
+    # Initial/Default entry: bootable, no emulation, loaded at 0x0800:0 (0x8000).
     entry = bytearray(32)
     entry[0] = 0x88
-    entry[1] = 0x02                  # 1.44 MB floppy emulation
-    struct.pack_into("<H", entry, 6, 1)   # sector count is ignored for emulation
+    entry[1] = 0x00                  # no emulation
+    struct.pack_into("<H", entry, 2, 0x0800)  # load segment (linear 0x8000)
+    bios_sectors = len(bios_image) // 512
+    if bios_sectors > 0xFFFF:
+        raise ValueError("BIOS boot image too large for El Torito sector count")
+    struct.pack_into("<H", entry, 6, bios_sectors)
     struct.pack_into("<I", entry, 8, bios_lba)
     cat[32:64] = entry
 
@@ -255,13 +261,18 @@ def _boot_catalog(bios_lba: int, bios_image: bytes,
 def build_iso(stage: str, out_path: str, esp_total_sectors: int = ESP_TOTAL_SECTORS,
               esp_spc: int = ESP_SPC, bios_image: bytes = None,
               save_bios_image: str = None) -> dict:
-    esp, _ = mkfat.build_volume_bytes(stage, esp_total_sectors, esp_spc, 0, ESP_ROOT_ENTRIES)
+    # The kernel lives once, in the ISO-9660 tree; the ESP image only carries
+    # the UEFI loader (Linux live-ISO layout).
+    esp, _ = mkfat.build_volume_bytes(
+        stage, esp_total_sectors, esp_spc, 0, ESP_ROOT_ENTRIES,
+        exclude=("kernel.elf",),
+    )
     if len(esp) % 512 or len(esp) // 512 > 0xFFFF:
         raise ValueError("bad EFI boot image size")
     if bios_image is None:
-        bios_image = mkbios.build_image(os.path.join(stage, "kernel.elf"), save_bios_image)
-    if len(bios_image) != 2880 * 512:
-        raise ValueError("BIOS boot image must be a 1.44 MiB floppy image")
+        bios_image = mkbios.build_image(save_bios_image)
+    if not bios_image or len(bios_image) % 512:
+        raise ValueError("BIOS boot image must be a non-empty multiple of 512 bytes")
 
     root = Node(b"", True)
     _fill_dir(root, stage)
@@ -298,7 +309,7 @@ def build_iso(stage: str, out_path: str, esp_total_sectors: int = ESP_TOTAL_SECT
     # count. Pad the ISO so that partition stays inside the media; the FAT
     # filesystem itself is sized by its BPB and ignores the padding.
     min_total = max(esp_node.extent + len(esp) // 512,
-                    bios_node.extent + len(bios_image) // 512)
+                    bios_node.extent + (len(bios_image) + SECTOR - 1) // SECTOR)
     if total_sectors < min_total:
         total_sectors = min_total
 
@@ -342,7 +353,7 @@ def main():
     stage, out = sys.argv[1], sys.argv[2]
     esp_sectors = int(float(sys.argv[3]) * 1024 * 1024 // 512) if len(sys.argv) > 3 else ESP_TOTAL_SECTORS
     bios_img_path = os.path.join(os.path.dirname(os.path.abspath(out)), "BIOSBOOT.IMG")
-    bios_image = mkbios.build_image(os.path.join(stage, "kernel.elf"), bios_img_path)
+    bios_image = mkbios.build_image(bios_img_path)
     info = build_iso(stage, out, esp_sectors, bios_image=bios_image)
     print(f"mkiso: {out} ({os.path.getsize(out)} bytes, {info['total_sectors']} sectors)")
     for name, lba, size in info["files"]:
