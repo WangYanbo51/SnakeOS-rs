@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate src/kernel/src/font_data.rs from the Spleen 8x16 BDF font.
+"""Generate src/kernel/src/ui/font_data.rs from the Spleen 8x16 BDF font.
 
 Source: tools/fonts/spleen-8x16.bdf (Spleen 2.3.0 by Frederic Cambus,
 BSD-2-Clause, see tools/fonts/spleen-LICENSE.txt). Spleen is designed on an
 8x16 pixel grid, so no hinting/anti-aliasing artefacts (the old GDI+ Consolas
 render was distorted by squeezing a 12 px outline font into 8x16).
 
-Output format matches what src/kernel/src/gfx.rs expects:
+Output format matches what src/kernel/src/ui/gfx.rs expects:
   FIRST_CHAR = 32, GLYPH_W = 8, GLYPH_H = 16,
   FONT = [u8; 95 * 16], one byte per row, bit 7 = leftmost pixel.
 
@@ -20,7 +20,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BDF = os.path.join(HERE, "fonts", "spleen-8x16.bdf")
-OUT_RS = os.path.join(ROOT, "src", "kernel", "src", "font_data.rs")
+OUT_RS = os.path.join(ROOT, "src", "kernel", "src", "ui", "font_data.rs")
 OUT_PNG = os.path.join(HERE, "font_preview.png")
 
 FIRST = 32

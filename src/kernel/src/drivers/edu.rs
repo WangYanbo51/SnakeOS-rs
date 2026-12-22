@@ -9,14 +9,14 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::apic;
-use crate::device::{self, Device, DeviceState, Driver, MatchRule};
-use crate::dma::{DmaBuffer, DmaDirection};
-use crate::interrupts;
+use crate::arch::apic;
+use crate::drivers::device::{self, Device, DeviceState, Driver, MatchRule};
+use crate::mm::dma::{DmaBuffer, DmaDirection};
+use crate::arch::interrupts;
 use crate::kprintln;
-use crate::pci;
-use crate::sync::Completion;
-use crate::thread;
+use crate::drivers::pci;
+use crate::task::sync::Completion;
+use crate::task::thread;
 use crate::error::{Error, Result};
 
 pub const VENDOR: u16 = 0x1234;

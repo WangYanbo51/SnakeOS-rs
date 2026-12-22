@@ -17,10 +17,10 @@ use core::ptr;
 
 use boot_abi::PAGE_SIZE;
 
-use crate::cpu;
-use crate::hpet;
-use crate::mem::PhysAllocator;
-use crate::paging;
+use crate::arch::cpu;
+use crate::arch::hpet;
+use crate::mm::mem::PhysAllocator;
+use crate::arch::paging;
 use crate::kprintln;
 use crate::error::{Error, Result};
 

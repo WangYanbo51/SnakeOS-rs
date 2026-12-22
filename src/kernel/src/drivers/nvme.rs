@@ -28,12 +28,12 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 
-use crate::block::{self, BlockDevice};
-use crate::device::{self, Device, DeviceState, MmioRegion};
-use crate::dma::DmaBuffer;
+use crate::fs::block::{self, BlockDevice};
+use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
+use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Result};
 use crate::kprintln;
-use crate::pci;
+use crate::drivers::pci;
 
 pub const DRIVER: device::Driver = device::Driver {
     name: "nvme",

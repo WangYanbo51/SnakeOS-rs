@@ -13,14 +13,14 @@
 
 use alloc::vec::Vec;
 
-use crate::heap;
-use crate::interrupts;
+use crate::mm::heap;
+use crate::arch::interrupts;
 use crate::kprintln;
-use crate::pci::{self, PciAddr, PciDevice};
-use crate::sync::SpinLock;
-use crate::thread;
-use crate::time;
-use crate::vmem::{self, MapFlags, MemType};
+use crate::drivers::pci::{self, PciAddr, PciDevice};
+use crate::task::sync::SpinLock;
+use crate::task::thread;
+use crate::task::time;
+use crate::arch::vmem::{self, MapFlags, MemType};
 use crate::error::{Error, Result};
 
 /// One mapped MMIO BAR window.

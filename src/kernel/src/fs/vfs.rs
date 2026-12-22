@@ -325,10 +325,10 @@ mod selftest_impl {
     use alloc::collections::BTreeMap;
     use alloc::format;
 
-    use crate::block_cache::BlockCache;
+    use crate::fs::block_cache::BlockCache;
     use crate::error::Kind;
     use crate::kprintln;
-    use crate::partition::{
+    use crate::fs::partition::{
         self, build_gpt_disk, build_mbr_disk, PartitionKind, PartitionSlice, Scheme,
     };
 

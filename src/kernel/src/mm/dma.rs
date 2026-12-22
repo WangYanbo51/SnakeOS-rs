@@ -20,9 +20,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
-use crate::heap;
+use crate::mm::heap;
 use crate::kprintln;
-use crate::mem::DmaRegion;
+use crate::mm::mem::DmaRegion;
 use crate::error::{Error, Result};
 
 /// Highest physical address a 32-bit DMA device can reach (exclusive).

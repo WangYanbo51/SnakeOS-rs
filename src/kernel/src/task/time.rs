@@ -13,8 +13,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::apic::{self, TimerInfo};
-use crate::cpu::outb;
+use crate::arch::apic::{self, TimerInfo};
+use crate::arch::cpu::outb;
 use crate::error::Result;
 
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,

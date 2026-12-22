@@ -40,7 +40,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::cpu::{self, inb, outb};
+use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
 use crate::error::{Error, Result};
 

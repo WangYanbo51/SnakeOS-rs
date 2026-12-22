@@ -28,9 +28,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::block::BlockDevice;
+use crate::fs::block::BlockDevice;
 use crate::error::{Error, Result};
-use crate::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
+use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
 
 /// Test volume contents shared with `tools/mkfat.py` (keep in sync).
 pub const HELLO_NAME: &str = "/HELLO.TXT";
@@ -1140,7 +1140,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
 #[cfg(feature = "selftest")]
 mod selftest_impl {
     use super::*;
-    use crate::block;
+    use crate::fs::block;
     use crate::error::Kind;
 
     const SEC: usize = 512;
@@ -1625,10 +1625,10 @@ mod selftest_impl {
 #[cfg(feature = "selftest")]
 mod disk_impl {
     use super::*;
-    use crate::block;
-    use crate::block_cache::BlockCache;
+    use crate::fs::block;
+    use crate::fs::block_cache::BlockCache;
     use crate::error::Kind;
-    use crate::partition::{self, Partition, PartitionSlice};
+    use crate::fs::partition::{self, Partition, PartitionSlice};
 
     struct Outcome {
         label: String,

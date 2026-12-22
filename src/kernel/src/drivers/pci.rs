@@ -14,11 +14,11 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use crate::acpi::AcpiInfo;
-use crate::cpu;
-use crate::heap;
+use crate::arch::acpi::AcpiInfo;
+use crate::arch::cpu;
+use crate::mm::heap;
 use crate::kprintln;
-use crate::vmem::{self, MapFlags, MemType};
+use crate::arch::vmem::{self, MapFlags, MemType};
 use crate::error::{Error, Result};
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;

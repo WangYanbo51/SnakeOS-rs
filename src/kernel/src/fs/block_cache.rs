@@ -19,7 +19,7 @@
 
 use alloc::vec::Vec;
 
-use crate::block::{self, BlockDevice};
+use crate::fs::block::{self, BlockDevice};
 use crate::error::{Error, Result};
 
 /// Cache chunk sizes exercised by the cache (any multiple of the device

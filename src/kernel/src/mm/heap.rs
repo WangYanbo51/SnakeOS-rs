@@ -21,10 +21,10 @@ use core::ptr;
 
 use boot_abi::PAGE_SIZE;
 
-use crate::cpu;
+use crate::arch::cpu;
 use crate::kprintln;
-use crate::mem::PhysAllocator;
-use crate::paging::phys_to_virt;
+use crate::mm::mem::PhysAllocator;
+use crate::arch::paging::phys_to_virt;
 use crate::error::{Error, Result};
 
 const ALIGN: usize = 16;

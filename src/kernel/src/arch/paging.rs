@@ -28,8 +28,8 @@ use core::ptr;
 
 use boot_abi::{BootConfig, PAGE_SIZE, PHYS_MAP_BASE};
 
-use crate::cpu;
-use crate::mem::PhysAllocator;
+use crate::arch::cpu;
+use crate::mm::mem::PhysAllocator;
 use crate::kprintln;
 use crate::error::{Error, Result};
 

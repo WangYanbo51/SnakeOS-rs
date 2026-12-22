@@ -28,10 +28,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 
-use crate::cpu;
+use crate::arch::cpu;
 use crate::kprintln;
-use crate::thread;
-use crate::time;
+use crate::task::thread;
+use crate::task::time;
 use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------

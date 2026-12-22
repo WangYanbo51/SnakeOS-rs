@@ -3,7 +3,7 @@
 
 use core::fmt::{self, Write};
 
-use crate::cpu::{self, inb, outb};
+use crate::arch::cpu::{self, inb, outb};
 
 const COM1: u16 = 0x3F8;
 

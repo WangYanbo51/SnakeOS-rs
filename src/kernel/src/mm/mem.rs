@@ -128,7 +128,7 @@ pub unsafe extern "C" fn bcmp(
 // ---------------------------------------------------------------------------
 
 use crate::kprintln;
-use crate::paging::phys_to_virt;
+use crate::arch::paging::phys_to_virt;
 use crate::error::{Error, Result};
 
 const MAX_REGIONS: usize = 64;

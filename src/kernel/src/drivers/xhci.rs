@@ -59,18 +59,18 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::apic;
-use crate::device::{self, Device, DeviceState, Driver, MatchRule};
-use crate::dma::DmaBuffer;
+use crate::arch::apic;
+use crate::drivers::device::{self, Device, DeviceState, Driver, MatchRule};
+use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Result};
-use crate::input::{
+use crate::ui::input::{
     self, HidKeyboardDecoder, HidMouseDecoder, HidPointerDecoder, HidPointerLayout, InputEvent,
     Key, KeyEvent, HID_MAX_KEY_EVENTS,
 };
-use crate::interrupts;
+use crate::arch::interrupts;
 use crate::kprintln;
-use crate::pci;
-use crate::sync::SpinLock;
+use crate::drivers::pci;
+use crate::task::sync::SpinLock;
 
 // Capability registers (BAR0 offsets).
 const CAP_CAPLENGTH: u64 = 0x00;

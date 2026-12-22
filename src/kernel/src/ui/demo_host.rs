@@ -11,10 +11,12 @@ use boot_abi::{BootConfig, PixelFormat};
 
 use snake_demo::{AbsPointerInfo, Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
 
-use crate::gfx::Gfx;
-use crate::input;
-use crate::interrupts;
-use crate::{dma, device, heap, sync, thread, time};
+use crate::ui::gfx::Gfx;
+use crate::ui::input;
+use crate::arch::interrupts;
+use crate::drivers::device;
+use crate::mm::{dma, heap};
+use crate::task::{sync, thread, time};
 
 /// Facts gathered at boot that the status screen displays.
 pub struct Info {

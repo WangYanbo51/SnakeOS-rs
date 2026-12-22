@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 use crate::kprintln;
-use crate::sync::Mutex;
+use crate::task::sync::Mutex;
 
 /// Conventional PC sector size (bytes).
 pub const SECTOR_SIZE: usize = 512;

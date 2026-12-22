@@ -49,12 +49,12 @@ use alloc::vec::Vec;
 
 use boot_abi::PAGE_SIZE;
 
-use crate::cpu;
-use crate::heap;
+use crate::arch::cpu;
+use crate::mm::heap;
 use crate::kprintln;
-use crate::paging;
-use crate::time;
-use crate::vmem;
+use crate::arch::paging;
+use crate::task::time;
+use crate::arch::vmem;
 use crate::error::{Error, Result};
 
 /// Kernel stack size per thread (vmem-mapped, 8 pages).

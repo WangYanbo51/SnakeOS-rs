@@ -16,9 +16,9 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::acpi::{self, AcpiInfo};
-use crate::cpu;
-use crate::hpet;
+use crate::arch::acpi::{self, AcpiInfo};
+use crate::arch::cpu;
+use crate::arch::hpet;
 use crate::error::{Error, Result};
 
 const MSR_APIC_BASE: u32 = 0x1B;

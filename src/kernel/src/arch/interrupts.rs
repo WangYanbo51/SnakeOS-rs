@@ -28,12 +28,12 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::acpi::AcpiInfo;
-use crate::apic;
-use crate::cpu::{self, inb, outb, ExceptionFrame};
-use crate::input;
-use crate::sync::SpinLock;
-use crate::time;
+use crate::arch::acpi::AcpiInfo;
+use crate::arch::apic;
+use crate::arch::cpu::{self, inb, outb, ExceptionFrame};
+use crate::ui::input;
+use crate::task::sync::SpinLock;
+use crate::task::time;
 use crate::kprintln;
 use crate::error::{Error, Result};
 
@@ -291,7 +291,7 @@ fn pic_eoi(irq: u64) {
 #[inline]
 fn on_timer_irq() {
     let now = time::advance_tick();
-    crate::thread::on_tick(now);
+    crate::task::thread::on_tick(now);
 }
 
 /// Legacy backend: PIC remap -> PIT -> 8042 keyboard flush -> unmask
@@ -464,7 +464,7 @@ pub extern "C" fn irq_dispatch(frame: *mut ExceptionFrame) {
     // Preemption point: the EOI has been sent and IF is still 0 (interrupt
     // gate). If the timer tick asked for a reschedule, switch threads here;
     // the interrupted thread's IRQ frame stays on its own stack.
-    crate::thread::preempt_point();
+    crate::task::thread::preempt_point();
 }
 
 /// APIC backend dispatch: the vector identifies the source directly.

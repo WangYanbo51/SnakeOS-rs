@@ -25,42 +25,37 @@
 
 extern crate alloc;
 
-mod acpi;
-mod apic;
-mod block;
-mod block_cache;
-mod cpu;
-mod demo_host;
-mod device;
-mod dma;
+mod arch;
 mod drivers;
 mod entry;
 mod error;
-mod fat32;
-mod font_data;
-mod gfx;
-mod heap;
-mod hpet;
-mod input;
-mod interrupts;
-mod mem;
-mod paging;
-mod partition;
-mod pci;
+mod fs;
+mod mm;
 mod serial;
-mod sync;
-mod thread;
-mod time;
-mod vfs;
-mod vmem;
+mod task;
+mod ui;
+
+use arch::{acpi, cpu, interrupts, paging, vmem};
+use drivers::{device, pci};
+use fs::partition;
+#[cfg(feature = "selftest")]
+use fs::{block, block_cache, fat32, vfs};
+use mm::heap;
+#[cfg(feature = "selftest")]
+use mm::{dma, mem};
+use task::thread;
+#[cfg(feature = "selftest")]
+use task::sync;
+#[cfg(feature = "selftest")]
+use ui::input;
 
 use core::panic::PanicInfo;
 
 use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC, PAGE_SIZE};
 
-use demo_host::{Info, KernelHost};
-use gfx::Gfx;
-use mem::PhysAllocator;
+use mm::mem::PhysAllocator;
+use ui::demo_host::{Info, KernelHost};
+use ui::gfx::Gfx;
 
 // ---------------------------------------------------------------------------
 // Serial logging macros

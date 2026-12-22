@@ -19,7 +19,7 @@ ESP layout is fixed and small (EFI/BOOT/BOOTX64.EFI on the ISO ESP image,
 which excludes KERNEL.ELF; disk images also carry KERNEL.ELF).
 
 The FAT32 data volume is a fixed test fixture matching the kernel's disk
-self-test constants in src/kernel/src/fat32.rs: volume label ``SNAKEOS-RS``,
+self-test constants in src/kernel/src/fs/fat32.rs: volume label ``SNAKEOS-RS``,
 root files ``HELLO.TXT`` and ``DOCS/README.TXT``.
 
 Usage: mkfat.py <staging_dir> <out.img>
@@ -46,7 +46,7 @@ VOLUME_SPC = 1
 VOLUME_ROOT_ENTRIES = 224
 VOLUME_TOTAL_SECTORS = 2880
 
-# FAT32 data-volume fixture (stage 6d): contents must match src/kernel/src/fat32.rs.
+# FAT32 data-volume fixture (stage 6d): contents must match src/kernel/src/fs/fat32.rs.
 VOLUME_ATTR = 0x08
 FAT32_RESERVED = 32
 FAT32_NUM_FATS = 2
@@ -476,7 +476,7 @@ def build_fat32_volume_bytes(total_sectors: int, spc: int = FAT32_SPC,
                              hidden_sectors: int = 0, label: bytes = FAT32_LABEL):
     """Return (raw FAT32 volume bytes, cluster count) for the data-disk fixture.
 
-    Contents match src/kernel/src/fat32.rs: HELLO.TXT in the root and
+    Contents match src/kernel/src/fs/fat32.rs: HELLO.TXT in the root and
     DOCS/README.TXT in a subdirectory.
     """
     b = Fat32Builder(total_sectors, spc, hidden_sectors, label)

@@ -5,13 +5,17 @@
 //! `device::selftest` and exercises real device interrupt delivery (MSI).
 //! `init` brings up drivers that need a thread context with interrupts
 //! enabled; it runs after the self-tests, which expect an empty vector pool.
+//!
+//! `pci` (bus enumeration) and `device` (device model) live here too because
+//! they form the device/driver layer shared by every concrete driver.
 
 pub mod ahci;
+pub mod device;
 pub mod edu;
 pub mod nvme;
+pub mod pci;
 pub mod xhci;
 
-use crate::device;
 use crate::error::Result;
 
 /// Register every built-in driver (names must be unique in the registry).

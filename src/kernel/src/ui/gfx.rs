@@ -10,9 +10,9 @@ use core::fmt;
 
 use boot_abi::{PixelFormat, VideoConfig};
 
-use crate::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
-use crate::mem::PhysAllocator;
-use crate::paging::phys_to_virt;
+use crate::ui::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
+use crate::mm::mem::PhysAllocator;
+use crate::arch::paging::phys_to_virt;
 use crate::error::{Error, Result};
 
 const LAST_CHAR: u8 = 126;

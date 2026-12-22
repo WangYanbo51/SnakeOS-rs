@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::block::{self, BlockDevice};
+use crate::fs::block::{self, BlockDevice};
 use crate::error::{Error, Result};
 use crate::kprintln;
 

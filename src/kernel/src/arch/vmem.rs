@@ -22,11 +22,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
-use crate::cpu;
+use crate::arch::cpu;
 use crate::error::{Error, Result};
 use crate::kprintln;
-use crate::mem::PhysAllocator;
-use crate::paging::{
+use crate::mm::mem::PhysAllocator;
+use crate::arch::paging::{
     self, phys_to_virt, PTE_HUGE_PAT, PTE_NX, PTE_PAT, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
     PTE_USER, PTE_WRITABLE,
 };
