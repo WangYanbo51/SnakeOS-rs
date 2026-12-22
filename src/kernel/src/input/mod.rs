@@ -46,6 +46,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
+#[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
 
 const KB_DATA: u16 = 0x60;
@@ -58,6 +59,7 @@ const ST_AUX: u8 = 0x20;
 /// Ring slots; one slot stays empty to distinguish full from empty, so the
 /// queue holds up to `QUEUE_LEN - 1` events.
 const QUEUE_LEN: usize = 64;
+#[cfg(feature = "selftest")]
 const QUEUE_CAPACITY: usize = QUEUE_LEN - 1;
 const WAIT_SPINS: usize = 100_000;
 
@@ -694,6 +696,7 @@ impl HidPointerLayout {
     /// Parse a HID report descriptor and return its first pointer layout
     /// (mouse or tablet). Kept as a convenience wrapper for single-report
     /// descriptors; composite descriptors go through `HidReportMap::parse`.
+    #[cfg(feature = "selftest")]
     pub fn parse(desc: &[u8]) -> Option<Self> {
         let map = HidReportMap::parse(desc)?;
         for i in 0..map.len() {
@@ -827,12 +830,14 @@ fn decode_pointer(
 }
 
 /// Decoder for a single generic HID pointer report (see `HidPointerLayout`).
+#[cfg(feature = "selftest")]
 #[derive(Clone, Copy)]
 pub struct HidPointerDecoder {
     layout: HidPointerLayout,
     state: PointerState,
 }
 
+#[cfg(feature = "selftest")]
 impl HidPointerDecoder {
     pub const fn new(layout: HidPointerLayout) -> Self {
         Self {
@@ -1570,6 +1575,7 @@ fn map_extended(sc: u8) -> Option<Key> {
 /// report decoders. Interrupts are disabled across the check so the IRQ1
 /// producer cannot interleave; the ring is left empty afterwards. Logs one
 /// line on success.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     let was_enabled = cpu::irq_save();
     let result = selftest_inner();
@@ -1591,6 +1597,7 @@ pub fn selftest() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 fn selftest_inner() -> Result<()> {
     reset_ring();
 

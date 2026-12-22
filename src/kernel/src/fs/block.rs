@@ -13,10 +13,12 @@
 //! exercises read/write/flush through the registry before removing it again.
 
 use alloc::boxed::Box;
+#[cfg(feature = "selftest")]
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::task::sync::Mutex;
 
@@ -113,6 +115,10 @@ pub fn flush(index: usize) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Self-test (in-memory mock disk; runs with interrupts enabled)
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod selftests {
+use super::*;
 
 struct MockDisk {
     data: Vec<u8>,
@@ -223,3 +229,7 @@ pub fn selftest() -> Result<()> {
     crate::report!("block.selftest", "ok");
     Ok(())
 }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftests::selftest;

@@ -29,9 +29,12 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use alloc::vec::Vec;
 
 use crate::arch::cpu;
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::task::thread;
+#[cfg(feature = "selftest")]
 use crate::task::time;
+#[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -105,6 +108,7 @@ impl<T> SpinLock<T> {
     }
 
     /// Try to acquire the lock without panicking; returns None when held.
+    #[cfg(feature = "selftest")]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let was_enabled = cpu::irq_save();
         if self.locked.swap(true, Ordering::Acquire) {
@@ -119,6 +123,7 @@ impl<T> SpinLock<T> {
         })
     }
 
+    #[cfg(feature = "selftest")]
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)
     }
@@ -219,6 +224,7 @@ impl<T> Mutex<T> {
     }
 
     /// Non-blocking acquisition attempt (also legal in IRQ context).
+    #[cfg(feature = "selftest")]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let tid = thread::current_tid();
         let was = cpu::irq_save();
@@ -240,6 +246,7 @@ impl<T> Mutex<T> {
         }
     }
 
+    #[cfg(feature = "selftest")]
     pub fn is_locked(&self) -> bool {
         let was = cpu::irq_save();
         let locked = unsafe { (*self.state.get()).owner != 0 };
@@ -247,6 +254,7 @@ impl<T> Mutex<T> {
         locked
     }
 
+    #[cfg(feature = "selftest")]
     pub fn owner(&self) -> u64 {
         let was = cpu::irq_save();
         let owner = unsafe { (*self.state.get()).owner };
@@ -254,10 +262,12 @@ impl<T> Mutex<T> {
         owner
     }
 
+    #[cfg(feature = "selftest")]
     pub fn owned_by(&self, tid: u64) -> bool {
         tid != 0 && self.owner() == tid
     }
 
+    #[cfg(feature = "selftest")]
     pub fn waiter_count(&self) -> usize {
         let was = cpu::irq_save();
         let n = unsafe { (*self.state.get()).waiters.len() };
@@ -313,6 +323,9 @@ impl<T> Drop for MutexGuard<'_, T> {
     }
 }
 
+#[cfg(feature = "selftest")]
+mod semaphore {
+use super::*;
 // ---------------------------------------------------------------------------
 // Counting semaphore
 // ---------------------------------------------------------------------------
@@ -422,6 +435,11 @@ impl Semaphore {
     }
 }
 
+}
+
+#[cfg(feature = "selftest")]
+mod completion {
+use super::*;
 // ---------------------------------------------------------------------------
 // One-shot completion with timeout
 // ---------------------------------------------------------------------------
@@ -561,6 +579,17 @@ impl Completion {
         }
     }
 }
+
+}
+
+#[cfg(feature = "selftest")]
+pub use semaphore::Semaphore;
+#[cfg(feature = "selftest")]
+pub use completion::Completion;
+
+#[cfg(feature = "selftest")]
+mod selftests {
+use super::*;
 
 // ---------------------------------------------------------------------------
 // Self-test
@@ -988,3 +1017,7 @@ pub fn selftest() -> Result<()> {
     }
     Ok(())
 }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftests::selftest;

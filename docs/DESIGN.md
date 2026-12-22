@@ -64,10 +64,10 @@
 | 反目标 | 检验方式 | 现状 |
 | --- | --- | --- |
 | 不在 `ExitBootServices` 后调用固件服务，不借固件栈/页表 | 评审约定（可补“内核源码不得出现 0x510/0x511”grep） | 符合，未自动检查 |
-| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 部分：`edu` 与自测入口已 `cfg(feature = "selftest")` 门控；诊断汇总 `diag` 仍在产品路径（P0-2） |
+| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 部分：`edu`、自测入口与 selftest-only 项已 `cfg(feature = "selftest")` 门控，生产构建无 selftest 报告键；诊断汇总 `diag` 仍在产品路径（P0-2） |
 | 不静默降级、不吞错 | `error::Kind` 分支评审；ACPI 失败逐条记录 | 部分：`let _ =`/`unwrap_or` 未审计（P2-4） |
 | 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | **违反**：`Host` 含文件服务与 `[report]` 回调（P2-5） |
-| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测与 `edu` 不编译不运行；诊断汇总 `diag` 仍在产品路径 → P0-2） |
+| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测与 `edu` 不编译不运行，生产构建 0 警告；诊断汇总 `diag` 仍在产品路径 → P0-2） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
 | 不在中断里打印、绘制或分配 | 评审约定 | 部分：中断分发已改为只计数不打印（C-LAYER-3）；`cpu.rs` 异常处理仍有 `kprintln!`（P1-7） |
@@ -334,7 +334,7 @@
 - **承诺**：`selftest!` 展开的代码只在 `--features selftest` 下存在；生产启动只做初始化；任何自测失败经 `fatal` 停机，不带病继续。
 - **失败语义**：`Err` → `fatal`；panic → `panic_handler` 打印 `PANIC` 并停机。
 - **强制**：`cfg(feature = "selftest")` + `selftest!` 宏；`check.ps1` 的 panic/FATAL 兜底。
-- **状态**：部分强制（`selftest!` 门控已强制，`edu` 与各驱动自测入口已 `cfg(feature = "selftest")`；诊断汇总 `diag` 仍在产品路径且 crate 级 `allow(dead_code)` 未移除 → REVIEW P0-2）。
+- **状态**：部分强制（`selftest!` 门控已强制，`edu`/驱动/文件系统/内存/输入/同步/线程的自测入口与仅自测项均已 `cfg(feature = "selftest")`；crate 级 `allow(dead_code)` 已移除，四种特性组合 0 警告；生产构建不再输出 selftest 报告键；诊断汇总 `diag` 与诊断计数器仍在产品路径 → REVIEW P0-2）。
 
 #### C-TEST-3 双轨进入同一回归且可强制选择
 
@@ -432,6 +432,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.4（2026-12-22）**：随 REVIEW P0-2 收尾更新：移除 `main.rs` 的 crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]`，把仅自测使用的模块/函数/字段/常量逐项 `cfg(feature = "selftest")` 门控（`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}`），删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现；生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；C-TEST-2 与 §4 两行同步。四种特性组合 0 警告，模块依赖图不变。
 - **v0.2.3（2026-12-22）**：随 REVIEW P0-1 修复更新：新增 `log.rs` 日志/报告底座（仅依赖 core，sink 与 IRQ 守卫由 `main.rs` 注册），宏不再引用 `ui`（C-LAYER-2）；`arch::interrupts` 改为 timer/keyboard/mouse/preempt 注册 hook、ISR 未处理向量只计数，PIT/LAPIC timer 编程与 `TICK_HZ` 归 `arch`（C-LAYER-3）；`arch::paging::PageAlloc` trait 断开 `arch↔mm`，`mm→drivers` 的 selftest 边移除，依赖图成为 DAG；C-LAYER-1 依赖表新增 `log.rs` 并更新守卫方式；C-LAYER-4、C-IRQ-1、C-IRQ-2、§4 与 §6 同步。
 - **v0.2.2（2026-12-22）**：随 REVIEW P0-2 首批修复更新：C-FS-1 写盘策略改为独立 `disk-write` feature（与 `selftest` 正交）；`edu` 与各驱动/运行时自测入口 `cfg(feature = "selftest")`；诊断收敛到顶层 `diag.rs`（C-LAYER-1 依赖表新增 `diag.rs` 行、消费层与守卫说明更新）；§4 两行与 §6 表（C-FS-1、C-TEST-2）同步。
 - **v0.2.1（2026-12-22）**：与 `docs/REVIEW.md` 及代码现状同步：修正 C-TEST-3 可强制选择范围、C-TEST-2 状态、C-DEV-1 债务链接、C-IN-1 类型名 `AbsPointerEvent`、C-LAYER-1 `serial.rs` 与守卫扫描范围、C-MEM-4 SMEP/SMAP 措辞；§4 补充自测门控说明；§6 补充未映射结构债。

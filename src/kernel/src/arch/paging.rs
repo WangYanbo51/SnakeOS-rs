@@ -29,6 +29,7 @@ use core::ptr;
 use boot_abi::{BootConfig, PAGE_SIZE, PHYS_MAP_BASE};
 
 use crate::arch::cpu;
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::error::{Error, Result};
 
@@ -40,11 +41,14 @@ pub trait PageAlloc {
     /// Allocate `pages` contiguous physical pages; returns the physical base.
     fn allocate(&mut self, pages: usize) -> Option<u64>;
     /// Allocate `pages` contiguous pages aligned to `align` bytes.
+    #[cfg(feature = "selftest")]
     fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64>;
     /// Release `pages` pages previously returned by `allocate`; false on
     /// invalid/double free.
+    #[cfg(feature = "selftest")]
     fn deallocate(&mut self, addr: u64, pages: usize) -> bool;
     /// Currently free pages (diagnostics / self-tests).
+    #[cfg(feature = "selftest")]
     fn free_pages(&self) -> usize;
 }
 
@@ -444,6 +448,7 @@ impl<'a> Mapper<'a> {
 
     /// Try to merge 512 identical contiguous 4 KiB mappings back into one
     /// 2 MiB leaf and return the (now empty) page-table page to `alloc`.
+#[cfg(feature = "selftest")]
     unsafe fn try_merge_2m(&mut self, vaddr: u64) -> bool {
         if (vaddr & (HUGE_SIZE - 1)) != 0 {
             return false;
@@ -714,6 +719,7 @@ pub fn map_4k(
 /// Map a 2 MiB huge page at `vaddr` -> `paddr` (both 2 MiB aligned) with
 /// `flags` (without PRESENT/PS). Returns `Ok(false)` when a 4 KiB table
 /// already exists in that slot.
+#[cfg(feature = "selftest")]
 pub fn map_2m(
     phys: &mut dyn PageAlloc,
     root: u64,
@@ -777,6 +783,7 @@ pub fn unmap_range(
 
 /// Merge 512 contiguous identical 4 KiB mappings at a 2 MiB aligned `vaddr`
 /// back into one 2 MiB leaf and return the page-table page to `phys`.
+#[cfg(feature = "selftest")]
 pub fn merge_2m(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> bool {
     let mut m = Mapper {
         alloc: phys,
@@ -791,6 +798,7 @@ pub fn merge_2m(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> bool {
 
 /// Decoded leaf information for a virtual address (read-only page-table walk).
 #[derive(Clone, Copy)]
+#[cfg(feature = "selftest")]
 pub struct MappingInfo {
     pub paddr: u64,
     /// Leaf flags without the physical address bits (includes PRESENT, RW,
@@ -801,6 +809,7 @@ pub struct MappingInfo {
 
 /// Walk the live page tables without allocating. Returns the leaf mapping
 /// covering `vaddr`, or `None` when non-present.
+#[cfg(feature = "selftest")]
 pub fn query(root: u64, vaddr: u64) -> Option<MappingInfo> {
     // SAFETY: page-table pages are reachable through the direct map.
     unsafe {
@@ -869,6 +878,7 @@ static EXEC_PROBE: ProbeBytes = ProbeBytes([0xC3; 64]);
 #[link_section = ".rodata"]
 static RODATA_PROBE: [u8; 16] = *b"SNKOS_RODATA_16!";
 
+#[cfg(feature = "selftest")]
 fn report(name: &str, outcome: cpu::ProbeOutcome, ok: bool, passed: &mut usize) {
     if ok {
         *passed += 1;
@@ -885,6 +895,7 @@ fn report(name: &str, outcome: cpu::ProbeOutcome, ok: bool, passed: &mut usize) 
 /// Prove that W^X, NULL, and stack-guard protections actually fault. Each
 /// probe catches its #PF and resumes, so a failed check is reported without
 /// killing the machine.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     const TOTAL: usize = 5;
     let mut passed = 0usize;

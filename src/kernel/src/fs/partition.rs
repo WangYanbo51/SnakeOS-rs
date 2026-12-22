@@ -70,7 +70,9 @@ pub struct Partition {
     pub index: usize,
     pub kind: PartitionKind,
     /// MBR type byte (0 for GPT entries).
+    #[allow(dead_code)]
     pub mbr_type: u8,
+    #[allow(dead_code)]
     pub bootable: bool,
     pub start_lba: u64,
     pub num_blocks: u64,
@@ -82,6 +84,7 @@ pub struct Partition {
 pub struct PartitionTable {
     pub scheme: Scheme,
     pub partitions: Vec<Partition>,
+    #[allow(dead_code)]
     pub disk_guid: Option<[u8; 16]>,
 }
 
@@ -289,6 +292,7 @@ fn parse_gpt(dev: &mut dyn BlockDevice) -> Result<PartitionTable> {
 
 /// A `BlockDevice` view of one partition: LBAs are offset by `start_lba`
 /// and bounds-checked against the partition length.
+#[cfg(feature = "selftest")]
 pub struct PartitionSlice<'a> {
     parent: &'a mut dyn BlockDevice,
     start_lba: u64,
@@ -296,6 +300,7 @@ pub struct PartitionSlice<'a> {
     block_size: usize,
 }
 
+#[cfg(feature = "selftest")]
 impl<'a> PartitionSlice<'a> {
     pub fn new(parent: &'a mut dyn BlockDevice, part: &Partition) -> Result<Self> {
         let block_size = parent.block_size();
@@ -320,6 +325,7 @@ impl<'a> PartitionSlice<'a> {
     }
 }
 
+#[cfg(feature = "selftest")]
 impl BlockDevice for PartitionSlice<'_> {
     fn name(&self) -> &'static str {
         "part"
@@ -726,15 +732,9 @@ mod selftest_impl {
 }
 
 /// Exercise MBR/GPT parsing, CRC validation and partition slices in memory.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        selftest_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    selftest_impl::run()
 }
 
 /// Synthetic MBR/GPT disks shared with the VFS self-test (stage 6c).

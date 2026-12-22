@@ -561,6 +561,7 @@ fn report_absent() {
     crate::report!("ahci.read", "skipped");
     crate::report!("ahci.write", "skipped");
     crate::report!("ahci.flush", "skipped");
+    #[cfg(feature = "selftest")]
     crate::report!("ahci.selftest", "skipped");
 }
 
@@ -574,6 +575,7 @@ fn report_failed(port: u32) {
     crate::report!("ahci.read", "skipped");
     crate::report!("ahci.write", "skipped");
     crate::report!("ahci.flush", "skipped");
+    #[cfg(feature = "selftest")]
     crate::report!("ahci.selftest", "failed");
 }
 

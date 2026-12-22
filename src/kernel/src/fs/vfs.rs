@@ -17,6 +17,7 @@
 //! partition -> slice -> block cache -> mock mount chain on synthetic MBR
 //! and GPT disks.
 
+#[cfg(feature = "selftest")]
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -62,24 +63,28 @@ impl OpenFlags {
         create: false,
         truncate: false,
     };
+    #[allow(dead_code)]
     pub const WRITE_ONLY: Self = Self {
         read: false,
         write: true,
         create: false,
         truncate: false,
     };
+    #[allow(dead_code)]
     pub const READ_WRITE: Self = Self {
         read: true,
         write: true,
         create: false,
         truncate: false,
     };
+    #[allow(dead_code)]
     pub const CREATE: Self = Self {
         read: true,
         write: true,
         create: true,
         truncate: false,
     };
+    #[allow(dead_code)]
     pub const WRITE_TRUNCATE: Self = Self {
         read: true,
         write: true,
@@ -167,6 +172,7 @@ pub fn normalize_path(path: &str) -> Result<String> {
 }
 
 /// Split a normalized, non-root path into `(parent, name)`.
+#[cfg(feature = "selftest")]
 fn split_parent(path: &str) -> Result<(&str, &str)> {
     if path == "/" {
         return Err(Error::invalid("vfs: root has no parent"));
@@ -182,6 +188,7 @@ fn split_parent(path: &str) -> Result<(&str, &str)> {
     Ok((parent, name))
 }
 
+#[cfg(feature = "selftest")]
 struct Mount {
     id: u32,
     point: String,
@@ -189,11 +196,13 @@ struct Mount {
 }
 
 /// Mount table: maps absolute paths onto mounted filesystems.
+#[cfg(feature = "selftest")]
 pub struct MountTable {
     mounts: Vec<Mount>,
     next_id: u32,
 }
 
+#[cfg(feature = "selftest")]
 impl MountTable {
     pub fn new() -> Self {
         Self {
@@ -981,13 +990,7 @@ mod selftest_impl {
 
 /// Exercise path normalization, the mount table, a mock filesystem and the
 /// partition/cache mount chain in memory.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        selftest_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    selftest_impl::run()
 }

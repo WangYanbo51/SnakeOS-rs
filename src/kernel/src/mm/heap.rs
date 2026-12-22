@@ -22,9 +22,11 @@ use core::ptr;
 use boot_abi::PAGE_SIZE;
 
 use crate::arch::cpu;
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::mm::mem::PhysAllocator;
 use crate::arch::paging::phys_to_virt;
+#[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
 
 const ALIGN: usize = 16;
@@ -285,6 +287,7 @@ pub fn with_phys<R>(f: impl FnOnce(&mut PhysAllocator) -> R) -> Option<R> {
 pub struct HeapStats {
     pub total_bytes: usize,
     pub used_bytes: usize,
+    #[cfg(feature = "selftest")]
     pub free_bytes: usize,
     pub alloc_count: usize,
     pub segments: usize,
@@ -297,6 +300,7 @@ pub fn stats() -> HeapStats {
     let out = HeapStats {
         total_bytes: heap.total_bytes,
         used_bytes: heap.used_bytes,
+        #[cfg(feature = "selftest")]
         free_bytes: heap.total_bytes.saturating_sub(heap.used_bytes),
         alloc_count: heap.alloc_count,
         segments: heap.segments,
@@ -308,6 +312,7 @@ pub fn stats() -> HeapStats {
 /// Exercise the heap through the real `alloc` crate types: `Box`, `Vec`
 /// growth (realloc path), `String` formatting, over-aligned allocation, and
 /// a leak check that used bytes return to the baseline.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     use alloc::boxed::Box;
     use alloc::string::String;

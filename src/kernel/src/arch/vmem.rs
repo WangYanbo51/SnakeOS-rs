@@ -24,17 +24,19 @@ use boot_abi::PAGE_SIZE;
 
 use crate::arch::cpu;
 use crate::error::{Error, Result};
+#[cfg(feature = "selftest")]
 use crate::kprintln;
-use crate::arch::paging::{
-    self, phys_to_virt, PageAlloc, PTE_HUGE_PAT, PTE_NX, PTE_PAT, PTE_PCD, PTE_PRESENT, PTE_PS, PTE_PWT,
-    PTE_USER, PTE_WRITABLE,
-};
+use crate::arch::paging::{self, PageAlloc, PTE_NX, PTE_PAT, PTE_PCD, PTE_PWT, PTE_USER, PTE_WRITABLE};
+#[cfg(feature = "selftest")]
+use crate::arch::paging::{phys_to_virt, PTE_HUGE_PAT, PTE_PRESENT, PTE_PS};
 
 /// Virtual window where `map_mmio` hands out addresses (PML4 slot 320).
 pub const MMIO_WINDOW_BASE: u64 = 0xFFFF_A000_0000_0000;
 const MMIO_WINDOW_SIZE: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
 /// Fixed virtual window used by the self-test (PML4 slot 352).
+#[cfg(feature = "selftest")]
 pub const VM_TEST_BASE: u64 = 0xFFFF_B000_0000_0000;
+#[cfg(feature = "selftest")]
 const HUGE_SIZE: u64 = 0x20_0000;
 
 static NEXT_MMIO_VA: AtomicU64 = AtomicU64::new(MMIO_WINDOW_BASE);
@@ -45,8 +47,10 @@ pub enum MemType {
     /// Write-back (default RAM).
     Wb,
     /// Write-through.
+    #[cfg(feature = "selftest")]
     Wt,
     /// Uncacheable, write-combining on WC-capable CPUs (UC-).
+    #[cfg(feature = "selftest")]
     UcMinus,
     /// Strong uncacheable (MMIO registers).
     Uc,
@@ -58,7 +62,9 @@ impl MemType {
     pub fn name(self) -> &'static str {
         match self {
             Self::Wb => "WB",
+            #[cfg(feature = "selftest")]
             Self::Wt => "WT",
+            #[cfg(feature = "selftest")]
             Self::UcMinus => "UC-",
             Self::Uc => "UC",
             Self::Wc => "WC",
@@ -69,7 +75,9 @@ impl MemType {
     pub fn pte_bits(self) -> Result<u64> {
         Ok(match self {
             Self::Wb => 0,
+            #[cfg(feature = "selftest")]
             Self::Wt => PTE_PWT,
+            #[cfg(feature = "selftest")]
             Self::UcMinus => PTE_PCD,
             Self::Uc => PTE_PWT | PTE_PCD,
             Self::Wc => {
@@ -82,6 +90,7 @@ impl MemType {
     }
 
     /// Decode a 4 KiB PTE flag word back into a `MemType`.
+    #[cfg(feature = "selftest")]
     pub fn from_pte(flags: u64) -> Option<Self> {
         if flags & PTE_PRESENT == 0 {
             return None;
@@ -122,10 +131,12 @@ impl MapFlags {
         self.write = on;
         self
     }
+    #[cfg(feature = "selftest")]
     pub const fn exec(mut self, on: bool) -> Self {
         self.exec = on;
         self
     }
+    #[cfg(feature = "selftest")]
     pub const fn user(mut self, on: bool) -> Self {
         self.user = on;
         self
@@ -147,6 +158,7 @@ impl MapFlags {
 }
 
 /// Snapshot of a mapping returned by `query`.
+#[cfg(feature = "selftest")]
 #[derive(Clone, Copy)]
 pub struct Mapping {
     pub paddr: u64,
@@ -255,6 +267,7 @@ pub fn unmap(
 }
 
 /// Query the leaf mapping covering `va`.
+#[cfg(feature = "selftest")]
 pub fn query(root: u64, va: u64) -> Option<Mapping> {
     let info = paging::query(root, va)?;
     let flags = info.flags;
@@ -283,6 +296,7 @@ pub fn query(root: u64, va: u64) -> Option<Mapping> {
 // Self-test
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "selftest")]
 pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
     // ---- 1. Double mapping ------------------------------------------------
     let p = phys.allocate(1).ok_or(Error::exhausted("vmem selftest: page alloc failed"))?;

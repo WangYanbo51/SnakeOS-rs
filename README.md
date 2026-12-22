@@ -5,7 +5,7 @@
 这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、没有自己的页表与保护等问题，并把整个工程放进一个 Cargo workspace。
 
 > 文档：
-> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.3，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
+> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.4，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
 > - [docs/REVIEW.md](docs/REVIEW.md)：代码评审与债务清单（P0–P3，基线 `f4e41cf`）
 > - [docs/ROADMAP.md](docs/ROADMAP.md)：路线图、能力对照与逐提交记录
 
@@ -180,17 +180,17 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 
 ## 已验证
 
-- `scripts\check.ps1`：layering guard（`check_layers.py`：42 文件、13 模块、38 边、无环）通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
+- `scripts\check.ps1`：layering guard（`check_layers.py`：42 文件、13 模块、38 边、无环）通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
 - `scripts\make-iso.ps1`：生成生产 ISO `build/SnakeOS.iso`（无 `selftest` 特性，严格只读挂载 FAT32，不写盘、不 flush；ISO 内不含自测报告）；
 - 真机验证：UEFI 路径已在实机上启动并进入 demo（PS/2 与 USB 键盘；USB Hub 下游鼠标枚举已在 QEMU 回归覆盖，实机复测待确认，日志线索见 `docs/ROADMAP.md`）；`docs/REVIEW.md` 记录了当前代码评审的遗留债务与修复顺序。
 
 ## 已知边界 / 下一步
 
 - 单核、ring 0，无 SMP、用户态、系统调用与 POSIX 兼容层；`snake-demo` 与内核同地址空间链接，`ui/demo_host.rs` 是待用户态落地后替换的临时适配层（`docs/REVIEW.md` P2-5）。
-- 生产构建（`make-iso.ps1`，无特性）严格只读：不写盘、不 flush，demo 经 `Host::fs_writable()` 跳过写尝试；写盘策略由独立 `disk-write` feature 控制（`WRITE_ENABLED = cfg!(feature = "disk-write")`），与 `selftest` 正交（`docs/REVIEW.md` P0-2 已部分修复：`edu` 与各驱动自测入口已 `cfg(feature = "selftest")`，诊断收敛到 `diag.rs`；剩余 crate 级 `allow(dead_code)` 与生产诊断输出）。
+- 生产构建（`make-iso.ps1`，无特性）严格只读：不写盘、不 flush，demo 经 `Host::fs_writable()` 跳过写尝试；写盘策略由独立 `disk-write` feature 控制（`WRITE_ENABLED = cfg!(feature = "disk-write")`），与 `selftest` 正交（`docs/REVIEW.md` P0-2 已部分修复：`edu` 与各驱动/文件系统/内存/输入/同步/线程自测入口及仅自测项均已 `cfg(feature = "selftest")`，crate 级 `allow(dead_code)` 已移除、四种特性组合 0 警告，诊断收敛到 `diag.rs`；剩余生产诊断计数器/汇总）。
 - 存储：FAT32 仅 512 字节扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1；只挂载首个 FAT32 卷且不卸载（`Box::leak`，P1-2/P1-6）；MBR 仅扫描 4 个主分区，扩展分区/EBR 链不支持（P2-7）；文件时间戳固定（P3-1）。
 - BIOS 路径：stage2 仅处理前 4 GiB E820 区间；VBE 仅支持 32bpp direct-color 线性帧缓冲；内核镜像从 ISO-9660 流式读取，不再受低内存暂存上限限制。
 - 输入：键码模型只有 `Up/Down/Left/Right/Enter/F1`（无修饰键、LED 与完整 usage 表，P3-6）；USB Hub 最深 3 级，SuperSpeed Hub 下游端口跳过；无 HIDI2C 触控板与 USB 大容量存储驱动（后者仅枚举）。
 - I/O 等待：NVMe/AHCI/xHCI 目前以 `device::wait_until` 的 1 ms 轮询为主，MSI/MSI-X 与 `Completion` 尚未接入等待闭环（P1-3）；同步原语等待队列与 `join` 仍可优化（P1-4）。
 - 内存：`PhysAllocator` 最多 64 个区域，超限静默丢弃（P1-8）；back buffer 等连续物理页分配无分块降级；页清零责任未统一（P2-3）；`heap::with_phys` 与堆分配共享 `UnsafeCell<Heap>`（P1-1）。
-- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6）与 `docs/REVIEW.md`（P0–P3）；P0-1 已修复（独立 `log` 底座、中断注册 hook、`PageAlloc` trait、真实依赖图守卫），P0-2 已部分修复（剩余 crate 级 `allow(dead_code)` 与生产诊断输出）；下一步按 REVIEW 的修复顺序推进：P0-2 剩余项 → P1-1/P1-2 → P0-4（拆 `xhci.rs`/`input/mod.rs`）等，之后进入用户态与系统调用阶段。
+- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6）与 `docs/REVIEW.md`（P0–P3）；P0-1 已修复（独立 `log` 底座、中断注册 hook、`PageAlloc` trait、真实依赖图守卫），P0-2 已部分修复（仅自测项全部门控、crate 级 `allow(dead_code)` 移除、四种特性组合 0 警告；剩余生产诊断计数器/汇总）；下一步按 REVIEW 的修复顺序推进：P1-1/P1-2 → P0-4（拆 `xhci.rs`/`input/mod.rs`）等，之后进入用户态与系统调用阶段。

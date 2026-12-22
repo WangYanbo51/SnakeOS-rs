@@ -731,6 +731,7 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static Acp
 }
 
 /// Development-only invariants of the parsed ACPI state.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     let i = info();
     if !i.present {

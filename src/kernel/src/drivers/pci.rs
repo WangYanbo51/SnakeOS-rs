@@ -82,6 +82,7 @@ pub struct PciDevice {
     pub class: u8,
     pub subclass: u8,
     pub prog_if: u8,
+    #[allow(dead_code)]
     pub revision: u8,
     /// Raw header-type byte (bit 7 = multifunction, bits 6:0 = layout).
     pub header_type: u8,
@@ -238,6 +239,7 @@ pub fn command(addr: PciAddr) -> u16 {
 }
 
 /// Restore a previously saved PCI command register (0x04).
+#[cfg(feature = "selftest")]
 pub fn set_command(addr: PciAddr, value: u16) {
     write16(addr, 0x04, value);
 }
@@ -309,6 +311,7 @@ pub fn enable_msi(addr: PciAddr, dest_apic_id: u8, vector: u8) -> Result<()> {
 }
 
 /// Disable MSI on `addr` (programmed address/data stay in place).
+#[cfg(feature = "selftest")]
 pub fn disable_msi(addr: PciAddr) -> Result<()> {
     let off = cap_offset(addr, CAP_MSI).ok_or(Error::missing("pci: no MSI capability"))?;
     let ctrl = read16(addr, off + 0x2);
@@ -329,6 +332,7 @@ pub struct MsixInfo {
 }
 
 /// One MSI-X table entry read back from the mapped table.
+#[cfg(feature = "selftest")]
 #[derive(Clone, Copy)]
 pub struct MsixEntry {
     pub addr_lo: u32,
@@ -384,6 +388,7 @@ pub fn enable_msix(
 }
 
 /// Disable MSI-X on `addr` (table contents stay untouched).
+#[cfg(feature = "selftest")]
 pub fn disable_msix(addr: PciAddr) -> Result<()> {
     let info = msix_info(addr).ok_or(Error::missing("pci: no MSI-X capability"))?;
     let ctrl = read16(addr, info.cap + 0x2);
@@ -393,6 +398,7 @@ pub fn disable_msix(addr: PciAddr) -> Result<()> {
 
 /// Write all four fields of MSI-X table entry `entry` (used to restore a
 /// previously saved entry; the caller controls the MSI-X enable bit).
+#[cfg(feature = "selftest")]
 pub fn write_msix_entry(table_va: u64, entry: u16, saved: &MsixEntry) {
     let base = table_va + (entry as u64) * 16;
     // SAFETY: `base` points into the UC-mapped MSI-X table BAR window.
@@ -405,6 +411,7 @@ pub fn write_msix_entry(table_va: u64, entry: u16, saved: &MsixEntry) {
 }
 
 /// Read back one MSI-X table entry from the mapped table.
+#[cfg(feature = "selftest")]
 pub fn read_msix_entry(table_va: u64, entry: u16) -> MsixEntry {
     let base = table_va + (entry as u64) * 16;
     // SAFETY: `base` points into the UC-mapped MSI-X table BAR window.
@@ -645,6 +652,7 @@ pub fn init(root: u64, acpi: &AcpiInfo) -> Result<Vec<PciDevice>> {
 /// Self-test: ECAM and legacy config reads must agree, and the stored BAR and
 /// capability data must be internally consistent (restored values, power-of-two
 /// sizes, aligned bases, unique terminating capability chain).
+#[cfg(feature = "selftest")]
 pub fn selftest(devs: &[PciDevice]) -> Result<()> {
     if devs.is_empty() {
         return Err(Error::corrupt("pci selftest: no devices enumerated"));

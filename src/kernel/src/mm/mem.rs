@@ -127,8 +127,10 @@ pub unsafe extern "C" fn bcmp(
 // Physical page allocator (multi-region bitmap)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::arch::paging::phys_to_virt;
+#[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
 
 const MAX_REGIONS: usize = 64;
@@ -292,6 +294,7 @@ pub struct PhysStats {
     pub regions: usize,
     pub total_pages: usize,
     pub free_pages: usize,
+    #[cfg(feature = "selftest")]
     pub used_pages: usize,
     pub low_pages: usize,
     pub high_pages: usize,
@@ -303,14 +306,17 @@ impl crate::arch::paging::PageAlloc for PhysAllocator {
         PhysAllocator::allocate(self, pages)
     }
 
+    #[cfg(feature = "selftest")]
     fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64> {
         PhysAllocator::allocate_aligned(self, pages, align)
     }
 
+    #[cfg(feature = "selftest")]
     fn deallocate(&mut self, addr: u64, pages: usize) -> bool {
         PhysAllocator::deallocate(self, addr, pages)
     }
 
+    #[cfg(feature = "selftest")]
     fn free_pages(&self) -> usize {
         self.stats().free_pages
     }
@@ -588,6 +594,7 @@ impl PhysAllocator {
 
     /// Allocate `pages` contiguous pages whose start is at or above
     /// `min_start`.
+    #[cfg(feature = "selftest")]
     pub fn allocate_above(&mut self, pages: usize, min_start: u64) -> Option<u64> {
         if pages == 0 {
             return None;
@@ -619,12 +626,14 @@ impl PhysAllocator {
 
     /// Allocate `pages` contiguous pages whose start address is aligned to
     /// `align` bytes (power of two, >= PAGE_SIZE).
+    #[cfg(feature = "selftest")]
     pub fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64> {
         self.allocate_aligned_below(pages, align, u64::MAX)
     }
 
     /// Like `allocate_aligned`, restricted to pages ending at or below
     /// `max_end` (used for DMA buffers that must stay below 4 GiB).
+#[cfg(feature = "selftest")]
     pub fn allocate_aligned_below(
         &mut self,
         pages: usize,
@@ -715,6 +724,7 @@ impl PhysAllocator {
             regions: self.count,
             total_pages: self.total_pages,
             free_pages: self.free_pages,
+            #[cfg(feature = "selftest")]
             used_pages: self.total_pages.saturating_sub(self.free_pages),
             low_pages: self.low_pages,
             high_pages: self.high_pages,
@@ -748,6 +758,7 @@ impl DmaRegion {
 
     /// Allocate `pages` contiguous pages below 4 GiB with the given start
     /// alignment (power of two, >= PAGE_SIZE).
+    #[cfg(feature = "selftest")]
     pub fn alloc_aligned(
         alloc: &mut PhysAllocator,
         pages: usize,
@@ -765,6 +776,7 @@ impl DmaRegion {
         self.phys
     }
 
+    #[cfg(feature = "selftest")]
     pub fn pages(&self) -> usize {
         self.pages
     }
@@ -799,6 +811,7 @@ impl DmaRegion {
 /// Exercise the bitmap allocator: single page, contiguous multi-page,
 /// constrained low/high allocations, double-free rejection and accounting.
 /// Runs with paging already active (so pages above 4 GiB are accessible).
+#[cfg(feature = "selftest")]
 pub fn selftest(alloc: &mut PhysAllocator) -> Result<()> {
     let before = alloc.stats();
     if before.regions == 0 {

@@ -21,9 +21,6 @@
 
 #![no_std]
 #![no_main]
-// TODO(REVIEW P0-2/P0-4): crate-wide silence hides real dead code; selftest-only
-// items should be cfg-gated so this can be removed and warnings become a signal.
-#![cfg_attr(not(feature = "selftest"), allow(dead_code))]
 
 extern crate alloc;
 

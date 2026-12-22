@@ -24,7 +24,9 @@ use crate::error::{Error, Result};
 
 /// Cache chunk sizes exercised by the cache (any multiple of the device
 /// block size works, these are the two conventional ones).
+#[cfg(feature = "selftest")]
 pub const CACHE_BLOCK_512: usize = 512;
+#[cfg(feature = "selftest")]
 pub const CACHE_BLOCK_4K: usize = 4096;
 
 struct Entry {
@@ -101,29 +103,35 @@ impl<'a> BlockCache<'a> {
         })
     }
 
+    #[cfg(feature = "selftest")]
     pub fn cache_block_size(&self) -> usize {
         self.cache_block_size
     }
 
+    #[cfg(feature = "selftest")]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// Number of chunks currently held (valid entries).
+    #[cfg(feature = "selftest")]
     pub fn cached_chunks(&self) -> usize {
         self.entries.iter().filter(|e| e.valid).count()
     }
 
     /// Number of cached chunks with unwritten changes.
+    #[cfg(feature = "selftest")]
     pub fn dirty_chunks(&self) -> usize {
         self.entries.iter().filter(|e| e.valid && e.dirty).count()
     }
 
+    #[cfg(feature = "selftest")]
     pub fn stats(&self) -> CacheStats {
         self.stats
     }
 
     /// Drop every cached chunk without writing anything back.
+    #[cfg(feature = "selftest")]
     pub fn invalidate(&mut self) {
         for e in &mut self.entries {
             e.valid = false;
@@ -554,13 +562,7 @@ mod selftest_impl {
 }
 
 /// Exercise the block cache against an in-memory counting disk.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        selftest_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    selftest_impl::run()
 }

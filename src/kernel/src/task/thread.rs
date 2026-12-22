@@ -535,6 +535,7 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
 
 /// Create a new runnable thread. The entry function runs with interrupts
 /// enabled on its own stack; returning from it exits the thread.
+#[cfg(feature = "selftest")]
 pub fn spawn(entry: fn()) -> Result<u64> {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is protected by IF=0; the new TCB is not linked
@@ -638,6 +639,7 @@ pub fn block_current() {
 /// interrupts disabled (it is used inside synchronization critical sections);
 /// returns with interrupts still disabled. The caller's lock-free critical
 /// section remains atomic because no other thread can run before the switch.
+#[cfg(feature = "selftest")]
 pub fn block_until_or_wake(wake_tick: u64) -> bool {
     if cpu::interrupts_enabled() {
         panic!("thread: block_until_or_wake requires interrupts disabled");
@@ -753,6 +755,7 @@ pub fn lock_depth_leave() {
 }
 
 /// Number of IRQ-safe spinlocks currently held by the calling thread.
+#[cfg(feature = "selftest")]
 pub fn lock_depth() -> u32 {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is stable with IF=0.
@@ -770,6 +773,7 @@ pub fn lock_depth() -> u32 {
 
 /// True when the calling thread holds no spinlock and may therefore block
 /// (sleep, wait on a mutex/semaphore/completion) safely.
+#[cfg(feature = "selftest")]
 pub fn can_block() -> bool {
     lock_depth() == 0
 }
@@ -858,6 +862,7 @@ pub fn exit() -> ! {
 }
 
 /// Wait until thread `tid` exits, then reclaim its stack and TCB.
+#[cfg(feature = "selftest")]
 pub fn join(tid: u64) -> Result<()> {
     loop {
         let was = cpu::irq_save();
@@ -875,6 +880,7 @@ pub fn join(tid: u64) -> Result<()> {
 /// Detach thread `tid`: when it exits, its TCB and stack are reclaimed
 /// automatically instead of waiting for `join`. If the thread already exited,
 /// it is reclaimed immediately. Joining a detached thread is rejected.
+#[cfg(feature = "selftest")]
 pub fn detach(tid: u64) -> Result<()> {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is touched with IF=0.
@@ -908,6 +914,7 @@ pub fn detach(tid: u64) -> Result<()> {
 }
 
 /// SAFETY: caller must have interrupts disabled.
+#[cfg(feature = "selftest")]
 unsafe fn find_pos(s: *mut Scheduler, tid: u64) -> Option<usize> {
     let threads = &(*s).threads;
     threads.iter().position(|&t| (*t).tid == tid)
@@ -957,6 +964,7 @@ unsafe fn reap_detached(s: *mut Scheduler) {
 }
 
 /// SAFETY: caller must have interrupts disabled.
+#[cfg(feature = "selftest")]
 unsafe fn try_reap(tid: u64) -> Result<bool> {
     let s = SCHED.0.get();
     if (*(*s).current).tid == tid {
@@ -990,6 +998,7 @@ pub fn current_tid() -> u64 {
 
 /// `[base, base + STACK_SIZE)` of the calling thread's stack, or `None` for
 /// the boot thread (which uses the static kernel stack).
+#[cfg(feature = "selftest")]
 pub fn current_stack_range() -> Option<(u64, u64)> {
     let was = cpu::irq_save();
     // SAFETY: scheduler state is stable with IF=0.
@@ -1007,6 +1016,7 @@ pub fn current_stack_range() -> Option<(u64, u64)> {
 }
 
 /// How many times the idle thread has woken from `hlt`.
+#[cfg(feature = "selftest")]
 pub fn idle_loops() -> u64 {
     IDLE_LOOPS.load(Ordering::Relaxed)
 }
@@ -1034,6 +1044,10 @@ pub fn stats() -> ThreadStats {
     cpu::irq_restore(was);
     out
 }
+
+#[cfg(feature = "selftest")]
+mod selftests {
+use super::*;
 
 // ---------------------------------------------------------------------------
 // Self-test 3a: cooperative concurrency, stack isolation, nested create/join,
@@ -1901,3 +1915,9 @@ pub fn selftest_churn_and_stress() -> Result<()> {
     crate::report!("thread.stress", "ok");
     Ok(())
 }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftests::{
+    selftest, selftest_churn_and_stress, selftest_preempt, selftest_stack_and_detach,
+};

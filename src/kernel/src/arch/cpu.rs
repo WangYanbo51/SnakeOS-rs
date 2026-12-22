@@ -439,6 +439,7 @@ pub fn init_features() {
 /// Set AC (Alignment Check) in RFLAGS so supervisor data accesses to
 /// user-accessible pages are allowed while SMAP is enabled.
 #[inline]
+#[cfg(feature = "selftest")]
 pub fn stac() {
     // SAFETY: privileged only when SMAP is present; callers guard on it.
     unsafe {
@@ -448,6 +449,7 @@ pub fn stac() {
 
 /// Clear AC in RFLAGS (default: SMAP blocks supervisor access to user pages).
 #[inline]
+#[cfg(feature = "selftest")]
 pub fn clac() {
     // SAFETY: see `stac`.
     unsafe {
@@ -878,9 +880,13 @@ extern "C" {
     fn isr30();
     fn isr31();
 
+#[cfg(feature = "selftest")]
     fn probe_write_asm(addr: u64) -> u64;
+#[cfg(feature = "selftest")]
     fn probe_write_recover();
+#[cfg(feature = "selftest")]
     fn probe_exec_asm(addr: u64) -> u64;
+#[cfg(feature = "selftest")]
     fn probe_exec_recover();
 
     fn irq32();
@@ -965,6 +971,7 @@ pub struct ExceptionFrame {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "selftest")]
 pub struct ProbeOutcome {
     pub caught: bool,
     pub error_code: u64,
@@ -992,6 +999,7 @@ static PROBE: ProbeCell = ProbeCell(UnsafeCell::new(ProbeState {
     cr2: 0,
 }));
 
+#[cfg(feature = "selftest")]
 unsafe fn probe_arm(recovery: u64) {
     let s = PROBE.0.get();
     (*s).active = true;
@@ -1001,6 +1009,7 @@ unsafe fn probe_arm(recovery: u64) {
     (*s).cr2 = 0;
 }
 
+#[cfg(feature = "selftest")]
 unsafe fn probe_finish(ret: u64) -> ProbeOutcome {
     let s = PROBE.0.get();
     let outcome = ProbeOutcome {
@@ -1013,6 +1022,7 @@ unsafe fn probe_finish(ret: u64) -> ProbeOutcome {
 }
 
 /// Write one byte to `addr`; if it causes #PF, catch it and return normally.
+#[cfg(feature = "selftest")]
 pub fn probe_write_byte(addr: u64) -> ProbeOutcome {
     let recover: unsafe extern "C" fn() = probe_write_recover;
     unsafe {
@@ -1023,6 +1033,7 @@ pub fn probe_write_byte(addr: u64) -> ProbeOutcome {
 }
 
 /// Call `addr`; if instruction fetch faults (NX / non-present), catch it.
+#[cfg(feature = "selftest")]
 pub fn probe_exec(addr: u64) -> ProbeOutcome {
     let recover: unsafe extern "C" fn() = probe_exec_recover;
     unsafe {

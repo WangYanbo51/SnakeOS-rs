@@ -33,11 +33,17 @@ use crate::error::{Error, Result};
 use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
 
 /// Test volume contents shared with `tools/mkfat.py` (keep in sync).
+#[cfg(feature = "selftest")]
 pub const HELLO_NAME: &str = "/HELLO.TXT";
+#[cfg(feature = "selftest")]
 pub const HELLO_CONTENT: &[u8] = b"Hello from FAT32!\n";
+#[cfg(feature = "selftest")]
 pub const README_NAME: &str = "/DOCS/README.TXT";
+#[cfg(feature = "selftest")]
 pub const README_CONTENT: &[u8] = b"SnakeOS FAT32 test volume\n";
+#[cfg(feature = "selftest")]
 pub const PERSIST_NAME: &str = "/PERSIST.TXT";
+#[cfg(feature = "selftest")]
 pub const PERSIST_CONTENT: &[u8] = b"snakeos-fat32-persist-v1\n";
 
 const SECTOR_SIZE: usize = 512;
@@ -232,6 +238,7 @@ pub struct Fat32<D: BlockDevice> {
     cluster_bytes: u32,
     num_fats: u32,
     fat_sectors: u32,
+    #[cfg(feature = "selftest")]
     total_sectors: u32,
     root_cluster: u32,
     fat_start_lba: u32,
@@ -333,6 +340,7 @@ impl<D: BlockDevice> Fat32<D> {
             cluster_bytes: spc * SECTOR_SIZE as u32,
             num_fats,
             fat_sectors: fat32,
+            #[cfg(feature = "selftest")]
             total_sectors: total32,
             root_cluster,
             fat_start_lba: reserved,
@@ -378,6 +386,7 @@ impl<D: BlockDevice> Fat32<D> {
         self.cluster_count
     }
 
+    #[cfg(feature = "selftest")]
     pub fn total_sectors(&self) -> u32 {
         self.total_sectors
     }
@@ -403,6 +412,7 @@ impl<D: BlockDevice> Fat32<D> {
     }
 
     /// Give the underlying device back (used by the self-test to remount).
+    #[cfg(feature = "selftest")]
     pub fn into_inner(self) -> D {
         self.dev
     }
@@ -1864,25 +1874,13 @@ mod disk_impl {
 }
 
 /// Exercise the FAT32 implementation on a synthetic in-memory volume.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        selftest_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    selftest_impl::run()
 }
 
 /// Mount the first FAT32 partition of block device 0 and exercise it.
+#[cfg(feature = "selftest")]
 pub fn selftest_disk() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        disk_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    disk_impl::run()
 }

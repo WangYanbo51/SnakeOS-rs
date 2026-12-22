@@ -671,6 +671,7 @@ fn report_absent() {
     crate::report!("nvme.read", "skipped");
     crate::report!("nvme.write", "skipped");
     crate::report!("nvme.flush", "skipped");
+    #[cfg(feature = "selftest")]
     crate::report!("nvme.selftest", "skipped");
 }
 
@@ -683,6 +684,7 @@ fn report_failed() {
     crate::report!("nvme.read", "skipped");
     crate::report!("nvme.write", "skipped");
     crate::report!("nvme.flush", "skipped");
+    #[cfg(feature = "selftest")]
     crate::report!("nvme.selftest", "failed");
 }
 

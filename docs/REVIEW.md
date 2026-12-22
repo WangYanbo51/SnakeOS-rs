@@ -5,7 +5,7 @@
 > 规模：`src/` 约 29,800 行（内核约 25,850 行、40 个 `.rs` 文件；整个 `src/` 共 49 个 `.rs` 文件）。
 > 方法：阅读模块顶层结构，扫描模块间 `use crate::` 依赖边、全局 `static`、`unsafe`/`UnsafeCell`、`selftest` 分布、宏展开路径与回归脚本守卫。
 > 文档同步（2026-12-22）：与 `docs/DESIGN.md` v0.2.1 及代码现状对齐——修正对 DESIGN 的引用与统计口径（15 条 QEMU 链路 + 2 条 ACPI 动作、日志宏 242 处、`let _`/`unwrap_or` 94 处、局部 `allow(dead_code)` 26 处），P1-10 随 README/DESIGN 重写关闭。
-> 修复同步（2026-12-22）：P0-2 部分修复（`disk-write` 独立特性、测试设施门控、`diag.rs`）；P0-1 已修复（`log.rs` 底座、中断注册 hook、`PageAlloc` trait、`scripts/check_layers.py` 真实依赖图守卫）；P1-7 部分修复。以下“问题”小节保留评审基线（`f4e41cf`）记录。
+> 修复同步（2026-12-22）：P0-2 部分修复（`disk-write` 独立特性、测试设施与仅自测项 `cfg(feature = "selftest")` 门控、`diag.rs` 收敛；crate 级 `allow(dead_code)` 已移除，四种特性组合 0 警告；剩余生产诊断计数器/汇总）；P0-1 已修复（`log.rs` 底座、中断注册 hook、`PageAlloc` trait、`scripts/check_layers.py` 真实依赖图守卫）；P1-7 部分修复。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 
 ## 总评
 
@@ -79,7 +79,7 @@
 
 ### P0-2 测试特性与生产安全策略、生产行为耦合，诊断与测试设施留在产品路径
 
-**状态（2026-12-22）**：部分修复。写盘策略已拆为独立 `disk-write` feature（`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`；`check.ps1` 用 `--features selftest,disk-write`，单独打开 `selftest` 仍只读）；`edu` 模块与注册、`drivers::selftest`、`xhci::selftest`、`dma::selftest`、`runtime::selftest_api` 均 `#[cfg(feature = "selftest")]`；`ahci`/`nvme` 的非 selftest `skipped` 分支已删除；`xhci.selftest` 报告键从 `init()` 移入 `selftest()`；诊断收敛到顶层 `diag.rs`（`main`/`demo_host` 不再直调 `xhci::dump_*` 或 `input::ps2_*`，7 个 `ps2_*` accessor 收为 `pub(crate)`，`dump_new_samples` 加 `SAMPLE_PENDING` 原子门，空闲帧不再锁控制器）。剩余：crate 级 `allow(dead_code)` 仍在（移除后约 216 条 selftest-only 死代码告警），`diag` 汇总与诊断计数器仍在生产构建。以下为基线记录。
+**状态（2026-12-22）**：部分修复。写盘策略已拆为独立 `disk-write` feature（`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`；`check.ps1` 用 `--features selftest,disk-write`，单独打开 `selftest` 仍只读）；`edu` 模块与注册、`drivers::selftest`、`xhci::selftest`、`dma::selftest`、`runtime::selftest_api` 均 `#[cfg(feature = "selftest")]`；`ahci`/`nvme` 的非 selftest `skipped` 分支已删除；`xhci.selftest` 报告键从 `init()` 移入 `selftest()`；诊断收敛到顶层 `diag.rs`（`main`/`demo_host` 不再直调 `xhci::dump_*` 或 `input::ps2_*`，7 个 `ps2_*` accessor 收为 `pub(crate)`，`dump_new_samples` 加 `SAMPLE_PENDING` 原子门，空闲帧不再锁控制器）。**收尾**：crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]` 已移除，`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}` 的仅自测模块/函数/字段/常量逐项 `cfg(feature = "selftest")`，删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现，生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；四种特性组合编译 0 警告（保留 40 处局部 `allow(dead_code)`，均为数据模型字段或公开 API 常量/方法）。剩余：`diag` 汇总与诊断计数器仍在生产构建（`on_irq`/`poll_ps2` 热路径计数未门控）。以下为基线记录。
 
 **问题**
 - **只读安全策略由测试特性决定**：`fs/runtime.rs:43` 的 `pub const WRITE_ENABLED: bool = cfg!(feature = "selftest");`。生产构建“不写盘”这一真机安全策略不是独立配置项，而是绑在 `selftest` 上；为回归或调试在生产镜像打开 `selftest` 就会同时变成可写盘。
@@ -322,6 +322,8 @@ API 已暴露“可移除注册表 + 长期下标引用”的危险组合（以�
 
 ### P2-4 编译告警与错误信号被削弱
 
+**状态（2026-12-22）**：部分修复——crate 级 `allow(dead_code)` 已随 P0-2 移除，四种特性组合 0 警告；局部 `allow(dead_code)` 40 处均只用于数据模型字段/公开 API 常量与方法。`Error` 动态上下文与 `let _`/`unwrap_or` 吞错审计未动。
+
 **问题**
 - `main.rs:24` 全局 `#![cfg_attr(not(feature = "selftest"), allow(dead_code))]`，另有 26 处局部 `#[allow(dead_code)]`（如 `fs/runtime.rs:336-372` 的 5 个 API、`drivers/device.rs` 多处、`ui/gfx.rs:260,269`），真实死代码和“仅 selftest 使用”的代码被一起静音。
 - `error::Error` 只有 `Kind + &'static str`（`error.rs:44-47`），无法携带设备地址、LBA、路径等动态上下文，复杂失败只能靠日志。
@@ -418,7 +420,7 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 ## 建议的修复顺序
 
 1. **P0-1** 日志/报告从 `ui` 解耦 + 加固 layering guard（已完成，2026-12-22：独立 `log` 底座、中断注册 hook、`PageAlloc` trait、真实依赖图守卫；剩余异常打印见 P1-7）。
-2. **P0-2** `WRITE_ENABLED` 与 `selftest` 解耦，诊断钩子与 `edu` 纳入 feature 门控（部分完成：写盘策略拆为 `disk-write`、`edu`/自测入口门控、诊断收敛到 `diag`；剩余 crate 级 `allow(dead_code)`）。
+2. **P0-2** `WRITE_ENABLED` 与 `selftest` 解耦，诊断钩子与 `edu` 纳入 feature 门控（部分完成：写盘策略拆为 `disk-write`、`edu`/自测入口门控、诊断收敛到 `diag`；crate 级 `allow(dead_code)` 已移除、仅自测项逐项门控、四种特性组合 0 警告；剩余生产诊断计数器/汇总）。
 3. **P1-1、P1-2** 拆 `heap::with_phys` 的共享 `&mut Heap`；理清 `Gfx`/console 所有权，去掉 `Box::leak`。
 4. **P0-4** 拆 `xhci.rs`、`input/mod.rs`，把 `diag`/`selftest` 移出产品文件。
 5. **P0-3** 收敛全局状态：先 `acpi::info()`、`console::CONSOLE`、`input::RING`，再 `device`/`block`/`runtime` 注册表。

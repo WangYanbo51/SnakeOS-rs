@@ -206,11 +206,13 @@ fn note_unhandled(vector: u64) {
 }
 
 /// Number of unexpected or unhandled interrupt vectors seen so far.
+#[cfg(feature = "selftest")]
 pub fn unhandled_irqs() -> u32 {
     UNHANDLED_IRQS.load(Ordering::Relaxed)
 }
 
 /// Vector of the most recent unexpected/unhandled interrupt.
+#[cfg(feature = "selftest")]
 pub fn last_unhandled_vector() -> u64 {
     LAST_UNHANDLED.load(Ordering::Relaxed)
 }
@@ -296,6 +298,7 @@ pub fn unregister_vector(vector: u8) -> bool {
 }
 
 /// Whether a handler is currently registered for `vector`.
+#[cfg(feature = "selftest")]
 pub fn vector_registered(vector: u8) -> bool {
     if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
         return false;
@@ -710,6 +713,7 @@ fn dispatch_pic(vector: u64) {
 /// handler registry are one ownership step (`alloc_vector_with_handler` /
 /// `free_vector_with_handler`), out-of-range and duplicate operations are
 /// rejected, and nothing leaks.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     fn selftest_handler() {}
 

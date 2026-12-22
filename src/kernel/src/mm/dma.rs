@@ -15,6 +15,7 @@
 //! scatter-list stitching, then a real DMA round-trip through QEMU `edu`'s DMA
 //! engine when that device is present.
 
+#[cfg(feature = "selftest")]
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,6 +28,7 @@ use crate::mm::mem::DmaRegion;
 use crate::error::{Error, Result};
 
 /// Highest physical address a 32-bit DMA device can reach (exclusive).
+#[cfg(feature = "selftest")]
 const DMA32_LIMIT: u64 = 0x1_0000_0000;
 
 /// Number of `DmaBuffer`s currently alive (status screen).
@@ -56,6 +58,7 @@ impl DmaBuffer {
 
     /// Allocate `pages` contiguous pages below 4 GiB, aligned to `align`
     /// bytes (power of two, at least one page).
+    #[cfg(feature = "selftest")]
     pub fn alloc_aligned(pages: usize, align: u64) -> Result<Self> {
         let region = heap::with_phys(|phys| DmaRegion::alloc_aligned(phys, pages, align))
             .ok_or(Error::missing("dma: physical allocator unavailable"))?
@@ -80,6 +83,7 @@ impl DmaBuffer {
     }
 
     /// High-half direct-map virtual address as a raw integer.
+    #[cfg(feature = "selftest")]
     pub fn virt(&self) -> u64 {
         self.region.virt() as u64
     }
@@ -90,11 +94,13 @@ impl DmaBuffer {
     }
 
     /// Usable size in bytes (whole pages).
+    #[cfg(feature = "selftest")]
     pub fn len(&self) -> usize {
         self.region.bytes()
     }
 
     /// Number of pages backing the buffer.
+    #[cfg(feature = "selftest")]
     pub fn pages(&self) -> usize {
         self.region.pages()
     }
@@ -119,6 +125,7 @@ impl DmaBuffer {
 }
 
 /// Direction of a DMA transfer, for driver APIs and logs.
+#[cfg(feature = "selftest")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DmaDirection {
     /// CPU memory -> device.
@@ -129,6 +136,7 @@ pub enum DmaDirection {
     Bidirectional,
 }
 
+#[cfg(feature = "selftest")]
 impl DmaDirection {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -140,6 +148,7 @@ impl DmaDirection {
 }
 
 /// One physically contiguous segment of a scatter-gather list.
+#[cfg(feature = "selftest")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DmaSeg {
     pub phys: u64,
@@ -147,10 +156,12 @@ pub struct DmaSeg {
 }
 
 /// A list of `DmaSeg` runs covering a DMA buffer (or several).
+#[cfg(feature = "selftest")]
 pub struct ScatterList {
     segs: Vec<DmaSeg>,
 }
 
+#[cfg(feature = "selftest")]
 impl ScatterList {
     pub fn new() -> Self {
         Self { segs: Vec::new() }
@@ -203,6 +214,7 @@ impl ScatterList {
     }
 }
 
+#[cfg(feature = "selftest")]
 fn free_pages() -> Result<usize> {
     heap::with_phys(|phys| phys.stats().free_pages)
         .ok_or(Error::missing("dma: physical allocator unavailable"))

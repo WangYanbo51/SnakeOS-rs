@@ -29,6 +29,7 @@ pub struct MmioRegion {
     /// BAR index (0..5) inside the function's configuration header.
     pub bar: u8,
     /// Physical base programmed into the BAR.
+    #[allow(dead_code)]
     pub phys: u64,
     /// Virtual address returned by `vmem::map_mmio` (UC, RW, NX).
     pub va: u64,
@@ -39,8 +40,11 @@ pub struct MmioRegion {
 /// One I/O BAR port range.
 #[derive(Clone, Copy)]
 pub struct IoRegion {
+    #[allow(dead_code)]
     pub bar: u8,
+    #[allow(dead_code)]
     pub base: u16,
+    #[allow(dead_code)]
     pub len: u16,
 }
 
@@ -68,6 +72,7 @@ pub struct Device {
     pub driver: Option<&'static str>,
     pub mmio: Vec<MmioRegion>,
     pub io: Vec<IoRegion>,
+    #[cfg(feature = "selftest")]
     pub vector: Option<u8>,
     pub state: DeviceState,
 }
@@ -94,8 +99,10 @@ impl Device {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MatchRule {
     /// Exact `vendor:device` pair (e.g. QEMU pci-testdev 1b36:0005).
+    #[allow(dead_code)]
     VendorDevice(u16, u16),
     /// `class:subclass` wildcard: matches any vendor/device of that class.
+    #[allow(dead_code)]
     Class(u8, u8),
     /// `class:subclass` plus programming interface (e.g. xHCI 0c:03:30).
     ClassProgIf(u8, u8, u8),
@@ -256,6 +263,7 @@ pub fn init(root: u64, pci_devs: &[PciDevice]) -> Result<()> {
             driver: None,
             mmio: Vec::new(),
             io: Vec::new(),
+            #[cfg(feature = "selftest")]
             vector: None,
             state: DeviceState::Unbound,
         };
@@ -415,6 +423,7 @@ pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// Wait until `cond` becomes true or `timeout_ms` elapses (see `wait_until`).
+#[cfg(feature = "selftest")]
 pub fn poll_until(timeout_ms: u64, cond: impl FnMut() -> bool) -> bool {
     wait_until(timeout_ms.saturating_mul(1000), cond)
 }
@@ -423,7 +432,10 @@ pub fn poll_until(timeout_ms: u64, cond: impl FnMut() -> bool) -> bool {
 // Self-test
 // ---------------------------------------------------------------------------
 
-use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "selftest")]
+mod selftests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
 
 static PROBE_CALLS: AtomicU32 = AtomicU32::new(0);
 
@@ -618,3 +630,7 @@ pub fn selftest() -> Result<()> {
     crate::report!("device.selftest", "ok");
     Ok(())
 }
+}
+
+#[cfg(feature = "selftest")]
+pub use selftests::selftest;
