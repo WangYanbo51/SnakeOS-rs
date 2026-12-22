@@ -1,15 +1,23 @@
 //! SnakeOS-rs BIOS stage 2: real-mode setup, then 32-bit and 64-bit trampoline.
 //!
-//! Built as the El Torito no-emulation boot image (BIOSBOOT.IMG) and loaded
-//! by the BIOS at load segment 0x0800 (linear 0x8000). It performs the same
-//! job as the UEFI loader, using only BIOS services and its own page tables:
+//! Built as the El Torito no-emulation boot image (BIOSBOOT.IMG). It is
+//! entered in one of two ways:
+//!   * CD-ROM boot: the BIOS loads it at 0x0800:0000 (linear 0x8000) and
+//!     INT 13h reads use 2048-byte sectors;
+//!   * hybrid disk/USB boot: `bios/mbr.rs` (the ISO's first 512 bytes) reads
+//!     it from its fixed 512-byte LBA to 0x0000:0x8000 and jumps to it; INT 13h
+//!     reads use 512-byte sectors.
+//!
+//! It performs the same job as the UEFI loader, using only BIOS services and
+//! its own page tables:
 //!
 //!   1. real mode: serial init, A20, E820 memory map, ACPI RSDP scan,
-//!      VBE 32-bpp linear framebuffer selection, locate `/KERNEL.ELF` in the
-//!      ISO-9660 volume (primary volume descriptor at CD LBA 16), stream its
-//!      PT_LOAD segments to high memory through a 64 KiB bounce buffer
-//!      (INT 13h extended CD reads of 2048-byte sectors + 32-bit protected-mode
-//!      copies) and zero BSS,
+//!      VBE 32-bpp linear framebuffer selection, probe the boot medium
+//!      (CD 2048-byte sectors or disk 512-byte sectors), locate `/KERNEL.ELF`
+//!      in the ISO-9660 volume (primary volume descriptor at ISO block 16),
+//!      stream its PT_LOAD segments to high memory through a 64 KiB bounce
+//!      buffer (INT 13h extended reads + 32-bit protected-mode copies) and
+//!      zero BSS,
 //!   2. 32-bit protected mode: build identity page tables for the first 4 GiB
 //!      with 2 MiB pages, enable PAE + LME + paging,
 //!   3. 64-bit long mode: convert the E820 map into UEFI-style
@@ -27,10 +35,11 @@
 //! The kernel is not stored in the boot image: it is read from the ISO-9660
 //! filesystem at run time (the same single copy UEFI reads), so the kernel
 //! size is no longer limited by low-memory staging. Only the ELF header and
-//! program headers must fit in the first 2048-byte CD sector (the copy of the
-//! table at 0x18000 holds up to that sector); segments are streamed in chunks
+//! program headers must fit in the first 2048-byte ISO block (the copy of the
+//! table at 0x18000 holds up to that block); segments are streamed in chunks
 //! through the bounce buffer. The 64-bit stack keeps 4 KiB of headroom below
-//! 0x9F000.
+//! 0x9F000. All ISO-9660 block numbers are 2048-byte units; `iso_read`
+//! translates them to the device's sector size.
 
 #![no_std]
 #![allow(dead_code)]
@@ -482,24 +491,67 @@ setup_vbe:
     jmp halt
 
 # ---------------------------------------------------------------------------
+# Probe the boot medium: CD-ROM (2048-byte sectors, El Torito) first, then a
+# 512-byte-sector disk (the hybrid ISO written to a USB stick / hard disk).
+# Leaves the primary volume descriptor at 0x20000; halts if neither looks
+# like an ISO-9660 volume.
+# ---------------------------------------------------------------------------
+iso_init:
+    pushad
+    mov byte ptr [dev_is_disk], 0
+    mov word ptr [dev_batch_max], 32
+    mov eax, 16
+    mov edi, 0x20000
+    mov ecx, 1
+    call iso_read
+    jc .Linit_disk
+    mov ax, 0x2000
+    mov es, ax
+    cmp byte ptr es:[0], 1
+    jne .Linit_disk
+    cmp dword ptr es:[1], 0x30304443     # "CD00"
+    jne .Linit_disk
+    cmp byte ptr es:[5], '1'
+    jne .Linit_disk
+    mov si, offset msg_medium_cd
+    call puts
+    popad
+    ret
+.Linit_disk:
+    mov byte ptr [dev_is_disk], 1
+    mov word ptr [dev_batch_max], 64
+    mov eax, 16
+    mov edi, 0x20000
+    mov ecx, 1
+    call iso_read
+    jc .Linit_bad
+    mov ax, 0x2000
+    mov es, ax
+    cmp byte ptr es:[0], 1
+    jne .Linit_bad
+    cmp dword ptr es:[1], 0x30304443     # "CD00"
+    jne .Linit_bad
+    cmp byte ptr es:[5], '1'
+    jne .Linit_bad
+    mov si, offset msg_medium_disk
+    call puts
+    popad
+    ret
+.Linit_bad:
+    mov si, offset msg_isobad
+    call puts
+    jmp halt
+
+# ---------------------------------------------------------------------------
 # ISO-9660: locate /KERNEL.ELF through the primary volume descriptor (LBA 16)
 # ---------------------------------------------------------------------------
 # Uses the 64 KiB bounce buffer at 0x20000 (segment 0x2000). Sets
 # kernel_cd_lba and kernel_size; halts on error.
 iso_find_kernel:
     pushad
-    mov eax, 16
-    mov edi, 0x20000
-    mov ecx, 1
-    call cd_read
+    call iso_init                        # medium probed, PVD at 0x20000
     mov ax, 0x2000
     mov es, ax
-    cmp byte ptr es:[0], 1
-    jne .Liso_bad
-    cmp dword ptr es:[1], 0x30304443     # "CD00"
-    jne .Liso_bad
-    cmp byte ptr es:[5], '1'
-    jne .Liso_bad
     cmp word ptr es:[128], 2048          # logical block size (both-endian u16)
     jne .Liso_bad
     cmp byte ptr es:[156], 34            # root directory record length
@@ -519,7 +571,8 @@ iso_find_kernel:
     add eax, dword ptr [iso_dir_lba]
     mov edi, 0x20000
     mov ecx, 1
-    call cd_read
+    call iso_read
+    jc disk_err
     mov ax, 0x2000
     mov es, ax
     xor bx, bx
@@ -591,7 +644,7 @@ iso_find_kernel:
 
 # ---------------------------------------------------------------------------
 # Read kernel.elf from the ISO-9660 volume: parse the ELF header from the
-# first CD sector, copy the program header table to 0x18000, then stream each
+# first ISO block, copy the program header table to 0x18000, then stream each
 # PT_LOAD segment through the bounce buffer (0x20000) into high memory.
 # ---------------------------------------------------------------------------
 load_kernel_elf:
@@ -601,7 +654,8 @@ load_kernel_elf:
     mov eax, dword ptr [kernel_cd_lba]
     mov edi, 0x20000
     mov ecx, 1
-    call cd_read
+    call iso_read
+    jc disk_err
 
     mov ax, 0x2000
     mov es, ax
@@ -726,7 +780,7 @@ load_kernel_elf:
 
 # ---------------------------------------------------------------------------
 # Stream one PT_LOAD segment: read the file range [seg_off, seg_off+filesz)
-# from the ISO in 2048-byte CD sectors into the bounce buffer, copy each chunk
+# from the ISO in 2048-byte logical blocks into the bounce buffer, copy each chunk
 # to seg_dst with high_op, then zero the BSS tail (memsz - filesz).
 # ---------------------------------------------------------------------------
 load_segment:
@@ -759,7 +813,8 @@ load_segment:
     shr ebx, 11
     mov edi, 0x20000
     mov ecx, ebx
-    call cd_read
+    call iso_read
+    jc disk_err
     mov esi, dword ptr [cur_insec]
     add esi, 0x20000
     mov edi, dword ptr [cur_dst]
@@ -783,23 +838,31 @@ load_segment:
     ret
 
 # ---------------------------------------------------------------------------
-# EAX = CD LBA (2048-byte sectors), EDI = destination physical address,
-# ECX = sector count (1..32). INT 13h AH=42h extended read on the El Torito
-# no-emulation drive; halts on error.
+# EAX = ISO-9660 logical block (2048 bytes), EDI = destination physical
+# address, ECX = logical block count. On CD media this issues INT 13h AH=42h
+# with 2048-byte sectors; on a 512-byte disk the LBA and count are multiplied
+# by 4 and batches are capped at 64 sectors (32 KiB). Returns CF=1 on failure
+# (callers print msg_diskerr and halt).
 # ---------------------------------------------------------------------------
-cd_read:
+iso_read:
     pushad
+    cmp byte ptr [dev_is_disk], 0
+    je .Lir_units
+    shl eax, 2
+    shl ecx, 2
+.Lir_units:
     mov dword ptr [rd_cur_lba], eax
     mov dword ptr [rd_dest], edi
     mov dword ptr [rd_count], ecx
-.Lcd_loop:
+.Lir_loop:
     cmp dword ptr [rd_count], 0
-    je .Lcd_done
+    je .Lir_ok
     mov eax, dword ptr [rd_count]
-    cmp eax, 32
-    jbe .Lcd_batch_ok
-    mov eax, 32
-.Lcd_batch_ok:
+    movzx ebx, word ptr [dev_batch_max]
+    cmp eax, ebx
+    jbe .Lir_batch_ok
+    mov eax, ebx
+.Lir_batch_ok:
     mov dword ptr [rd_batch], eax
     mov word ptr [dap_buf + 0], 16
     mov word ptr [dap_buf + 2], ax
@@ -813,31 +876,43 @@ cd_read:
     mov dword ptr [dap_buf + 8], edx
     mov dword ptr [dap_buf + 12], 0
     mov byte ptr [rd_tries], 4
-.Lcd_retry:
+.Lir_retry:
     mov ah, 0x42
     mov dl, byte ptr [boot_drive]
     mov si, offset dap_buf
     int 0x13
-    jnc .Lcd_ok
+    jnc .Lir_ok_batch
     xor ah, ah
     mov dl, byte ptr [boot_drive]
     int 0x13
     dec byte ptr [rd_tries]
-    jnz .Lcd_retry
-    mov si, offset msg_diskerr
-    call puts
-    jmp halt
-.Lcd_ok:
+    jnz .Lir_retry
+    popad
+    stc
+    ret
+.Lir_ok_batch:
     mov eax, dword ptr [rd_batch]
     add dword ptr [rd_cur_lba], eax
+    cmp byte ptr [dev_is_disk], 0
+    je .Lir_cd_adv
+    shl eax, 9
+    jmp .Lir_adv
+.Lir_cd_adv:
     shl eax, 11
+.Lir_adv:
     add dword ptr [rd_dest], eax
     mov eax, dword ptr [rd_batch]
     sub dword ptr [rd_count], eax
-    jmp .Lcd_loop
-.Lcd_done:
+    jmp .Lir_loop
+.Lir_ok:
     popad
+    clc
     ret
+
+disk_err:
+    mov si, offset msg_diskerr
+    call puts
+    jmp halt
 
 # ---------------------------------------------------------------------------
 # High-memory copy/zero through 32-bit protected mode.
@@ -1440,8 +1515,10 @@ seg_off: .long 0
 seg_dst: .long 0
 seg_filesz: .long 0
 seg_memsz: .long 0
+dev_is_disk: .byte 0
 rd_tries: .byte 0
 hop_zero: .byte 0
+dev_batch_max: .word 32
 .balign 4
 dap_buf: .space 16
 .balign 8
@@ -1452,6 +1529,8 @@ str_kernel_iso: .ascii "KERNEL.ELF"
 msg_boot: .asciz "\r\n[bios] SnakeOS-rs BIOS loader (stage2)\r\n"
 msg_e820: .asciz "[bios] e820 map collected, rsdp scan done\r\n"
 msg_vbe: .asciz "[bios] vbe linear framebuffer set\r\n"
+msg_medium_cd: .asciz "[bios] iso media: CD-ROM (2048-byte sectors)\r\n"
+msg_medium_disk: .asciz "[bios] iso media: disk (512-byte sectors)\r\n"
 msg_iso: .asciz "[bios] kernel.elf found in ISO-9660 volume\r\n"
 msg_elf: .asciz "[bios] kernel.elf loaded\r\n"
 msg_pm: .asciz "[bios] entering 32-bit protected mode\r\n"

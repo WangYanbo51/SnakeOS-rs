@@ -2,8 +2,8 @@
 """Run SnakeOS-rs under QEMU: build the disk/ISO image, boot, probe, capture.
 
 Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
-                   [--iso] [--bios] [--keys] [--mouse] [--interactive]
-                   [--irq auto|legacy|apic] [--action poweroff|reboot]
+                   [--iso] [--usb-iso] [--hdd-iso] [--bios] [--keys] [--mouse]
+                   [--interactive] [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
                    [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
@@ -19,16 +19,23 @@ Firmware:
   default   OVMF (UEFI): pflash code + writable vars copy
   --bios    SeaBIOS (legacy BIOS): boots the ISO's El Torito no-emulation
             entry (BIOSBOOT.IMG = stage 2), which reads /KERNEL.ELF from the
-            ISO-9660 volume; implies --iso
+            ISO-9660 volume; implies --iso unless --usb-iso/--hdd-iso is used
+
+Boot media (mutually exclusive; all use the same hybrid SnakeOS.iso):
+  (default)  ESP disk image (build/esp.img) on virtio-blk
+  --iso      CD-ROM on the AHCI controller (El Torito; 2048-byte sectors)
+  --usb-iso  USB mass storage on xhci.0 (hybrid MBR/GPT; 512-byte sectors)
+  --hdd-iso  SATA disk on AHCI ide.0 (hybrid MBR/GPT; 512-byte sectors)
 
 What it does
   1. stages target/.../snake-loader.efi as /EFI/BOOT/BOOTX64.EFI and
      target/.../snake-kernel as /kernel.elf,
   2. packs build/esp.img (FAT16, see tools/mkfat.py) or build/SnakeOS.iso
-     (dual-boot ISO-9660, see tools/mkiso.py + tools/mkbios.py); on the ISO
-     the kernel lives once in the ISO-9660 tree and the FAT ESP image carries
-     only the UEFI loader, so BIOS stage 2 and the UEFI loader read the same
-     file,
+     (dual-boot hybrid ISO-9660, see tools/mkiso.py + tools/mkbios.py); on
+     the ISO the kernel lives once in the ISO-9660 tree and the FAT ESP image
+     carries only the UEFI loader, so BIOS stage 2 and the UEFI loader read
+     the same file; the same ISO also carries an MBR boot sector and a GPT
+     ESP entry so it can be attached as a USB stick or hard disk,
   3. launches QEMU with COM1 logged to build/serial.log and a monitor on TCP
      for screendump/sendkey,
   4. waits until the kernel prints its "entering demo loop" line (or timeout),
@@ -108,7 +115,8 @@ def pack_image(iso=False):
         print(
             f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, "
             f"EFI image lba {info['esp_lba']}, BIOS image lba {info['bios_lba']}, "
-            f"boot catalog lba {info['catalog_lba']})"
+            f"boot catalog lba {info['catalog_lba']}, hybrid GPT ESP lba "
+            f"{info['esp_lba_512']} x 512 B)"
         )
         return img
     img = os.path.join(BUILD, "esp.img")
@@ -179,7 +187,19 @@ def main():
     ap.add_argument("--qemu", default=DEFAULT_QEMU)
     ap.add_argument("--no-capture", action="store_true")
     ap.add_argument("--iso", action="store_true", help="pack build/SnakeOS.iso and boot from CD-ROM")
-    ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso")
+    ap.add_argument(
+        "--usb-iso",
+        action="store_true",
+        help="pack the hybrid build/SnakeOS.iso and boot it as a USB mass storage "
+             "device on xhci.0 (write-to-USB-stick path, 512-byte sectors)",
+    )
+    ap.add_argument(
+        "--hdd-iso",
+        action="store_true",
+        help="pack the hybrid build/SnakeOS.iso and boot it as a SATA hard disk "
+             "on AHCI ide.0 (write-to-hard-disk path, 512-byte sectors)",
+    )
+    ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
         "--irq",
@@ -262,13 +282,21 @@ def main():
     args = ap.parse_args()
     if args.nvme_disk:
         args.nvme = True
-    if args.bios:
+    if sum(bool(x) for x in (args.iso, args.usb_iso, args.hdd_iso)) > 1:
+        sys.exit("--iso, --usb-iso and --hdd-iso are mutually exclusive")
+    if args.bios and not (args.usb_iso or args.hdd_iso):
         args.iso = True
+    if args.usb_iso and args.no_xhci:
+        sys.exit("--usb-iso needs the qemu-xhci controller (drop --no-xhci)")
+    if args.hdd_iso and args.sata_disk:
+        sys.exit("--hdd-iso and --sata-disk both use the AHCI ide.0 port")
     if args.no_xhci and (args.usb_kbd or args.usb_mouse):
         sys.exit("--usb-kbd/--usb-mouse need the qemu-xhci controller (drop --no-xhci)")
     result = {
         "firmware": "bios" if args.bios else "uefi",
         "iso": bool(args.iso),
+        "usb_iso": bool(args.usb_iso),
+        "hdd_iso": bool(args.hdd_iso),
         "action": args.action,
         "irq_arg": args.irq,
         "x2apic_arg": bool(args.x2apic),
@@ -297,8 +325,9 @@ def main():
         sys.exit(f"missing QEMU: {args.qemu}")
     os.makedirs(BUILD, exist_ok=True)
 
-    img = pack_image(iso=args.iso)
-    if not args.iso:
+    hybrid = args.usb_iso or args.hdd_iso
+    img = pack_image(iso=args.iso or hybrid)
+    if not args.iso and not hybrid:
         print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB)")
 
     serial_log = os.path.join(BUILD, "serial.log")
@@ -334,7 +363,19 @@ def main():
             "-drive", f"if=pflash,format=raw,readonly=on,file={code_fd}",
             "-drive", f"if=pflash,format=raw,file={vars_fd}",
         ]
-    if args.iso:
+    if args.usb_iso:
+        print("[run] boot medium: USB mass storage on xhci.0 (hybrid ISO)")
+        cmd += ["-drive", f"id=usbiso,if=none,format=raw,file={img}"]
+    elif args.hdd_iso:
+        # snapshot=on: the kernel's AHCI self-test writes the last sector
+        # (the backup GPT header) and restores it; the overlay keeps the
+        # on-disk SnakeOS.iso pristine even if QEMU is killed mid-test.
+        print("[run] boot medium: SATA disk on AHCI ide.0 (hybrid ISO)")
+        cmd += [
+            "-drive", f"id=hdd0,if=none,format=raw,file={img},snapshot=on",
+            "-device", "ide-hd,drive=hdd0,bus=ide.0,bootindex=0",
+        ]
+    elif args.iso:
         # Attach the ISO as a CD-ROM on the q35 AHCI controller.
         cmd += [
             "-drive", f"id=cd0,if=none,media=cdrom,format=raw,file={img}",
@@ -359,6 +400,8 @@ def main():
         # xHCI controller; USB HID devices are only attached on request so the
         # default regression keeps exercising the PS/2-only path.
         cmd += ["-device", "qemu-xhci,id=xhci"]
+        if args.usb_iso:
+            cmd += ["-device", "usb-storage,drive=usbiso,bus=xhci.0,bootindex=0"]
         if args.usb_kbd:
             cmd += ["-device", "usb-kbd,bus=xhci.0"]
         if args.usb_mouse:

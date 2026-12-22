@@ -3,8 +3,10 @@
 //! Responsibilities, in order:
 //!   1. find a usable linear graphics mode and remember its framebuffer,
 //!   2. read the kernel (`\kernel.elf` from the ESP image on disk boots, or
-//!      `/KERNEL.ELF` from the ISO-9660 volume on CD boots, where the kernel
-//!      is stored once), strictly validate it (fixed-address `ET_EXEC`),
+//!      `/KERNEL.ELF` from the ISO-9660 volume on ISO boots, where the kernel
+//!      is stored once; the volume is read through BlockIO with either
+//!      2048-byte CD blocks or 512-byte hybrid-disk blocks), strictly
+//!      validate it (fixed-address `ET_EXEC`),
 //!   3. allocate the kernel's physical range (`AllocateAddress`) and copy it,
 //!   4. exit Boot Services (the library implements the spec-mandated
 //!      `GetMemoryMap` / `ExitBootServices` retry loop),
@@ -393,7 +395,7 @@ fn read_kernel_file() -> Result<Vec<u8>, LoaderError> {
             println!(
                 "[loader] \\kernel.elf not in the ESP image ({e}); reading /KERNEL.ELF from ISO-9660"
             );
-            iso9660::read_kernel_from_cd().map_err(LoaderError::from)
+            iso9660::read_kernel_from_iso().map_err(LoaderError::from)
         }
     }
 }

@@ -3,16 +3,22 @@
 //! On an ISO-9660 boot the kernel is stored once, at `/KERNEL.ELF` in the ISO
 //! tree (the standard Linux live-ISO layout); the FAT ESP image only carries
 //! `\EFI\BOOT\BOOTX64.EFI`. Firmware file protocols only understand FAT, so
-//! this module locates the CD-ROM block device through EFI_BLOCK_IO_PROTOCOL,
-//! checks the primary volume descriptor at LBA 16, walks the root directory
-//! and returns the file contents.
+//! this module locates the ISO-9660 volume through EFI_BLOCK_IO_PROTOCOL,
+//! checks the primary volume descriptor at ISO block 16, walks the root
+//! directory and returns the file contents.
+//!
+//! Both boot media are supported: a CD-ROM reports 2048-byte blocks, while
+//! the same hybrid ISO written to a USB stick or a hard disk is a 512-byte
+//! block device (the ISO-9660 logical block is then four device blocks). One
+//! unit is `2048 / block_size` device blocks; every ISO block number is
+//! multiplied by it when calling `read_blocks`.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::proto::media::block::BlockIO;
 
-const BLOCK: usize = 2048;
+const ISO_BLOCK: usize = 2048;
 const PVD_LBA: u64 = 16;
 const MAX_DIR_BYTES: usize = 1024 * 1024;
 const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
@@ -45,7 +51,7 @@ fn le32(bytes: &[u8]) -> u32 {
 }
 
 /// Read `/KERNEL.ELF` from the first ISO-9660 block device that has it.
-pub fn read_kernel_from_cd() -> Result<Vec<u8>, IsoError> {
+pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
     let handles = boot::locate_handle_buffer(SearchType::from_proto::<BlockIO>())
         .map_err(|_| IsoError::NoBlockDevice)?;
 
@@ -76,18 +82,19 @@ pub fn read_kernel_from_cd() -> Result<Vec<u8>, IsoError> {
                 media.is_media_present(),
             )
         };
-        if !present || block_size != BLOCK as u32 {
+        if !present || (block_size != 512 && block_size != ISO_BLOCK as u32) {
             continue;
         }
+        let unit = (ISO_BLOCK / block_size as usize) as u64;
 
-        let mut pvd = vec![0u8; BLOCK];
-        if bio.read_blocks(media_id, PVD_LBA, &mut pvd).is_err() {
+        let mut pvd = vec![0u8; ISO_BLOCK];
+        if bio.read_blocks(media_id, PVD_LBA * unit, &mut pvd).is_err() {
             continue;
         }
         if pvd[0] != 1 || &pvd[1..6] != b"CD001" || pvd[6] != 1 {
             continue;
         }
-        if u16::from_le_bytes([pvd[128], pvd[129]]) != BLOCK as u16 {
+        if u16::from_le_bytes([pvd[128], pvd[129]]) != ISO_BLOCK as u16 {
             continue;
         }
         saw_iso = true;
@@ -100,7 +107,7 @@ pub fn read_kernel_from_cd() -> Result<Vec<u8>, IsoError> {
         let root_extent = u64::from(le32(&pvd[158..162]));
         let root_size = le32(&pvd[166..170]) as usize;
 
-        match find_kernel(&mut bio, media_id, root_extent, root_size)? {
+        match find_kernel(&mut bio, media_id, unit, root_extent, root_size)? {
             Some(data) => return Ok(data),
             None => continue,
         }
@@ -116,26 +123,27 @@ pub fn read_kernel_from_cd() -> Result<Vec<u8>, IsoError> {
 fn find_kernel(
     bio: &mut BlockIO,
     media_id: u32,
+    unit: u64,
     dir_extent: u64,
     dir_size: usize,
 ) -> Result<Option<Vec<u8>>, IsoError> {
     if dir_size == 0 || dir_size > MAX_DIR_BYTES {
         return Err(IsoError::BadStructure);
     }
-    let sectors = (dir_size + BLOCK - 1) / BLOCK;
-    for sector in 0..sectors {
-        let mut buf = vec![0u8; BLOCK];
-        bio.read_blocks(media_id, dir_extent + sector as u64, &mut buf)
+    let blocks = (dir_size + ISO_BLOCK - 1) / ISO_BLOCK;
+    for block in 0..blocks {
+        let mut buf = vec![0u8; ISO_BLOCK];
+        bio.read_blocks(media_id, (dir_extent + block as u64) * unit, &mut buf)
             .map_err(|_| IsoError::Io)?;
 
         let mut off = 0usize;
-        while off < BLOCK {
+        while off < ISO_BLOCK {
             let len = buf[off] as usize;
             if len == 0 {
-                // Zero padding at the end of the directory sector.
+                // Zero padding at the end of the directory block.
                 break;
             }
-            if len < 34 || off + len > BLOCK {
+            if len < 34 || off + len > ISO_BLOCK {
                 return Err(IsoError::BadStructure);
             }
             let rec = &buf[off..off + len];
@@ -149,7 +157,7 @@ fn find_kernel(
                 if size == 0 || size > MAX_KERNEL_BYTES {
                     return Err(IsoError::TooLarge);
                 }
-                return read_file(bio, media_id, extent, size).map(Some);
+                return read_file(bio, media_id, unit, extent, size).map(Some);
             }
             off += len;
         }
@@ -169,17 +177,18 @@ fn is_kernel_ident(ident: &[u8]) -> bool {
 fn read_file(
     bio: &mut BlockIO,
     media_id: u32,
+    unit: u64,
     extent: u64,
     size: usize,
 ) -> Result<Vec<u8>, IsoError> {
-    let blocks = (size + BLOCK - 1) / BLOCK;
-    let mut data = vec![0u8; blocks * BLOCK];
+    let blocks = (size + ISO_BLOCK - 1) / ISO_BLOCK;
+    let mut data = vec![0u8; blocks * ISO_BLOCK];
     let mut done = 0usize;
     while done < blocks {
         let n = (blocks - done).min(READ_CHUNK_BLOCKS);
-        let start = done * BLOCK;
-        let end = start + n * BLOCK;
-        bio.read_blocks(media_id, extent + done as u64, &mut data[start..end])
+        let start = done * ISO_BLOCK;
+        let end = start + n * ISO_BLOCK;
+        bio.read_blocks(media_id, (extent + done as u64) * unit, &mut data[start..end])
             .map_err(|_| IsoError::Io)?;
         done += n;
     }

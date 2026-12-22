@@ -1,7 +1,10 @@
 # Build loader + kernel, assemble BIOSBOOT.IMG (stage 2 no-emulation image),
 # and pack build\SnakeOS.iso (dual-boot ISO-9660: legacy BIOS via El Torito
 # no-emulation + UEFI via the EFI section; /KERNEL.ELF is stored once in the
-# ISO-9660 tree and read by both boot paths).
+# ISO-9660 tree and read by both boot paths). The ISO is also hybrid: MBR
+# boot code (bios/mbr.rs) + GPT ESP entry point at the same EFIBOOT.IMG
+# extent, so the same file can be written to a USB stick or hard disk and
+# booted by BIOS or UEFI (512-byte sectors).
 # Usage: scripts\make-iso.ps1
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot

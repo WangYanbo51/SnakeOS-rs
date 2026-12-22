@@ -25,12 +25,25 @@ param(
 #   9. storage-apic : UEFI disk, APIC-only, NVMe namespace with GPT partition
 #  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
 #                     (9-10 also cover stage 6c partition scan + VFS self-tests)
-#  11. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  11. bios-hdd     : BIOS SATA disk, hybrid ISO on AHCI ide.0 (MBR boot code +
+#                     512-byte stage 2 path), legacy PIC/PIT
+#  12. uefi-hdd     : UEFI SATA disk, hybrid ISO on AHCI ide.0 (GPT ESP +
+#                     512-byte BlockIO ISO-9660 path), APIC-only
+#  13. bios-usb     : BIOS USB stick, hybrid ISO on xHCI usb-storage (MBR boot
+#                     code + 512-byte stage 2 path), legacy PIC/PIT
+#  14. uefi-usb     : UEFI USB stick, hybrid ISO on xHCI usb-storage (GPT ESP +
+#                     512-byte BlockIO ISO-9660 path), APIC-only
+#  15. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
 # opt/snakeos/ps2=none so the kernel skips the 8042 and only USB HID feeds the
-# input ring (keys, mouse motion, button press, cursor pixel diff).
+# input ring (keys, mouse motion, button press, cursor pixel diff). Modes
+# 13-14 attach a USB mass-storage device (the hybrid ISO) so xHCI enumerates
+# one non-HID device; the kernel still takes input from PS/2. Modes 11-14 boot
+# the same hybrid SnakeOS.iso as a 512-byte-sector disk (BIOS MBR + stage 2,
+# UEFI GPT ESP + loader BlockIO), while modes 1-4 keep covering the 2048-byte
+# El Torito CD-ROM path.
 #
 # Logs, screenshots and report.json copies are kept in build\baseline\.
 # Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
@@ -291,6 +304,58 @@ try {
             HighMem = $false
             Sata = $true
             RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "apic", "--sata-disk")
+        },
+        @{
+            Name = "bios-hdd"
+            Label = "BIOS SATA disk (SeaBIOS + hybrid MBR, 512-byte sectors, legacy PIC/PIT)"
+            Source = "BIOS"
+            Kind = "BIOS"
+            Backend = "legacy"
+            Hint = "legacy"
+            IrqModeCode = "1"
+            X2Apic = $false
+            HighMem = $false
+            HddIso = $true
+            RunArgs = @("--bios", "--hdd-iso", "--keys", "--timeout", $timeoutText, "--irq", "legacy")
+        },
+        @{
+            Name = "uefi-hdd"
+            Label = "UEFI SATA disk (OVMF + hybrid GPT ESP, 512-byte sectors, APIC-only)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            HddIso = $true
+            RunArgs = @("--hdd-iso", "--keys", "--timeout", $timeoutText, "--irq", "apic")
+        },
+        @{
+            Name = "bios-usb"
+            Label = "BIOS USB stick (SeaBIOS + xHCI usb-storage, hybrid MBR, 512-byte sectors, legacy PIC/PIT)"
+            Source = "BIOS"
+            Kind = "BIOS"
+            Backend = "legacy"
+            Hint = "legacy"
+            IrqModeCode = "1"
+            X2Apic = $false
+            HighMem = $false
+            Usb = "storage"
+            RunArgs = @("--bios", "--usb-iso", "--keys", "--timeout", $timeoutText, "--irq", "legacy")
+        },
+        @{
+            Name = "uefi-usb"
+            Label = "UEFI USB stick (OVMF + xHCI usb-storage, hybrid GPT ESP, 512-byte sectors, APIC-only)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            Usb = "storage"
+            RunArgs = @("--usb-iso", "--keys", "--timeout", $timeoutText, "--irq", "apic")
         }
     )
 
@@ -402,7 +467,7 @@ try {
             ((Rep $rep "cache.hit") -eq "ok" -and (Rep $rep "cache.lru") -eq "ok" -and (Rep $rep "cache.flush") -eq "ok" -and (Rep $rep "cache.bounds") -eq "ok" -and (Rep $rep "cache.selftest") -eq "ok")
         Add-Check $checks "vfs: path/mount/io/dir + MBR/GPT partition-cache chain self-test" `
             ((Rep $rep "vfs.path") -eq "ok" -and (Rep $rep "vfs.mount") -eq "ok" -and (Rep $rep "vfs.io") -eq "ok" -and (Rep $rep "vfs.dir") -eq "ok" -and (Rep $rep "vfs.partition") -eq "ok" -and (Rep $rep "vfs.selftest") -eq "ok")
-        if (-not $mode.Nvme -and -not $mode.Sata) {
+        if (-not $mode.Nvme -and -not $mode.Sata -and -not $mode.HddIso) {
             Add-Check $checks "partition: no data disk attached -> 0 devices, scheme none" `
                 ((Rep $rep "partition.devices") -eq "0" -and (Rep $rep "partition.scheme") -eq "none" -and (Rep $rep "partition.count") -eq "0")
         }
@@ -430,6 +495,11 @@ try {
                 ((Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
             Add-Check $checks "partition: MBR FAT32 partition found on SATA disk (type 0x0C, LBA 2048, 30720 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "mbr" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "fat32" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30720" -and (Rep $rep "partition.first.name") -eq "-")
+        } elseif ($mode.HddIso) {
+            Add-Check $checks "ahci: hybrid ISO boot disk present, identify + read/write/flush selftest ok" `
+                ((Rep $rep "ahci.present") -eq "1" -and (Rep $rep "ahci.identify") -eq "ok" -and (Rep $rep "ahci.type") -eq "sata" -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512" -and (Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
+            Add-Check $checks "partition: hybrid ISO disk has GPT with the EFI System Partition (2880 blocks)" `
+                ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "gpt" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "other" -and (RepNum $rep "partition.first.start") -gt 0 -and (RepNum $rep "partition.first.blocks") -eq 2880 -and (Rep $rep "partition.first.name") -eq "EFI System")
         } else {
             Add-Check $checks "ahci: no SATA disk attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "ahci.present") -eq "0" -and (Rep $rep "ahci.identify") -eq "skipped")
@@ -498,6 +568,9 @@ try {
                 ((RepNum $rep "xhci.connected") -eq 2 -and (Rep $rep "usb.devices") -eq "2" -and (Rep $rep "usb.hid") -eq "2" -and (Rep $rep "usb.kbd") -eq "1" -and (Rep $rep "usb.mouse") -eq "1")
             Add-Check $checks "usb: HID boot keyboard + mouse endpoints configured (16 TRBs each)" `
                 ((Rep $rep "usb.kbd_ep") -eq "0x81" -and (Rep $rep "usb.kbd_mps") -eq "8" -and (Rep $rep "usb.mouse_ep") -eq "0x81" -and (Rep $rep "usb.mouse_mps") -eq "4" -and (Rep $rep "usb.configured") -eq "2" -and (Rep $rep "usb.kbd_ready") -eq "1" -and (Rep $rep "usb.mouse_ready") -eq "1" -and (RepNum $rep "usb.ep_trbs") -eq 32)
+        } elseif ($mode.Usb -eq "storage") {
+            Add-Check $checks "xhci: 1 USB port connected, mass-storage device enumerated (no HID interfaces)" `
+                ((RepNum $rep "xhci.connected") -eq 1 -and (Rep $rep "usb.devices") -eq "1" -and (Rep $rep "usb.hid") -eq "0" -and (Rep $rep "usb.kbd") -eq "0" -and (Rep $rep "usb.mouse") -eq "0" -and (Rep $rep "usb.configured") -eq "0" -and (RepNum $rep "usb.ep_trbs") -eq 0)
         } else {
             Add-Check $checks "xhci: no USB device attached -> 0 connected ports" ((Rep $rep "xhci.connected") -eq "0")
             Add-Check $checks "usb: no USB devices attached -> 0 enumerated, 0 HID interfaces, 0 endpoints configured" `

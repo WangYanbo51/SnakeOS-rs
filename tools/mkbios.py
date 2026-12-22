@@ -9,12 +9,15 @@ and the catalog's sector count is its length in 512-byte units.
 
 stage 2 is a Rust `global_asm!` block (bios/stage2.rs) assembled with the
 project-local rustc + rust-lld + rust-objcopy, so no external assembler is
-required. `bios/stage1.rs` (the 512-byte CHS boot sector) is kept for a future
-hybrid USB image; the ISO boot path no longer uses it.
+required. `bios/mbr.rs` is the 512-byte hybrid-MBR boot sector that reads
+stage 2 from its fixed LBA when the same ISO is written to a USB stick or a
+hard disk; mkiso.py patches its LBA/sector-count fields and appends the
+partition table.
 
 Usage: mkbios.py <out.img>
 """
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,15 @@ SECTOR = 512
 ALIGN = 2048                    # CD sector size / no-emulation alignment
 STAGE2_BASE = 0x8000
 STAGE2_MAX_BYTES = 0x18000 - STAGE2_BASE   # program headers are copied to 0x18000
+
+# Hybrid MBR boot sector (bios/mbr.rs): the code+data must stay below the
+# partition table at offset 446 (440 leaves room for the disk signature).
+MBR_MAX_BYTES = 440
+# Marker at the start of the patch block: magic (8 B), bios_lba (u32, 512-byte
+# LBA of BIOSBOOT.IMG), bios_sectors (u16, length in 512-byte sectors).
+MBR_MAGIC = b"SNKMBR\x01\x00"
+MBR_LBA_OFFSET = len(MBR_MAGIC)
+MBR_SECTORS_OFFSET = len(MBR_MAGIC) + 4
 
 
 def _tools():
@@ -113,6 +125,34 @@ def build_image(out_path=None) -> bytes:
         with open(out_path, "wb") as f:
             f.write(img)
     return img
+
+
+def build_mbr(out_path=None) -> bytes:
+    """Assemble the hybrid MBR boot sector code (without partition table)."""
+    with tempfile.TemporaryDirectory(prefix="snake-mbr-") as tmp:
+        code = _compile("mbr.rs", "mbr.ld", tmp)
+    if len(code) > MBR_MAX_BYTES:
+        raise ValueError(
+            f"MBR boot code is too large: {len(code)} > {MBR_MAX_BYTES} bytes"
+        )
+    if code.count(MBR_MAGIC) != 1:
+        raise ValueError("MBR patch marker not found exactly once")
+    if out_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(code)
+    return code
+
+
+def patch_mbr(code: bytes, bios_lba: int, bios_sectors: int) -> bytes:
+    """Fill the stage 2 location into the MBR boot code."""
+    if not (0 < bios_sectors <= 0xFFFF):
+        raise ValueError(f"bad BIOS boot sector count: {bios_sectors}")
+    idx = code.index(MBR_MAGIC)
+    out = bytearray(code)
+    struct.pack_into("<I", out, idx + MBR_LBA_OFFSET, bios_lba)
+    struct.pack_into("<H", out, idx + MBR_SECTORS_OFFSET, bios_sectors)
+    return bytes(out)
 
 
 def main():
