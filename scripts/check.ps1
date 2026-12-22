@@ -24,6 +24,8 @@ param(
 #   6. bios-highmem : BIOS ISO, 5 GiB RAM (BIOS path also reaches > 4 GiB)
 #   7. usb-apic     : UEFI disk, APIC-only, USB kbd+mouse only (no PS/2)
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
+#   8b. usb-hub     : UEFI disk, APIC-only, USB mouse behind a usb-hub on
+#                     xhci.0 port 1 + USB keyboard on a root port (no PS/2)
 #   9. storage-apic : UEFI disk, APIC-only, NVMe namespace with GPT partition
 #  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
 #                     (9-10 also cover stage 6c partition scan + VFS self-tests,
@@ -283,6 +285,24 @@ try {
             NoPs2 = $true
             Mouse = $true
             RunArgs = @("--bios", "--keys", "--mouse", "--timeout", $timeoutText, "--irq", "legacy", "--usb-kbd", "--usb-mouse", "--no-ps2")
+        },
+        @{
+            Name = "usb-hub"
+            Label = "UEFI disk, APIC-only, USB mouse behind a usb-hub (port 1) + USB keyboard on a root port (PS/2 disabled)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            Usb = "hub"
+            NoPs2 = $true
+            Mouse = $true
+            RunArgs = @("--keys", "--mouse", "--timeout", $timeoutText, "--irq", "apic", "--no-ps2",
+                "--extra-device", "usb-kbd,bus=xhci.0,port=2",
+                "--extra-device", "usb-hub,bus=xhci.0,port=1,id=hub0",
+                "--extra-device", "usb-mouse,bus=xhci.0,port=1.1")
         },
         @{
             Name = "storage-apic"
@@ -623,6 +643,11 @@ try {
             Add-Check $checks "xhci: 2 USB ports connected, keyboard + mouse enumerated" `
                 ((RepNum $rep "xhci.connected") -eq 2 -and (Rep $rep "usb.devices") -eq "2" -and (Rep $rep "usb.hid") -eq "2" -and (Rep $rep "usb.kbd") -eq "1" -and (Rep $rep "usb.mouse") -eq "1")
             Add-Check $checks "usb: HID boot keyboard + mouse endpoints configured (16 TRBs each)" `
+                ((Rep $rep "usb.kbd_ep") -eq "0x81" -and (Rep $rep "usb.kbd_mps") -eq "8" -and (Rep $rep "usb.mouse_ep") -eq "0x81" -and (Rep $rep "usb.mouse_mps") -eq "4" -and (Rep $rep "usb.configured") -eq "2" -and (Rep $rep "usb.kbd_ready") -eq "1" -and (Rep $rep "usb.mouse_ready") -eq "1" -and (RepNum $rep "usb.ep_trbs") -eq 32)
+        } elseif ($mode.Usb -eq "hub") {
+            Add-Check $checks "xhci: 2 USB ports connected, hub + mouse behind hub + keyboard enumerated" `
+                ((RepNum $rep "xhci.connected") -eq 2 -and (Rep $rep "usb.devices") -eq "3" -and (Rep $rep "usb.hid") -eq "2" -and (Rep $rep "usb.kbd") -eq "1" -and (Rep $rep "usb.mouse") -eq "1")
+            Add-Check $checks "usb: mouse behind hub + keyboard HID endpoints configured (16 TRBs each)" `
                 ((Rep $rep "usb.kbd_ep") -eq "0x81" -and (Rep $rep "usb.kbd_mps") -eq "8" -and (Rep $rep "usb.mouse_ep") -eq "0x81" -and (Rep $rep "usb.mouse_mps") -eq "4" -and (Rep $rep "usb.configured") -eq "2" -and (Rep $rep "usb.kbd_ready") -eq "1" -and (Rep $rep "usb.mouse_ready") -eq "1" -and (RepNum $rep "usb.ep_trbs") -eq 32)
         } elseif ($mode.Usb -eq "storage") {
             Add-Check $checks "xhci: 1 USB port connected, mass-storage device enumerated (no HID interfaces)" `

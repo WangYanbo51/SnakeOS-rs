@@ -190,6 +190,28 @@ const EP0_DCI: u8 = 1;
 const CTX_SLOT: usize = 0;
 const CTX_EP0: usize = 1;
 
+// Hub class (USB 2.0 chapter 11): device class, hub descriptor type, class
+// requests and the port status/feature bits used to bring up devices behind
+// a hub (the firmware's hub driver normally does this; the kernel has to do
+// it itself once it owns the controller).
+const HUB_CLASS: u8 = 0x09;
+const DESC_HUB: u8 = 0x29;
+const HUB_REQ_GET_STATUS: u8 = 0x00;
+const HUB_REQ_CLEAR_FEATURE: u8 = 0x01;
+const HUB_REQ_SET_FEATURE: u8 = 0x03;
+const HUB_REQ_GET_DESCRIPTOR: u8 = 0x06;
+const HUB_FEAT_RESET: u16 = 4;
+const HUB_FEAT_POWER: u16 = 8;
+const HUB_FEAT_C_CONNECTION: u16 = 16;
+const HUB_FEAT_C_RESET: u16 = 20;
+const HUB_PORT_CONNECTION: u16 = 1 << 0;
+const HUB_PORT_ENABLE: u16 = 1 << 1;
+const HUB_PORT_LOW_SPEED: u16 = 1 << 9;
+const HUB_PORT_HIGH_SPEED: u16 = 1 << 10;
+const HUB_C_RESET: u16 = 1 << 4;
+/// Deepest hub chain we follow (route string has 4 bits per tier, 5 tiers).
+const MAX_HUB_DEPTH: u8 = 3;
+
 /// TRBs armed per HID interrupt-IN endpoint; each one has its own report slot
 /// in the endpoint's report buffer (16 x 64 bytes = 1 KiB, one DMA page).
 const HID_EP_TRBS: usize = 16;
@@ -323,14 +345,76 @@ impl TrbRing {
     }
 }
 
+/// Position of a USB device in the xHCI topology. A device on a root port has
+/// `route == 0`, `hub_slot == 0` and `level == 1`. A device behind a hub
+/// carries the xHCI Route String (4 bits per hub tier, tier 1 = port on the
+/// first hub), the slot/port of its parent hub (also the Transaction
+/// Translator for a full/low-speed device behind a high-speed hub) and the
+/// root port at the top of the chain (Slot Context Root Hub Port Number).
+#[derive(Clone, Copy, Default)]
+struct DevPath {
+    /// 1-based root hub port number of the top device in this chain.
+    root_port: u8,
+    /// xHCI Route String: nibble N = port number on the hub at tier N+1.
+    route: u32,
+    /// Slot ID of the parent hub (0 = attached directly to a root port).
+    hub_slot: u8,
+    /// Downstream port number on the parent hub (0 = root port).
+    hub_port: u8,
+    /// Parent hub runs at high speed, so the child uses the hub's Transaction
+    /// Translator (TT Hub Slot ID / TT Port Number in the Slot Context).
+    parent_hs: bool,
+    /// Parent hub is a high-speed multi-TT hub (protocol 2).
+    multi_tt: bool,
+    /// Topology level: 1 = root port device, 2 = behind a hub on a root port.
+    level: u8,
+}
+
+impl DevPath {
+    /// A device attached directly to root port `port` (1-based).
+    fn root(port: u8) -> Self {
+        DevPath {
+            root_port: port,
+            route: 0,
+            hub_slot: 0,
+            hub_port: 0,
+            parent_hs: false,
+            multi_tt: false,
+            level: 1,
+        }
+    }
+
+    /// Path of a device on downstream port `port` of the hub `self` whose
+    /// slot ID is `hub_slot` (Linux: `route = parent->route + port << 4 *
+    /// (parent->level - 1)`). `parent_hs` is true when the hub is a
+    /// high-speed hub (its TT handles the child's split transactions).
+    fn child(&self, hub_slot: u8, port: u8, parent_hs: bool, multi_tt: bool) -> Self {
+        let shift = 4 * self.level.saturating_sub(1) as u32;
+        DevPath {
+            root_port: self.root_port,
+            route: self.route | (((port as u32) & 0xF) << shift),
+            hub_slot,
+            hub_port: port,
+            parent_hs,
+            multi_tt,
+            level: self.level.saturating_add(1),
+        }
+    }
+}
+
 /// One enumerated USB device on an xHCI slot. The DMA buffers stay alive as
 /// long as the device is registered in `Controller::devices`.
 struct UsbDevice {
     slot_id: u8,
-    /// 1-based root hub port number (Slot Context Root Hub Port Number).
-    port_num: u8,
+    /// Topology position: root port, route string and (behind a hub) the
+    /// parent hub slot/port used for the Transaction Translator.
+    path: DevPath,
     /// PORTSC speed code (1 full, 2 low, 3 high, 4 super, 5 super+).
     speed: u32,
+    /// Hub-class device (class 0x09); `hub_ports` is bNbrPorts once the hub
+    /// descriptor has been read (Slot Context Hub bit + Number of Ports).
+    is_hub: bool,
+    hub_ports: u8,
     /// Device Context (Slot + 31 Endpoint Contexts), pointed to by DCBAA.
     _dev_ctx: DmaBuffer,
     /// Input Context scratch for Address Device / Evaluate Context /
@@ -373,6 +457,16 @@ struct SkippedHid {
     report_len: u16,
     desc: Vec<u8>,
     reason: String,
+}
+
+/// Downstream port state of one enumerated hub, kept for the boot-screen
+/// diagnostics: shows which hub port a device (e.g. a mouse that never
+/// appeared as a root-port device) is attached to.
+struct HubDiag {
+    slot_id: u8,
+    ports: u8,
+    /// (port number, port status word, child slot id or 0) for connected ports.
+    connected: Vec<(u8, u16, u8)>,
 }
 
 /// A HID interface found while parsing a configuration descriptor: either a
@@ -529,6 +623,8 @@ struct Controller {
     endpoints: Vec<HidEndpoint>,
     /// HID interfaces found but skipped during enumeration (diagnostics).
     skipped_hid: Vec<SkippedHid>,
+    /// Hubs found during enumeration and their downstream port state.
+    hubs: Vec<HubDiag>,
 }
 
 /// Every brought-up xHCI controller, in bring-up order. All per-controller
@@ -1098,6 +1194,7 @@ fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         devices: Vec::new(),
         endpoints: Vec::new(),
         skipped_hid: Vec::new(),
+        hubs: Vec::new(),
     };
     CONTROLLERS.lock().push(controller);
 
@@ -1290,13 +1387,7 @@ fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16, u8, u16) 
         }
     };
     let mut devices = 0usize;
-    let mut hid = 0usize;
-    let mut kbd = 0usize;
-    let mut mouse = 0usize;
-    let mut kbd_ep = 0u8;
-    let mut kbd_mps = 0u16;
-    let mut mouse_ep = 0u8;
-    let mut mouse_mps = 0u16;
+    let mut usable: Vec<HidInterface> = Vec::new();
 
     for port in 0..max_ports {
         let port_num = port + 1;
@@ -1332,29 +1423,37 @@ fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16, u8, u16) 
             );
             continue;
         }
-        match enumerate_device(ci, port_num as u8, speed) {
-            Ok(hids) => {
-                devices += 1;
-                for h in hids {
-                    hid += 1;
-                    if h.kbd {
-                        kbd += 1;
-                        if kbd_ep == 0 {
-                            kbd_ep = h.ep_addr;
-                            kbd_mps = h.mps;
-                        }
-                    }
-                    if h.mouse {
-                        mouse += 1;
-                        if mouse_ep == 0 {
-                            mouse_ep = h.ep_addr;
-                            mouse_mps = h.mps;
-                        }
-                    }
-                }
+        match enumerate_device(ci, DevPath::root(port_num as u8), speed) {
+            Ok(out) => {
+                devices += out.devices;
+                usable.extend(out.hids);
             }
             Err(e) => {
                 kprintln!("[xhci] port {} enumerate failed: {}", port_num, e);
+            }
+        }
+    }
+    let mut hid = 0usize;
+    let mut kbd = 0usize;
+    let mut mouse = 0usize;
+    let mut kbd_ep = 0u8;
+    let mut kbd_mps = 0u16;
+    let mut mouse_ep = 0u8;
+    let mut mouse_mps = 0u16;
+    for h in usable.iter() {
+        hid += 1;
+        if h.kbd {
+            kbd += 1;
+            if kbd_ep == 0 {
+                kbd_ep = h.ep_addr;
+                kbd_mps = h.mps;
+            }
+        }
+        if h.mouse {
+            mouse += 1;
+            if mouse_ep == 0 {
+                mouse_ep = h.ep_addr;
+                mouse_mps = h.mps;
             }
         }
     }
@@ -1869,14 +1968,52 @@ fn enable_slot(ci: usize) -> Result<u8> {
     Ok(comp.slot_id as u8)
 }
 
+/// Slot Context dwords for a device at `path` (xHCI spec 6.2.2, same field
+/// layout as Linux's `struct xhci_slot_ctx`):
+/// - dword0: Route String[19:0] | Speed[23:20] | MTT[25] | Hub[26] |
+///   Context Entries[31:27],
+/// - dword1: Root Hub Port Number[23:16] | Number of Ports[31:24] (hubs),
+/// - dword2: TT Hub Slot ID[7:0] | TT Port Number[15:8] (full/low-speed
+///   device behind a high-speed hub; the controller then does the split
+///   transactions itself).
+/// Pure so the selftest can check the field packing without a controller.
+fn slot_dwords(
+    path: &DevPath,
+    speed: u32,
+    is_hub: bool,
+    hub_ports: u8,
+    context_entries: u8,
+) -> [u32; 4] {
+    let mut d0 = (path.route & 0xF_FFFF)
+        | ((speed & 0xF) << 20)
+        | (((context_entries as u32) & 0x1F) << 27);
+    let behind_hub_tt = path.hub_slot != 0 && path.parent_hs && speed <= 2;
+    if behind_hub_tt && path.multi_tt {
+        d0 |= 1 << 25; // MTT: connected through a high-speed multi-TT hub
+    }
+    if is_hub {
+        d0 |= 1 << 26; // Hub: the slot is a hub (Number of Ports is valid)
+    }
+    let mut d1 = ((path.root_port as u32) & 0xFF) << 16;
+    if is_hub {
+        d1 |= ((hub_ports as u32) & 0xFF) << 24;
+    }
+    let d2 = if behind_hub_tt {
+        (path.hub_slot as u32) | ((path.hub_port as u32) << 8)
+    } else {
+        0
+    };
+    [d0, d1, d2, 0]
+}
+
 /// Fill an Input Context for Address Device / Evaluate Context: Input
-/// Control Context adds Slot + EP0, Slot Context carries speed/root port/
-/// context entries, EP0 Context is the control endpoint with its ring.
+/// Control Context adds Slot + EP0, Slot Context carries route/speed/root
+/// port/TT/context entries, EP0 Context is the control endpoint with its ring.
 fn write_input_context(
     buf: &DmaBuffer,
     ctx_size: usize,
+    path: &DevPath,
     speed: u32,
-    port_num: u8,
     mps: u16,
     ring_phys: u64,
 ) {
@@ -1884,11 +2021,13 @@ fn write_input_context(
     // Input Control Context: Drop = 0, Add = Slot Context + EP0 Context.
     write32(va, 0x00, 0);
     write32(va, 0x04, (1 << CTX_SLOT) | (1 << CTX_EP0));
-    // Slot Context: route string 0, speed, context entries = 1 (EP0 only),
-    // root hub port number = 1-based port index.
+    // Slot Context: route string, speed, context entries = 1 (EP0 only),
+    // root hub port number (1-based), TT info when behind a high-speed hub.
     let s = ((1 + CTX_SLOT) * ctx_size) as u64;
-    write32(va, s + 0x00, (speed << 20) | (1 << 27));
-    write32(va, s + 0x04, (port_num as u32) << 16);
+    let d = slot_dwords(path, speed, false, 0, 1);
+    for (i, w) in d.iter().enumerate() {
+        write32(va, s + (i as u64) * 4, *w);
+    }
     // Default control endpoint context.
     let e = ((1 + CTX_EP0) * ctx_size) as u64;
     write32(va, e + 0x00, 0);
@@ -1916,13 +2055,16 @@ fn interval_exponent(speed: u32, b_interval: u8) -> u8 {
 }
 
 /// Fill an Input Context for Configure Endpoint: Add Slot + the Interrupt IN
-/// endpoint context at index `ep_dci`; the Slot Context keeps speed/root port
-/// and raises Context Entries to the highest DCI.
+/// endpoint context at index `ep_dci`; the Slot Context keeps the device's
+/// topology (route/TT/root port, hub bits) and raises Context Entries to the
+/// highest DCI.
 fn write_ep_input_context(
     buf: &DmaBuffer,
     ctx_size: usize,
+    path: &DevPath,
     speed: u32,
-    port_num: u8,
+    is_hub: bool,
+    hub_ports: u8,
     info: &HidInterface,
     ring_phys: u64,
     interval: u8,
@@ -1932,16 +2074,14 @@ fn write_ep_input_context(
     // Input Control Context: Drop = none, Add = Slot Context + endpoint.
     write32(va, 0x00, 0);
     write32(va, 0x04, (1 << CTX_SLOT) | (1 << info.ep_dci));
-    // Slot Context: route 0, speed, Context Entries = highest DCI of every
+    // Slot Context: route, speed, Context Entries = highest DCI of every
     // endpoint that should exist on this device (a composite device with two
-    // HID interfaces keeps both endpoint contexts), root port.
+    // HID interfaces keeps both endpoint contexts), root port, TT/hub bits.
     let s = ((1 + CTX_SLOT) * ctx_size) as u64;
-    write32(
-        va,
-        s + 0x00,
-        (speed << 20) | ((context_entries as u32) << 27),
-    );
-    write32(va, s + 0x04, (port_num as u32) << 16);
+    let d = slot_dwords(path, speed, is_hub, hub_ports, context_entries);
+    for (i, w) in d.iter().enumerate() {
+        write32(va, s + (i as u64) * 4, *w);
+    }
     // Endpoint Context (index = DCI): Interval exponent, CErr=3, EP type
     // Interrupt IN, max packet size, ring dequeue pointer with DCS=1, average
     // TRB length.
@@ -1955,6 +2095,26 @@ fn write_ep_input_context(
     write32(va, e + 0x08, ((ring_phys as u32) & !0xF) | 1);
     write32(va, e + 0x0C, (ring_phys >> 32) as u32);
     write32(va, e + 0x10, info.mps as u32);
+}
+
+/// Fill an Input Context that updates only the Slot Context of a hub: Hub
+/// bit + Number of Ports (bNbrPorts) so the controller can use the hub as a
+/// Transaction Translator for its full/low-speed downstream devices.
+fn write_hub_slot_context(
+    buf: &DmaBuffer,
+    ctx_size: usize,
+    path: &DevPath,
+    speed: u32,
+    hub_ports: u8,
+) {
+    let va = buf.virt_ptr() as u64;
+    write32(va, 0x00, 0);
+    write32(va, 0x04, 1 << CTX_SLOT);
+    let s = ((1 + CTX_SLOT) * ctx_size) as u64;
+    let d = slot_dwords(path, speed, true, hub_ports, 1);
+    for (i, w) in d.iter().enumerate() {
+        write32(va, s + (i as u64) * 4, *w);
+    }
 }
 
 /// Add one HID interrupt-IN endpoint context to its slot (Configure Endpoint
@@ -1988,8 +2148,10 @@ fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u6
         write_ep_input_context(
             &dev.in_ctx,
             ctx_size,
+            &dev.path,
             dev.speed,
-            dev.port_num,
+            dev.is_hub,
+            dev.hub_ports,
             info,
             ring_phys,
             interval,
@@ -2009,6 +2171,40 @@ fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u6
     )?;
     if comp.code != COMPLETION_SUCCESS {
         return Err(Error::hardware("xhci: Configure Endpoint command failed"));
+    }
+    Ok(())
+}
+
+/// Mark a slot as a hub in the controller's Slot Context (Configure Endpoint
+/// with only the Slot Context added).
+fn configure_hub_slot(ci: usize, slot_id: u8, hub_ports: u8) -> Result<()> {
+    let phys = {
+        let mut guard = CONTROLLERS.lock();
+        let c = guard
+            .get_mut(ci)
+            .ok_or(Error::missing("xhci: controller not initialised"))?;
+        let ctx_size = c.ctx_size;
+        let dev = c
+            .devices
+            .iter_mut()
+            .find(|d| d.slot_id == slot_id)
+            .ok_or(Error::missing("xhci: no such USB slot"))?;
+        dev.in_ctx.zero();
+        write_hub_slot_context(&dev.in_ctx, ctx_size, &dev.path, dev.speed, hub_ports);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        dev.in_ctx.phys()
+    };
+    let comp = send_command(
+        ci,
+        slot_id,
+        phys as u32,
+        (phys >> 32) as u32,
+        0,
+        TRB_CONFIGURE_ENDPOINT,
+        1_000_000,
+    )?;
+    if comp.code != COMPLETION_SUCCESS {
+        return Err(Error::hardware("xhci: Configure Endpoint (hub slot) command failed"));
     }
     Ok(())
 }
@@ -2286,7 +2482,7 @@ fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
 }
 
 /// Enable a slot, allocate its contexts + EP0 ring and issue Address Device.
-fn address_device(ci: usize, port_num: u8, speed: u32) -> Result<UsbDevice> {
+fn address_device(ci: usize, path: DevPath, speed: u32) -> Result<UsbDevice> {
     let slot_id = enable_slot(ci)?;
     let dev_ctx = DmaBuffer::alloc(1)?;
     dev_ctx.zero();
@@ -2316,7 +2512,7 @@ fn address_device(ci: usize, port_num: u8, speed: u32) -> Result<UsbDevice> {
         core::sync::atomic::fence(Ordering::SeqCst);
         c.ctx_size
     };
-    write_input_context(&in_ctx, ctx_size, speed, port_num, mps, ep0.phys);
+    write_input_context(&in_ctx, ctx_size, &path, speed, mps, ep0.phys);
     core::sync::atomic::fence(Ordering::SeqCst);
     let comp = send_command(
         ci,
@@ -2332,8 +2528,10 @@ fn address_device(ci: usize, port_num: u8, speed: u32) -> Result<UsbDevice> {
     }
     Ok(UsbDevice {
         slot_id,
-        port_num,
+        path,
         speed,
+        is_hub: false,
+        hub_ports: 0,
         _dev_ctx: dev_ctx,
         in_ctx,
         ep0,
@@ -2406,8 +2604,8 @@ fn update_ep0_mps(ci: usize, slot_id: u8, mps: u16) -> Result<()> {
         write_input_context(
             &dev.in_ctx,
             ctx_size,
+            &dev.path,
             dev.speed,
-            dev.port_num,
             mps,
             dev.ep0.phys,
         );
@@ -2528,11 +2726,39 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
     hids
 }
 
+/// What one `enumerate_device` call found: the number of USB devices
+/// addressed (the device itself plus anything behind it if it is a hub), the
+/// slot of the first device, and the usable HID interfaces to bring up.
+struct EnumOutcome {
+    slot: u8,
+    devices: usize,
+    hids: Vec<HidInterface>,
+}
+
+/// True when the configuration descriptor contains a hub-class interface
+/// (hubs normally declare class 0x09 at device level too).
+fn cfg_has_hub_interface(buf: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 2 <= buf.len() {
+        let blen = buf[off] as usize;
+        let btype = buf[off + 1];
+        if blen < 2 || off + blen > buf.len() {
+            break;
+        }
+        if btype == DESC_INTERFACE && blen >= 9 && buf[off + 5] == HUB_CLASS {
+            return true;
+        }
+        off += blen;
+    }
+    false
+}
+
 /// Enumerate one connected port: Address Device, read the device descriptor
 /// (8 -> 18 bytes), read the configuration descriptor (9 -> wTotalLength)
-/// and parse HID boot interfaces. Logs `[usb] dev ...` and `[usb] HID ...`.
-fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
-    let dev = address_device(ci, port_num, speed)?;
+/// and parse HID boot interfaces. Hubs are configured and their downstream
+/// ports enumerated recursively. Logs `[usb] dev ...` and `[usb] HID ...`.
+fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome> {
+    let dev = address_device(ci, path, speed)?;
     let slot_id = dev.slot_id;
     {
         let mut guard = CONTROLLERS.lock();
@@ -2639,6 +2865,11 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                 d.cfg_desc.extend_from_slice(&cfg[..n]);
             }
         }
+    }
+    // Hub-class device: configure it and enumerate the devices on its
+    // downstream ports (the HID loop below does not apply to hubs).
+    if desc[4] == HUB_CLASS || cfg_has_hub_interface(&cfg[..n]) {
+        return enumerate_hub(ci, slot_id, path, speed, desc[6], &cfg[..n]);
     }
     let hids = parse_config(slot_id, &cfg[..n]);
     let mut usable = Vec::new();
@@ -2932,7 +3163,256 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
             }
         }
     }
-    Ok(usable)
+    Ok(EnumOutcome {
+        slot: slot_id,
+        devices: 1,
+        hids: usable,
+    })
+}
+
+/// Standard hub class request setup packets (USB 2.0 11.24): GetPortStatus is
+/// a class IN request to the "other" recipient (0xA3), Set/ClearPortFeature
+/// are class OUT requests to the "other" recipient (0x23) with wValue =
+/// feature selector and wIndex = 1-based port number.
+fn hub_port_status_setup(port: u8) -> [u8; 8] {
+    [0xA3, HUB_REQ_GET_STATUS, 0, 0, port, 0, 4, 0]
+}
+
+fn hub_port_feature_setup(set: bool, port: u8, feature: u16) -> [u8; 8] {
+    [
+        0x23,
+        if set { HUB_REQ_SET_FEATURE } else { HUB_REQ_CLEAR_FEATURE },
+        feature as u8,
+        (feature >> 8) as u8,
+        port,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// GetPortStatus: returns (wPortStatus, wPortChange).
+fn hub_get_port_status(ci: usize, slot_id: u8, port: u8) -> Result<(u16, u16)> {
+    let mut buf = [0u8; 4];
+    let n = control_in(ci, slot_id, hub_port_status_setup(port), &mut buf, 200_000)?;
+    if n < 4 {
+        return Err(Error::corrupt("xhci: short hub port status"));
+    }
+    Ok((
+        u16::from_le_bytes([buf[0], buf[1]]),
+        u16::from_le_bytes([buf[2], buf[3]]),
+    ))
+}
+
+fn hub_set_port_feature(ci: usize, slot_id: u8, port: u8, feature: u16) -> Result<()> {
+    control_no_data(ci, slot_id, hub_port_feature_setup(true, port, feature), 200_000)
+}
+
+fn hub_clear_port_feature(ci: usize, slot_id: u8, port: u8, feature: u16) -> Result<()> {
+    control_no_data(ci, slot_id, hub_port_feature_setup(false, port, feature), 200_000)
+}
+
+/// Bring up a hub-class device and enumerate its downstream ports (USB 2.0
+/// chapter 11). USB 2.0 hubs are followed: a high-speed hub (single- or
+/// multi-TT, protocol 1/2) hands its full/low-speed downstream devices to the
+/// controller's Transaction Translator through the Slot Context TT fields,
+/// which is where a mouse behind a USB2 hub sits. SuperSpeed hubs use a
+/// different port status layout and are left alone (the hub itself is still
+/// registered and shown in the log).
+fn enumerate_hub(
+    ci: usize,
+    slot_id: u8,
+    path: DevPath,
+    speed: u32,
+    dev_protocol: u8,
+    cfg: &[u8],
+) -> Result<EnumOutcome> {
+    let mut devices = 1usize;
+    let mut hids: Vec<HidInterface> = Vec::new();
+    let proto_name = match dev_protocol {
+        0 => "full-speed",
+        1 => "high-speed single-TT",
+        2 => "high-speed multi-TT",
+        3 => "super-speed",
+        _ => "unknown",
+    };
+
+    // Hub descriptor: bNbrPorts, wHubCharacteristics, bPwrOn2PwrGood (2 ms).
+    let mut hd = [0u8; 16];
+    let setup = [
+        0xA0,
+        HUB_REQ_GET_DESCRIPTOR,
+        0x00,
+        DESC_HUB,
+        0,
+        0,
+        hd.len() as u8,
+        0,
+    ];
+    let n = match control_in(ci, slot_id, setup, &mut hd, 500_000) {
+        Ok(n) if n >= 7 && hd[1] == DESC_HUB => n,
+        Ok(_) => {
+            kprintln!("[usb] hub slot {}: bad hub descriptor", slot_id);
+            return Ok(EnumOutcome { slot: slot_id, devices, hids });
+        }
+        Err(e) => {
+            kprintln!("[usb] hub slot {}: hub descriptor read failed: {}", slot_id, e);
+            return Ok(EnumOutcome { slot: slot_id, devices, hids });
+        }
+    };
+    let _ = n;
+    let nports = hd[2];
+    let chars = u16::from_le_bytes([hd[3], hd[4]]);
+    let pwr_good = hd[5];
+    let cfg_value = cfg.get(5).copied().unwrap_or(1);
+    kprintln!(
+        "[usb] hub slot {}: {} port(s), char {:#06x}, power-on {} ms, {}",
+        slot_id,
+        nports,
+        chars,
+        pwr_good as u32 * 2,
+        proto_name
+    );
+
+    // Configure the hub, then mark the slot as a hub (Hub bit + Number of
+    // Ports) so the controller can use it as a Transaction Translator.
+    if let Err(e) = control_no_data(ci, slot_id, set_configuration_setup(cfg_value), 500_000) {
+        kprintln!("[usb] hub slot {}: SET_CONFIGURATION failed: {}", slot_id, e);
+        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+    }
+    {
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
+            if let Some(d) = c.devices.iter_mut().find(|d| d.slot_id == slot_id) {
+                d.configured = true;
+                d.is_hub = true;
+                d.hub_ports = nports;
+            }
+        }
+    }
+    if let Err(e) = configure_hub_slot(ci, slot_id, nports) {
+        kprintln!(
+            "[usb] hub slot {}: hub slot context update failed: {}",
+            slot_id,
+            e
+        );
+        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+    }
+
+    // Only USB 2.0 hubs are followed (high-speed hubs with a TT, and
+    // full-speed hubs). SuperSpeed hubs use a different port status layout
+    // and are left alone.
+    if (speed != 3 && speed != 1) || path.level > MAX_HUB_DEPTH {
+        kprintln!(
+            "[usb] hub slot {}: downstream ports skipped (speed {} level {} {})",
+            slot_id,
+            speed,
+            path.level,
+            proto_name
+        );
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
+            c.hubs.push(HubDiag {
+                slot_id,
+                ports: nports,
+                connected: Vec::new(),
+            });
+        }
+        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+    }
+
+    // Power the downstream ports unless the hub has no power switching
+    // (wHubCharacteristics bits 1:0: 0 = ganged, 1 = individual, 2 = none).
+    if chars & 0x3 != 2 {
+        for p in 1..=nports {
+            let _ = hub_set_port_feature(ci, slot_id, p, HUB_FEAT_POWER);
+        }
+    }
+    crate::task::thread::sleep_ms(pwr_good as u64 * 2 + 20);
+
+    let multi_tt = dev_protocol == 2;
+    let parent_hs = speed == 3;
+    let mut connected: Vec<(u8, u16, u8)> = Vec::new();
+    for p in 1..=nports {
+        // Clear a stale connect change latch before reading the status.
+        let _ = hub_clear_port_feature(ci, slot_id, p, HUB_FEAT_C_CONNECTION);
+        let Ok((status, _change)) = hub_get_port_status(ci, slot_id, p) else {
+            continue;
+        };
+        if status & HUB_PORT_CONNECTION == 0 {
+            continue;
+        }
+        // Reset the port and wait for the hub to report C_PORT_RESET.
+        let _ = hub_clear_port_feature(ci, slot_id, p, HUB_FEAT_C_RESET);
+        if let Err(e) = hub_set_port_feature(ci, slot_id, p, HUB_FEAT_RESET) {
+            kprintln!("[usb] hub slot {} port {}: reset request failed: {}", slot_id, p, e);
+            continue;
+        }
+        let mut last = (status, 0u16);
+        let done = device::wait_until(500_000, || match hub_get_port_status(ci, slot_id, p) {
+            Ok((s, c)) => {
+                last = (s, c);
+                c & HUB_C_RESET != 0
+            }
+            Err(_) => false,
+        });
+        let _ = hub_clear_port_feature(ci, slot_id, p, HUB_FEAT_C_RESET);
+        let (st, _ch) = hub_get_port_status(ci, slot_id, p).unwrap_or(last);
+        if !done || st & HUB_PORT_ENABLE == 0 {
+            kprintln!(
+                "[usb] hub slot {} port {}: reset failed (status {:#06x} change {:#06x})",
+                slot_id,
+                p,
+                st,
+                last.1
+            );
+            continue;
+        }
+        let child_speed = if st & HUB_PORT_HIGH_SPEED != 0 {
+            3
+        } else if st & HUB_PORT_LOW_SPEED != 0 {
+            2
+        } else {
+            1
+        };
+        let child = path.child(slot_id, p, parent_hs, multi_tt);
+        kprintln!(
+            "[usb] hub slot {} port {} connect ({}, route {:#x})",
+            slot_id,
+            p,
+            speed_name(child_speed),
+            child.route
+        );
+        match enumerate_device(ci, child, child_speed) {
+            Ok(out) => {
+                devices += out.devices;
+                hids.extend(out.hids);
+                connected.push((p, st, out.slot));
+            }
+            Err(e) => {
+                kprintln!(
+                    "[usb] hub slot {} port {} enumerate failed: {}",
+                    slot_id,
+                    p,
+                    e
+                );
+                connected.push((p, st, 0));
+            }
+        }
+    }
+    let mut guard = CONTROLLERS.lock();
+    if let Some(c) = guard.get_mut(ci) {
+        c.hubs.push(HubDiag {
+            slot_id,
+            ports: nports,
+            connected,
+        });
+    }
+    Ok(EnumOutcome {
+        slot: slot_id,
+        devices,
+        hids,
+    })
 }
 
 /// Remember a HID interface/endpoint that was not configured so `dump_input`
@@ -3029,8 +3509,61 @@ pub fn selftest() -> Result<()> {
             "xhci selftest: HID SET_PROTOCOL(report) setup packet mismatch",
         ));
     }
+    // Slot Context packing: root-port device, full-speed device behind a
+    // multi-TT high-speed hub, and a hub slot (Hub bit + Number of Ports).
+    let root = DevPath::root(3);
+    let d = slot_dwords(&root, 3, false, 0, 1);
+    if d[0] != (3 << 20) | (1 << 27) || d[1] != 3 << 16 || d[2] != 0 {
+        return Err(Error::internal("xhci selftest: root slot context mismatch"));
+    }
+    let hub_path = DevPath::root(1);
+    let child = hub_path.child(2, 1, true, true);
+    if child.route != 1
+        || child.root_port != 1
+        || child.level != 2
+        || child.hub_slot != 2
+        || child.hub_port != 1
+    {
+        return Err(Error::internal("xhci selftest: hub route path mismatch"));
+    }
+    let d = slot_dwords(&child, 1, false, 0, 3);
+    if d[0] != (1 | (1 << 20) | (1 << 25) | (3 << 27))
+        || d[1] != (1 << 16)
+        || d[2] != (2 | (1 << 8))
+    {
+        return Err(Error::internal("xhci selftest: TT slot context mismatch"));
+    }
+    // Child of a full-speed hub: route nibble still set, no TT fields.
+    let fs_child = DevPath::root(1).child(2, 1, false, false);
+    let d = slot_dwords(&fs_child, 1, false, 0, 3);
+    if d[0] != (1 | (1 << 20) | (3 << 27)) || d[2] != 0 {
+        return Err(Error::internal("xhci selftest: full-speed hub child slot context mismatch"));
+    }
+    let d = slot_dwords(&hub_path, 3, true, 4, 1);
+    if d[0] != ((3 << 20) | (1 << 26) | (1 << 27)) || d[1] != ((1 << 16) | (4 << 24)) || d[2] != 0
+    {
+        return Err(Error::internal("xhci selftest: hub slot context mismatch"));
+    }
+    let grandchild = child.child(3, 2, true, true);
+    if grandchild.route != 0x21 || grandchild.level != 3 {
+        return Err(Error::internal("xhci selftest: nested hub route mismatch"));
+    }
+    // Hub class request setup packets.
+    if hub_port_status_setup(3) != [0xA3, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00] {
+        return Err(Error::internal("xhci selftest: hub GetPortStatus setup mismatch"));
+    }
+    if hub_port_feature_setup(true, 2, HUB_FEAT_RESET)
+        != [0x23, 0x03, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]
+    {
+        return Err(Error::internal("xhci selftest: hub SetPortFeature setup mismatch"));
+    }
+    if hub_port_feature_setup(false, 1, HUB_FEAT_C_RESET)
+        != [0x23, 0x01, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00]
+    {
+        return Err(Error::internal("xhci selftest: hub ClearPortFeature setup mismatch"));
+    }
     kprintln!(
-        "[xhci] selftest ok (interval exponents, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
+        "[xhci] selftest ok (interval exponents, slot/route/TT packing, hub class packets, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
     );
     crate::report!("xhci.ep_selftest", "ok");
     Ok(())
@@ -3084,6 +3617,9 @@ struct DevDiag {
     subclass: u8,
     protocol: u8,
     name: String,
+    /// Parent hub slot/port (0:0 = directly on a root port).
+    hub_slot: u8,
+    hub_port: u8,
     cfg: String,
 }
 
@@ -3206,9 +3742,37 @@ pub fn dump_input() {
     let mut devs: Vec<DevDiag> = Vec::new();
     let mut list: Vec<EpDiag> = Vec::new();
     let mut skips: Vec<SkipDiag> = Vec::new();
+    let mut hubs: Vec<(usize, u8, u8, Vec<(u8, u16, u8)>)> = Vec::new();
+    let mut xhci_ports: Vec<(usize, usize, Vec<String>)> = Vec::new();
     {
         let guard = CONTROLLERS.lock();
         for (ci, c) in guard.iter().enumerate() {
+            // Live root-port state of this controller: shows a connected port
+            // that never produced a device (e.g. a device behind a hub or a
+            // port whose reset failed).
+            let mut ports: Vec<String> = Vec::new();
+            for p in 0..c.max_ports {
+                let sc = read32(c.op, OP_PORTSC + (p as u64) * 0x10);
+                let mut s = String::new();
+                if sc & PORTSC_CCS != 0 {
+                    let _ = write!(
+                        s,
+                        "p{}=C{}{}/s{}/l{}",
+                        p + 1,
+                        if sc & PORTSC_PED != 0 { 'E' } else { '-' },
+                        if sc & PORTSC_PP != 0 { 'P' } else { '-' },
+                        (sc >> PORTSC_SPEED_SHIFT) & 0xF,
+                        (sc >> PORTSC_PLS_SHIFT) & 0xF
+                    );
+                } else {
+                    let _ = write!(s, "p{}=---", p + 1);
+                }
+                ports.push(s);
+            }
+            xhci_ports.push((ci, c.max_ports, ports));
+            for h in c.hubs.iter() {
+                hubs.push((ci, h.slot_id, h.ports, h.connected.clone()));
+            }
             for d in c.devices.iter() {
                 devs.push(DevDiag {
                     ctrl: ci,
@@ -3219,6 +3783,8 @@ pub fn dump_input() {
                     subclass: d.dev_subclass,
                     protocol: d.dev_protocol,
                     name: d.product_name.clone(),
+                    hub_slot: d.path.hub_slot,
+                    hub_port: d.path.hub_port,
                     cfg: cfg_summary(&d.cfg_desc),
                 });
             }
@@ -3273,9 +3839,21 @@ pub fn dump_input() {
             }
         }
     }
+    for (ci, n, ports) in xhci_ports.iter() {
+        let mut s = String::new();
+        for p in ports.iter() {
+            s.push(' ');
+            s.push_str(p);
+        }
+        kprintln!("[input] xhci #{} ports {}:{}", ci, n, s);
+    }
     for d in devs.iter() {
+        let mut via = String::new();
+        if d.hub_slot != 0 {
+            let _ = write!(via, " via hub {}:{}", d.hub_slot, d.hub_port);
+        }
         kprintln!(
-            "[input] usb dev #{} slot {} {:04x}:{:04x} {:02x}:{:02x}:{:02x} \"{}\"{}",
+            "[input] usb dev #{} slot {} {:04x}:{:04x} {:02x}:{:02x}:{:02x} \"{}\"{}{}",
             d.ctrl,
             d.slot_id,
             d.vendor,
@@ -3284,7 +3862,38 @@ pub fn dump_input() {
             d.subclass,
             d.protocol,
             d.name,
+            via,
             d.cfg
+        );
+    }
+    for (ci, slot, ports, connected) in hubs.iter() {
+        let mut s = String::new();
+        for (p, st, child) in connected.iter() {
+            let spd = if st & HUB_PORT_HIGH_SPEED != 0 {
+                "high"
+            } else if st & HUB_PORT_LOW_SPEED != 0 {
+                "low"
+            } else {
+                "full"
+            };
+            let _ = write!(
+                s,
+                " p{} {}/{}->slot {}",
+                p,
+                if st & HUB_PORT_ENABLE != 0 { "en" } else { "dis" },
+                spd,
+                child
+            );
+        }
+        if s.is_empty() {
+            s.push_str(" none");
+        }
+        kprintln!(
+            "[input] usb hub #{} slot {} {} port(s):{}",
+            ci,
+            slot,
+            ports,
+            s
         );
     }
     for e in list.iter() {
