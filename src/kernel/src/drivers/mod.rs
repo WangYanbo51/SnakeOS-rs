@@ -11,6 +11,9 @@
 
 pub mod ahci;
 pub mod device;
+/// QEMU `edu` test device: development-only (self-tests and DMA round-trips),
+/// never registered in production builds.
+#[cfg(feature = "selftest")]
 pub mod edu;
 pub mod nvme;
 pub mod pci;
@@ -20,6 +23,7 @@ use crate::error::Result;
 
 /// Register every built-in driver (names must be unique in the registry).
 pub fn register_all() -> Result<()> {
+    #[cfg(feature = "selftest")]
     device::register_driver(edu::DRIVER)?;
     device::register_driver(nvme::DRIVER)?;
     device::register_driver(ahci::DRIVER)?;
@@ -30,6 +34,7 @@ pub fn register_all() -> Result<()> {
 /// Device-level self-test: MSI delivery through QEMU `edu`, MSI-X table
 /// programming on the first unbound MSI-X capable device, plus the xHCI
 /// protocol-helper checks (interval exponents, HID setup packets).
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     edu::selftest()?;
     xhci::selftest()

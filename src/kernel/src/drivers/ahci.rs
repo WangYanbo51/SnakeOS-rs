@@ -677,14 +677,6 @@ pub fn init() -> Result<()> {
     {
         selftest(idx)?;
     }
-    #[cfg(not(feature = "selftest"))]
-    {
-        let _ = idx;
-        crate::report!("ahci.read", "skipped");
-        crate::report!("ahci.write", "skipped");
-        crate::report!("ahci.flush", "skipped");
-        crate::report!("ahci.selftest", "skipped");
-    }
     Ok(())
 }
 

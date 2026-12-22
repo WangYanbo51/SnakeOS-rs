@@ -21,7 +21,7 @@ SnakeOS-rs
 │  │             fs/（block/block_cache/partition/vfs/fat32/runtime）
 │  │             input/（PS/2 + USB HID 统一输入核心）
 │  │             mm/（mem/heap/dma） task/（thread/sync/time） ui/（gfx/console/demo_host）
-│  │             serial.rs、entry.rs、error.rs、main.rs
+│  │             serial.rs、entry.rs、error.rs、diag.rs（启动/运行期诊断汇总）、main.rs
 │  └─ demo/      与内核解耦的演示程序 crate（snake-demo，只依赖 Host/Canvas trait）
 ├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线）、run-qemu.py（打包 + 启动 + 截图 + 断言）
 ├─ tools/        mkfat.py（纯 Python FAT12/FAT16/FAT32 镜像生成）、mkdisk.py（GPT/MBR 数据盘）、mkbios.py（组装 BIOS stage2 镜像）、mkiso.py（纯 Python ISO-9660 + El Torito + hybrid MBR/GPT）、ppm2png.py、gen_font.py、fetch_qemu.py、fonts/
@@ -87,7 +87,7 @@ python scripts\run-qemu.py --keys
 `scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 跳过 cargo，`-Timeout 45` 调超时）：
 
 - 构建前先跑 **layering guard**：扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录，不得出现 `crate::ui`，`input/` 不得出现 `crate::drivers`，违反立即 FAIL（见 `docs/DESIGN.md` C-LAYER-1）；
-- 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest`）；
+- 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest,disk-write`：自测与写盘是两个正交特性）；
 - 依次跑 **15 条 QEMU 链路**并逐项断言（断言数据只取 `report.json` 的 key/value、退出码、解码事件与截图差，不断言自由日志文案）：
   1. `uefi-disk`：UEFI 磁盘（OVMF + virtio-blk），legacy PIC/PIT
   2. `uefi-iso`：UEFI 光盘（OVMF + CD-ROM），APIC-only + x2APIC
@@ -103,7 +103,7 @@ python scripts\run-qemu.py --keys
 - 另加 2 条 ACPI 动作：`acpi-poweroff` 与 `acpi-reboot`（APIC-only 后端，验证 `post_action` 关机/复位路径）；
 - 日志、截图与 `report.json` 保存在 `build\baseline\`（`summary.txt` 记录 commit 与结果）；任何一项失败脚本以非 0 退出。
 
-`selftest` 构建只用于回归（一次性 QEMU 测试盘，可写）；生产构建（`scripts\make-iso.ps1`，不带 `selftest`）只初始化、不跑自测，运行时文件系统严格只读（见下文“已知边界”与 `docs/REVIEW.md` P0-2）。
+`selftest` 构建只用于回归（一次性 QEMU 测试盘，可写）；生产构建（`scripts\make-iso.ps1`，不带 `selftest`/`disk-write`）只初始化、不跑自测，运行时文件系统严格只读（见下文“已知边界”与 `docs/REVIEW.md` P0-2）。
 
 ## 双引导 hybrid ISO（`build/SnakeOS.iso`）
 
@@ -187,7 +187,7 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 ## 已知边界 / 下一步
 
 - 单核、ring 0，无 SMP、用户态、系统调用与 POSIX 兼容层；`snake-demo` 与内核同地址空间链接，`ui/demo_host.rs` 是待用户态落地后替换的临时适配层（`docs/REVIEW.md` P2-5）。
-- 生产构建（`make-iso.ps1`，无 `selftest`）严格只读：不写盘、不 flush，demo 经 `Host::fs_writable()` 跳过写尝试；但写盘开关目前由 `WRITE_ENABLED = cfg!(feature = "selftest")` 间接决定（`docs/REVIEW.md` P0-2，计划拆为独立策略）。
+- 生产构建（`make-iso.ps1`，无特性）严格只读：不写盘、不 flush，demo 经 `Host::fs_writable()` 跳过写尝试；写盘策略由独立 `disk-write` feature 控制（`WRITE_ENABLED = cfg!(feature = "disk-write")`），与 `selftest` 正交（`docs/REVIEW.md` P0-2 已部分修复：`edu` 与各驱动自测入口已 `cfg(feature = "selftest")`，诊断收敛到 `diag.rs`；剩余 crate 级 `allow(dead_code)` 与生产诊断输出）。
 - 存储：FAT32 仅 512 字节扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1；只挂载首个 FAT32 卷且不卸载（`Box::leak`，P1-2/P1-6）；MBR 仅扫描 4 个主分区，扩展分区/EBR 链不支持（P2-7）；文件时间戳固定（P3-1）。
 - BIOS 路径：stage2 仅处理前 4 GiB E820 区间；VBE 仅支持 32bpp direct-color 线性帧缓冲；内核镜像从 ISO-9660 流式读取，不再受低内存暂存上限限制。
 - 输入：键码模型只有 `Up/Down/Left/Right/Enter/F1`（无修饰键、LED 与完整 usage 表，P3-6）；USB Hub 最深 3 级，SuperSpeed Hub 下游端口跳过；无 HIDI2C 触控板与 USB 大容量存储驱动（后者仅枚举）。

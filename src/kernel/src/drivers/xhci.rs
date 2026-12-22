@@ -267,6 +267,9 @@ static IR0_BASE: [AtomicU64; MAX_CONTROLLERS] =
 /// Set by the ISR, cleared by the thread-context event consumer.
 static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Set when a HID endpoint records a new raw sample, so `dump_new_samples`
+/// can skip the controller lock when there is nothing to print.
+static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Result of one command TRB: completion code + Slot ID from the event.
 #[derive(Clone, Copy)]
@@ -953,7 +956,6 @@ pub fn init() -> Result<()> {
     crate::report!("xhci.reset", "ok");
     crate::report!("xhci.state", "running");
     crate::report!("xhci.noop", "ok");
-    crate::report!("xhci.selftest", "ok");
     crate::report!("usb.devices", "{}", devices);
     crate::report!("usb.hid", "{}", hid);
     crate::report!("usb.kbd", "{}", kbd);
@@ -1642,6 +1644,7 @@ impl Controller {
                 ep.sample_len[slot] = n as u8;
                 ep.sample_actual[slot] = actual.min(255) as u8;
                 ep.sample_n += 1;
+                SAMPLE_PENDING.store(true, Ordering::Relaxed);
             }
             match &mut ep.decoder {
                 HidDecoder::Keyboard(kbd) => {
@@ -3477,6 +3480,7 @@ pub fn poll() -> usize {
 
 /// Development self-test for the stage 5d protocol helpers (pure, no
 /// hardware): endpoint interval exponents and the control setup packets.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     // High speed bInterval 7 -> 2^6 = 64 microframes (8 ms); full speed
     // bInterval 10 -> 80 microframes rounded down to 2^6; low speed 1 -> 8.
@@ -3565,13 +3569,14 @@ pub fn selftest() -> Result<()> {
     kprintln!(
         "[xhci] selftest ok (interval exponents, slot/route/TT packing, hub class packets, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
     );
+    crate::report!("xhci.selftest", "ok");
     crate::report!("xhci.ep_selftest", "ok");
     Ok(())
 }
 
 /// Aggregate endpoint readiness across controllers for the boot-screen input
 /// summary: (configured endpoints, any keyboard, any mouse/pointer).
-pub fn ready_summary() -> (usize, bool, bool) {
+pub(crate) fn ready_summary() -> (usize, bool, bool) {
     let guard = CONTROLLERS.lock();
     let mut configured = 0usize;
     let mut kbd = false;
@@ -3738,7 +3743,7 @@ fn cfg_summary(cfg: &[u8]) -> String {
 /// configured endpoint, the decoded report-map layouts and the raw report
 /// descriptor hex. Printed near the end of boot so it stays visible instead
 /// of scrolling away with the enumeration logs.
-pub fn dump_input() {
+pub(crate) fn dump_input() {
     let mut devs: Vec<DevDiag> = Vec::new();
     let mut list: Vec<EpDiag> = Vec::new();
     let mut skips: Vec<SkipDiag> = Vec::new();
@@ -4010,7 +4015,11 @@ pub fn dump_input() {
 /// Print any raw HID reports sampled since the last call (first reports per
 /// endpoint, pointer-collection reports preferred). Lets the boot console
 /// (also in the demo, via F1) show what a mouse endpoint actually sends.
-pub fn dump_new_samples() {
+/// Cheap when nothing new arrived: one atomic swap, no controller lock.
+pub(crate) fn dump_new_samples() {
+    if !SAMPLE_PENDING.swap(false, Ordering::Relaxed) {
+        return;
+    }
     let mut rows: Vec<(u8, u8, usize, u8, u8, u8, [u8; 16], u32, u32)> = Vec::new();
     {
         let mut guard = CONTROLLERS.lock();

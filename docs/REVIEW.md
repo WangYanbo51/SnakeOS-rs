@@ -53,12 +53,12 @@
 ### P0-1 模块依赖图存在环，日志宏绕过分层守卫
 
 **问题**
-`docs/DESIGN.md`（v0.2 C-LAYER-1）已不再声称依赖图是 DAG，而是承认“部分强制”并列出 `arch↔mm`、`arch↔task`、`arch↔input`、`mm→drivers` 四个环；但 `scripts/check.ps1` 的 layering guard 只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录里的字面量 `crate::ui` 与 `input/` 里的 `crate::drivers`，不扫描 `serial.rs`/`main.rs`，也查不出宏展开与 `use crate::{...}` 花括号导入。实际情况：
+`docs/DESIGN.md`（v0.2 C-LAYER-1）已不再声称依赖图是 DAG，而是承认“部分强制”并列出 `arch↔mm`、`arch↔task`、`arch↔input` 三个常驻环（`mm→drivers` 仅在 `selftest` 构建存在）；但 `scripts/check.ps1` 的 layering guard 只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录里的字面量 `crate::ui` 与 `input/` 里的 `crate::drivers`，不扫描 `serial.rs`/`diag.rs`/`main.rs`，也查不出宏展开与 `use crate::{...}` 花括号导入。实际情况：
 
 - `arch ↔ mm`：`arch/{paging,vmem,acpi}.rs` 接收 `mm::mem::PhysAllocator`（`arch/paging.rs:32`、`arch/vmem.rs:28`、`arch/acpi.rs:22`）；`mm/{heap,mem}.rs` 又使用 `arch::cpu`、`arch::paging::phys_to_virt`（`mm/heap.rs:24,27`、`mm/mem.rs:131`）。
 - `arch ↔ task`：`arch/interrupts.rs` 使用 `task::sync::SpinLock`、`task::time`（`arch/interrupts.rs:35-36`），并直接调用 `task::thread::on_tick`、`preempt_point`（`arch/interrupts.rs:294,467`）；`task/{thread,sync,time}.rs` 使用 `arch::{cpu,paging,vmem,apic}`（`task/thread.rs:52-57`、`task/sync.rs:31`、`task/time.rs:16-17`）。
 - `arch ↔ input`：`arch/interrupts.rs:34` 引入 `crate::input` 并调用 `input::init/on_irq/on_mouse_irq`；`input/mod.rs:47` 使用 `arch::cpu::{inb,outb}` 与 `irq_save`。
-- `mm → drivers`：`mm/dma.rs:355` 调用 `drivers::edu::dma_selftest()`；`dma::selftest()` 函数本身没有 `cfg` 门控，只是调用点被 `selftest!` 宏吞掉，因此这条编译依赖在生产构建也存在，与 `drivers → mm` 构成环。
+- `mm → drivers`（仅 `selftest` 构建）：`mm/dma.rs` 的 `selftest()` 调用 `drivers::edu::dma_selftest()`；该函数现已随 `dma::selftest()` 的 `#[cfg(feature = "selftest")]` 门控只存在于自测构建，生产构建不再有这条边。
 
 更隐蔽的是**日志宏是绕过守卫的依赖通道**：`kprintln!`/`report!` 定义在 `src/kernel/src/main.rs:64-109`，展开后引用 `$crate::ui::console::ConsoleWriter`。因此 `arch/mm/task/fs/drivers/input` 全部在编译期依赖 `ui`，而 `scripts/check.ps1:173-193` 只 grep 字面量 `crate::ui`，永远查不出宏展开后的依赖。全仓库共有 351 处 `report!`、242 处 `kprintln!/kprint!`，分布在所有层（drivers 140 处 `report!`、fs 69、arch 57、main 39…）。
 
@@ -75,6 +75,8 @@
 3. 守卫改为检查真实依赖闭包：至少同时扫描 `$crate::` 展开结果和 `use crate::{...}` 花括号导入，或直接用 `cargo-modules`/自写脚本对 `mod` 依赖建图查环。
 
 ### P0-2 测试特性与生产安全策略、生产行为耦合，诊断与测试设施留在产品路径
+
+**状态（2026-12-22）**：部分修复。写盘策略已拆为独立 `disk-write` feature（`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`；`check.ps1` 用 `--features selftest,disk-write`，单独打开 `selftest` 仍只读）；`edu` 模块与注册、`drivers::selftest`、`xhci::selftest`、`dma::selftest`、`runtime::selftest_api` 均 `#[cfg(feature = "selftest")]`；`ahci`/`nvme` 的非 selftest `skipped` 分支已删除；`xhci.selftest` 报告键从 `init()` 移入 `selftest()`；诊断收敛到顶层 `diag.rs`（`main`/`demo_host` 不再直调 `xhci::dump_*` 或 `input::ps2_*`，7 个 `ps2_*` accessor 收为 `pub(crate)`，`dump_new_samples` 加 `SAMPLE_PENDING` 原子门，空闲帧不再锁控制器）。剩余：crate 级 `allow(dead_code)` 仍在（移除后约 216 条 selftest-only 死代码告警），`diag` 汇总与诊断计数器仍在生产构建。以下为基线记录。
 
 **问题**
 - **只读安全策略由测试特性决定**：`fs/runtime.rs:43` 的 `pub const WRITE_ENABLED: bool = cfg!(feature = "selftest");`。生产构建“不写盘”这一真机安全策略不是独立配置项，而是绑在 `selftest` 上；为回归或调试在生产镜像打开 `selftest` 就会同时变成可写盘。
@@ -411,7 +413,7 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 ## 建议的修复顺序
 
 1. **P0-1** 日志/报告从 `ui` 解耦 + 加固 layering guard（成本低，止住结构继续劣化）。
-2. **P0-2** `WRITE_ENABLED` 与 `selftest` 解耦，诊断钩子与 `edu` 纳入 feature 门控。
+2. **P0-2** `WRITE_ENABLED` 与 `selftest` 解耦，诊断钩子与 `edu` 纳入 feature 门控（部分完成：写盘策略拆为 `disk-write`、`edu`/自测入口门控、诊断收敛到 `diag`；剩余 crate 级 `allow(dead_code)`）。
 3. **P1-1、P1-2** 拆 `heap::with_phys` 的共享 `&mut Heap`；理清 `Gfx`/console 所有权，去掉 `Box::leak`。
 4. **P0-4** 拆 `xhci.rs`、`input/mod.rs`，把 `diag`/`selftest` 移出产品文件。
 5. **P0-3** 收敛全局状态：先 `acpi::info()`、`console::CONSOLE`、`input::RING`，再 `device`/`block`/`runtime` 注册表。

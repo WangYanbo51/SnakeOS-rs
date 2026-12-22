@@ -21,11 +21,14 @@
 
 #![no_std]
 #![no_main]
+// TODO(REVIEW P0-2/P0-4): crate-wide silence hides real dead code; selftest-only
+// items should be cfg-gated so this can be removed and warnings become a signal.
 #![cfg_attr(not(feature = "selftest"), allow(dead_code))]
 
 extern crate alloc;
 
 mod arch;
+mod diag;
 mod drivers;
 mod entry;
 mod error;
@@ -440,43 +443,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
-    let (ps2_irq, ps2_kbd, ps2_mouse) = crate::input::ps2_status();
-    let (usb_ep, usb_kbd, usb_mouse) = crate::drivers::xhci::ready_summary();
-    kprintln!(
-        "[input] ready: PS/2 irq {} scan-ack {} mouse {}; USB endpoints {} (keyboard {}, mouse {})",
-        u8::from(ps2_irq),
-        u8::from(ps2_kbd),
-        u8::from(ps2_mouse),
-        usb_ep,
-        u8::from(usb_kbd),
-        u8::from(usb_mouse)
-    );
-    // Persistent diagnostics at the bottom of the boot screen (the earlier
-    // init lines scroll away): 8042 status/command byte and the IOAPIC GSI
-    // used for ISA IRQ1, then one line per USB HID endpoint describing its
-    // decoder and report map.
-    let (cmd_before, cmd_want, cmd_after) = crate::input::ps2_cmd_debug();
-    let ps2_st = crate::input::ps2_port_status();
-    let (gsi_kbd, gsi_flags) = acpi.isa_gsi(1);
-    let (cb, cw, ca) = (
-        cmd_before.unwrap_or(0xFF),
-        cmd_want.unwrap_or(0xFF),
-        cmd_after.unwrap_or(0xFF),
-    );
-    let cmd_ok = cmd_before.is_some() && cmd_after.is_some() && cmd_after == cmd_want;
-    kprintln!(
-        "[input] ps2: 8042 status {:#04x}, cmd {:#04x} -> {:#04x} -> readback {:#04x} ({}), ISA IRQ1 -> GSI{} flags {:#06x}, x2apic {} lapic id {}",
-        ps2_st,
-        cb,
-        cw,
-        ca,
-        if cmd_ok { "ok" } else { "mismatch" },
-        gsi_kbd,
-        gsi_flags,
-        u8::from(crate::arch::apic::x2apic_enabled()),
-        crate::arch::apic::lapic_id()
-    );
-    crate::drivers::xhci::dump_input();
+    diag::boot_summary(acpi);
     kprintln!();
     kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
     wait_for_demo();
@@ -495,45 +462,17 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 /// move a software pointer over the console so pointer input can be checked
 /// without entering the demo.
 fn wait_for_demo() {
-    let mut ps2_seen = false;
-    let mut ps2_poll_seen = false;
     let mut mouse_seen = false;
     let mut abs_seen = false;
     loop {
         // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
         crate::input::poll_ps2();
-        // One-shot diagnostic: show on the console as soon as the PS/2
-        // keyboard actually delivers a byte to IRQ1 (and which scancode),
-        // so a machine where the built-in keyboard fails can be diagnosed
-        // from the boot screen alone.
-        if !ps2_seen {
-            let hits = crate::input::ps2_irq_hits();
-            if hits > 0 {
-                ps2_seen = true;
-                if let Some(byte) = crate::input::ps2_first_byte() {
-                    kprintln!(
-                        "[input] PS/2 IRQ1 active: {} byte(s), first scancode {:#04x}",
-                        hits,
-                        byte
-                    );
-                }
-            }
-        }
-        if !ps2_poll_seen {
-            let hits = crate::input::ps2_poll_hits();
-            if hits > 0 {
-                ps2_poll_seen = true;
-                if let Some(byte) = crate::input::ps2_poll_first() {
-                    kprintln!(
-                        "[input] PS/2 data via polling (IRQ1 not delivered): {} byte(s), first scancode {:#04x}",
-                        hits,
-                        byte
-                    );
-                }
-            }
-        }
+        // One-shot boot-console diagnostics: show PS/2 bytes arriving on
+        // IRQ1 or only via polling, so a machine whose built-in keyboard
+        // fails can be diagnosed from the boot screen alone.
+        crate::diag::watch_ps2();
         crate::drivers::poll();
-        crate::drivers::xhci::dump_new_samples();
+        crate::diag::poll();
         while let Some(ev) = crate::input::pop() {
             match ev {
                 crate::input::InputEvent::Key(k) => {

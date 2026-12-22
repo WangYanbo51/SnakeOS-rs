@@ -752,14 +752,6 @@ pub fn init() -> Result<()> {
     {
         selftest(idx)?;
     }
-    #[cfg(not(feature = "selftest"))]
-    {
-        let _ = idx;
-        crate::report!("nvme.read", "skipped");
-        crate::report!("nvme.write", "skipped");
-        crate::report!("nvme.flush", "skipped");
-        crate::report!("nvme.selftest", "skipped");
-    }
     Ok(())
 }
 

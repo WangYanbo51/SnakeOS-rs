@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use boot_abi::PAGE_SIZE;
 
 use crate::mm::heap;
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::mm::mem::DmaRegion;
 use crate::error::{Error, Result};
@@ -209,6 +210,7 @@ fn free_pages() -> Result<usize> {
 
 /// Exercise the DMA buffer API, scatter lists and a real device DMA transfer.
 /// Runs with interrupts enabled (uses blocking waits); logs on success.
+#[cfg(feature = "selftest")]
 pub fn selftest() -> Result<()> {
     let baseline = free_pages()?;
     let baseline_live = live_buffers();

@@ -13,6 +13,10 @@ bench = false
 # Development-only self-tests. Off in production builds: boot only initialises,
 # and `check.ps1` enables this feature to exercise the invariant checks.
 selftest = []
+# Write policy for the runtime filesystem, independent of `selftest`: only
+# builds with this feature may write to / flush the mounted volume. Production
+# (real-hardware) builds enable neither feature and stay strictly read-only.
+disk-write = []
 
 [dependencies]
 boot-abi = { path = "../boot-abi" }

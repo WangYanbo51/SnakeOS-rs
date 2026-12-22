@@ -4,12 +4,14 @@ param(
 )
 # One-command baseline regression for SnakeOS-rs.
 #
-# Builds loader + kernel (kernel with `--features selftest`, so the
+# Builds loader + kernel (kernel with `--features selftest,disk-write`, so the
 # development self-tests run and emit `[report] key=value` lines), boots
 # every mode under QEMU and asserts on the structured report written by
-# `scripts/run-qemu.py` to `build\report.json`. The selftest build is the only
-# one allowed to write disks (disposable QEMU test images); production builds
-# (`scripts\make-iso.ps1`) mount FAT32 read-only and never write or flush.
+# `scripts/run-qemu.py` to `build\report.json`. The write policy is the
+# independent `disk-write` feature, orthogonal to `selftest`: only this
+# regression build writes disks (disposable QEMU test images), while
+# production builds (`scripts\make-iso.ps1`, no features) mount FAT32
+# read-only and never write or flush.
 #
 # The contract checked here is `[report] key=value` data (parsed into JSON and
 # compared by key/value), plus QEMU/runner exit codes, decoded key events and
@@ -195,9 +197,9 @@ try {
         Write-Host "[baseline] building snake-loader (x86_64-unknown-uefi)..."
         $b1 = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "build-loader.log") `
             -Arguments @("build", "--release", "-p", "snake-loader", "--target", "x86_64-unknown-uefi")
-        Write-Host "[baseline] building snake-kernel (x86_64-unknown-none, --features selftest)..."
+        Write-Host "[baseline] building snake-kernel (x86_64-unknown-none, --features selftest,disk-write)..."
         $b2 = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "build-kernel.log") `
-            -Arguments @("build", "--release", "-p", "snake-kernel", "--target", "x86_64-unknown-none", "--features", "selftest")
+            -Arguments @("build", "--release", "-p", "snake-kernel", "--target", "x86_64-unknown-none", "--features", "selftest,disk-write")
         if ($b1.ExitCode -ne 0 -or $b2.ExitCode -ne 0) {
             Write-Host "[baseline] FAIL: build failed (loader exit $($b1.ExitCode), kernel exit $($b2.ExitCode))"
             if ($b1.ExitCode -ne 0) {
@@ -523,7 +525,7 @@ try {
             ((Rep $rep "vfs.path") -eq "ok" -and (Rep $rep "vfs.mount") -eq "ok" -and (Rep $rep "vfs.io") -eq "ok" -and (Rep $rep "vfs.dir") -eq "ok" -and (Rep $rep "vfs.partition") -eq "ok" -and (Rep $rep "vfs.selftest") -eq "ok")
         Add-Check $checks "fat32: BPB/FSInfo/chain/IO/dir/VFS self-test on in-memory volume" `
             ((Rep $rep "fs.bpb") -eq "ok" -and (Rep $rep "fs.chain") -eq "ok" -and (Rep $rep "fs.io") -eq "ok" -and (Rep $rep "fs.dir") -eq "ok" -and (Rep $rep "fs.vfs") -eq "ok" -and (Rep $rep "fs.selftest") -eq "ok")
-        Add-Check $checks "fs: runtime write policy = read-write (selftest build; production build is read-only)" `
+        Add-Check $checks "fs: runtime write policy = read-write (selftest+disk-write build; production build is read-only)" `
             ((Rep $rep "fs.runtime.mode") -eq "read-write")
         if (-not $mode.Nvme -and -not $mode.Sata -and -not $mode.HddIso) {
             Add-Check $checks "partition: no data disk attached -> 0 devices, scheme none" `

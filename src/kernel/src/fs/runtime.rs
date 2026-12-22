@@ -15,9 +15,12 @@
 //! **Write policy:** production (real-hardware) builds are strictly read-only
 //! (`WRITE_ENABLED = false`): mounting, reading and listing work, but every
 //! mutating call is rejected before touching the disk and the mount path does
-//! not even issue a device flush. Only the development `selftest` build (used
-//! by `scripts/check.ps1` against disposable QEMU disk images) may write.
-//! Callers can query [`writable`] to skip write attempts altogether.
+//! not even issue a device flush. Writes are enabled by the independent
+//! `disk-write` feature, orthogonal to `selftest`: regression builds enable
+//! both (`--features selftest,disk-write`, used by `scripts/check.ps1` against
+//! disposable QEMU disk images), while turning on `selftest` alone does not
+//! make the volume writable. Callers can query [`writable`] to skip write
+//! attempts altogether.
 //!
 //! All calls run from thread context with interrupts enabled (the block
 //! registry and the mount slot both use blocking mutexes). With no FAT32
@@ -39,8 +42,9 @@ use crate::task::sync::Mutex;
 /// Whether this build may write to the mounted volume.
 ///
 /// `false` in production builds (real-hardware safety: no disk writes, at
-/// most reads), `true` only when the development `selftest` feature is on.
-pub const WRITE_ENABLED: bool = cfg!(feature = "selftest");
+/// most reads), `true` only when the independent `disk-write` feature is on.
+/// The `selftest` feature alone never changes this policy.
+pub const WRITE_ENABLED: bool = cfg!(feature = "disk-write");
 
 /// Whether write operations are compiled in for this build.
 pub fn writable() -> bool {
@@ -371,15 +375,9 @@ pub fn exists(path: &str) -> bool {
 /// Exercise the runtime API against the mounted volume (selftest builds):
 /// read the fixture `HELLO.TXT`, then write/stat/read/list/unlink a 700-byte
 /// file through the same functions the demo uses.
+#[cfg(feature = "selftest")]
 pub fn selftest_api() -> Result<()> {
-    #[cfg(feature = "selftest")]
-    {
-        api_impl::run()
-    }
-    #[cfg(not(feature = "selftest"))]
-    {
-        Ok(())
-    }
+    api_impl::run()
 }
 
 #[cfg(feature = "selftest")]

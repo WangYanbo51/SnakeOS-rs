@@ -1081,7 +1081,7 @@ static PS2_CMD_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
 static PS2_CMD_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// (irq routed, keyboard scan-enable acknowledged, PS/2 mouse answered).
-pub fn ps2_status() -> (bool, bool, bool) {
+pub(crate) fn ps2_status() -> (bool, bool, bool) {
     (
         PS2_IRQ_OK.load(Ordering::Relaxed),
         PS2_KBD_ACK.load(Ordering::Relaxed),
@@ -1090,12 +1090,12 @@ pub fn ps2_status() -> (bool, bool, bool) {
 }
 
 /// Number of port-1 bytes handled by the PS/2 keyboard IRQ handler.
-pub fn ps2_irq_hits() -> u32 {
+pub(crate) fn ps2_irq_hits() -> u32 {
     PS2_IRQ_HITS.load(Ordering::Relaxed)
 }
 
 /// First raw scancode byte received on IRQ1, if any.
-pub fn ps2_first_byte() -> Option<u8> {
+pub(crate) fn ps2_first_byte() -> Option<u8> {
     let v = PS2_FIRST_BYTE.load(Ordering::Relaxed);
     if v == u32::MAX {
         None
@@ -1105,12 +1105,12 @@ pub fn ps2_first_byte() -> Option<u8> {
 }
 
 /// Number of port-1 bytes read by `poll_ps2()` (no IRQ1 delivered for them).
-pub fn ps2_poll_hits() -> u32 {
+pub(crate) fn ps2_poll_hits() -> u32 {
     PS2_POLL_HITS.load(Ordering::Relaxed)
 }
 
 /// First raw scancode byte read by polling, if any.
-pub fn ps2_poll_first() -> Option<u8> {
+pub(crate) fn ps2_poll_first() -> Option<u8> {
     let v = PS2_POLL_FIRST.load(Ordering::Relaxed);
     if v == u32::MAX {
         None
@@ -1128,7 +1128,7 @@ fn opt_u8(v: u32) -> Option<u8> {
 }
 
 /// 8042 command-byte diagnostics: (read before, wanted, read back).
-pub fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
+pub(crate) fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
     (
         opt_u8(PS2_CMD_BEFORE.load(Ordering::Relaxed)),
         opt_u8(PS2_CMD_WANT.load(Ordering::Relaxed)),
@@ -1137,7 +1137,7 @@ pub fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
 }
 
 /// Current 8042 status register (port 0x64), for boot-screen diagnostics.
-pub fn ps2_port_status() -> u8 {
+pub(crate) fn ps2_port_status() -> u8 {
     // SAFETY: port I/O in ring 0.
     unsafe { inb(KB_STATUS) }
 }

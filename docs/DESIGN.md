@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf`（2026-12-22 文档同步提交未改代码）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-2 首批修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -64,10 +64,10 @@
 | 反目标 | 检验方式 | 现状 |
 | --- | --- | --- |
 | 不在 `ExitBootServices` 后调用固件服务，不借固件栈/页表 | 评审约定（可补“内核源码不得出现 0x510/0x511”grep） | 符合，未自动检查 |
-| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | **违反**：`ps2_*` 诊断接口、`edu` 无条件注册（P0-2） |
+| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 部分：`edu` 与自测入口已 `cfg(feature = "selftest")` 门控；诊断汇总 `diag` 仍在产品路径（P0-2） |
 | 不静默降级、不吞错 | `error::Kind` 分支评审；ACPI 失败逐条记录 | 部分：`let _ =`/`unwrap_or` 未审计（P2-4） |
 | 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | **违反**：`Host` 含文件服务与 `[report]` 回调（P2-5） |
-| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测不编译不运行；诊断接口与 `edu` 仍留在产品路径 → P0-2） |
+| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测与 `edu` 不编译不运行；诊断汇总 `diag` 仍在产品路径 → P0-2） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
 | 不在中断里打印、绘制或分配 | 评审约定 | **违反**：`interrupts.rs`/`cpu.rs` 仍有 `kprintln!`（P1-7） |
@@ -108,10 +108,10 @@
 #### C-LAYER-1 依赖方向
 
 - **边界**：`src/kernel/src` 内各顶层模块
-- **承诺**：模块依赖只允许下表方向；`ui/` 是唯一消费层；`input/` 不得依赖 `drivers/`；除 `ui/` 与组装点外任何模块不得依赖 `ui/`。
+- **承诺**：模块依赖只允许下表方向；`ui/` 与 `diag.rs` 是消费层；`input/` 不得依赖 `drivers/`；除 `ui/`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`。
 - **失败语义**：违反即回归 FAIL。
-- **强制**：`check.ps1` layering guard（只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录的字面量 `crate::ui` 与 `input/` 中的 `crate::drivers`；不扫描 `serial.rs`、`main.rs`，且对宏展开与 `use crate::{...}` 花括号导入有盲区）。
-- **状态**：部分强制；实际存在 `arch↔mm`、`arch↔task`、`arch↔input`、`mm→drivers` 环 → REVIEW P0-1。
+- **强制**：`check.ps1` layering guard（只扫描 `arch/`、`drivers/`、`fs/`、`mm/`、`task/`、`input/` 六个目录的字面量 `crate::ui` 与 `input/` 中的 `crate::drivers`；不扫描 `serial.rs`、`diag.rs`、`main.rs`，且对宏展开与 `use crate::{...}` 花括号导入有盲区）。
+- **状态**：部分强制；实际存在 `arch↔mm`、`arch↔task`、`arch↔input` 环（`mm→drivers` 仅在 `selftest` 构建存在：`mm/dma.rs` 自测调用 `drivers::edu::dma_selftest`）→ REVIEW P0-1。
 
 | 模块 | 允许依赖 |
 | --- | --- |
@@ -122,6 +122,7 @@
 | `input/` | `arch/`、`error` |
 | `drivers/` | `arch/`、`mm/`、`task/`、`input/`、`fs/`（仅 `block` 接口）、`error` |
 | `fs/` | `task/`、`error` |
+| `diag.rs` | `arch/`、`drivers/`、`input/`、`error`（`kprintln!` 宏暂经 `ui`，P0-1） |
 | `ui/` | 以上全部 |
 | `main.rs`、`drivers/mod.rs` | 组装点，允许全部 |
 
@@ -280,8 +281,8 @@
 - **边界**：构建配置 / `BootConfig` → `fs::runtime`
 - **承诺**：生产构建只挂载与读取，不写盘、不 flush；`write_file`/`mkdir`/`remove` 返回 `Error::Unsupported`；demo 经 `Host::fs_writable()` 跳过写尝试；写盘开关是独立策略（feature 或 `BootConfig` 字段），打开 `selftest` 不改变写盘策略。
 - **失败语义**：只读下写操作统一 `Kind::Unsupported`，不产生部分写入。
-- **强制**：当前由 `runtime::WRITE_ENABLED = cfg!(feature = "selftest")` 间接决定。
-- **状态**：部分强制（策略与测试开关耦合 → REVIEW P0-2）。
+- **强制**：`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`，与 `selftest` 正交；`check.ps1` 以 `--features selftest,disk-write` 构建并断言 `fs.runtime.mode=read-write`，生产构建（`make-iso.ps1`，无特性）为 `read-only`。
+- **状态**：部分强制（策略已与测试开关解耦；回归只断言 read-write 链路，生产只读尚无自动断言）。
 
 #### C-FS-2 修改卷的持久化语义一致
 
@@ -331,7 +332,7 @@
 - **承诺**：`selftest!` 展开的代码只在 `--features selftest` 下存在；生产启动只做初始化；任何自测失败经 `fatal` 停机，不带病继续。
 - **失败语义**：`Err` → `fatal`；panic → `panic_handler` 打印 `PANIC` 并停机。
 - **强制**：`cfg(feature = "selftest")` + `selftest!` 宏；`check.ps1` 的 panic/FATAL 兜底。
-- **状态**：部分强制（`selftest!` 门控已强制；诊断接口与 `edu` 仍留在产品路径 → REVIEW P0-2）。
+- **状态**：部分强制（`selftest!` 门控已强制，`edu` 与各驱动自测入口已 `cfg(feature = "selftest")`；诊断汇总 `diag` 仍在产品路径且 crate 级 `allow(dead_code)` 未移除 → REVIEW P0-2）。
 
 #### C-TEST-3 双轨进入同一回归且可强制选择
 
@@ -391,7 +392,7 @@
 | C-DEV-2 | 设备实例状态归属驱动实例 | 无 | 未强制 | P2-1 |
 | C-DEV-3 | 不破坏设备原有状态 | `pci`/`edu` selftest | 已强制 | — |
 | C-IN-1 | 输入核心独立且双后端统一 | `input::selftest` + `check.ps1` | 部分强制 | — |
-| C-FS-1 | 写盘策略与测试特性正交 | `cfg(selftest)` 间接决定 | 部分强制 | P0-2 |
+| C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write` feature + `check.ps1` | 部分强制 | — |
 | C-FS-2 | 修改卷持久化语义一致 | 无 | 未强制 | P1-5 |
 | C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest | 部分强制 | P1-6 |
 | C-FS-4 | 块设备句柄稳定且锁不跨 I/O | 无 | 未强制 | P2-2 |
@@ -429,6 +430,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.2（2026-12-22）**：随 REVIEW P0-2 首批修复更新：C-FS-1 写盘策略改为独立 `disk-write` feature（与 `selftest` 正交）；`edu` 与各驱动/运行时自测入口 `cfg(feature = "selftest")`；诊断收敛到顶层 `diag.rs`（C-LAYER-1 依赖表新增 `diag.rs` 行、消费层与守卫说明更新）；§4 两行与 §6 表（C-FS-1、C-TEST-2）同步。
 - **v0.2.1（2026-12-22）**：与 `docs/REVIEW.md` 及代码现状同步：修正 C-TEST-3 可强制选择范围、C-TEST-2 状态、C-DEV-1 债务链接、C-IN-1 类型名 `AbsPointerEvent`、C-LAYER-1 `serial.rs` 与守卫扫描范围、C-MEM-4 SMEP/SMAP 措辞；§4 补充自测门控说明；§6 补充未映射结构债。
 - **v0.2（2026-12-22）**：重写为“规范 + 编号契约 + 状态汇总”。原“实现依据”拆为证据指针与债务链接；新增全局前提 G1–G5、反目标检验表、范围与限制表、契约状态汇总；契约编号与 `docs/REVIEW.md` 的 P0–P3 对齐。
 - **v0.1**：从代码实现归纳四条支柱、实现依据与已知债务（初版）。
