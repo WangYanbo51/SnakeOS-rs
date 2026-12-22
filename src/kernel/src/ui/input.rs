@@ -841,6 +841,18 @@ fn mouse_command(cmd: u8) -> bool {
     resp == 0xFA
 }
 
+/// Send one command byte to the keyboard (port 1) and check for its ACK
+/// (`0xFA`). Bounded like `mouse_command`.
+fn kbd_command(cmd: u8) -> bool {
+    if !kbd_write_data(cmd) {
+        return false;
+    }
+    if !wait_output_full() {
+        return false;
+    }
+    (unsafe { inb(KB_DATA) }) == 0xFA
+}
+
 /// Prepare the 8042 (keyboard + mouse) and the event ring before IRQ1/IRQ12
 /// are unmasked. Called with interrupts still disabled. With `ps2 == false`
 /// (`BootConfig::ps2_mode == none`) the controller is left untouched and the
@@ -852,6 +864,7 @@ pub fn init(ps2: bool) {
         kprintln!("[kernel] input: PS/2 disabled by boot config (8042 not initialised)");
         crate::report!("input.ps2_irq", "0");
         crate::report!("input.ps2_mouse", "0");
+        crate::report!("input.ps2_kbd", "0");
         return;
     }
     drain_output();
@@ -863,6 +876,7 @@ pub fn init(ps2: bool) {
         kprintln!("[kernel] input: no 8042 controller (no PS/2 keyboard/mouse)");
         crate::report!("input.ps2_irq", "0");
         crate::report!("input.ps2_mouse", "0");
+        crate::report!("input.ps2_kbd", "0");
         return;
     }
 
@@ -886,9 +900,16 @@ pub fn init(ps2: bool) {
 
     // Explicitly enable the keyboard interface (0xAE): firmware that booted
     // from USB may have left the first PS/2 port disabled/clock-stopped.
+    // Then enable scanning (0xF4): UEFI firmware can hand off with the
+    // keyboard's scan-enable bit cleared, in which case no scancodes ever
+    // arrive even though IRQ1 is wired correctly.
+    let mut kbd_ack = false;
     if cmd_ok {
         let _ = kbd_write_cmd(0xAE);
         let _ = wait_input_empty();
+        drain_output();
+        kbd_ack = kbd_command(0xF4);
+        drain_output();
     }
 
     // Enable the aux port and start mouse data reporting (0xF4). Defaults
@@ -901,13 +922,18 @@ pub fn init(ps2: bool) {
 
     if mouse_ok {
         kprintln!(
-            "[kernel] input: PS/2 keyboard on IRQ1, PS/2 mouse on IRQ12 (8042 aux, 3-byte stream)"
+            "[kernel] input: PS/2 keyboard on IRQ1 (scan-enable ack {}), PS/2 mouse on IRQ12 (8042 aux, 3-byte stream)",
+            u8::from(kbd_ack)
         );
     } else {
-        kprintln!("[kernel] input: PS/2 keyboard on IRQ1, no PS/2 mouse answered");
+        kprintln!(
+            "[kernel] input: PS/2 keyboard on IRQ1 (scan-enable ack {}), no PS/2 mouse answered",
+            u8::from(kbd_ack)
+        );
     }
     crate::report!("input.ps2_irq", "1");
     crate::report!("input.ps2_mouse", "{}", u8::from(mouse_ok));
+    crate::report!("input.ps2_kbd", "{}", u8::from(kbd_ack));
 }
 
 /// IRQ1 handler: read one byte from the controller and decode make/break into

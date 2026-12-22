@@ -609,7 +609,7 @@ try {
         Add-Check $checks "xhci: controller present, reset/running, No-Op ok, protocol helpers ok" `
             ((Rep $rep "xhci.present") -eq "1" -and (Rep $rep "xhci.reset") -eq "ok" -and (Rep $rep "xhci.state") -eq "running" -and (Rep $rep "xhci.noop") -eq "ok" -and (Rep $rep "xhci.selftest") -eq "ok" -and (Rep $rep "xhci.ep_selftest") -eq "ok")
         Add-Check $checks "xhci: capability registers sane (slots/ports/intrs/ctx)" `
-            ((RepNum $rep "xhci.slots") -gt 0 -and (RepNum $rep "xhci.ports") -gt 0 -and (RepNum $rep "xhci.intrs") -gt 0 -and ((Rep $rep "xhci.ctx_size") -eq "32" -or (Rep $rep "xhci.ctx_size") -eq "64") -and (Rep $rep "xhci.version") -ne $null)
+            ((Rep $rep "xhci.controllers") -eq "1" -and (RepNum $rep "xhci.slots") -gt 0 -and (RepNum $rep "xhci.ports") -gt 0 -and (RepNum $rep "xhci.intrs") -gt 0 -and ((Rep $rep "xhci.ctx_size") -eq "32" -or (Rep $rep "xhci.ctx_size") -eq "64") -and (Rep $rep "xhci.version") -ne $null)
         if ($mode.Backend -eq "legacy") {
             Add-Check $checks "xhci: polled mode on legacy PIC backend (no MSI/MSI-X)" `
                 ((Rep $rep "xhci.irq") -eq "poll" -and (RepNum $rep "xhci.irq_hits") -eq 0)
@@ -635,11 +635,11 @@ try {
 
         # ---- input / timer / keys -------------------------------------------
         if ($mode.NoPs2) {
-            Add-Check $checks "input: PS/2 skipped by boot config (ps2_irq=0, ps2_mouse=0)" `
-                ((Rep $rep "input.ps2_irq") -eq "0" -and (Rep $rep "input.ps2_mouse") -eq "0")
+            Add-Check $checks "input: PS/2 skipped by boot config (ps2_irq=0, ps2_mouse=0, ps2_kbd=0)" `
+                ((Rep $rep "input.ps2_irq") -eq "0" -and (Rep $rep "input.ps2_mouse") -eq "0" -and (Rep $rep "input.ps2_kbd") -eq "0")
         } else {
-            Add-Check $checks "input: PS/2 keyboard on IRQ1 and PS/2 mouse on IRQ12 initialised" `
-                ((Rep $rep "input.ps2_irq") -eq "1" -and (Rep $rep "input.ps2_mouse") -eq "1")
+            Add-Check $checks "input: PS/2 keyboard on IRQ1 (scan-enable ack) and PS/2 mouse on IRQ12 initialised" `
+                ((Rep $rep "input.ps2_irq") -eq "1" -and (Rep $rep "input.ps2_mouse") -eq "1" -and (Rep $rep "input.ps2_kbd") -eq "1")
         }
         Add-Check $checks "input: event queue self-test (FIFO/capacity/sources)" `
             ((Rep $rep "input.selftest") -eq "ok" -and (Rep $rep "input.queue_capacity") -eq "63")

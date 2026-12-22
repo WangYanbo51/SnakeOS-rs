@@ -222,10 +222,16 @@ pub const DRIVER: Driver = Driver {
     probe,
 };
 
-/// Operational register base, for the interrupt handler.
-static OP_BASE: AtomicU64 = AtomicU64::new(0);
-/// Interrupter 0 register base, for the interrupt handler.
-static IR0_BASE: AtomicU64 = AtomicU64::new(0);
+/// Maximum number of xHCI controllers we bring up (AMD laptops expose two:
+/// a USB3 and a USB2 controller, keyboard/mouse are usually on the USB2 one).
+const MAX_CONTROLLERS: usize = 4;
+
+/// Operational register base of each controller, for the interrupt handler.
+static OP_BASE: [AtomicU64; MAX_CONTROLLERS] =
+    [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
+/// Interrupter 0 register base of each controller, for the interrupt handler.
+static IR0_BASE: [AtomicU64; MAX_CONTROLLERS] =
+    [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
 /// Set by the ISR, cleared by the thread-context event consumer.
 static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -363,6 +369,8 @@ enum HidDecoder {
 /// and decoder state. Reports are decoded in `poll()` (thread context) and
 /// pushed into the unified input ring as `Source::Usb` events.
 struct HidEndpoint {
+    /// Index into `CONTROLLERS`.
+    ctrl: usize,
     slot_id: u8,
     interface: u8,
     protocol: u8,
@@ -396,8 +404,8 @@ impl HidEndpoint {
     }
 }
 
-/// Runtime state of the single controller. Holds the DMA rings so they stay
-/// alive for the controller's lifetime.
+/// Runtime state of one controller. Holds the DMA rings so they stay alive
+/// for the controller's lifetime.
 struct Controller {
     op: u64,
     rt: u64,
@@ -434,7 +442,10 @@ struct Controller {
     endpoints: Vec<HidEndpoint>,
 }
 
-static CONTROLLER: SpinLock<Option<Controller>> = SpinLock::new(None);
+/// Every brought-up xHCI controller, in bring-up order. All per-controller
+/// helpers take this index (`ci`) so slot IDs from different controllers never
+/// collide.
+static CONTROLLERS: SpinLock<Vec<Controller>> = SpinLock::new(Vec::new());
 
 // ---------------------------------------------------------------------------
 // MMIO / TRB helpers
@@ -487,18 +498,20 @@ fn read_trb(buf: &DmaBuffer, index: usize) -> (u32, u32, u32, u32) {
 // ---------------------------------------------------------------------------
 
 fn isr() {
-    let op = OP_BASE.load(Ordering::Relaxed);
-    if op != 0 {
-        let sts = read32(op, OP_USBSTS);
-        if sts & STS_EINT != 0 {
-            // RW1C: writing 1 clears the event interrupt bit.
-            write32(op, OP_USBSTS, STS_EINT);
+    for i in 0..MAX_CONTROLLERS {
+        let op = OP_BASE[i].load(Ordering::Relaxed);
+        if op != 0 {
+            let sts = read32(op, OP_USBSTS);
+            if sts & STS_EINT != 0 {
+                // RW1C: writing 1 clears the event interrupt bit.
+                write32(op, OP_USBSTS, STS_EINT);
+            }
         }
-    }
-    let ir0 = IR0_BASE.load(Ordering::Relaxed);
-    if ir0 != 0 {
-        // Clear pending and keep the interrupter enabled.
-        write32(ir0, IR_IMAN, IMAN_ENABLE_CLEAR);
+        let ir0 = IR0_BASE[i].load(Ordering::Relaxed);
+        if ir0 != 0 {
+            // Clear pending and keep the interrupter enabled.
+            write32(ir0, IR_IMAN, IMAN_ENABLE_CLEAR);
+        }
     }
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     EVENT_PENDING.store(true, Ordering::Release);
@@ -551,28 +564,36 @@ struct Target {
     msix_table: Option<u64>,
 }
 
-fn find_controller() -> Option<Target> {
+/// Collect every PCI function bound to the xHCI driver. Real machines (AMD
+/// Ryzen laptops in particular) expose two controllers: one for the USB3
+/// ports and one for the USB2 ports. The keyboard and mouse are usually on
+/// the USB2 controller, so bringing up only the first one finds 0 devices.
+fn find_controllers() -> Vec<Target> {
     device::with_devices(|devs| {
-        let d = devs.iter().find(|d| d.driver == Some("xhci"))?;
-        let msix_table = match pci::msix_info(d.pci) {
-            Some(info) => d.find_mmio(info.table_bar).and_then(|r| {
-                let end = info.table_offset as u64 + (info.entries as u64) * 16;
-                if info.entries >= 1 && end <= r.len {
-                    Some(r.va + info.table_offset as u64)
-                } else {
-                    None
+        devs.iter()
+            .filter(|d| d.driver == Some("xhci"))
+            .map(|d| {
+                let msix_table = match pci::msix_info(d.pci) {
+                    Some(info) => d.find_mmio(info.table_bar).and_then(|r| {
+                        let end = info.table_offset as u64 + (info.entries as u64) * 16;
+                        if info.entries >= 1 && end <= r.len {
+                            Some(r.va + info.table_offset as u64)
+                        } else {
+                            None
+                        }
+                    }),
+                    None => None,
+                };
+                Target {
+                    pci: d.pci,
+                    vendor: d.vendor,
+                    device: d.device,
+                    state: d.state,
+                    bar0: d.find_mmio(0).copied(),
+                    msix_table,
                 }
-            }),
-            None => None,
-        };
-        Some(Target {
-            pci: d.pci,
-            vendor: d.vendor,
-            device: d.device,
-            state: d.state,
-            bar0: d.find_mmio(0).copied(),
-            msix_table,
-        })
+            })
+            .collect()
     })
 }
 
@@ -632,21 +653,160 @@ fn legacy_handover(bar0_va: u64, bar0_len: u64, hccparams1: u32) -> &'static str
     status
 }
 
-/// Reset and start the xHCI controller, then run a No-Op command. Runs from
-/// a thread context with interrupts enabled, after the self-tests.
+/// Per-controller facts collected by `bring_up()`, aggregated by `init()`.
+#[derive(Clone, Copy)]
+struct CtrlSummary {
+    legacy: &'static str,
+    version: u16,
+    slots: usize,
+    intrs: usize,
+    ports: usize,
+    connected: usize,
+    ctx_size: usize,
+    ac64: bool,
+    irq_mode: &'static str,
+    vector: u8,
+    scratchpads: usize,
+    devices: usize,
+    hid: usize,
+    kbd: usize,
+    mouse: usize,
+    kbd_ep: u8,
+    kbd_mps: u16,
+    mouse_ep: u8,
+    mouse_mps: u16,
+    configured: usize,
+    kbd_ready: bool,
+    mouse_ready: bool,
+    ep_trbs: usize,
+}
+
+/// Reset and start every xHCI controller bound to the driver, then run a
+/// No-Op command on each and enumerate its ports. Runs from a thread context
+/// with interrupts enabled, after the self-tests. A failure on one controller
+/// is logged and does not stop the others: AMD laptops expose a USB3 and a
+/// USB2 controller, and the keyboard/mouse are usually on the USB2 one.
 pub fn init() -> Result<()> {
-    let Some(t) = find_controller() else {
+    let targets = find_controllers();
+    if targets.is_empty() {
         kprintln!("[xhci] skipped (no xHCI controller)");
         crate::report!("xhci.present", "0");
         report_no_usb();
         return Ok(());
-    };
-    if t.state != DeviceState::Bound {
-        kprintln!("[xhci] skipped (controller not bound)");
+    }
+    let mut sums: Vec<CtrlSummary> = Vec::new();
+    for t in targets.iter() {
+        if t.state != DeviceState::Bound {
+            kprintln!(
+                "[xhci] {:02x}:{:02x}.{} skipped (controller not bound)",
+                t.pci.bus,
+                t.pci.dev,
+                t.pci.func
+            );
+            continue;
+        }
+        if sums.len() >= MAX_CONTROLLERS {
+            kprintln!(
+                "[xhci] {:02x}:{:02x}.{} skipped (limit {} controllers)",
+                t.pci.bus,
+                t.pci.dev,
+                t.pci.func,
+                MAX_CONTROLLERS
+            );
+            continue;
+        }
+        match bring_up(t) {
+            Ok(s) => sums.push(s),
+            Err(e) => kprintln!(
+                "[xhci] {:02x}:{:02x}.{} init failed: {}",
+                t.pci.bus,
+                t.pci.dev,
+                t.pci.func,
+                e
+            ),
+        }
+    }
+    if sums.is_empty() {
+        kprintln!("[xhci] no controller came up");
         crate::report!("xhci.present", "0");
         report_no_usb();
         return Ok(());
     }
+
+    // Aggregate report keys. With a single controller (QEMU) these are the
+    // per-controller values; with two the capacity keys come from the first
+    // controller and the port/device counts are sums.
+    let first = sums[0];
+    let ports: usize = sums.iter().map(|s| s.ports).sum();
+    let connected: usize = sums.iter().map(|s| s.connected).sum();
+    let devices: usize = sums.iter().map(|s| s.devices).sum();
+    let hid: usize = sums.iter().map(|s| s.hid).sum();
+    let kbd: usize = sums.iter().map(|s| s.kbd).sum();
+    let mouse: usize = sums.iter().map(|s| s.mouse).sum();
+    let configured: usize = sums.iter().map(|s| s.configured).sum();
+    let ep_trbs: usize = sums.iter().map(|s| s.ep_trbs).sum();
+    let kbd_ready = sums.iter().any(|s| s.kbd_ready);
+    let mouse_ready = sums.iter().any(|s| s.mouse_ready);
+    let kbd_info = sums.iter().find(|s| s.kbd_ep != 0).copied().unwrap_or(first);
+    let mouse_info = sums.iter().find(|s| s.mouse_ep != 0).copied().unwrap_or(first);
+    let irq_hits = IRQ_COUNT.load(Ordering::Relaxed);
+
+    crate::report!("xhci.present", "1");
+    crate::report!("xhci.controllers", "{}", sums.len());
+    crate::report!("xhci.legacy", "{}", first.legacy);
+    crate::report!("xhci.scratchpads", "{}", first.scratchpads);
+    crate::report!("xhci.version", "{}.{}", (first.version >> 8) & 0xFF, first.version & 0xFF);
+    crate::report!("xhci.slots", "{}", first.slots);
+    crate::report!("xhci.intrs", "{}", first.intrs);
+    crate::report!("xhci.ports", "{}", ports);
+    crate::report!("xhci.connected", "{}", connected);
+    crate::report!("xhci.ctx_size", "{}", first.ctx_size);
+    crate::report!("xhci.ac64", "{}", u8::from(first.ac64));
+    crate::report!("xhci.irq", "{}", first.irq_mode);
+    crate::report!("xhci.vector", "{}", first.vector);
+    crate::report!("xhci.irq_hits", "{}", irq_hits);
+    crate::report!("xhci.reset", "ok");
+    crate::report!("xhci.state", "running");
+    crate::report!("xhci.noop", "ok");
+    crate::report!("xhci.selftest", "ok");
+    crate::report!("usb.devices", "{}", devices);
+    crate::report!("usb.hid", "{}", hid);
+    crate::report!("usb.kbd", "{}", kbd);
+    crate::report!("usb.mouse", "{}", mouse);
+    crate::report!("usb.kbd_ep", "{:#04x}", kbd_info.kbd_ep);
+    crate::report!("usb.kbd_mps", "{}", kbd_info.kbd_mps);
+    crate::report!("usb.mouse_ep", "{:#04x}", mouse_info.mouse_ep);
+    crate::report!("usb.mouse_mps", "{}", mouse_info.mouse_mps);
+    crate::report!("usb.configured", "{}", configured);
+    crate::report!("usb.kbd_ready", "{}", u8::from(kbd_ready));
+    crate::report!("usb.mouse_ready", "{}", u8::from(mouse_ready));
+    crate::report!("usb.ep_trbs", "{}", ep_trbs);
+    Ok(())
+}
+
+/// Bring up one controller and enumerate its devices. Returns the summary
+/// that `init()` aggregates. On error the partially initialised controller
+/// is removed from `CONTROLLERS` again.
+fn bring_up(t: &Target) -> Result<CtrlSummary> {
+    let ci = CONTROLLERS.lock().len();
+    if ci >= MAX_CONTROLLERS {
+        return Err(Error::exhausted("xhci: controller table full"));
+    }
+    match bring_up_inner(t, ci) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let mut guard = CONTROLLERS.lock();
+            if guard.len() == ci + 1 {
+                guard.pop();
+            }
+            OP_BASE[ci].store(0, Ordering::Release);
+            IR0_BASE[ci].store(0, Ordering::Release);
+            Err(e)
+        }
+    }
+}
+
+fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
     let bar0 = t.bar0.ok_or(Error::missing("xhci: BAR0 MMIO not mapped"))?;
 
     // ---- capability registers ---------------------------------------------
@@ -667,10 +827,21 @@ pub fn init() -> Result<()> {
     let rt = bar0.va + rtsoff;
     let ir0 = rt + RT_IR0;
 
-    OP_BASE.store(op, Ordering::Release);
-    IR0_BASE.store(ir0, Ordering::Release);
+    kprintln!(
+        "[xhci] controller {}: {:02x}:{:02x}.{} {:04x}:{:04x}",
+        ci,
+        t.pci.bus,
+        t.pci.dev,
+        t.pci.func,
+        t.vendor,
+        t.device
+    );
+    OP_BASE[ci].store(op, Ordering::Release);
+    IR0_BASE[ci].store(ir0, Ordering::Release);
     EVENT_PENDING.store(false, Ordering::Release);
-    IRQ_COUNT.store(0, Ordering::Release);
+    if ci == 0 {
+        IRQ_COUNT.store(0, Ordering::Release);
+    }
 
     // ---- firmware handover + wait for CNR ----------------------------------
     let legacy_status = legacy_handover(bar0.va, bar0.len, hccparams1);
@@ -838,10 +1009,10 @@ pub fn init() -> Result<()> {
         devices: Vec::new(),
         endpoints: Vec::new(),
     };
-    *CONTROLLER.lock() = Some(controller);
+    CONTROLLERS.lock().push(controller);
 
     // ---- No-Op command self-test -------------------------------------------
-    let comp = send_command(0, 0, 0, 0, TRB_NOOP_CMD, 1_000_000)?;
+    let comp = send_command(ci, 0, 0, 0, 0, TRB_NOOP_CMD, 1_000_000)?;
     if comp.code != COMPLETION_SUCCESS {
         return Err(Error::hardware("xhci: No-Op command completion code not success"));
     }
@@ -853,6 +1024,12 @@ pub fn init() -> Result<()> {
     // Power on all ports (PP is RW1S) and clear stale change bits before
     // counting connected ports. No USB device attached is fine (0 connected).
     power_ports(op, max_ports);
+    // Real USB2 ports need up to ~100 ms after port power before CCS is
+    // asserted; QEMU asserts it immediately. Wait (bounded) for any port to
+    // report a connection before counting/enumerating.
+    let _ = device::wait_until(200_000, || {
+        (0..max_ports).any(|p| read32(op, OP_PORTSC + (p as u64) * 0x10) & PORTSC_CCS != 0)
+    });
     let mut connected = 0usize;
     for port in 0..max_ports {
         let sc = read32(op, OP_PORTSC + (port as u64) * 0x10);
@@ -862,9 +1039,9 @@ pub fn init() -> Result<()> {
     }
 
     let (slots, intrs, ports, ctx, is64, mode, vec_num, irq_hits, events, cmds) = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         let c = guard
-            .as_ref()
+            .get(ci)
             .ok_or(Error::internal("xhci: controller vanished after start"))?;
         (
             c.max_slots,
@@ -880,7 +1057,8 @@ pub fn init() -> Result<()> {
         )
     };
     kprintln!(
-        "[xhci] {:02x}:{:02x}.{} {:04x}:{:04x} xHCI {}.{} reset/running: caplen {:#x}, slots {}, intrs {}, ports {} ({} connected), ctx {} B, AC64={}, irq {} vector {}, no-op ok ({} cmd, {} event, {} irq)",
+        "[xhci] #{} {:02x}:{:02x}.{} {:04x}:{:04x} xHCI {}.{} reset/running: caplen {:#x}, slots {}, intrs {}, ports {} ({} connected), ctx {} B, AC64={}, irq {} vector {}, no-op ok ({} cmd, {} event, {} irq)",
+        ci,
         t.pci.bus,
         t.pci.dev,
         t.pci.func,
@@ -901,39 +1079,14 @@ pub fn init() -> Result<()> {
         events,
         irq_hits
     );
-    crate::report!("xhci.legacy", "{}", legacy_status);
-    crate::report!("xhci.scratchpads", "{}", num_sp);
-    crate::report!("xhci.present", "1");
-    crate::report!("xhci.version", "{}.{}", (version >> 8) & 0xFF, version & 0xFF);
-    crate::report!("xhci.slots", "{}", slots);
-    crate::report!("xhci.intrs", "{}", intrs);
-    crate::report!("xhci.ports", "{}", ports);
-    crate::report!("xhci.connected", "{}", connected);
-    crate::report!("xhci.ctx_size", "{}", ctx);
-    crate::report!("xhci.ac64", "{}", u8::from(is64));
-    crate::report!("xhci.irq", "{}", mode);
-    crate::report!("xhci.vector", "{}", vec_num);
-    crate::report!("xhci.irq_hits", "{}", irq_hits);
-    crate::report!("xhci.reset", "ok");
-    crate::report!("xhci.state", "running");
-    crate::report!("xhci.noop", "ok");
-    crate::report!("xhci.selftest", "ok");
 
     // ---- stage 5c: port reset + device enumeration -------------------------
-    let (devices, hid, kbd, mouse, kbd_ep, kbd_mps, mouse_ep, mouse_mps) = enumerate_ports();
-    crate::report!("usb.devices", "{}", devices);
-    crate::report!("usb.hid", "{}", hid);
-    crate::report!("usb.kbd", "{}", kbd);
-    crate::report!("usb.mouse", "{}", mouse);
-    crate::report!("usb.kbd_ep", "{:#04x}", kbd_ep);
-    crate::report!("usb.kbd_mps", "{}", kbd_mps);
-    crate::report!("usb.mouse_ep", "{:#04x}", mouse_ep);
-    crate::report!("usb.mouse_mps", "{}", mouse_mps);
+    let (devices, hid, kbd, mouse, kbd_ep, kbd_mps, mouse_ep, mouse_mps) = enumerate_ports(ci);
 
     // ---- stage 5d: HID endpoints configured and armed ----------------------
     let (configured, kbd_ready, mouse_ready, ep_trbs) = {
-        let guard = CONTROLLER.lock();
-        match guard.as_ref() {
+        let guard = CONTROLLERS.lock();
+        match guard.get(ci) {
             Some(c) => (
                 c.endpoints.len(),
                 c.endpoints.iter().any(|e| e.is_protocol(HID_PROTOCOL_KEYBOARD)),
@@ -945,18 +1098,39 @@ pub fn init() -> Result<()> {
     };
     if configured > 0 {
         kprintln!(
-            "[usb] HID ready: {} endpoint(s) configured (keyboard {}, mouse {}), {} TRBs armed",
+            "[usb] #{} HID ready: {} endpoint(s) configured (keyboard {}, mouse {}), {} TRBs armed",
+            ci,
             configured,
             u8::from(kbd_ready),
             u8::from(mouse_ready),
             ep_trbs
         );
     }
-    crate::report!("usb.configured", "{}", configured);
-    crate::report!("usb.kbd_ready", "{}", u8::from(kbd_ready));
-    crate::report!("usb.mouse_ready", "{}", u8::from(mouse_ready));
-    crate::report!("usb.ep_trbs", "{}", ep_trbs);
-    Ok(())
+    Ok(CtrlSummary {
+        legacy: legacy_status,
+        version,
+        slots,
+        intrs,
+        ports,
+        connected,
+        ctx_size: ctx,
+        ac64: is64,
+        irq_mode: mode,
+        vector: vec_num,
+        scratchpads: num_sp,
+        devices,
+        hid,
+        kbd,
+        mouse,
+        kbd_ep,
+        kbd_mps,
+        mouse_ep,
+        mouse_mps,
+        configured,
+        kbd_ready,
+        mouse_ready,
+        ep_trbs,
+    })
 }
 
 /// Report zero USB devices (used when no xHCI controller is available so the
@@ -1017,10 +1191,10 @@ fn ep0_mps_for_speed(speed: u32) -> u16 {
 /// Reset every connected port and enumerate the devices on it. Returns
 /// (devices, HID interfaces, boot keyboards, boot mice, kbd ep/mps, mouse
 /// ep/mps). Failures on one port are logged and do not stop the others.
-fn enumerate_ports() -> (usize, usize, usize, usize, u8, u16, u8, u16) {
+fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16, u8, u16) {
     let (op, max_ports) = {
-        let guard = CONTROLLER.lock();
-        match guard.as_ref() {
+        let guard = CONTROLLERS.lock();
+        match guard.get(ci) {
             Some(c) => (c.op, c.max_ports),
             None => return (0, 0, 0, 0, 0, 0, 0, 0),
         }
@@ -1068,7 +1242,7 @@ fn enumerate_ports() -> (usize, usize, usize, usize, u8, u16, u8, u16) {
             );
             continue;
         }
-        match enumerate_device(port_num as u8, speed) {
+        match enumerate_device(ci, port_num as u8, speed) {
             Ok(hids) => {
                 devices += 1;
                 for h in hids {
@@ -1304,6 +1478,7 @@ impl Controller {
 /// Command Completion Event. Returns the completion code and Slot ID. Works
 /// both with MSI/MSI-X delivery and in polled mode (legacy PIC backend).
 fn send_command(
+    ci: usize,
     slot_id: u8,
     d0: u32,
     d1: u32,
@@ -1311,12 +1486,13 @@ fn send_command(
     trb_type: u32,
     timeout_us: u64,
 ) -> Result<Completion> {
-    send_command_ep(slot_id, 0, d0, d1, d2, trb_type, timeout_us)
+    send_command_ep(ci, slot_id, 0, d0, d1, d2, trb_type, timeout_us)
 }
 
 /// Like `send_command`, with an Endpoint ID in bits 20:16 of the command TRB
 /// (used by Reset Endpoint and Set TR Dequeue Pointer).
 fn send_command_ep(
+    ci: usize,
     slot_id: u8,
     ep_id: u8,
     d0: u32,
@@ -1326,9 +1502,9 @@ fn send_command_ep(
     timeout_us: u64,
 ) -> Result<Completion> {
     {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         let ptr = c.enqueue_command(slot_id, ep_id, d0, d1, d2, trb_type);
         c.pending_cmd = Some(ptr);
@@ -1341,8 +1517,8 @@ fn send_command_ep(
     }
     let mut completion = None;
     let done = device::wait_until(timeout_us, || {
-        let mut guard = CONTROLLER.lock();
-        let Some(c) = guard.as_mut() else {
+        let mut guard = CONTROLLERS.lock();
+        let Some(c) = guard.get_mut(ci) else {
             return false;
         };
         c.poll_events();
@@ -1357,8 +1533,8 @@ fn send_command_ep(
     if done {
         completion.ok_or(Error::internal("xhci: command completed without a code"))
     } else {
-        let mut guard = CONTROLLER.lock();
-        if let Some(c) = guard.as_mut() {
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
             c.pending_cmd = None;
         }
         Err(Error::timeout("xhci: command timed out waiting for completion event"))
@@ -1377,11 +1553,11 @@ fn completion_error(code: u32) -> Error {
 
 /// Wait for the Transfer Event of `(slot_id, ep_id)` and return it. Polls
 /// the event ring like `send_command`, so it works with and without IRQs.
-fn wait_transfer(slot_id: u8, ep_id: u8, timeout_us: u64) -> Result<TransferDone> {
+fn wait_transfer(ci: usize, slot_id: u8, ep_id: u8, timeout_us: u64) -> Result<TransferDone> {
     let mut got = None;
     let done = device::wait_until(timeout_us, || {
-        let mut guard = CONTROLLER.lock();
-        let Some(c) = guard.as_mut() else {
+        let mut guard = CONTROLLERS.lock();
+        let Some(c) = guard.get_mut(ci) else {
             return false;
         };
         c.poll_events();
@@ -1405,7 +1581,13 @@ fn wait_transfer(slot_id: u8, ep_id: u8, timeout_us: u64) -> Result<TransferDone
 /// Stage (IDT, TRT = IN data), Data Stage (IN, `len` bytes into the device
 /// scratch buffer) and Status Stage (OUT, IOC). Returns the number of bytes
 /// actually received (requested length minus the event's residual).
-fn control_in(slot_id: u8, setup: [u8; 8], buf: &mut [u8], timeout_us: u64) -> Result<usize> {
+fn control_in(
+    ci: usize,
+    slot_id: u8,
+    setup: [u8; 8],
+    buf: &mut [u8],
+    timeout_us: u64,
+) -> Result<usize> {
     let len = buf.len();
     if len == 0 || len > 4096 {
         return Err(Error::invalid("xhci: control transfer length out of range"));
@@ -1413,9 +1595,9 @@ fn control_in(slot_id: u8, setup: [u8; 8], buf: &mut [u8], timeout_us: u64) -> R
     let setup_d0 = u32::from_le_bytes([setup[0], setup[1], setup[2], setup[3]]);
     let setup_d1 = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
     {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         let db = c.db;
         let dev = c
@@ -1443,15 +1625,15 @@ fn control_in(slot_id: u8, setup: [u8; 8], buf: &mut [u8], timeout_us: u64) -> R
         core::sync::atomic::fence(Ordering::SeqCst);
         write32(db, slot_id as u64 * 4, EP0_DCI as u32);
     }
-    let ev = wait_transfer(slot_id, EP0_DCI, timeout_us)?;
+    let ev = wait_transfer(ci, slot_id, EP0_DCI, timeout_us)?;
     if ev.code != COMPLETION_SUCCESS && ev.code != COMPLETION_SHORT_PACKET {
         return Err(completion_error(ev.code));
     }
     let actual = len.saturating_sub(ev.residual as usize).min(len);
     if actual > 0 {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         let c = guard
-            .as_ref()
+            .get(ci)
             .ok_or(Error::internal("xhci: controller vanished"))?;
         let dev = c
             .devices
@@ -1469,13 +1651,13 @@ fn control_in(slot_id: u8, setup: [u8; 8], buf: &mut [u8], timeout_us: u64) -> R
 /// One control transfer without a data stage on EP0: Setup Stage (IDT, TRT =
 /// no data) + Status Stage (IN, IOC). Used for SET_CONFIGURATION and the HID
 /// class requests (SET_IDLE / SET_PROTOCOL).
-fn control_no_data(slot_id: u8, setup: [u8; 8], timeout_us: u64) -> Result<()> {
+fn control_no_data(ci: usize, slot_id: u8, setup: [u8; 8], timeout_us: u64) -> Result<()> {
     let setup_d0 = u32::from_le_bytes([setup[0], setup[1], setup[2], setup[3]]);
     let setup_d1 = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
     {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         let db = c.db;
         let dev = c
@@ -1496,7 +1678,7 @@ fn control_no_data(slot_id: u8, setup: [u8; 8], timeout_us: u64) -> Result<()> {
         core::sync::atomic::fence(Ordering::SeqCst);
         write32(db, slot_id as u64 * 4, EP0_DCI as u32);
     }
-    let ev = wait_transfer(slot_id, EP0_DCI, timeout_us)?;
+    let ev = wait_transfer(ci, slot_id, EP0_DCI, timeout_us)?;
     if ev.code != COMPLETION_SUCCESS && ev.code != COMPLETION_SHORT_PACKET {
         return Err(completion_error(ev.code));
     }
@@ -1530,8 +1712,8 @@ fn get_descriptor_setup(desc_type: u8, index: u8, langid: u16, length: u16) -> [
     ]
 }
 
-fn enable_slot() -> Result<u8> {
-    let comp = send_command(0, 0, 0, 0, TRB_ENABLE_SLOT, 1_000_000)?;
+fn enable_slot(ci: usize) -> Result<u8> {
+    let comp = send_command(ci, 0, 0, 0, 0, TRB_ENABLE_SLOT, 1_000_000)?;
     if comp.code != COMPLETION_SUCCESS {
         return Err(Error::hardware("xhci: Enable Slot command failed"));
     }
@@ -1624,11 +1806,11 @@ fn write_ep_input_context(
 
 /// Add one HID interrupt-IN endpoint context to its slot (Configure Endpoint
 /// command, type 12).
-fn configure_endpoint(slot_id: u8, info: &HidInterface, ring_phys: u64) -> Result<()> {
+fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u64) -> Result<()> {
     let phys = {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         let ctx_size = c.ctx_size;
         let dev = c
@@ -1651,6 +1833,7 @@ fn configure_endpoint(slot_id: u8, info: &HidInterface, ring_phys: u64) -> Resul
         dev.in_ctx.phys()
     };
     let comp = send_command(
+        ci,
         slot_id,
         phys as u32,
         (phys >> 32) as u32,
@@ -1687,6 +1870,7 @@ fn arm_hid_ring(ep: &mut HidEndpoint, db: u64) {
 /// arm the interrupt-IN ring. Any failure is returned to the caller, which
 /// logs it and keeps the other interfaces working.
 fn setup_hid_endpoint(
+    ci: usize,
     info: &HidInterface,
     pointer: Option<HidPointerLayout>,
 ) -> Result<HidEndpoint> {
@@ -1694,9 +1878,9 @@ fn setup_hid_endpoint(
 
     // 1. Put the device in the Configured state (once per device).
     let need_config = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         match guard
-            .as_ref()
+            .get(ci)
             .and_then(|c| c.devices.iter().find(|d| d.slot_id == slot_id))
         {
             Some(d) => !d.configured,
@@ -1704,9 +1888,9 @@ fn setup_hid_endpoint(
         }
     };
     if need_config {
-        control_no_data(slot_id, set_configuration_setup(info.config_value), 500_000)?;
-        let mut guard = CONTROLLER.lock();
-        if let Some(c) = guard.as_mut() {
+        control_no_data(ci, slot_id, set_configuration_setup(info.config_value), 500_000)?;
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
             if let Some(d) = c.devices.iter_mut().find(|d| d.slot_id == slot_id) {
                 d.configured = true;
             }
@@ -1719,17 +1903,20 @@ fn setup_hid_endpoint(
     //    their report-descriptor format.
     if info.generic {
         let _ = control_no_data(
+            ci,
             slot_id,
             hid_class_setup(HID_REQ_SET_IDLE, info.interface),
             500_000,
         );
     } else {
         control_no_data(
+            ci,
             slot_id,
             hid_class_setup(HID_REQ_SET_IDLE, info.interface),
             500_000,
         )?;
         control_no_data(
+            ci,
             slot_id,
             hid_class_setup(HID_REQ_SET_PROTOCOL, info.interface),
             500_000,
@@ -1740,12 +1927,12 @@ fn setup_hid_endpoint(
     let ring = TrbRing::new(HID_EP_TRBS)?;
     let report_buf = DmaBuffer::alloc(1)?;
     report_buf.zero();
-    configure_endpoint(slot_id, info, ring.phys)?;
+    configure_endpoint(ci, slot_id, info, ring.phys)?;
 
     let db = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         guard
-            .as_ref()
+            .get(ci)
             .map(|c| c.db)
             .ok_or(Error::internal("xhci: controller vanished"))?
     };
@@ -1757,6 +1944,7 @@ fn setup_hid_endpoint(
         None => HidDecoder::BootMouse(HidMouseDecoder::new()),
     };
     let mut ep = HidEndpoint {
+        ctrl: ci,
         slot_id,
         interface: info.interface,
         protocol: info.protocol,
@@ -1778,11 +1966,11 @@ fn setup_hid_endpoint(
 /// Reset an errored interrupt-IN endpoint (Reset Endpoint + Set TR Dequeue
 /// Pointer back to ring entry 0), restart its software ring and re-arm all
 /// TRBs. Runs from `poll()` with the controller lock released.
-fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
+fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result<()> {
     let ring_phys = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         let c = guard
-            .as_ref()
+            .get(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         c.endpoints
             .iter()
@@ -1794,7 +1982,7 @@ fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
     // Stop the endpoint. Its completion may report a context-state error when
     // the endpoint was already stopped; the dequeue update below is what
     // actually restarts it.
-    let reset = send_command_ep(slot_id, ep_dci, 0, 0, 0, TRB_RESET_ENDPOINT, 1_000_000)?;
+    let reset = send_command_ep(ci, slot_id, ep_dci, 0, 0, 0, TRB_RESET_ENDPOINT, 1_000_000)?;
     if reset.code != COMPLETION_SUCCESS {
         kprintln!(
             "[usb] HID ep slot {} dci {} reset completion code {}",
@@ -1805,6 +1993,7 @@ fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
     }
     let ptr = ring_phys | 1; // DCS = 1
     let comp = send_command_ep(
+        ci,
         slot_id,
         ep_dci,
         ptr as u32,
@@ -1816,9 +2005,9 @@ fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
     if comp.code != COMPLETION_SUCCESS {
         return Err(Error::hardware("xhci: Set TR Dequeue Pointer command failed"));
     }
-    let mut guard = CONTROLLER.lock();
+    let mut guard = CONTROLLERS.lock();
     let c = guard
-        .as_mut()
+        .get_mut(ci)
         .ok_or(Error::missing("xhci: controller not initialised"))?;
     let db = c.db;
     let ep = c
@@ -1832,8 +2021,8 @@ fn recover_hid_endpoint(slot_id: u8, ep_dci: u8) -> Result<()> {
 }
 
 /// Enable a slot, allocate its contexts + EP0 ring and issue Address Device.
-fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
-    let slot_id = enable_slot()?;
+fn address_device(ci: usize, port_num: u8, speed: u32) -> Result<UsbDevice> {
+    let slot_id = enable_slot(ci)?;
     let dev_ctx = DmaBuffer::alloc(1)?;
     dev_ctx.zero();
     let in_ctx = DmaBuffer::alloc(1)?;
@@ -1843,9 +2032,9 @@ fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
     scratch.zero();
     let mps = ep0_mps_for_speed(speed);
     let ctx_size = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         let c = guard
-            .as_ref()
+            .get(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         if slot_id as usize > c.max_slots {
             return Err(Error::hardware("xhci: Enable Slot returned slot beyond MaxSlots"));
@@ -1865,6 +2054,7 @@ fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
     write_input_context(&in_ctx, ctx_size, speed, port_num, mps, ep0.phys);
     core::sync::atomic::fence(Ordering::SeqCst);
     let comp = send_command(
+        ci,
         slot_id,
         in_ctx.phys() as u32,
         (in_ctx.phys() >> 32) as u32,
@@ -1890,11 +2080,11 @@ fn address_device(port_num: u8, speed: u32) -> Result<UsbDevice> {
 
 /// Update the EP0 max packet size through Evaluate Context (used for
 /// full-speed devices whose bMaxPacketSize0 is larger than the initial 8).
-fn update_ep0_mps(slot_id: u8, mps: u16) -> Result<()> {
+fn update_ep0_mps(ci: usize, slot_id: u8, mps: u16) -> Result<()> {
     let phys = {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         let ctx_size = c.ctx_size;
         let dev = c
@@ -1915,6 +2105,7 @@ fn update_ep0_mps(slot_id: u8, mps: u16) -> Result<()> {
         dev.in_ctx.phys()
     };
     let comp = send_command(
+        ci,
         slot_id,
         phys as u32,
         (phys >> 32) as u32,
@@ -2018,13 +2209,13 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
 /// Enumerate one connected port: Address Device, read the device descriptor
 /// (8 -> 18 bytes), read the configuration descriptor (9 -> wTotalLength)
 /// and parse HID boot interfaces. Logs `[usb] dev ...` and `[usb] HID ...`.
-fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
-    let dev = address_device(port_num, speed)?;
+fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
+    let dev = address_device(ci, port_num, speed)?;
     let slot_id = dev.slot_id;
     {
-        let mut guard = CONTROLLER.lock();
+        let mut guard = CONTROLLERS.lock();
         let c = guard
-            .as_mut()
+            .get_mut(ci)
             .ok_or(Error::missing("xhci: controller not initialised"))?;
         c.devices.push(dev);
     }
@@ -2033,6 +2224,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
     // the full 18-byte descriptor.
     let mut head = [0u8; 8];
     let n = control_in(
+        ci,
         slot_id,
         get_descriptor_setup(DESC_DEVICE, 0, 0, 8),
         &mut head,
@@ -2043,18 +2235,19 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
     }
     let mps0 = head[7];
     let cur_mps = {
-        let guard = CONTROLLER.lock();
+        let guard = CONTROLLERS.lock();
         guard
-            .as_ref()
+            .get(ci)
             .and_then(|c| c.devices.iter().find(|d| d.slot_id == slot_id))
             .map(|d| d.ep0_mps)
             .unwrap_or(0)
     };
     if speed == 1 && mps0 != 0 && mps0 as u16 != cur_mps {
-        update_ep0_mps(slot_id, mps0 as u16)?;
+        update_ep0_mps(ci, slot_id, mps0 as u16)?;
     }
     let mut desc = [0u8; 18];
     let n = control_in(
+        ci,
         slot_id,
         get_descriptor_setup(DESC_DEVICE, 0, 0, 18),
         &mut desc,
@@ -2081,6 +2274,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
     // Configuration descriptor: 9-byte header, then wTotalLength bytes.
     let mut header = [0u8; 9];
     let n = control_in(
+        ci,
         slot_id,
         get_descriptor_setup(DESC_CONFIG, 0, 0, 9),
         &mut header,
@@ -2096,6 +2290,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
     }
     let mut cfg = [0u8; CONFIG_BUF_MAX];
     let n = control_in(
+        ci,
         slot_id,
         get_descriptor_setup(DESC_CONFIG, 0, 0, want as u16),
         &mut cfg[..want],
@@ -2130,7 +2325,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
                 (h.report_len >> 8) as u8,
             ];
             let mut rb = [0u8; REPORT_DESC_MAX];
-            let m = match control_in(slot_id, setup, &mut rb[..want], 500_000) {
+            let m = match control_in(ci, slot_id, setup, &mut rb[..want], 500_000) {
                 Ok(m) => m,
                 Err(e) => {
                     kprintln!(
@@ -2182,7 +2377,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
                 layout.y_min,
                 layout.y_max
             );
-            match setup_hid_endpoint(&info, Some(layout)) {
+            match setup_hid_endpoint(ci, &info, Some(layout)) {
                 Ok(ep) => {
                     kprintln!(
                         "[usb] HID generic pointer configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
@@ -2193,8 +2388,8 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
                         ep.interval,
                         HID_EP_TRBS
                     );
-                    let mut guard = CONTROLLER.lock();
-                    if let Some(c) = guard.as_mut() {
+                    let mut guard = CONTROLLERS.lock();
+                    if let Some(c) = guard.get_mut(ci) {
                         c.endpoints.push(ep);
                     }
                     usable.push(info);
@@ -2222,7 +2417,7 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
             h.mps,
             h.interval
         );
-        match setup_hid_endpoint(h, None) {
+        match setup_hid_endpoint(ci, h, None) {
             Ok(ep) => {
                 kprintln!(
                     "[usb] HID boot {} configured: iface {} ep {:#04x} dci {} mps {} interval {} ({} TRBs armed)",
@@ -2234,8 +2429,8 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
                     ep.interval,
                     HID_EP_TRBS
                 );
-                let mut guard = CONTROLLER.lock();
-                if let Some(c) = guard.as_mut() {
+                let mut guard = CONTROLLERS.lock();
+                if let Some(c) = guard.get_mut(ci) {
                     c.endpoints.push(ep);
                 }
             }
@@ -2261,21 +2456,22 @@ fn enumerate_device(port_num: u8, speed: u32) -> Result<Vec<HidInterface>> {
 pub fn poll() -> usize {
     let _ = EVENT_PENDING.swap(false, Ordering::AcqRel);
     let mut processed = 0usize;
-    let mut broken: Vec<(u8, u8)> = Vec::new();
-    {
-        let mut guard = CONTROLLER.lock();
-        if let Some(c) = guard.as_mut() {
-            processed = c.poll_events();
+    let mut broken: Vec<(usize, u8, u8)> = Vec::new();
+    let count = CONTROLLERS.lock().len();
+    for ci in 0..count {
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
+            processed += c.poll_events();
             for ep in c.endpoints.iter_mut() {
                 if ep.needs_reset {
                     ep.needs_reset = false;
-                    broken.push((ep.slot_id, ep.ep_dci));
+                    broken.push((ep.ctrl, ep.slot_id, ep.ep_dci));
                 }
             }
         }
     }
-    for (slot_id, ep_dci) in broken {
-        match recover_hid_endpoint(slot_id, ep_dci) {
+    for (ci, slot_id, ep_dci) in broken {
+        match recover_hid_endpoint(ci, slot_id, ep_dci) {
             Ok(()) => kprintln!(
                 "[usb] HID ep slot {} dci {} reset and re-armed ({} TRBs)",
                 slot_id,
