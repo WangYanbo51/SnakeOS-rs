@@ -262,7 +262,7 @@ def main():
     ap.add_argument(
         "--nvme",
         action="store_true",
-        help="attach a raw NVMe namespace (build/nvme.img, created as a 16 MiB GPT disk if missing/unformatted)",
+        help="attach a raw NVMe namespace (build/nvme.img, created as a 16 MiB GPT disk with a FAT32 data volume if missing/unformatted)",
     )
     ap.add_argument(
         "--nvme-disk",
@@ -277,7 +277,7 @@ def main():
         default=None,
         metavar="PATH",
         help="attach a raw image as a SATA disk on the q35 AHCI controller "
-             "(default build/sata.img, created as a 16 MiB MBR disk if missing/unformatted)",
+             "(default build/sata.img, created as a 16 MiB MBR disk with a FAT32 data volume if missing/unformatted)",
     )
     args = ap.parse_args()
     if args.nvme_disk:
@@ -408,13 +408,14 @@ def main():
             cmd += ["-device", "usb-mouse,bus=xhci.0"]
     if args.nvme:
         # Raw NVMe namespace for the stage 6a block driver (identify + read/
-        # write/flush self-test) and the stage 6c partition scan. The default
-        # image is created as a 16 MiB GPT disk (one basic-data partition);
-        # a custom --nvme-disk image is never formatted.
+        # write/flush self-test), the stage 6c partition scan and the stage 6d
+        # FAT32 volume. The default image is created as a 16 MiB GPT disk with
+        # a FAT32 data partition (HELLO.TXT + DOCS/README.TXT); a custom
+        # --nvme-disk image is never formatted.
         nvme_path = args.nvme_disk or os.path.join(BUILD, "nvme.img")
         if args.nvme_disk is None:
             action = mkdisk.ensure_disk(nvme_path, "gpt")
-            print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB, gpt, {action})")
+            print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB, gpt+fat32, {action})")
         else:
             if not os.path.exists(nvme_path):
                 with open(nvme_path, "wb") as f:
@@ -427,12 +428,12 @@ def main():
     if args.sata_disk:
         # Raw SATA disk on the q35 AHCI controller (stage 6b): port 0
         # (ide.0) is free in every mode; the boot CD-ROM uses ide.2. The
-        # default image is created as a 16 MiB MBR disk (one 0x0C partition);
-        # a custom PATH image is never formatted.
+        # default image is created as a 16 MiB MBR disk with a FAT32 data
+        # partition (stage 6d); a custom PATH image is never formatted.
         if args.sata_disk == "@default":
             sata_path = os.path.join(BUILD, "sata.img")
             action = mkdisk.ensure_disk(sata_path, "mbr")
-            print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB, mbr, {action})")
+            print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB, mbr+fat32, {action})")
         else:
             sata_path = args.sata_disk
             if not os.path.exists(sata_path):

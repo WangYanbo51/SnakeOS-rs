@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Create raw data-disk images with an MBR or GPT partition table (stage 6c).
+"""Create raw data-disk images with an MBR or GPT partition table (stage 6c/6d).
 
 Used by ``scripts/run-qemu.py`` for the default NVMe and SATA test disks so
-the kernel's partition layer has real tables to detect:
+the kernel's partition and FAT32 layers have real disks to detect:
 
 * ``ensure_disk(path, "gpt")``  protective MBR + GPT header at LBA 1 +
   128-entry table at LBA 2 (one basic-data partition named ``SNAKEOS``,
@@ -10,18 +10,22 @@ the kernel's partition layer has real tables to detect:
 * ``ensure_disk(path, "mbr")``  MBR at LBA 0 with one bootable partition of
   type 0x0C (FAT32 LBA) starting at LBA 2048 and running to the end.
 
-An existing image is only formatted when it has no MBR signature yet (e.g. a
-zero-filled image from an earlier stage); disks with a partition table are
-left untouched so data written by the guest persists across boots. Custom
-paths passed via ``--nvme-disk PATH`` / ``--sata-disk PATH`` are not
-formatted here.
+The data partition is formatted as a FAT32 volume (tools/mkfat.py) holding
+``HELLO.TXT`` and ``DOCS/README.TXT`` so the kernel's stage 6d disk self-test
+can mount, read, create and unlink files. An existing image whose data
+partition already carries a FAT32 boot sector is left untouched so files
+written by the guest persist across boots; an image with a partition table
+but an unformatted partition (e.g. created by an earlier stage) gets the
+partition table rewritten and the FAT32 volume added. Custom paths passed via
+``--nvme-disk PATH`` / ``--sata-disk PATH`` are not formatted here.
 
-Only the partition table sectors are written; the rest stays zero-filled.
 Both layouts are deterministic (fixed GUIDs). Standard library only.
 """
 import os
 import struct
 import zlib
+
+import mkfat
 
 SECTOR = 512
 DEFAULT_SIZE = 16 * 1024 * 1024
@@ -172,28 +176,51 @@ def has_mbr_signature(path: str) -> bool:
     return len(head) == SECTOR and head[510:512] == b"\x55\xAA"
 
 
+def _partition_has_fat32(path: str, start: int) -> bool:
+    """True when the partition at LBA `start` already holds a FAT32 volume."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(start * SECTOR)
+            bs = f.read(SECTOR)
+    except OSError:
+        return False
+    if len(bs) != SECTOR or bs[510:512] != b"\x55\xAA":
+        return False
+    bytes_per_sector = struct.unpack_from("<H", bs, 0x0B)[0]
+    fat32_sectors = struct.unpack_from("<I", bs, 0x24)[0]
+    return bytes_per_sector == SECTOR and fat32_sectors != 0
+
+
+def format_data_volume(path: str, start: int, count: int) -> int:
+    """Write the FAT32 test fixture into the partition [start, start+count)."""
+    vol, clusters = mkfat.build_fat32_volume_bytes(count, mkfat.FAT32_SPC, start)
+    _write_at(path, start * SECTOR, vol)
+    return clusters
+
+
 def ensure_disk(path: str, scheme: str, size: int = DEFAULT_SIZE) -> str:
-    """Make sure `path` holds a `scheme` ("mbr"/"gpt") partition table.
+    """Make sure `path` holds a `scheme` ("mbr"/"gpt") disk with FAT32 data.
 
     Returns "created" (new file, formatted), "formatted" (existing image
-    without an MBR signature, formatted in place) or "kept" (already has a
-    partition table, left untouched).
+    without a usable FAT32 volume, formatted in place) or "kept" (already
+    has a partition table and FAT32 volume, left untouched).
     """
     if scheme not in ("mbr", "gpt"):
         raise ValueError(f"unknown partition scheme: {scheme}")
     if not os.path.exists(path):
         _create_zero(path, size)
         action = "created"
-    elif not has_mbr_signature(path):
-        if os.path.getsize(path) != size:
-            _create_zero(path, size)
+    elif os.path.getsize(path) != size:
+        _create_zero(path, size)
         action = "formatted"
-    else:
+    elif not has_mbr_signature(path):
+        action = "formatted"
+    elif _partition_has_fat32(path, PART_START):
         return "kept"
-    if scheme == "mbr":
-        format_mbr(path, size)
     else:
-        format_gpt(path, size)
+        action = "formatted"
+    info = format_mbr(path, size) if scheme == "mbr" else format_gpt(path, size)
+    format_data_volume(path, info["start"], info["blocks"])
     return action
 
 

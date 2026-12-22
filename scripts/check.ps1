@@ -24,7 +24,8 @@ param(
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
 #   9. storage-apic : UEFI disk, APIC-only, NVMe namespace with GPT partition
 #  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
-#                     (9-10 also cover stage 6c partition scan + VFS self-tests)
+#                     (9-10 also cover stage 6c partition scan + VFS self-tests
+#                      and stage 6d FAT32 mount/read/write/persist on the disk)
 #  11. bios-hdd     : BIOS SATA disk, hybrid ISO on AHCI ide.0 (MBR boot code +
 #                     512-byte stage 2 path), legacy PIC/PIT
 #  12. uefi-hdd     : UEFI SATA disk, hybrid ISO on AHCI ide.0 (GPT ESP +
@@ -281,7 +282,7 @@ try {
         },
         @{
             Name = "storage-apic"
-            Label = "UEFI disk, APIC-only, NVMe namespace (GPT) attached (block + NVMe + partition scan + VFS)"
+            Label = "UEFI disk, APIC-only, NVMe namespace (GPT + FAT32) attached (block + NVMe + partition scan + VFS + FAT32)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -294,7 +295,7 @@ try {
         },
         @{
             Name = "storage-sata"
-            Label = "UEFI disk, APIC-only, SATA disk (MBR) on AHCI (block + AHCI + partition scan + VFS)"
+            Label = "UEFI disk, APIC-only, SATA disk (MBR + FAT32) on AHCI (block + AHCI + partition scan + VFS + FAT32)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -467,6 +468,8 @@ try {
             ((Rep $rep "cache.hit") -eq "ok" -and (Rep $rep "cache.lru") -eq "ok" -and (Rep $rep "cache.flush") -eq "ok" -and (Rep $rep "cache.bounds") -eq "ok" -and (Rep $rep "cache.selftest") -eq "ok")
         Add-Check $checks "vfs: path/mount/io/dir + MBR/GPT partition-cache chain self-test" `
             ((Rep $rep "vfs.path") -eq "ok" -and (Rep $rep "vfs.mount") -eq "ok" -and (Rep $rep "vfs.io") -eq "ok" -and (Rep $rep "vfs.dir") -eq "ok" -and (Rep $rep "vfs.partition") -eq "ok" -and (Rep $rep "vfs.selftest") -eq "ok")
+        Add-Check $checks "fat32: BPB/FSInfo/chain/IO/dir/VFS self-test on in-memory volume" `
+            ((Rep $rep "fs.bpb") -eq "ok" -and (Rep $rep "fs.chain") -eq "ok" -and (Rep $rep "fs.io") -eq "ok" -and (Rep $rep "fs.dir") -eq "ok" -and (Rep $rep "fs.vfs") -eq "ok" -and (Rep $rep "fs.selftest") -eq "ok")
         if (-not $mode.Nvme -and -not $mode.Sata -and -not $mode.HddIso) {
             Add-Check $checks "partition: no data disk attached -> 0 devices, scheme none" `
                 ((Rep $rep "partition.devices") -eq "0" -and (Rep $rep "partition.scheme") -eq "none" -and (Rep $rep "partition.count") -eq "0")
@@ -480,6 +483,12 @@ try {
                 ((Rep $rep "nvme.read") -eq "ok" -and (Rep $rep "nvme.write") -eq "ok" -and (Rep $rep "nvme.flush") -eq "ok" -and (Rep $rep "nvme.selftest") -eq "ok")
             Add-Check $checks "partition: GPT basic-data partition found on NVMe disk (SNAKEOS, LBA 2048, 30687 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "gpt" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "basic-data" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30687" -and (Rep $rep "partition.first.name") -eq "SNAKEOS")
+            Add-Check $checks "fs: FAT32 volume mounted on NVMe GPT partition (label SNAKEOS-RS, 30183 clusters x 512 B, HELLO.TXT + DOCS/README.TXT)" `
+                ((Rep $rep "fs.present") -eq "1" -and (Rep $rep "fs.volume") -eq "fat32" -and (Rep $rep "fs.label") -eq "SNAKEOS-RS" -and (Rep $rep "fs.cluster_bytes") -eq "512" -and (Rep $rep "fs.clusters") -eq "30183" -and (Rep $rep "fs.readdir") -eq "ok" -and (Rep $rep "fs.hello") -eq "ok" -and (Rep $rep "fs.subdir") -eq "ok")
+            Add-Check $checks "fs: multi-cluster write/truncate/unlink + mkdir on NVMe disk" `
+                ((Rep $rep "fs.write") -eq "ok" -and (Rep $rep "fs.mkdir") -eq "ok")
+            Add-Check $checks "fs: persistence marker on NVMe disk (created on first boot, ok after remount)" `
+                (@("created", "ok") -contains (Rep $rep "fs.persist"))
         } else {
             Add-Check $checks "nvme: no controller attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "nvme.present") -eq "0" -and (Rep $rep "nvme.identify") -eq "skipped")
@@ -495,6 +504,12 @@ try {
                 ((Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
             Add-Check $checks "partition: MBR FAT32 partition found on SATA disk (type 0x0C, LBA 2048, 30720 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "mbr" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "fat32" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30720" -and (Rep $rep "partition.first.name") -eq "-")
+            Add-Check $checks "fs: FAT32 volume mounted on SATA MBR partition (label SNAKEOS-RS, 30214 clusters x 512 B, HELLO.TXT + DOCS/README.TXT)" `
+                ((Rep $rep "fs.present") -eq "1" -and (Rep $rep "fs.volume") -eq "fat32" -and (Rep $rep "fs.label") -eq "SNAKEOS-RS" -and (Rep $rep "fs.cluster_bytes") -eq "512" -and (Rep $rep "fs.clusters") -eq "30214" -and (Rep $rep "fs.readdir") -eq "ok" -and (Rep $rep "fs.hello") -eq "ok" -and (Rep $rep "fs.subdir") -eq "ok")
+            Add-Check $checks "fs: multi-cluster write/truncate/unlink + mkdir on SATA disk" `
+                ((Rep $rep "fs.write") -eq "ok" -and (Rep $rep "fs.mkdir") -eq "ok")
+            Add-Check $checks "fs: persistence marker on SATA disk (created on first boot, ok after remount)" `
+                (@("created", "ok") -contains (Rep $rep "fs.persist"))
         } elseif ($mode.HddIso) {
             Add-Check $checks "ahci: hybrid ISO boot disk present, identify + read/write/flush selftest ok" `
                 ((Rep $rep "ahci.present") -eq "1" -and (Rep $rep "ahci.identify") -eq "ok" -and (Rep $rep "ahci.type") -eq "sata" -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512" -and (Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
@@ -503,6 +518,10 @@ try {
         } else {
             Add-Check $checks "ahci: no SATA disk attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "ahci.present") -eq "0" -and (Rep $rep "ahci.identify") -eq "skipped")
+        }
+        if (-not $mode.Nvme -and -not $mode.Sata) {
+            Add-Check $checks "fs: no FAT32 data volume on the boot medium -> skipped (present=0)" `
+                ((Rep $rep "fs.present") -eq "0" -and (Rep $rep "fs.volume") -eq "none" -and (Rep $rep "fs.label") -eq "-" -and (Rep $rep "fs.cluster_bytes") -eq "0" -and (Rep $rep "fs.clusters") -eq "0" -and (Rep $rep "fs.readdir") -eq "skipped" -and (Rep $rep "fs.hello") -eq "skipped" -and (Rep $rep "fs.subdir") -eq "skipped" -and (Rep $rep "fs.write") -eq "skipped" -and (Rep $rep "fs.mkdir") -eq "skipped" -and (Rep $rep "fs.persist") -eq "skipped")
         }
 
         # ---- ACPI ------------------------------------------------------------

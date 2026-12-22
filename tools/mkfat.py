@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build bootable FAT12/FAT16 images from a staging directory (no external tools).
+"""Build bootable FAT12/FAT16 images and FAT32 data volumes (no external tools).
 
-Two entry points:
+Entry points:
 
 * ``build(stage, out_path)``        whole-disk image: MBR + 64 MiB FAT16 volume
                                     (what QEMU exposes as a virtio disk)
@@ -9,11 +9,18 @@ Two entry points:
                                     (used as the El Torito EFI boot image
                                     embedded in the ISO by tools/mkiso.py;
                                     defaults to a 1.44 MiB FAT12 "floppy")
+* ``build_fat32_volume_bytes(...)`` FAT32 data volume for the NVMe/SATA test
+                                    disks (tools/mkdisk.py wraps it in a
+                                    partition table; stage 6d)
 
 The FAT type (12 or 16) is chosen from the cluster count, as the spec
 requires. Only 8.3 names are supported (UPPERCASE); that is deliberate: the
 ESP layout is fixed and small (EFI/BOOT/BOOTX64.EFI on the ISO ESP image,
 which excludes KERNEL.ELF; disk images also carry KERNEL.ELF).
+
+The FAT32 data volume is a fixed test fixture matching the kernel's disk
+self-test constants in kernel/src/fat32.rs: volume label ``SNAKEOS-RS``,
+root files ``HELLO.TXT`` and ``DOCS/README.TXT``.
 
 Usage: mkfat.py <staging_dir> <out.img>
 """
@@ -38,6 +45,18 @@ PART_START = 2048
 VOLUME_SPC = 1
 VOLUME_ROOT_ENTRIES = 224
 VOLUME_TOTAL_SECTORS = 2880
+
+# FAT32 data-volume fixture (stage 6d): contents must match kernel/src/fat32.rs.
+VOLUME_ATTR = 0x08
+FAT32_RESERVED = 32
+FAT32_NUM_FATS = 2
+FAT32_SPC = 1
+FAT32_FSINFO_SECTOR = 1
+FAT32_BACKUP_BOOT_SECTOR = 6
+FAT32_LABEL = b"SNAKEOS-RS "
+FAT32_EOC = 0x0FFFFFFF
+FAT32_HELLO = b"Hello from FAT32!\n"
+FAT32_README = b"SnakeOS FAT32 test volume\n"
 
 
 def name83(name):
@@ -276,6 +295,199 @@ def build(stage: str, out_path: str):
     with open(out_path, "wb") as f:
         f.write(disk)
     return clusters
+
+
+def plan_fat32(total_sectors: int, spc: int, reserved: int = FAT32_RESERVED,
+               num_fats: int = FAT32_NUM_FATS):
+    """Pick the FAT32 size (in sectors) so every cluster has a 4-byte entry.
+
+    Returns (fat_sectors, cluster_count). Unlike plan_fat() this does not
+    require the >= 65525-cluster threshold: the test volume is deliberately
+    small (a 16 MiB partition) and the kernel only needs a valid FAT32 BPB.
+    """
+    fat_sectors = 1
+    while True:
+        data_sectors = total_sectors - reserved - num_fats * fat_sectors
+        if data_sectors <= 0:
+            raise ValueError("volume too small")
+        clusters = data_sectors // spc
+        if clusters >= 2 and clusters * 4 <= fat_sectors * SECTOR:
+            return fat_sectors, clusters
+        fat_sectors += 1
+
+
+class Fat32Builder:
+    """Minimal FAT32 volume builder (one root cluster, 8.3 names only)."""
+
+    def __init__(self, total_sectors: int, spc: int = FAT32_SPC,
+                 hidden_sectors: int = 0, label: bytes = FAT32_LABEL,
+                 reserved: int = FAT32_RESERVED, num_fats: int = FAT32_NUM_FATS):
+        if total_sectors > 0xFFFFFFFF:
+            raise ValueError("FAT32 volume exceeds 32-bit sector count")
+        if len(label) != 11:
+            raise ValueError("volume label must be 11 bytes")
+        self.total_sectors = total_sectors
+        self.spc = spc
+        self.hidden_sectors = hidden_sectors
+        self.label = label
+        self.reserved = reserved
+        self.num_fats = num_fats
+        (self.fat_sectors, self.cluster_count) = plan_fat32(
+            total_sectors, spc, reserved, num_fats)
+        self.data_start = reserved + num_fats * self.fat_sectors
+        self.cluster_bytes = SECTOR * spc
+        self.img = bytearray(total_sectors * SECTOR)
+        n_entries = self.fat_sectors * SECTOR // 4
+        self.fat = [0] * n_entries
+        self.fat[0] = 0x0FFFFFF8
+        self.fat[1] = FAT32_EOC
+        self.next_cluster = 2
+        self.root_cluster = self.reserve_chain(1)
+
+    def _cluster_offset(self, cluster: int) -> int:
+        return (self.data_start + (cluster - 2) * self.spc) * SECTOR
+
+    def _chain(self, first: int) -> list:
+        out = []
+        c = first
+        while True:
+            out.append(c)
+            nxt = self.fat[c] & 0x0FFFFFFF
+            if nxt >= 0x0FFFFFF8:
+                break
+            c = nxt
+        return out
+
+    def reserve_chain(self, n: int) -> int:
+        n = max(1, n)
+        first = self.next_cluster
+        if first + n > self.cluster_count + 2:
+            raise RuntimeError("FAT32 image full")
+        for i in range(n):
+            c = first + i
+            self.fat[c] = (c + 1) if i + 1 < n else FAT32_EOC
+        self.next_cluster += n
+        return first
+
+    def write_chain_data(self, first: int, data: bytes) -> None:
+        """Write `data` across the chain starting at `first`, extending it."""
+        need = max(1, (len(data) + self.cluster_bytes - 1) // self.cluster_bytes)
+        chain = self._chain(first)
+        while len(chain) < need:
+            extra = self.reserve_chain(need - len(chain))
+            self.fat[chain[-1]] = extra
+            chain += self._chain(extra)
+        for i, c in enumerate(chain):
+            chunk = data[i * self.cluster_bytes:(i + 1) * self.cluster_bytes]
+            if not chunk:
+                break
+            off = self._cluster_offset(c)
+            self.img[off:off + len(chunk)] = chunk
+
+    def alloc_chain(self, data: bytes) -> int:
+        need = max(1, (len(data) + self.cluster_bytes - 1) // self.cluster_bytes)
+        first = self.reserve_chain(need)
+        if data:
+            self.write_chain_data(first, data)
+        return first
+
+    def add_entry(self, parent_cluster: int, item) -> bytes:
+        kind = item[0]
+        if kind == "file":
+            _, name, data = item
+            base, ext = name83(name)
+            cluster = self.alloc_chain(data) if data else 0
+            return dirent(base, ext, FILE_ATTR, cluster, len(data))
+        _, name, children = item
+        cluster = self.reserve_chain(1)
+        dotdot = 0 if parent_cluster == self.root_cluster else parent_cluster
+        entries = [
+            dirent(b".       ", b"   ", DIR_ATTR, cluster, 0),
+            dirent(b"..      ", b"   ", DIR_ATTR, dotdot, 0),
+        ]
+        for child in children:
+            entries.append(self.add_entry(cluster, child))
+        self.write_chain_data(cluster, b"".join(entries))
+        base, ext = name83(name)
+        return dirent(base, ext, DIR_ATTR, cluster, 0)
+
+    def write_tree(self, items) -> None:
+        entries = [dirent(self.label[:8], self.label[8:11], VOLUME_ATTR, 0, 0)]
+        for item in items:
+            entries.append(self.add_entry(self.root_cluster, item))
+        self.write_chain_data(self.root_cluster, b"".join(entries))
+
+    def write_meta(self) -> None:
+        bs = bytearray(SECTOR)
+        bs[0:3] = b"\xEB\x58\x90"
+        bs[3:11] = b"SNAKEOS "
+        struct.pack_into("<HBHB", bs, 0x0B, SECTOR, self.spc, self.reserved,
+                         self.num_fats)
+        struct.pack_into("<HHBHHH", bs, 0x11,
+                         0,            # root entries (0 for FAT32)
+                         0,            # total sectors 16 (0 -> use 32-bit)
+                         0xF8,         # media descriptor
+                         0,            # FAT size 16 (0 -> use 32-bit)
+                         63, 255)      # sectors/track, heads (cosmetic)
+        struct.pack_into("<II", bs, 0x1C, self.hidden_sectors, self.total_sectors)
+        struct.pack_into("<I", bs, 0x24, self.fat_sectors)
+        struct.pack_into("<H", bs, 0x28, 0)      # extended flags
+        struct.pack_into("<H", bs, 0x2A, 0)      # filesystem version
+        struct.pack_into("<I", bs, 0x2C, self.root_cluster)
+        struct.pack_into("<H", bs, 0x30, FAT32_FSINFO_SECTOR)
+        struct.pack_into("<H", bs, 0x32, FAT32_BACKUP_BOOT_SECTOR)
+        bs[0x40] = 0x80                          # drive number
+        bs[0x42] = 0x29                          # extended boot signature
+        struct.pack_into("<I", bs, 0x43, 0x5A4B4E53)
+        bs[0x47:0x52] = self.label
+        bs[0x52:0x5A] = b"FAT32   "
+        bs[0x1FE:0x200] = b"\x55\xAA"
+        self.img[0:SECTOR] = bs
+        backup_off = FAT32_BACKUP_BOOT_SECTOR * SECTOR
+        self.img[backup_off:backup_off + SECTOR] = bs
+
+        used = sum(1 for c in range(2, self.cluster_count + 2) if self.fat[c] != 0)
+        free = self.cluster_count - used
+        next_free = 0xFFFFFFFF
+        for c in range(2, self.cluster_count + 2):
+            if self.fat[c] == 0:
+                next_free = c
+                break
+        fi = bytearray(SECTOR)
+        fi[0:4] = b"RRaA"
+        fi[484:488] = b"rrAa"
+        struct.pack_into("<II", fi, 488, free, next_free)
+        struct.pack_into("<I", fi, 508, 0xAA550000)
+        fsinfo_off = FAT32_FSINFO_SECTOR * SECTOR
+        self.img[fsinfo_off:fsinfo_off + SECTOR] = fi
+        fi_backup_off = (FAT32_FSINFO_SECTOR + FAT32_BACKUP_BOOT_SECTOR) * SECTOR
+        self.img[fi_backup_off:fi_backup_off + SECTOR] = fi
+
+        fat_bytes = bytearray(self.fat_sectors * SECTOR)
+        for i, v in enumerate(self.fat):
+            if v:
+                struct.pack_into("<I", fat_bytes, i * 4, v)
+        for n in range(self.num_fats):
+            off = (self.reserved + n * self.fat_sectors) * SECTOR
+            self.img[off:off + len(fat_bytes)] = fat_bytes
+
+
+def build_fat32_volume_bytes(total_sectors: int, spc: int = FAT32_SPC,
+                             hidden_sectors: int = 0, label: bytes = FAT32_LABEL):
+    """Return (raw FAT32 volume bytes, cluster count) for the data-disk fixture.
+
+    Contents match kernel/src/fat32.rs: HELLO.TXT in the root and
+    DOCS/README.TXT in a subdirectory.
+    """
+    b = Fat32Builder(total_sectors, spc, hidden_sectors, label)
+    b.write_tree([
+        ("file", "HELLO.TXT", FAT32_HELLO),
+        ("dir", "DOCS", [
+            ("file", "README.TXT", FAT32_README),
+        ]),
+    ])
+    b.write_meta()
+    return bytes(b.img), b.cluster_count
 
 
 if __name__ == "__main__":

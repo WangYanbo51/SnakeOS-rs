@@ -36,6 +36,7 @@ mod dma;
 mod drivers;
 mod entry;
 mod error;
+mod fat32;
 mod font_data;
 mod gfx;
 mod heap;
@@ -406,6 +407,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     selftest!(partition::selftest());
     selftest!(block_cache::selftest());
     selftest!(vfs::selftest());
+    selftest!(fat32::selftest());
 
     // Start probed drivers that need a thread context with interrupts enabled
     // (xHCI controller reset/rings/MSI-X + No-Op). Runs after the self-tests
@@ -418,6 +420,9 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     if let Err(e) = partition::probe_all() {
         fatal(e);
     }
+
+    // FAT32 runtime read/write exercise on the data disk (stage 6d).
+    selftest!(fat32::selftest_disk());
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
