@@ -27,6 +27,7 @@ extern crate alloc;
 
 mod acpi;
 mod apic;
+mod block;
 mod cpu;
 mod demo_host;
 mod device;
@@ -398,6 +399,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     selftest!(device::selftest());
     selftest!(drivers::selftest());
     selftest!(dma::selftest());
+    selftest!(block::selftest());
 
     // Start probed drivers that need a thread context with interrupts enabled
     // (xHCI controller reset/rings/MSI-X + No-Op). Runs after the self-tests

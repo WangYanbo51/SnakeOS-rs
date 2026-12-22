@@ -22,7 +22,8 @@ param(
 #   6. bios-highmem : BIOS ISO, 5 GiB RAM (BIOS path also reaches > 4 GiB)
 #   7. usb-apic     : UEFI disk, APIC-only, USB kbd+mouse only (no PS/2)
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
-#   9. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#   9. storage-apic : UEFI disk, APIC-only, raw NVMe namespace attached
+#  10. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
@@ -262,6 +263,19 @@ try {
             NoPs2 = $true
             Mouse = $true
             RunArgs = @("--bios", "--keys", "--mouse", "--timeout", $timeoutText, "--irq", "legacy", "--usb-kbd", "--usb-mouse", "--no-ps2")
+        },
+        @{
+            Name = "storage-apic"
+            Label = "UEFI disk, APIC-only, NVMe namespace attached (block API + NVMe identify/read/write/flush)"
+            Source = "UEFI"
+            Kind = "UEFI"
+            Backend = "apic"
+            Hint = "apic"
+            IrqModeCode = "2"
+            X2Apic = $false
+            HighMem = $false
+            Nvme = $true
+            RunArgs = @("--keys", "--timeout", $timeoutText, "--irq", "apic", "--nvme")
         }
     )
 
@@ -363,6 +377,21 @@ try {
         Add-Check $checks "device: model self-test (match/probe/timeout/BAR/vector contract)" ((Rep $rep "device.selftest") -eq "ok")
         Add-Check $checks "dma: buffer self-test" ((Rep $rep "dma.buffer") -eq "ok")
         Add-Check $checks "dma: edu DMA round-trip" ((Rep $rep "dma.edu") -eq "ok")
+
+        # ---- block layer / NVMe (stage 6a) ----------------------------------
+        Add-Check $checks "block: abstraction self-test (mock disk, bounds, registry)" `
+            ((Rep $rep "block.selftest") -eq "ok")
+        if ($mode.Nvme) {
+            Add-Check $checks "nvme: controller present, identify ok, version/serial/model reported" `
+                ((Rep $rep "nvme.present") -eq "1" -and (Rep $rep "nvme.identify") -eq "ok" -and (Rep $rep "nvme.version") -ne $null -and (Rep $rep "nvme.serial") -ne $null -and (Rep $rep "nvme.model") -ne $null)
+            Add-Check $checks "nvme: namespace geometry (namespaces >= 1, nsze > 0, lba 512 B, io depth >= 2)" `
+                ((RepNum $rep "nvme.namespaces") -ge 1 -and (RepNum $rep "nvme.nsze") -gt 0 -and (Rep $rep "nvme.lba_size") -eq "512" -and (RepNum $rep "nvme.io_depth") -ge 2)
+            Add-Check $checks "nvme: read/write/flush round-trip self-test (sector restored)" `
+                ((Rep $rep "nvme.read") -eq "ok" -and (Rep $rep "nvme.write") -eq "ok" -and (Rep $rep "nvme.flush") -eq "ok" -and (Rep $rep "nvme.selftest") -eq "ok")
+        } else {
+            Add-Check $checks "nvme: no controller attached -> skipped (present=0, identify=skipped)" `
+                ((Rep $rep "nvme.present") -eq "0" -and (Rep $rep "nvme.identify") -eq "skipped")
+        }
 
         # ---- ACPI ------------------------------------------------------------
         Add-Check $checks "acpi: RSDP -> XSDT/RSDT parsed, APIC MMIO mapped" `

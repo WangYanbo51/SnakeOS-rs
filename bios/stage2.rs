@@ -18,8 +18,8 @@
 //! Memory map used while booting (all below 1 MiB, identity mapped):
 //!   0x5000 VBE controller info      0x5200 VBE mode info
 //!   0x5400 E820 entries (24 B each) 0x6000 BootConfig
-//!   0x8000 stage 2                  0x10000 kernel ELF staging (up to 0x70000)
-//!   0x70000 UEFI-format memory map  0x90000 page tables (24 KiB)
+//!   0x8000 stage 2                  0x10000 kernel ELF staging (up to 0x90000)
+//!   0x90000 page tables (24 KiB)    0x96000 UEFI-format memory map
 //!   0x9F000 64-bit stack top
 
 #![no_std]
@@ -546,7 +546,7 @@ load_kernel_elf:
     add eax, 511
     shr eax, 9
     mov dword ptr [kernel_sectors], eax
-    cmp eax, 768
+    cmp eax, 1024
     ja .Lelf_bad
     mov ecx, eax
     dec ecx
@@ -944,7 +944,7 @@ lm64_entry:
     mov eax, dword ptr [rip + fb_format]
     mov dword ptr [0x6000 + {OFF_VIDEO_FORMAT}], eax
 
-    mov qword ptr [0x6000 + {OFF_MM_PTR}], 0x70000
+    mov qword ptr [0x6000 + {OFF_MM_PTR}], 0x96000
     mov dword ptr [0x6000 + {OFF_MM_DESC_SIZE}], 40
     mov dword ptr [0x6000 + {OFF_MM_DESC_VERSION}], 1
 
@@ -964,10 +964,10 @@ lm64_entry:
     movzx eax, byte ptr [rip + boot_ps2_mode]
     mov dword ptr [0x6000 + {OFF_PS2_MODE}], eax
 
-    # --- convert E820 at 0x5400 into UEFI descriptors at 0x70000 ---
+    # --- convert E820 at 0x5400 into UEFI descriptors at 0x96000 ---
     mov r8, 0x5400
     movzx r9d, word ptr [rip + e820_count]
-    mov r10, 0x70000
+    mov r10, 0x96000
     xor r11d, r11d
     mov r12, 0x04000000
     mov r13d, dword ptr [rip + kernel_mem_end]

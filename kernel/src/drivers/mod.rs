@@ -7,6 +7,7 @@
 //! enabled; it runs after the self-tests, which expect an empty vector pool.
 
 pub mod edu;
+pub mod nvme;
 pub mod xhci;
 
 use crate::device;
@@ -15,6 +16,7 @@ use crate::error::Result;
 /// Register every built-in driver (names must be unique in the registry).
 pub fn register_all() -> Result<()> {
     device::register_driver(edu::DRIVER)?;
+    device::register_driver(nvme::DRIVER)?;
     device::register_driver(xhci::DRIVER)?;
     Ok(())
 }
@@ -30,6 +32,7 @@ pub fn selftest() -> Result<()> {
 /// Start drivers that were only probed (PCI-level) during `device::init`.
 /// Runs from thread context with interrupts enabled, after the self-tests.
 pub fn init() -> Result<()> {
+    nvme::init()?;
     xhci::init()
 }
 

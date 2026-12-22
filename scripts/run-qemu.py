@@ -5,6 +5,7 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
                    [--iso] [--bios] [--keys] [--mouse] [--interactive]
                    [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
+                   [--nvme] [--nvme-disk PATH]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
 Firmware:
@@ -226,7 +227,20 @@ def main():
         help="inject relative mouse moves + a left click through the QEMU monitor, "
              "check decoded input.mouse events and the cursor screen diff",
     )
+    ap.add_argument(
+        "--nvme",
+        action="store_true",
+        help="attach a raw NVMe namespace (build/nvme.img, created zero-filled 16 MiB if missing)",
+    )
+    ap.add_argument(
+        "--nvme-disk",
+        metavar="PATH",
+        default=None,
+        help="attach the given raw image as an NVMe namespace (implies --nvme; created zero-filled 16 MiB if missing)",
+    )
     args = ap.parse_args()
+    if args.nvme_disk:
+        args.nvme = True
     if args.bios:
         args.iso = True
     if args.no_xhci and (args.usb_kbd or args.usb_mouse):
@@ -242,6 +256,7 @@ def main():
         "usb_mouse": bool(args.usb_mouse),
         "no_ps2": bool(args.no_ps2),
         "mouse": bool(args.mouse),
+        "nvme": bool(args.nvme),
         "qemu_exit": None,
         "ready": False,
         "keys_ok": True,
@@ -326,6 +341,18 @@ def main():
             cmd += ["-device", "usb-kbd,bus=xhci.0"]
         if args.usb_mouse:
             cmd += ["-device", "usb-mouse,bus=xhci.0"]
+    if args.nvme:
+        # Raw NVMe namespace for the stage 6a block driver (identify + read/
+        # write/flush self-test). The image is created zero-filled on demand.
+        nvme_path = args.nvme_disk or os.path.join(BUILD, "nvme.img")
+        if not os.path.exists(nvme_path):
+            with open(nvme_path, "wb") as f:
+                f.truncate(16 * 1024 * 1024)
+        print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB)")
+        cmd += [
+            "-drive", f"id=nvme0,if=none,format=raw,file={nvme_path}",
+            "-device", "nvme,drive=nvme0,serial=snakeos",
+        ]
     for spec in args.extra_device:
         cmd += ["-device", spec]
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
