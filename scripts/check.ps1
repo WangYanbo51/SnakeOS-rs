@@ -22,8 +22,9 @@ param(
 #   6. bios-highmem : BIOS ISO, 5 GiB RAM (BIOS path also reaches > 4 GiB)
 #   7. usb-apic     : UEFI disk, APIC-only, USB kbd+mouse only (no PS/2)
 #   8. usb-legacy   : BIOS ISO, legacy PIC/PIT, USB kbd+mouse only (no PS/2)
-#   9. storage-apic : UEFI disk, APIC-only, raw NVMe namespace attached
-#  10. storage-sata : UEFI disk, APIC-only, raw SATA disk attached (AHCI)
+#   9. storage-apic : UEFI disk, APIC-only, NVMe namespace with GPT partition
+#  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
+#                     (9-10 also cover stage 6c partition scan + VFS self-tests)
 #  11. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
@@ -267,7 +268,7 @@ try {
         },
         @{
             Name = "storage-apic"
-            Label = "UEFI disk, APIC-only, NVMe namespace attached (block API + NVMe identify/read/write/flush)"
+            Label = "UEFI disk, APIC-only, NVMe namespace (GPT) attached (block + NVMe + partition scan + VFS)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -280,7 +281,7 @@ try {
         },
         @{
             Name = "storage-sata"
-            Label = "UEFI disk, APIC-only, SATA disk on AHCI attached (block API + AHCI identify/read/write/flush)"
+            Label = "UEFI disk, APIC-only, SATA disk (MBR) on AHCI (block + AHCI + partition scan + VFS)"
             Source = "UEFI"
             Kind = "UEFI"
             Backend = "apic"
@@ -395,6 +396,16 @@ try {
         # ---- block layer / NVMe (stage 6a) ----------------------------------
         Add-Check $checks "block: abstraction self-test (mock disk, bounds, registry)" `
             ((Rep $rep "block.selftest") -eq "ok")
+        Add-Check $checks "partition: MBR/GPT parser + CRC32 + slice self-test" `
+            ((Rep $rep "partition.mbr") -eq "ok" -and (Rep $rep "partition.gpt") -eq "ok" -and (Rep $rep "partition.slice") -eq "ok" -and (Rep $rep "partition.selftest") -eq "ok")
+        Add-Check $checks "cache: block cache self-test (hit/LRU writeback/flush/bounds)" `
+            ((Rep $rep "cache.hit") -eq "ok" -and (Rep $rep "cache.lru") -eq "ok" -and (Rep $rep "cache.flush") -eq "ok" -and (Rep $rep "cache.bounds") -eq "ok" -and (Rep $rep "cache.selftest") -eq "ok")
+        Add-Check $checks "vfs: path/mount/io/dir + MBR/GPT partition-cache chain self-test" `
+            ((Rep $rep "vfs.path") -eq "ok" -and (Rep $rep "vfs.mount") -eq "ok" -and (Rep $rep "vfs.io") -eq "ok" -and (Rep $rep "vfs.dir") -eq "ok" -and (Rep $rep "vfs.partition") -eq "ok" -and (Rep $rep "vfs.selftest") -eq "ok")
+        if (-not $mode.Nvme -and -not $mode.Sata) {
+            Add-Check $checks "partition: no data disk attached -> 0 devices, scheme none" `
+                ((Rep $rep "partition.devices") -eq "0" -and (Rep $rep "partition.scheme") -eq "none" -and (Rep $rep "partition.count") -eq "0")
+        }
         if ($mode.Nvme) {
             Add-Check $checks "nvme: controller present, identify ok, version/serial/model reported" `
                 ((Rep $rep "nvme.present") -eq "1" -and (Rep $rep "nvme.identify") -eq "ok" -and (Rep $rep "nvme.version") -ne $null -and (Rep $rep "nvme.serial") -ne $null -and (Rep $rep "nvme.model") -ne $null)
@@ -402,6 +413,8 @@ try {
                 ((RepNum $rep "nvme.namespaces") -ge 1 -and (RepNum $rep "nvme.nsze") -gt 0 -and (Rep $rep "nvme.lba_size") -eq "512" -and (RepNum $rep "nvme.io_depth") -ge 2)
             Add-Check $checks "nvme: read/write/flush round-trip self-test (sector restored)" `
                 ((Rep $rep "nvme.read") -eq "ok" -and (Rep $rep "nvme.write") -eq "ok" -and (Rep $rep "nvme.flush") -eq "ok" -and (Rep $rep "nvme.selftest") -eq "ok")
+            Add-Check $checks "partition: GPT basic-data partition found on NVMe disk (SNAKEOS, LBA 2048, 30687 blocks)" `
+                ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "gpt" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "basic-data" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30687" -and (Rep $rep "partition.first.name") -eq "SNAKEOS")
         } else {
             Add-Check $checks "nvme: no controller attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "nvme.present") -eq "0" -and (Rep $rep "nvme.identify") -eq "skipped")
@@ -415,6 +428,8 @@ try {
                 ((RepNum $rep "ahci.port") -ge 0 -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512")
             Add-Check $checks "ahci: read/write/flush round-trip self-test (sector restored)" `
                 ((Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
+            Add-Check $checks "partition: MBR FAT32 partition found on SATA disk (type 0x0C, LBA 2048, 30720 blocks)" `
+                ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "mbr" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "fat32" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30720" -and (Rep $rep "partition.first.name") -eq "-")
         } else {
             Add-Check $checks "ahci: no SATA disk attached -> skipped (present=0, identify=skipped)" `
                 ((Rep $rep "ahci.present") -eq "0" -and (Rep $rep "ahci.identify") -eq "skipped")

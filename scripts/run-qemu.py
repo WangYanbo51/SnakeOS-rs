@@ -8,6 +8,13 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
                    [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
+Storage disks (default images are 16 MiB; see tools/mkdisk.py):
+  --nvme              build/nvme.img, created as a GPT disk (one basic-data
+                      partition named SNAKEOS) when missing/unformatted
+  --nvme-disk PATH    custom raw image, created zero-filled only (never formatted)
+  --sata-disk [PATH]  default build/sata.img is created as an MBR disk (one
+                      0x0C FAT32-LBA partition); a custom PATH stays raw/zero-filled
+
 Firmware:
   default   OVMF (UEFI): pflash code + writable vars copy
   --bios    SeaBIOS (legacy BIOS): boots the ISO's El Torito floppy-emulation
@@ -37,6 +44,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import mkdisk  # noqa: E402
 import mkfat  # noqa: E402
 import mkiso  # noqa: E402
 import ppm2png  # noqa: E402
@@ -230,22 +238,22 @@ def main():
     ap.add_argument(
         "--nvme",
         action="store_true",
-        help="attach a raw NVMe namespace (build/nvme.img, created zero-filled 16 MiB if missing)",
+        help="attach a raw NVMe namespace (build/nvme.img, created as a 16 MiB GPT disk if missing/unformatted)",
     )
     ap.add_argument(
         "--nvme-disk",
         metavar="PATH",
         default=None,
-        help="attach the given raw image as an NVMe namespace (implies --nvme; created zero-filled 16 MiB if missing)",
+        help="attach the given raw image as an NVMe namespace (implies --nvme; created zero-filled 16 MiB if missing, never formatted)",
     )
     ap.add_argument(
         "--sata-disk",
         nargs="?",
-        const=os.path.join(BUILD, "sata.img"),
+        const="@default",
         default=None,
         metavar="PATH",
         help="attach a raw image as a SATA disk on the q35 AHCI controller "
-             "(default build/sata.img, created zero-filled 16 MiB if missing)",
+             "(default build/sata.img, created as a 16 MiB MBR disk if missing/unformatted)",
     )
     args = ap.parse_args()
     if args.nvme_disk:
@@ -353,24 +361,37 @@ def main():
             cmd += ["-device", "usb-mouse,bus=xhci.0"]
     if args.nvme:
         # Raw NVMe namespace for the stage 6a block driver (identify + read/
-        # write/flush self-test). The image is created zero-filled on demand.
+        # write/flush self-test) and the stage 6c partition scan. The default
+        # image is created as a 16 MiB GPT disk (one basic-data partition);
+        # a custom --nvme-disk image is never formatted.
         nvme_path = args.nvme_disk or os.path.join(BUILD, "nvme.img")
-        if not os.path.exists(nvme_path):
-            with open(nvme_path, "wb") as f:
-                f.truncate(16 * 1024 * 1024)
-        print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB)")
+        if args.nvme_disk is None:
+            action = mkdisk.ensure_disk(nvme_path, "gpt")
+            print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB, gpt, {action})")
+        else:
+            if not os.path.exists(nvme_path):
+                with open(nvme_path, "wb") as f:
+                    f.truncate(16 * 1024 * 1024)
+            print(f"[run] nvme: {nvme_path} ({os.path.getsize(nvme_path) // 1024} KiB)")
         cmd += [
             "-drive", f"id=nvme0,if=none,format=raw,file={nvme_path}",
             "-device", "nvme,drive=nvme0,serial=snakeos",
         ]
     if args.sata_disk:
         # Raw SATA disk on the q35 AHCI controller (stage 6b): port 0
-        # (ide.0) is free in every mode; the boot CD-ROM uses ide.2.
-        sata_path = args.sata_disk
-        if not os.path.exists(sata_path):
-            with open(sata_path, "wb") as f:
-                f.truncate(16 * 1024 * 1024)
-        print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB)")
+        # (ide.0) is free in every mode; the boot CD-ROM uses ide.2. The
+        # default image is created as a 16 MiB MBR disk (one 0x0C partition);
+        # a custom PATH image is never formatted.
+        if args.sata_disk == "@default":
+            sata_path = os.path.join(BUILD, "sata.img")
+            action = mkdisk.ensure_disk(sata_path, "mbr")
+            print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB, mbr, {action})")
+        else:
+            sata_path = args.sata_disk
+            if not os.path.exists(sata_path):
+                with open(sata_path, "wb") as f:
+                    f.truncate(16 * 1024 * 1024)
+            print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB)")
         cmd += [
             "-drive", f"id=sata0,if=none,format=raw,file={sata_path}",
             "-device", "ide-hd,drive=sata0,bus=ide.0",

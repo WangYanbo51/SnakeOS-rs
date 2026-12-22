@@ -18,9 +18,15 @@
 //! Memory map used while booting (all below 1 MiB, identity mapped):
 //!   0x5000 VBE controller info      0x5200 VBE mode info
 //!   0x5400 E820 entries (24 B each) 0x6000 BootConfig
-//!   0x8000 stage 2                  0x10000 kernel ELF staging (up to 0x90000)
+//!   0x8000 stage 2                  0x10000 kernel ELF staging (up to 0x9E000)
 //!   0x90000 page tables (24 KiB)    0x96000 UEFI-format memory map
 //!   0x9F000 64-bit stack top
+//!
+//! The kernel staging area overlaps the page tables and the memory map
+//! buffer: both are only zeroed/filled after the ELF segments have been
+//! copied to their final physical addresses, when staging is dead. That
+//! gives the kernel image 1136 sectors (568 KiB) instead of 512 KiB; the
+//! 64-bit stack keeps 4 KiB of headroom below 0x9F000.
 
 #![no_std]
 #![allow(dead_code)]
@@ -59,6 +65,8 @@ const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
 const OFF_PS2_MODE: u32 = offset_of!(BootConfig, ps2_mode) as u32;
 const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
 const ABI_PHYS_MAP_BASE: u64 = PHYS_MAP_BASE;
+/// Maximum kernel ELF staging size at 0x10000 (sectors; ends at 0x9E000).
+const KERNEL_STAGING_SECTORS: u32 = 1136;
 // Sanity: the asm defaults above must stay in sync with the ABI constants.
 const _: () = {
     assert!(IRQ_MODE_AUTO == 0);
@@ -546,7 +554,7 @@ load_kernel_elf:
     add eax, 511
     shr eax, 9
     mov dword ptr [kernel_sectors], eax
-    cmp eax, 1024
+    cmp eax, {KERNEL_STAGING_SECTORS}
     ja .Lelf_bad
     mov ecx, eax
     dec ecx
@@ -1215,6 +1223,7 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     OFF_PS2_MODE = const OFF_PS2_MODE,
     ABI_KERNEL_BASE = const ABI_KERNEL_BASE,
     ABI_PHYS_MAP_BASE = const ABI_PHYS_MAP_BASE,
+    KERNEL_STAGING_SECTORS = const KERNEL_STAGING_SECTORS,
 );
 
 #[panic_handler]
