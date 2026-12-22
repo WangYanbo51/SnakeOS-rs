@@ -893,6 +893,11 @@ impl HidMapDecoder {
         self.map.len()
     }
 
+    /// True when reports on this endpoint start with a report ID byte.
+    pub fn uses_report_ids(&self) -> bool {
+        self.map.uses_report_ids()
+    }
+
     /// Layout of the `index`-th decodable input report (diagnostics).
     pub fn map_get(&self, index: usize) -> Option<HidReportLayout> {
         self.map.get(index)

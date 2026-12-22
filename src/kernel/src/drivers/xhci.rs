@@ -351,7 +351,28 @@ struct UsbDevice {
     dev_class: u8,
     dev_subclass: u8,
     dev_protocol: u8,
+    /// USB string descriptors (iManufacturer / iProduct), ASCII-approximated
+    /// for the boot-screen device list (e.g. "MCHOSE 2.4G Wireless").
+    manufacturer: String,
+    product_name: String,
     cfg_desc: Vec<u8>,
+}
+
+/// A HID interface (or one of its interrupt-IN endpoints) that was found in a
+/// configuration descriptor but not configured (no keyboard/pointer layout in
+/// its report descriptor, or endpoint setup failed). Kept for the boot-screen
+/// diagnostics so a skipped generic HID interface (which may be a mouse on a
+/// composite device) is visible with its raw report descriptor.
+struct SkippedHid {
+    ctrl: usize,
+    slot_id: u8,
+    interface: u8,
+    ep_addr: u8,
+    mps: u16,
+    interval: u8,
+    report_len: u16,
+    desc: Vec<u8>,
+    reason: String,
 }
 
 /// A HID interface found while parsing a configuration descriptor: either a
@@ -419,6 +440,9 @@ struct HidEndpoint {
     /// Pointer-collection reports seen on this endpoint (whether or not they
     /// produced a movement event).
     ptr_reports: u32,
+    /// Report count per report ID (index 0 = reports without an ID byte);
+    /// diagnostics only: shows whether e.g. mouse report ID 2 ever arrives.
+    id_counts: [u32; 16],
     /// Transfer completions with an error code.
     errors: u32,
     /// A transfer failed; `poll()` resets and re-arms the endpoint.
@@ -503,6 +527,8 @@ struct Controller {
     /// Enumerated devices (stage 5c) and configured HID endpoints (5d).
     devices: Vec<UsbDevice>,
     endpoints: Vec<HidEndpoint>,
+    /// HID interfaces found but skipped during enumeration (diagnostics).
+    skipped_hid: Vec<SkippedHid>,
 }
 
 /// Every brought-up xHCI controller, in bring-up order. All per-controller
@@ -1071,6 +1097,7 @@ fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         cmd_count: 0,
         devices: Vec::new(),
         endpoints: Vec::new(),
+        skipped_hid: Vec::new(),
     };
     CONTROLLERS.lock().push(controller);
 
@@ -1551,6 +1578,10 @@ impl Controller {
                     }
                     if let Some(ev) = ptr_ev {
                         input::push_event(ev);
+                    }
+                    let id = if map.uses_report_ids() { buf[0] } else { 0 };
+                    if (id as usize) < ep.id_counts.len() {
+                        ep.id_counts[id as usize] += 1;
                     }
                     if map.is_pointer_report(&buf[..actual]) {
                         ep.ptr_reports += 1;
@@ -2163,6 +2194,7 @@ fn setup_hid_endpoint(
         decoder,
         report_count: 0,
         ptr_reports: 0,
+        id_counts: [0; 16],
         errors: 0,
         needs_reset: false,
         samples: [[0; 16]; 6],
@@ -2313,8 +2345,48 @@ fn address_device(ci: usize, port_num: u8, speed: u32) -> Result<UsbDevice> {
         dev_class: 0,
         dev_subclass: 0,
         dev_protocol: 0,
+        manufacturer: String::new(),
+        product_name: String::new(),
         cfg_desc: Vec::new(),
     })
+}
+
+/// Read a USB string descriptor (index from the device descriptor, language
+/// ID 0x0409) and approximate it as ASCII for diagnostics. Returns an empty
+/// string when the descriptor is absent or the transfer fails.
+fn read_usb_string(ci: usize, slot_id: u8, index: u8) -> String {
+    let mut out = String::new();
+    if index == 0 {
+        return out;
+    }
+    let mut buf = [0u8; 128];
+    let setup = [
+        0x80,
+        0x06,
+        index,
+        0x03,
+        0x09,
+        0x04,
+        buf.len() as u8,
+        (buf.len() >> 8) as u8,
+    ];
+    let Ok(n) = control_in(ci, slot_id, setup, &mut buf, 200_000) else {
+        return out;
+    };
+    if n < 4 || buf[1] != 0x03 {
+        return out;
+    }
+    let mut i = 2usize;
+    while i + 1 < n && buf[i] != 0 {
+        let ch = u16::from_le_bytes([buf[i], buf[i + 1]]);
+        if ch < 0x80 {
+            out.push(ch as u8 as char);
+        } else {
+            out.push('?');
+        }
+        i += 2;
+    }
+    out
 }
 
 /// Update the EP0 max packet size through Evaluate Context (used for
@@ -2509,8 +2581,10 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
     let vendor = u16::from_le_bytes([desc[8], desc[9]]);
     let product = u16::from_le_bytes([desc[10], desc[11]]);
     let bcd_usb = u16::from_le_bytes([desc[2], desc[3]]);
+    let manufacturer = read_usb_string(ci, slot_id, desc[14]);
+    let product_name = read_usb_string(ci, slot_id, desc[15]);
     kprintln!(
-        "[usb] dev {} {:04x}:{:04x} bcdUSB {:#06x} class {:02x}:{:02x}:{:02x} mps0 {}",
+        "[usb] dev {} {:04x}:{:04x} bcdUSB {:#06x} class {:02x}:{:02x}:{:02x} mps0 {} \"{}\"",
         slot_id,
         vendor,
         product,
@@ -2518,7 +2592,8 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
         desc[4],
         desc[5],
         desc[6],
-        desc[7]
+        desc[7],
+        product_name
     );
 
     // Configuration descriptor: 9-byte header, then wTotalLength bytes.
@@ -2558,6 +2633,8 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                 d.dev_class = desc[4];
                 d.dev_subclass = desc[5];
                 d.dev_protocol = desc[6];
+                d.manufacturer = manufacturer.clone();
+                d.product_name = product_name.clone();
                 d.cfg_desc.clear();
                 d.cfg_desc.extend_from_slice(&cfg[..n]);
             }
@@ -2574,6 +2651,7 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
         let mut map: Option<HidReportMap> = None;
         let mut rb = [0u8; REPORT_DESC_MAX];
         let mut rb_len = 0usize;
+        let mut skip_reason: Option<String> = None;
         if info.report_len != 0 {
             let want = (info.report_len as usize).min(REPORT_DESC_MAX);
             let setup = [
@@ -2599,7 +2677,19 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                                 parsed.max_report_len(),
                                 HID_REPORT_SLOT
                             );
+                            let mut s = String::new();
+                            let _ = write!(
+                                s,
+                                "report map too large ({} B > {} B slot)",
+                                parsed.max_report_len(),
+                                HID_REPORT_SLOT
+                            );
+                            skip_reason = Some(s);
                         }
+                    } else {
+                        skip_reason = Some(String::from(
+                            "no keyboard/pointer collection in report descriptor",
+                        ));
                     }
                 }
                 Err(e) => {
@@ -2610,14 +2700,22 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                             e
                         );
                     }
+                    let mut s = String::new();
+                    let _ = write!(s, "report descriptor read failed: {}", e);
+                    skip_reason = Some(s);
                 }
             }
+        } else {
+            skip_reason = Some(String::from("no report descriptor"));
         }
         let report_desc: &[u8] = &rb[..rb_len];
         if info.generic {
             // Generic HID interface (subclass 0): keyboard, pointer or both,
             // decoded from its report descriptor (with or without report IDs).
             let Some(parsed) = map else {
+                let reason = skip_reason
+                    .clone()
+                    .unwrap_or_else(|| String::from("no keyboard/pointer collection"));
                 if info.report_len == 0 {
                     kprintln!(
                         "[usb] HID generic iface {} skipped (no report descriptor)",
@@ -2630,6 +2728,7 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                         info.ep_addr
                     );
                 }
+                record_skipped(ci, &info, report_desc, reason);
                 continue;
             };
             info.kbd = parsed.has_keyboard();
@@ -2721,6 +2820,9 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                         info.interface,
                         e
                     );
+                    let mut s = String::new();
+                    let _ = write!(s, "endpoint setup failed: {}", e);
+                    record_skipped(ci, &info, report_desc, s);
                 }
             }
             continue;
@@ -2773,6 +2875,9 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                                 info.interface,
                                 e
                             );
+                            let mut s = String::new();
+                            let _ = write!(s, "endpoint setup failed: {}", e);
+                            record_skipped(ci, &info, report_desc, s);
                         }
                     }
                     continue;
@@ -2821,10 +2926,32 @@ fn enumerate_device(ci: usize, port_num: u8, speed: u32) -> Result<Vec<HidInterf
                     info.interface,
                     e
                 );
+                let mut s = String::new();
+                let _ = write!(s, "endpoint setup failed: {}", e);
+                record_skipped(ci, &info, report_desc, s);
             }
         }
     }
     Ok(usable)
+}
+
+/// Remember a HID interface/endpoint that was not configured so `dump_input`
+/// can print it (with its raw report descriptor) on the boot screen.
+fn record_skipped(ci: usize, info: &HidInterface, desc: &[u8], reason: String) {
+    let mut guard = CONTROLLERS.lock();
+    if let Some(c) = guard.get_mut(ci) {
+        c.skipped_hid.push(SkippedHid {
+            ctrl: ci,
+            slot_id: info.slot_id,
+            interface: info.interface,
+            ep_addr: info.ep_addr,
+            mps: info.mps,
+            interval: info.interval,
+            report_len: info.report_len,
+            desc: desc.to_vec(),
+            reason,
+        });
+    }
 }
 
 /// Consume pending events from the event ring (thread context, IF=1): HID
@@ -2933,6 +3060,7 @@ struct EpDiag {
     ep_addr: u8,
     ep_dci: u8,
     mps: u16,
+    interval: u8,
     trb_len: usize,
     kbd: bool,
     mouse: bool,
@@ -2943,6 +3071,7 @@ struct EpDiag {
     desc_declared: u16,
     reports: u32,
     ptr_reports: u32,
+    id_counts: [u32; 16],
     errors: u32,
 }
 
@@ -2954,7 +3083,20 @@ struct DevDiag {
     class: u8,
     subclass: u8,
     protocol: u8,
+    name: String,
     cfg: String,
+}
+
+struct SkipDiag {
+    ctrl: usize,
+    slot_id: u8,
+    interface: u8,
+    ep_addr: u8,
+    mps: u16,
+    interval: u8,
+    report_len: u16,
+    desc: Vec<u8>,
+    reason: String,
 }
 
 fn layout_text(l: HidReportLayout) -> String {
@@ -3063,6 +3205,7 @@ fn cfg_summary(cfg: &[u8]) -> String {
 pub fn dump_input() {
     let mut devs: Vec<DevDiag> = Vec::new();
     let mut list: Vec<EpDiag> = Vec::new();
+    let mut skips: Vec<SkipDiag> = Vec::new();
     {
         let guard = CONTROLLERS.lock();
         for (ci, c) in guard.iter().enumerate() {
@@ -3075,7 +3218,21 @@ pub fn dump_input() {
                     class: d.dev_class,
                     subclass: d.dev_subclass,
                     protocol: d.dev_protocol,
+                    name: d.product_name.clone(),
                     cfg: cfg_summary(&d.cfg_desc),
+                });
+            }
+            for sk in c.skipped_hid.iter() {
+                skips.push(SkipDiag {
+                    ctrl: sk.ctrl,
+                    slot_id: sk.slot_id,
+                    interface: sk.interface,
+                    ep_addr: sk.ep_addr,
+                    mps: sk.mps,
+                    interval: sk.interval,
+                    report_len: sk.report_len,
+                    desc: sk.desc.clone(),
+                    reason: sk.reason.clone(),
                 });
             }
             for ep in c.endpoints.iter() {
@@ -3099,6 +3256,7 @@ pub fn dump_input() {
                     ep_addr: ep.ep_addr,
                     ep_dci: ep.ep_dci,
                     mps: ep.mps,
+                    interval: ep.interval,
                     trb_len: ep.trb_len(),
                     kbd: ep.kbd,
                     mouse: ep.mouse,
@@ -3109,6 +3267,7 @@ pub fn dump_input() {
                     desc_declared: ep.desc_declared,
                     reports: ep.report_count,
                     ptr_reports: ep.ptr_reports,
+                    id_counts: ep.id_counts,
                     errors: ep.errors,
                 });
             }
@@ -3116,7 +3275,7 @@ pub fn dump_input() {
     }
     for d in devs.iter() {
         kprintln!(
-            "[input] usb dev #{} slot {} {:04x}:{:04x} {:02x}:{:02x}:{:02x}{}",
+            "[input] usb dev #{} slot {} {:04x}:{:04x} {:02x}:{:02x}:{:02x} \"{}\"{}",
             d.ctrl,
             d.slot_id,
             d.vendor,
@@ -3124,19 +3283,21 @@ pub fn dump_input() {
             d.class,
             d.subclass,
             d.protocol,
+            d.name,
             d.cfg
         );
     }
     for e in list.iter() {
         match e.map {
             Some((nrep, ids, max_len, mk, mp)) => kprintln!(
-                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} trb {} desc {}/{} B {} kbd {} mouse {} map {} report(s) ids {} max {} B kbd {} ptr {} reports {} ptr_reports {} errors {}",
+                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} int {} trb {} desc {}/{} B {} kbd {} mouse {} map {} report(s) ids {} max {} B kbd {} ptr {} reports {} ptr_reports {} errors {}",
                 e.ctrl,
                 e.slot_id,
                 e.interface,
                 e.ep_addr,
                 e.ep_dci,
                 e.mps,
+                e.interval,
                 e.trb_len,
                 e.desc.len(),
                 e.desc_declared,
@@ -3153,13 +3314,14 @@ pub fn dump_input() {
                 e.errors
             ),
             None => kprintln!(
-                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} trb {} desc {}/{} B {} kbd {} mouse {} reports {} ptr_reports {} errors {}",
+                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} int {} trb {} desc {}/{} B {} kbd {} mouse {} reports {} ptr_reports {} errors {}",
                 e.ctrl,
                 e.slot_id,
                 e.interface,
                 e.ep_addr,
                 e.ep_dci,
                 e.mps,
+                e.interval,
                 e.trb_len,
                 e.desc.len(),
                 e.desc_declared,
@@ -3174,6 +3336,21 @@ pub fn dump_input() {
         for (i, l) in e.layouts.iter().enumerate() {
             kprintln!("[input] usb map iface {} ep {:#04x} report {}: {}", e.interface, e.ep_addr, i, l);
         }
+        let mut ids_text = String::new();
+        for (id, count) in e.id_counts.iter().enumerate() {
+            if *count != 0 {
+                let _ = write!(ids_text, " {}:{}", id, count);
+            }
+        }
+        if ids_text.is_empty() {
+            ids_text.push_str(" none");
+        }
+        kprintln!(
+            "[input] usb ids iface {} ep {:#04x} (id:reports):{}",
+            e.interface,
+            e.ep_addr,
+            ids_text
+        );
         let mut off = 0usize;
         while off < e.desc.len() {
             let n = (e.desc.len() - off).min(24);
@@ -3184,6 +3361,35 @@ pub fn dump_input() {
                 "[input] usb desc iface {} ep {:#04x} @{}: {}",
                 e.interface,
                 e.ep_addr,
+                off,
+                text
+            );
+            off += n;
+        }
+    }
+    for sk in skips.iter() {
+        kprintln!(
+            "[input] usb skip #{} slot {} iface {} ep {:#04x} mps {} int {} desc {}/{} B: {}",
+            sk.ctrl,
+            sk.slot_id,
+            sk.interface,
+            sk.ep_addr,
+            sk.mps,
+            sk.interval,
+            sk.desc.len(),
+            sk.report_len,
+            sk.reason
+        );
+        let mut off = 0usize;
+        while off < sk.desc.len() {
+            let n = (sk.desc.len() - off).min(24);
+            let mut hex = [b' '; 72];
+            let pos = hex_text(&sk.desc[off..off + n], &mut hex);
+            let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
+            kprintln!(
+                "[input] usb skip desc iface {} ep {:#04x} @{}: {}",
+                sk.interface,
+                sk.ep_addr,
                 off,
                 text
             );
