@@ -11,9 +11,14 @@ Stage 7.0 skeleton. Two responsibilities:
   ELF header/layout against ``src/user-abi/src/layout.rs``.
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``init``, ``sh``, ``snake``) for
-  ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``/BIN/{INIT,SH,SNAKE}.ELF`` in ``build/user``. Stage 7d replaces the
-  placeholder with these real programs as the default disk contents.
+  ``x86_64-unknown-none`` with ``src/user/user.ld`` (link flags come from
+  ``src/user/.cargo/config.toml``) and stages them as
+  ``/BIN/{INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
+  the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
+  for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
+  segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
+  overlapping another segment. Stage 7d replaces the placeholder with these
+  real programs as the default disk contents.
 
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
@@ -34,6 +39,9 @@ TARGET_DIR = os.path.join(ROOT, "build", "target-user")
 # Must match src/user-abi/src/layout.rs (checked by scripts/check_fixtures.py).
 USER_BASE = 0x40_0000
 PAGE_SIZE = 4096
+USER_BRK_LIMIT = 0x1000_0000
+USER_STACK_GUARD_BASE = 0x7FFE_E000
+USER_STACK_TOP = 0x7FFF_F000
 
 PLACEHOLDER_NAME = "HELLO.ELF"
 BIN_DIR_NAME = "BIN"
@@ -48,6 +56,80 @@ USER_BINARIES = (
     ("snake-sh", "sh", "SH.ELF"),
     ("snake-game", "snake", "SNAKE.ELF"),
 )
+
+
+def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
+    """Validate a user image against the ABI layout (C-USER-1).
+
+    Checks ELF64 little-endian `ET_EXEC` for x86-64, an entry point inside
+    `[USER_BASE, USER_BRK_LIMIT)` that lies in an executable `PT_LOAD`, every
+    `PT_LOAD` page-aligned, page-congruent, inside the image window, never
+    writable and executable at once, and no two segments sharing a page.
+    Raises ``ValueError`` on the first violation.
+    """
+    if len(data) < 64:
+        raise ValueError(f"{label}: too small for an ELF64 header")
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise ValueError(f"{label}: not an ELF64 little-endian image")
+    (e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _flags,
+     e_ehsize, e_phentsize, e_phnum) = struct.unpack_from("<HHIQQQIHHH", data, 16)
+    if e_type != 2:
+        raise ValueError(f"{label}: not ET_EXEC (e_type={e_type})")
+    if e_machine != 62:
+        raise ValueError(f"{label}: not x86-64 (e_machine={e_machine})")
+    if e_ehsize != 64 or e_phentsize != 56 or e_phnum == 0:
+        raise ValueError(
+            f"{label}: bad ELF header sizes (ehsize={e_ehsize} "
+            f"phentsize={e_phentsize} phnum={e_phnum})"
+        )
+    if e_phoff + e_phnum * e_phentsize > len(data):
+        raise ValueError(f"{label}: program header table out of bounds")
+    if not (USER_BASE <= e_entry < USER_BRK_LIMIT):
+        raise ValueError(
+            f"{label}: entry {e_entry:#x} outside [USER_BASE, USER_BRK_LIMIT)"
+        )
+    segments = []
+    entry_exec = False
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        (p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz,
+         p_align) = struct.unpack_from("<IIQQQQQQ", data, off)
+        if p_type != 1:  # PT_LOAD
+            continue
+        if p_flags & ~7:
+            raise ValueError(f"{label}: PT_LOAD[{i}] has unknown flags {p_flags:#x}")
+        if (p_flags & 3) == 3:
+            raise ValueError(f"{label}: PT_LOAD[{i}] is writable and executable (W+X)")
+        if p_align != PAGE_SIZE:
+            raise ValueError(f"{label}: PT_LOAD[{i}] p_align {p_align:#x} != {PAGE_SIZE:#x}")
+        if p_memsz == 0:
+            raise ValueError(f"{label}: PT_LOAD[{i}] has p_memsz 0")
+        if p_filesz > p_memsz:
+            raise ValueError(f"{label}: PT_LOAD[{i}] p_filesz > p_memsz")
+        if p_offset % PAGE_SIZE != p_vaddr % PAGE_SIZE:
+            raise ValueError(f"{label}: PT_LOAD[{i}] offset/vaddr not page-congruent")
+        if p_offset + p_filesz > len(data):
+            raise ValueError(f"{label}: PT_LOAD[{i}] file range out of bounds")
+        end = p_vaddr + p_memsz
+        if p_vaddr < USER_BASE or end > USER_BRK_LIMIT:
+            raise ValueError(
+                f"{label}: PT_LOAD[{i}] [{p_vaddr:#x}, {end:#x}) outside "
+                f"[USER_BASE, USER_BRK_LIMIT)"
+            )
+        if end > USER_STACK_GUARD_BASE:
+            raise ValueError(f"{label}: PT_LOAD[{i}] reaches the stack guard region")
+        lo = p_vaddr & ~(PAGE_SIZE - 1)
+        hi = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+        for lo2, hi2, j in segments:
+            if lo < hi2 and lo2 < hi:
+                raise ValueError(f"{label}: PT_LOAD[{i}] pages overlap PT_LOAD[{j}]")
+        segments.append((lo, hi, i))
+        if p_vaddr <= e_entry < end and (p_flags & 1):  # PF_X
+            entry_exec = True
+    if not segments:
+        raise ValueError(f"{label}: no PT_LOAD segments")
+    if not entry_exec:
+        raise ValueError(f"{label}: entry {e_entry:#x} is not in an executable PT_LOAD")
 
 
 def stub_elf(code: bytes = STUB_CODE) -> bytes:
@@ -93,7 +175,9 @@ def stub_elf(code: bytes = STUB_CODE) -> bytes:
     img[:ehdr_size] = ehdr
     img[ehdr_size:ehdr_size + phdr_size] = phdr
     img[code_off:code_off + len(code)] = code
-    return bytes(img)
+    data = bytes(img)
+    validate_user_elf(data, "mkuser stub")
+    return data
 
 
 def default_bin_files() -> dict:
@@ -125,12 +209,9 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
     cargo = os.path.join(ROOT, ".tools", "toolchain", "cargo", "bin", "cargo" + exe)
     if not os.path.isfile(cargo):
         raise RuntimeError(f"cargo not found in project toolchain: {cargo}")
-    ld = os.path.abspath(USER_LD).replace("\\", "/")
+    # Link flags come from src/user/.cargo/config.toml (same as a direct
+    # `cargo build` in src/user); no RUSTFLAGS override is injected here.
     env = _toolchain_env()
-    env["RUSTFLAGS"] = (
-        "-C relocation-model=static -C panic=abort "
-        f"-C link-arg=-T{ld} -C link-arg=-z -C link-arg=max-page-size=4096"
-    )
     r = subprocess.run(
         [cargo, "build", "--release", "--target", "x86_64-unknown-none",
          "--target-dir", TARGET_DIR],
@@ -149,6 +230,7 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
         dst = os.path.join(out_dir, name)
         with open(src, "rb") as f:
             data = f.read()
+        validate_user_elf(data, name)
         with open(dst, "wb") as f:
             f.write(data)
         staged.append((dst, len(data)))

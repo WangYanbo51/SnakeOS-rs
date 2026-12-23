@@ -8,16 +8,19 @@ target-dir = "build/target"
 # code-model=large: the kernel is linked in the higher half
 # (0xFFFF8000_04000000), outside the +-2 GiB reach of the small/kernel models,
 # so every symbol reference must be 64-bit.
-# The linker arguments come from the former kernel build.rs: rustc invokes
-# rust-lld for x86_64-unknown-none, so pass the linker script and ask for a
-# 4 KiB max page alignment (segment p_vaddr/p_offset stay page-congruent for
-# the loader's validation). Cargo runs rustc from the workspace root.
+# max-page-size=4096 keeps segment p_vaddr/p_offset page-congruent for the
+# loader's validation (rustc invokes rust-lld for x86_64-unknown-none).
+# The `-T` kernel linker script is package-scoped and emitted by
+# `src/kernel/build.rs`, so the independent `src/user` workspace (same
+# triple, `src/user/user.ld`) does not inherit it: cargo concatenates
+# `target.<triple>.rustflags` from parent and child config files, and
+# `src/user/.cargo/config.toml` appends its own flags (including
+# `code-model=small`, which wins as the later `-C code-model`).
 rustflags = [
     "-C", "relocation-model=static",
     "-C", "code-model=large",
     "-C", "panic=abort",
     "-C", "no-redzone=y",
-    "-C", "link-arg=-Tsrc/kernel/linker.ld",
     "-C", "link-arg=-z",
     "-C", "link-arg=max-page-size=4096",
 ]

@@ -1,0 +1,36 @@
+# User-workspace build configuration (stage 7.0.1).
+#
+# The user crates are an independent workspace under `src/user`, so cargo
+# would otherwise walk up to the repository root and inherit the *kernel*
+# `.cargo/config.toml` (`-Tsrc/kernel/linker.ld`, `code-model=large`,
+# `no-redzone=y`). This file pins the user-program link layout instead:
+#
+# - `target-dir` is relative to `src/user` (the parent of `.cargo`);
+# - `-Tuser.ld` is relative to the working directory, so build from
+#   `src/user` (`cd src/user && cargo build --release --target
+#   x86_64-unknown-none`), which is also what `tools/mkuser.py --build` does;
+# - `code-model=small`: user programs are linked at `USER_BASE = 0x40_0000`,
+#   inside the low 2 GiB;
+# - `panic=abort` + static relocation: no unwinder, no PIE, no dynamic loader.
+#
+# `tools/mkuser.py --build` relies on this file (it no longer injects
+# RUSTFLAGS), so direct `cargo build` and the regression build are identical.
+
+[build]
+target-dir = "../../build/target-user"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "code-model=small",
+    "-C",
+    "panic=abort",
+    "-C",
+    "link-arg=-Tuser.ld",
+    "-C",
+    "link-arg=-z",
+    "-C",
+    "link-arg=max-page-size=4096",
+]

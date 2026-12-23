@@ -5,9 +5,12 @@ did not drift apart (REVIEW P3-3).
 Currently covers the FAT32 test volume: `tools/mkfat.py` builds the on-disk
 volume used by the QEMU regression, while `src/kernel/src/fs/fat32/mod.rs`
 holds the same label/file contents for the in-memory and disk self-tests.
-Also covers the stage 7 user-program fixture: `tools/mkuser.py`'s placeholder
-ELF64 layout must agree with `src/user-abi/src/layout.rs` (`USER_BASE`,
-`PAGE_SIZE`) and the data volume must contain `/BIN/HELLO.ELF` byte-for-byte.
+Also covers the stage 7 user-program fixture: `tools/mkuser.py`'s layout
+constants (`USER_BASE`, `PAGE_SIZE`, `USER_BRK_LIMIT`,
+`USER_STACK_GUARD_BASE`, `USER_STACK_TOP`) and `src/user/user.ld` must agree
+with `src/user-abi/src/layout.rs`, the placeholder ELF must pass
+`mkuser.validate_user_elf`, and the data volume must contain
+`/BIN/HELLO.ELF` byte-for-byte.
 Run from `scripts/check.ps1` before the QEMU chains.
 """
 
@@ -21,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MKFAT = ROOT / "tools" / "mkfat.py"
 FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
 USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
+USER_LD = ROOT / "src" / "user" / "user.ld"
 
 sys.path.insert(0, str(ROOT / "tools"))
 import mkfat  # noqa: E402
@@ -137,10 +141,13 @@ def fat32_read_file(img, parts):
 
 
 def check_user_fixture(errors):
-    """Verify the stage 7 placeholder ELF, its ABI layout and /BIN placement."""
+    """Verify the stage 7 placeholder ELF, its ABI layout, user.ld and /BIN."""
     try:
         user_base = rust_u64_const(USER_ABI_LAYOUT, "USER_BASE")
         page_size = rust_u64_const(USER_ABI_LAYOUT, "PAGE_SIZE")
+        brk_limit = rust_u64_const(USER_ABI_LAYOUT, "USER_BRK_LIMIT")
+        guard_base = rust_u64_const(USER_ABI_LAYOUT, "USER_STACK_GUARD_BASE")
+        stack_top = rust_u64_const(USER_ABI_LAYOUT, "USER_STACK_TOP")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"user fixture: {exc}")
         return 0
@@ -148,30 +155,32 @@ def check_user_fixture(errors):
     for name, rust_val, py_val in (
         ("USER_BASE", user_base, mkuser.USER_BASE),
         ("PAGE_SIZE", page_size, mkuser.PAGE_SIZE),
+        ("USER_BRK_LIMIT", brk_limit, mkuser.USER_BRK_LIMIT),
+        ("USER_STACK_GUARD_BASE", guard_base, mkuser.USER_STACK_GUARD_BASE),
+        ("USER_STACK_TOP", stack_top, mkuser.USER_STACK_TOP),
     ):
         checks += 1
         if rust_val != py_val:
             errors.append(f"{name}: layout.rs={rust_val:#x} tools/mkuser.py={py_val:#x}")
 
+    # user.ld must link the real user programs at the same base as the ABI
+    # (the stub and the built ELFs are both validated against USER_BASE).
+    ld_text = USER_LD.read_text(encoding="utf-8")
+    m = re.search(r"^\s*\.\s*=\s*(0x[0-9A-Fa-f]+)\s*;", ld_text, re.MULTILINE)
+    checks += 1
+    if not m or int(m.group(1), 16) != user_base:
+        got = m.group(1) if m else "missing"
+        errors.append(f"src/user/user.ld: . = {got}, expected {user_base:#x}")
+    checks += 1
+    if not re.search(r"^\s*ENTRY\s*\(\s*_start\s*\)", ld_text, re.MULTILINE):
+        errors.append("src/user/user.ld: ENTRY(_start) missing")
+
     elf = mkuser.stub_elf()
-    if elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
-        errors.append("mkuser stub: not an ELF64 little-endian image")
-    (e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _flags,
-     e_ehsize, e_phentsize, e_phnum) = struct.unpack_from("<HHIQQQIHHH", elf, 16)
     checks += 1
-    if e_type != 2 or e_machine != 62 or e_ehsize != 64 or e_phentsize != 56 or e_phnum != 1:
-        errors.append(f"mkuser stub: bad ELF header type={e_type} machine={e_machine} phnum={e_phnum}")
-    (p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz,
-     p_align) = struct.unpack_from("<IIQQQQQQ", elf, e_phoff)
-    checks += 1
-    if not (p_type == 1 and p_flags == 5 and p_vaddr == user_base
-            and p_offset % page_size == p_vaddr % page_size
-            and 0 < p_filesz <= p_memsz and p_align == page_size
-            and user_base <= e_entry < user_base + p_filesz):
-        errors.append(
-            f"mkuser stub: bad PT_LOAD type={p_type} flags={p_flags} vaddr={p_vaddr:#x} "
-            f"off={p_offset:#x} filesz={p_filesz} memsz={p_memsz} entry={e_entry:#x}"
-        )
+    try:
+        mkuser.validate_user_elf(elf, "mkuser stub")
+    except ValueError as exc:
+        errors.append(str(exc))
 
     vol, _clusters = mkfat.build_fat32_volume_bytes(2048, mkfat.FAT32_SPC)
     checks += 1
