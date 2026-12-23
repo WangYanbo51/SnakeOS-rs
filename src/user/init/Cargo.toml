@@ -1,0 +1,12 @@
+[package]
+name = "snake-init"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+
+[dependencies]
+snake-user-libc = { path = "../libc" }

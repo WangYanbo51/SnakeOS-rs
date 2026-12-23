@@ -1,0 +1,19 @@
+# User-space workspace (stage 7.0 skeleton).
+#
+# Deliberately a separate Cargo workspace: user programs are static non-PIE
+# ELF64 `ET_EXEC` images linked at USER_BASE (src/user-abi/src/layout.rs) and
+# must not pick up the kernel's higher-half linker flags. `tools/mkuser.py`
+# builds these crates for `x86_64-unknown-none` with `src/user/user.ld` and
+# stages the images as `/BIN/*.ELF` on the FAT32 data disk (stage 7d).
+[workspace]
+resolver = "2"
+members = ["libc", "init", "sh", "snake"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+
+[profile.release]
+opt-level = 2
+panic = "abort"

@@ -31,9 +31,13 @@ param(
 #   - `cargo test -p snake-logic`: host unit tests for the pure logic crate
 #     (path normalization, FAT 8.3 names, HID report map, MBR/GPT parsing,
 #     ISO-9660 records, ELF64 validation).
-#   - clippy over kernel/demo/logic/bios (x86_64-unknown-none) and
-#     `rustfmt --check` over the crates kept rustfmt-clean (logic, boot-abi,
-#     demo, loader, bios); see `scripts/lib/check-lint.ps1`.
+#   - clippy over kernel/demo/logic/user-abi/bios (x86_64-unknown-none) and
+#     `rustfmt --check` over the crates kept rustfmt-clean (logic, user-abi,
+#     boot-abi, demo, loader, bios); see `scripts/lib/check-lint.ps1`.
+#   - `tools/mkuser.py --build`: compiles the src/user skeleton crates
+#     (libc/init/sh/snake) for x86_64-unknown-none and stages /BIN/*.ELF in
+#     build/user (stage 7.0; the FAT32 data-disk fixture uses the placeholder
+#     HELLO.ELF from the same tool).
 #
 # Script layout: `scripts/lib/check-helpers.ps1` (capture/report helpers),
 # `check-modes.ps1` (QEMU chain table), `check-runner.ps1` (parallel runner),
@@ -185,6 +189,14 @@ try {
     }
 
     if (-not $SkipBuild) {
+        Write-Host "[baseline] building user programs (src/user skeleton, x86_64-unknown-none)..."
+        $userScript = Join-Path $root "tools\mkuser.py"
+        $u = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "build-user.log") -Arguments @($userScript, "--build")
+        if ($u.ExitCode -ne 0) {
+            Write-Host "[baseline] FAIL: user program build failed (exit $($u.ExitCode))"
+            ($u.Text -split "`n" | Select-Object -Last 15) | ForEach-Object { Write-Host ("  " + $_) }
+            exit 1
+        }
         Write-Host "[baseline] building snake-loader (x86_64-unknown-uefi)..."
         $b1 = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "build-loader.log") `
             -Arguments @("build", "--release", "-p", "snake-loader", "--target", "x86_64-unknown-uefi")

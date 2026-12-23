@@ -1,0 +1,12 @@
+[package]
+name = "snake-user-libc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "snake_user_libc"
+path = "src/lib.rs"
+
+[dependencies]
+snake-user-abi = { path = "../../user-abi" }

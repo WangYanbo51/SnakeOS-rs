@@ -11,8 +11,9 @@ the kernel's partition and FAT32 layers have real disks to detect:
   type 0x0C (FAT32 LBA) starting at LBA 2048 and running to the end.
 
 The data partition is formatted as a FAT32 volume (tools/mkfat.py) holding
-``HELLO.TXT`` and ``DOCS/README.TXT`` so the kernel's stage 6d disk self-test
-can mount, read, create and unlink files. An existing image whose data
+``HELLO.TXT``, ``DOCS/README.TXT`` and the stage 7 user-program fixture
+``BIN/HELLO.ELF`` (from tools/mkuser.py) so the kernel's stage 6d disk
+self-test can mount, read, create and unlink files. An existing image whose data
 partition already carries a FAT32 boot sector is left untouched so files
 written by the guest persist across boots; an image with a partition table
 but an unformatted partition (e.g. created by an earlier stage) gets the

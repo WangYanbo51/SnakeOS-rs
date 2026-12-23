@@ -5,17 +5,26 @@ did not drift apart (REVIEW P3-3).
 Currently covers the FAT32 test volume: `tools/mkfat.py` builds the on-disk
 volume used by the QEMU regression, while `src/kernel/src/fs/fat32/mod.rs`
 holds the same label/file contents for the in-memory and disk self-tests.
+Also covers the stage 7 user-program fixture: `tools/mkuser.py`'s placeholder
+ELF64 layout must agree with `src/user-abi/src/layout.rs` (`USER_BASE`,
+`PAGE_SIZE`) and the data volume must contain `/BIN/HELLO.ELF` byte-for-byte.
 Run from `scripts/check.ps1` before the QEMU chains.
 """
 
 import ast
 import pathlib
 import re
+import struct
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MKFAT = ROOT / "tools" / "mkfat.py"
 FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
+USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
+
+sys.path.insert(0, str(ROOT / "tools"))
+import mkfat  # noqa: E402
+import mkuser  # noqa: E402
 
 PY_NAMES = {"FAT32_LABEL", "FAT32_HELLO", "FAT32_README"}
 
@@ -67,6 +76,113 @@ def rust_str_const(path, name):
     return m.group(1)
 
 
+def rust_u64_const(path, name):
+    text = path.read_text(encoding="utf-8")
+    m = re.search(rf"pub const {name}: u64 = (0x[0-9A-Fa-f_]+|[0-9_]+);", text)
+    if not m:
+        raise KeyError(f"Rust const {name} not found in {path}")
+    return int(m.group(1).replace("_", ""), 0)
+
+
+def fat32_read_file(img, parts):
+    """Read `parts` (list of 8.3 names) from a FAT32 volume image, or None."""
+    bps = struct.unpack_from("<H", img, 0x0B)[0]
+    spc = img[0x0D]
+    reserved = struct.unpack_from("<H", img, 0x0E)[0]
+    num_fats = img[0x10]
+    fat_sectors = struct.unpack_from("<I", img, 0x24)[0]
+    root_cluster = struct.unpack_from("<I", img, 0x2C)[0]
+    cluster_bytes = bps * spc
+    data_start = (reserved + num_fats * fat_sectors) * bps
+
+    def next_cluster(c):
+        return struct.unpack_from("<I", img, reserved * bps + c * 4)[0] & 0x0FFFFFFF
+
+    def read_chain(first, size=None):
+        out = bytearray()
+        c = first
+        while 2 <= c < 0x0FFFFFF8:
+            off = data_start + (c - 2) * cluster_bytes
+            out += img[off:off + cluster_bytes]
+            c = next_cluster(c)
+        return bytes(out if size is None else out[:size])
+
+    def find_entry(dir_cluster, base, ext):
+        data = read_chain(dir_cluster)
+        for off in range(0, len(data) - 31, 32):
+            e = data[off:off + 32]
+            if e[0] == 0x00:
+                break
+            if e[0] == 0xE5 or e[11] == 0x0F or (e[11] & 0x08):
+                continue
+            if bytes(e[0:8]) == base and bytes(e[8:11]) == ext:
+                cluster = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
+                size = struct.unpack_from("<I", e, 28)[0]
+                return cluster, size, e[11]
+        return None
+
+    cur = root_cluster
+    for i, part in enumerate(parts):
+        base, ext = mkfat.name83(part)
+        hit = find_entry(cur, base, ext)
+        if hit is None:
+            return None
+        cluster, size, attr = hit
+        if i == len(parts) - 1:
+            return read_chain(cluster, size) if size else b""
+        if not (attr & 0x10):
+            return None
+        cur = cluster
+    return None
+
+
+def check_user_fixture(errors):
+    """Verify the stage 7 placeholder ELF, its ABI layout and /BIN placement."""
+    try:
+        user_base = rust_u64_const(USER_ABI_LAYOUT, "USER_BASE")
+        page_size = rust_u64_const(USER_ABI_LAYOUT, "PAGE_SIZE")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"user fixture: {exc}")
+        return 0
+    checks = 0
+    for name, rust_val, py_val in (
+        ("USER_BASE", user_base, mkuser.USER_BASE),
+        ("PAGE_SIZE", page_size, mkuser.PAGE_SIZE),
+    ):
+        checks += 1
+        if rust_val != py_val:
+            errors.append(f"{name}: layout.rs={rust_val:#x} tools/mkuser.py={py_val:#x}")
+
+    elf = mkuser.stub_elf()
+    if elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
+        errors.append("mkuser stub: not an ELF64 little-endian image")
+    (e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _flags,
+     e_ehsize, e_phentsize, e_phnum) = struct.unpack_from("<HHIQQQIHHH", elf, 16)
+    checks += 1
+    if e_type != 2 or e_machine != 62 or e_ehsize != 64 or e_phentsize != 56 or e_phnum != 1:
+        errors.append(f"mkuser stub: bad ELF header type={e_type} machine={e_machine} phnum={e_phnum}")
+    (p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz,
+     p_align) = struct.unpack_from("<IIQQQQQQ", elf, e_phoff)
+    checks += 1
+    if not (p_type == 1 and p_flags == 5 and p_vaddr == user_base
+            and p_offset % page_size == p_vaddr % page_size
+            and 0 < p_filesz <= p_memsz and p_align == page_size
+            and user_base <= e_entry < user_base + p_filesz):
+        errors.append(
+            f"mkuser stub: bad PT_LOAD type={p_type} flags={p_flags} vaddr={p_vaddr:#x} "
+            f"off={p_offset:#x} filesz={p_filesz} memsz={p_memsz} entry={e_entry:#x}"
+        )
+
+    vol, _clusters = mkfat.build_fat32_volume_bytes(2048, mkfat.FAT32_SPC)
+    checks += 1
+    if fat32_read_file(vol, [mkuser.BIN_DIR_NAME, mkuser.PLACEHOLDER_NAME]) != elf:
+        errors.append("FAT32 data volume: /BIN/HELLO.ELF missing or differs from mkuser.stub_elf()")
+    checks += 1
+    if fat32_read_file(vol, ["HELLO.TXT"]) != mkfat.FAT32_HELLO:
+        errors.append("FAT32 data volume: HELLO.TXT missing or changed")
+    return checks
+
+
 def main():
     errors = []
     try:
@@ -91,11 +207,15 @@ def main():
     for name, rust_val, py_val in checks:
         if rust_val != py_val:
             errors.append(f"{name}: kernel={rust_val!r} tools/mkfat.py={py_val!r}")
+    user_checks = check_user_fixture(errors)
     if errors:
         for e in errors:
             print(f"[fixtures] mismatch: {e}")
         return 1
-    print(f"[fixtures] ok: {len(checks)} FAT32 fixture constants match tools/mkfat.py")
+    print(
+        f"[fixtures] ok: {len(checks)} FAT32 fixture constants match tools/mkfat.py, "
+        f"{user_checks} user fixture checks (mkuser stub + /BIN/HELLO.ELF)"
+    )
     return 0
 
 

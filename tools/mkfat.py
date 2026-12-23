@@ -20,13 +20,17 @@ which excludes KERNEL.ELF; disk images also carry KERNEL.ELF).
 
 The FAT32 data volume is a fixed test fixture matching the kernel's disk
 self-test constants in src/kernel/src/fs/fat32.rs: volume label ``SNAKEOS-RS``,
-root files ``HELLO.TXT`` and ``DOCS/README.TXT``.
+root files ``HELLO.TXT`` and ``DOCS/README.TXT``, plus the user-program
+fixture ``BIN/HELLO.ELF`` from tools/mkuser.py (stage 7.0 skeleton, 8.3 short
+name only, no LFN).
 
 Usage: mkfat.py <staging_dir> <out.img>
 """
 import os
 import struct
 import sys
+
+import mkuser
 
 SECTOR = 512
 ROOT_ENTRIES = 512
@@ -473,19 +477,29 @@ class Fat32Builder:
 
 
 def build_fat32_volume_bytes(total_sectors: int, spc: int = FAT32_SPC,
-                             hidden_sectors: int = 0, label: bytes = FAT32_LABEL):
+                             hidden_sectors: int = 0, label: bytes = FAT32_LABEL,
+                             bin_files=None):
     """Return (raw FAT32 volume bytes, cluster count) for the data-disk fixture.
 
     Contents match src/kernel/src/fs/fat32.rs: HELLO.TXT in the root and
-    DOCS/README.TXT in a subdirectory.
+    DOCS/README.TXT in a subdirectory. `bin_files` (name -> bytes, 8.3 names)
+    is written as /BIN/*.ELF; it defaults to the placeholder HELLO.ELF from
+    tools/mkuser.py so every data disk carries the stage 7 user-program path.
     """
-    b = Fat32Builder(total_sectors, spc, hidden_sectors, label)
-    b.write_tree([
+    if bin_files is None:
+        bin_files = mkuser.default_bin_files()
+    items = [
         ("file", "HELLO.TXT", FAT32_HELLO),
         ("dir", "DOCS", [
             ("file", "README.TXT", FAT32_README),
         ]),
-    ])
+    ]
+    if bin_files:
+        items.append(("dir", mkuser.BIN_DIR_NAME, [
+            ("file", name, data) for name, data in sorted(bin_files.items())
+        ]))
+    b = Fat32Builder(total_sectors, spc, hidden_sectors, label)
+    b.write_tree(items)
     b.write_meta()
     return bytes(b.img), b.cluster_count
 

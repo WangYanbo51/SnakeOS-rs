@@ -1,0 +1,27 @@
+//! Placeholder Snake game user program (stage 7.0 skeleton).
+//!
+//! Linked at `USER_BASE` as a static non-PIE ELF64 `ET_EXEC` by
+//! `tools/mkuser.py`; stage 7e migrates `snake-demo` onto this ring 3 program
+//! (console/framebuffer/input through syscalls).
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+
+// Compile-time proof that the shared ABI layout is reachable from user code.
+const _: () = assert!(snake_user_libc::layout::USER_BASE == 0x40_0000);
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    // No syscall layer yet (stage 7c); park the CPU in user mode.
+    loop {
+        core::hint::spin_loop();
+    }
+}
