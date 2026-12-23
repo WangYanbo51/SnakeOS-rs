@@ -61,7 +61,7 @@ function Invoke-Lint {
     $rustfmt = Find-ToolchainTool -Root $Root -Name "rustfmt.exe"
     if ($rustfmt) {
         $files = @()
-        foreach ($dir in @("src\logic\src", "src\user-abi\src", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios")) {
+        foreach ($dir in @("src\logic\src", "src\user-abi\src", "src\user", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios", "src\kernel\src")) {
             $full = Join-Path $Root $dir
             if (Test-Path $full) {
                 $files += Get-ChildItem -Path $full -Recurse -Filter "*.rs" | ForEach-Object { $_.FullName }

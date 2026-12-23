@@ -502,7 +502,7 @@
 | FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
 | `snake-demo` 在阶段 7e 迁移前仍与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
 | BIOS stage2 的 ISO-9660/ELF 加载与 loader 各一份实现；`BootConfig` 偏移断言在 `boot-abi` 与 stage2 各一份；`tools/mkbios.py` 仍直接调 rustc 编译 stage2/mbr（与 workspace 共用同一源码） | `src/bios/stage2.rs`、`src/loader/src/`、C-ABI-1、C-TEST-5 | 声明 |
-| 内核树未批量 rustfmt（`rustfmt --check` 只覆盖 `snake-logic`/`boot-abi`/`demo`/`loader`/`bios` 小 crate）；`loader` 因 `uefi` crate 不在 clippy wrapper 范围，clippy 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr` | `scripts/lib/check-lint.ps1` | 声明 |
+| 内核树自阶段 7.0 起纳入 `rustfmt --check` 基线（覆盖 `kernel`/`user-abi`/`src/user`/`logic`/`boot-abi`/`demo`/`loader`/`bios`）；`snake-loader`（x86_64-unknown-uefi）无法用 `clippy-driver` 包装（`can't find crate for uefi`），clippy 覆盖 `kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`，`src/user` 骨架由 `tools/mkuser.py --build` 构建检查 | `scripts/lib/check-lint.ps1`、`scripts/check.ps1` | 声明 |
 | ACPI 失败注入未做（ACPI 解析只靠正常固件表与 QEMU 链路覆盖） | `arch/acpi.rs`、C-TEST-4 | 声明 |
 | `edu` 设备保持单实例（QEMU 仅一个 edu 设备） | `drivers/edu.rs` 模块文档、C-DEV-2 | 声明 |
 

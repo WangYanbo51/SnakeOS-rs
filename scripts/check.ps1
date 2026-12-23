@@ -32,8 +32,8 @@ param(
 #     (path normalization, FAT 8.3 names, HID report map, MBR/GPT parsing,
 #     ISO-9660 records, ELF64 validation).
 #   - clippy over kernel/demo/logic/user-abi/bios (x86_64-unknown-none) and
-#     `rustfmt --check` over the crates kept rustfmt-clean (logic, user-abi,
-#     boot-abi, demo, loader, bios); see `scripts/lib/check-lint.ps1`.
+#     `rustfmt --check` over kernel + user-abi + logic + boot-abi + demo +
+#     loader + bios + src/user; see `scripts/lib/check-lint.ps1`.
 #   - `tools/mkuser.py --build`: compiles the src/user skeleton crates
 #     (libc/init/sh/snake) for x86_64-unknown-none and stages /BIN/*.ELF in
 #     build/user (stage 7.0; the FAT32 data-disk fixture uses the placeholder
