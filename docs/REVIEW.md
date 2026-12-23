@@ -6,7 +6,7 @@
 > 方法：阅读模块顶层结构，扫描模块间 `use crate::` 依赖边、全局 `static`、`unsafe`/`UnsafeCell`、`selftest` 分布、宏展开路径与回归脚本守卫。
 > 文档同步（2026-12-22）：与 `docs/DESIGN.md` v0.2.1 及代码现状对齐——修正对 DESIGN 的引用与统计口径（15 条 QEMU 链路 + 2 条 ACPI 动作、日志宏 242 处、`let _`/`unwrap_or` 94 处、局部 `allow(dead_code)` 26 处），P1-10 随 README/DESIGN 重写关闭。
 > 修复同步（2026-12-22）：P0-2 部分修复（`disk-write` 独立特性、测试设施与仅自测项 `cfg(feature = "selftest")` 门控、`diag.rs` 收敛；crate 级 `allow(dead_code)` 已移除，四种特性组合 0 警告；剩余生产诊断计数器/汇总）；P0-1 已修复（`log.rs` 底座、中断注册 hook、`PageAlloc` trait、`scripts/check_layers.py` 真实依赖图守卫）；P1-7 部分修复。以下“问题”小节保留评审基线（`f4e41cf`）记录。
-> 修复同步（2026-12-23）：P0-2 已修复（`diag` 模块、`xhci` 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均只在 `selftest` 构建编译；生产构建无诊断汇总/每帧轮询/诊断计数，四种特性组合 0 警告）；同步 2026-12-23 评审批量修复的状态变化（P0-3/P0-4 部分修复；P1-1、P1-2、P1-6、P1-7、P2-2、P2-6、P2-7、P3-1、P3-3、P3-4、P3-5、P3-7、P3-8 已修复；P1-3、P1-8、P2-5 部分修复）。以下“问题”小节保留评审基线（`f4e41cf`）记录。
+> 修复同步（2026-12-23）：P0-3 第一步已做——新增共享 `arch::sync::IrqLock`（`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部迁移到 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`（自造 `XxxCell` 仅余 `thread::SchedCell`）；剩余全局单例（`thread::SCHED`、`device`/`block`/`runtime` 注册表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态）与统一 `Kernel` 上下文对象留待后续。P0-2 已修复（`diag` 模块、`xhci` 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均只在 `selftest` 构建编译；生产构建无诊断汇总/每帧轮询/诊断计数，四种特性组合 0 警告）；同步 2026-12-23 评审批量修复的状态变化（P0-3/P0-4 部分修复；P1-1、P1-2、P1-6、P1-7、P2-2、P2-6、P2-7、P3-1、P3-3、P3-4、P3-5、P3-7、P3-8 已修复；P1-3、P1-8、P2-5 部分修复）。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 
 ## 总评
 
@@ -105,7 +105,7 @@
 
 ### P0-3 全局单例 + 手工初始化顺序 + 自造 Cell 并发单元
 
-**状态（2026-12-23）**：部分修复。`acpi::INFO` 已移除（`AcpiInfo` 由 `main` 显式传给 `apic`/`poweroff`/`reboot`）；`Gfx` 改为单所有者（`ui::gfx::install`/`with_gfx`，`KernelHost` 用 `GfxProxy`）；`heap::with_phys` 用独立 `PhysCell` + `busy` 重入保护；`block` 注册表每设备独立锁；`runtime` 复用共享 `MountTable`；`partition` 缓存分区表。仍存全局单例：`thread` 调度器、`input` 环形队列、`console::CONSOLE`、`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`heap` 堆状态、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态及部分自造 `XxxCell`。
+**状态（2026-12-23，P0-3 第一步后）**：部分修复。`acpi::INFO` 已移除（`AcpiInfo` 由 `main` 显式传给 `apic`/`poweroff`/`reboot`）；`Gfx` 改为单所有者（`ui::gfx::install`/`with_gfx`，`KernelHost` 用 `GfxProxy`）；`block` 注册表每设备独立锁；`runtime` 复用共享 `MountTable`；`partition` 缓存分区表。**自造 `XxxCell` 模板收敛**：新增 `arch::sync::IrqLock<T>`（`lock`/`try_lock`，IF=0 临界区 + 标志位），`task::sync::SpinLock` 改为 `IrqLock` 的薄封装（仅叠加 lock-depth 与误用检测）；`ui::console::CONSOLE`、`input::RING`（辅助函数收 `&mut Ring` 避免嵌套加锁）、`ui::gfx::GFX`（`try_lock` 保留重入返回 `None`）、`mm::heap` 的 `PHYS`/`HEAP`（`try_lock`/`lock`）、`arch::cpu` 的 `GDT`/`TSS`/`IST1_STACK`/`PROBE`/`IDT` 均迁移到 `IrqLock`；删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap` 与五个 cpu `XxxCell`。`Mutex`/`Semaphore`/`Completion` 保留内部 `UnsafeCell` 状态（阻塞原语的 owner/等待队列）。仍存：`thread::SCHED`（`SchedCell`，调度器状态跨上下文切换持有，尚未迁移）、`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态；尚无统一 `Kernel` 上下文对象。
 
 **问题**
 内核至少 15 个独立全局状态：`acpi.rs:163 INFO`、`thread.rs:191 SCHED`、`input/mod.rs:1050 RING`、`console.rs:67 CONSOLE`、`device.rs:123-126 DEVICES/DRIVERS/ROOT`、`block.rs:56 DEVICES`、`runtime.rs:109 MOUNT`、`heap.rs:87 HEAP`、`xhci.rs:262-269,633 CONTROLLERS/OP_BASE/IR0_BASE/EVENT_PENDING/IRQ_COUNT`、`vmem.rs:41 NEXT_MMIO_VA`、`hpet.rs:20-22`、`apic.rs:55-59`、`pci.rs:37-39`、`fs/runtime.rs` 等。

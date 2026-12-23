@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复与 2026-12-23 评审批量修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复与 P0-3 第一步共享 `IrqLock`，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -142,7 +142,7 @@
 - **承诺**：`arch` 只负责中断控制器、向量分配与 EOI；timer/keyboard/mouse/设备向量一律经注册的 handler 或 hook 接入，`arch` 不引用 `input`、`task` 等上层模块。
 - **失败语义**：未注册向量只计数/置标志，不在 ISR 打印；注册冲突返回 `Error`。
 - **强制**：`scripts/check_layers.py` 依赖表白名单禁止 `arch → input/task/mm`；`arch::interrupts` 只暴露 `set_timer_hook`/`set_keyboard_handler`/`set_mouse_handler`/`set_preempt_hook` 与向量池注册；`interrupts::selftest` 报告 `irq.unhandled`（非零时附 `irq.last_unhandled_vector`）。
-- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch` 自持 `IrqLock`，不依赖 `task::sync`；异常处理（`cpu.rs`）改用 COM1 `crash_*` 直写，不经 `log`/控制台（C-IRQ-1））。
+- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch::sync::IrqLock` 是 `arch` 自持的共享 IRQ 临界区原语（`task::sync::SpinLock` 在其上叠加 lock-depth 与误用检测），`arch` 不依赖 `task::sync`；异常处理（`cpu.rs`）改用 COM1 `crash_*` 直写，不经 `log`/控制台（C-IRQ-1））。
 
 #### C-LAYER-4 组装点集中
 
@@ -167,7 +167,7 @@
 - **边界**：`mm::heap` 的 `GlobalAlloc` ↔ `with_phys` 闭包
 - **承诺**：`with_phys` 只借用物理分配器；闭包内发生堆分配不得形成第二个 `&mut Heap`，该约束由结构保证而非注释。
 - **失败语义**：违反即未定义行为，必须使这种写法在编译期或运行期不可达。
-- **强制**：`heap::with_phys` 使用独立 `PhysCell` 与 `busy` 重入保护，闭包内分配不形成第二个 `&mut Heap`；`heap::selftest`。
+- **强制**：`heap::with_phys` 使用独立 `IrqLock<Option<PhysAllocator>>` + `try_lock` 重入保护，堆状态由 `IrqLock<Heap>` 保护，闭包内分配不形成第二个 `&mut Heap`；`heap::selftest`。
 - **状态**：已强制（结构保证，不再依赖注释）。
 
 #### C-MEM-3 页清零责任明确
@@ -191,7 +191,7 @@
 - **边界**：`ui::gfx::Gfx` ↔ `ui::console` / `ui::demo_host::KernelHost`
 - **承诺**：`Gfx` 同一时刻只有一个所有者或受检借用；console 不保存裸指针；日志输出经 trait/句柄转发，不依赖单线程时序。
 - **失败语义**：别名在编译期被拒绝；不得以“时间上错开”作为安全论证。
-- **强制**：`ui::gfx::install(gfx)` 单所有者安装，所有绘制经 `with_gfx`（IF=0 临界区）转发；`KernelHost` 持 `GfxProxy` 而非指针，内核无 `*mut Gfx`。
+- **强制**：`ui::gfx::install(gfx)` 单所有者安装，所有绘制经 `with_gfx`（`IrqLock::try_lock` 的 IF=0 临界区，重入返回 `None`）转发；`KernelHost` 持 `GfxProxy` 而非指针，内核无 `*mut Gfx`。
 - **状态**：已强制（编译期无裸指针别名）。
 
 #### C-OWN-2 挂载生命周期不泄漏
@@ -233,8 +233,8 @@
 - **边界**：`task::sync::{SpinLock, Mutex, Semaphore, Completion}` ↔ 所有调用方
 - **承诺**：等待/唤醒路径不在关中断临界区内做堆分配；等待队列 FIFO 或有明确公平策略；`unlock` 直接移交所有权，不先清空再唤醒；`wake(tid)` 不线性扫描全部线程。
 - **失败语义**：资源不足返回 `Error` 而非 panic；误用（重复释放、未持有释放）由 selftest 检出。
-- **强制**：`sync::selftest`（原语与误用检测）；不覆盖分配与公平性。
-- **状态**：部分强制 → REVIEW P1-4。
+- **强制**：`sync::selftest`（原语与误用检测）；`SpinLock` 复用 `arch::sync::IrqLock`，仅叠加 lock-depth 与误用检测；不覆盖分配与公平性。
+- **状态**：部分强制 → REVIEW P1-4（`IrqLock` 本身不可重入，递归获取会自旋；需要误用检测的路径用 `SpinLock`/`Mutex`）。
 
 #### C-CONC-2 `join` 阻塞等待
 
@@ -380,7 +380,7 @@
 | C-LAYER-3 | 中断分发只有注册机制 | 注册 hook + layering guard | 已强制 | — |
 | C-LAYER-4 | 组装点集中 | 评审约定 + 依赖表 | 部分强制 | — |
 | C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` | 部分强制 | P1-8 |
-| C-MEM-2 | 堆与物理分配器不共享可变借用 | `PhysCell` + `busy` 重入保护 + `heap::selftest` | 已强制 | — |
+| C-MEM-2 | 堆与物理分配器不共享可变借用 | `IrqLock<Option<PhysAllocator>>` + `try_lock` + `heap::selftest` | 已强制 | — |
 | C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed` | 部分强制 | P2-3 |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install`/`with_gfx` + `GfxProxy` | 已强制 | — |
@@ -406,7 +406,7 @@
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（全局单例与自造 Cell）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu.rs` 尚未拆分）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已收敛为 `arch::sync::IrqLock`，仅余调度器 `SchedCell` 与 `entry.rs` 静态内核栈；剩余全局单例：`thread::SCHED`、`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态；尚无统一 `Kernel` 上下文对象）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu.rs` 尚未拆分）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
 
 ## 7. 范围与限制
 
@@ -432,6 +432,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.6（2026-12-23）**：随 REVIEW P0-3 第一步更新：新增 `arch::sync::IrqLock`（共享 IRQ 临界区原语，`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`ui::console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部改用 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`；同步 C-LAYER-3、C-OWN-1、C-MEM-2、C-CONC-1、§6 表与结构债说明。`check_layers.py` 文件数 52→53（`arch/sync.rs`），模块与依赖边不变。
 - **v0.2.5（2026-12-23）**：随评审批量修复与 REVIEW P0-2 收尾更新：P0-2 已修复——`diag` 模块、`xhci` 诊断记录/样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法只在 `selftest` 构建编译，生产构建无诊断汇总/每帧轮询/诊断计数；同步 C-LAYER-1/2/3、C-MEM-1/2/3、C-OWN-1/2、C-IRQ-1/3、C-FS-3/4/5、C-TEST-2、§4、§6 与 §7（EBR 链、RTC 时间戳、`_S5_` 上下文校验、WASD 别名）。
 - **v0.2.4（2026-12-22）**：随 REVIEW P0-2 收尾更新：移除 `main.rs` 的 crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]`，把仅自测使用的模块/函数/字段/常量逐项 `cfg(feature = "selftest")` 门控（`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}`），删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现；生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；C-TEST-2 与 §4 两行同步。四种特性组合 0 警告，模块依赖图不变。
 - **v0.2.3（2026-12-22）**：随 REVIEW P0-1 修复更新：新增 `log.rs` 日志/报告底座（仅依赖 core，sink 与 IRQ 守卫由 `main.rs` 注册），宏不再引用 `ui`（C-LAYER-2）；`arch::interrupts` 改为 timer/keyboard/mouse/preempt 注册 hook、ISR 未处理向量只计数，PIT/LAPIC timer 编程与 `TICK_HZ` 归 `arch`（C-LAYER-3）；`arch::paging::PageAlloc` trait 断开 `arch↔mm`，`mm→drivers` 的 selftest 边移除，依赖图成为 DAG；C-LAYER-1 依赖表新增 `log.rs` 并更新守卫方式；C-LAYER-4、C-IRQ-1、C-IRQ-2、§4 与 §6 同步。

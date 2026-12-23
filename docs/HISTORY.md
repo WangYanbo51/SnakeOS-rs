@@ -148,3 +148,21 @@
   - `check.ps1`（完整构建）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7744/7836/7779/7745/7825/7739/7861/7704/7756/7807/7701/7618/7816/7615/7840；usb-apic/usb-legacy/usb-hub 鼠标差 8374/8282/8322）。
   - 生产构建冒烟（`make-iso.ps1` → `run-qemu.py --iso --run-dir build/prod-smoke`）：生产内核（release，0 警告）启动到 `kernel.ready=1` 与 demo loop，退出码 0，串口无 `PANIC`/`FATAL`，且无 `[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行（确认诊断不在产品路径）；`build/SnakeOS.iso` 5,971,968 B（生产内核，SHA-256 前缀 `c1b519ecf0717c89`）。
 - 剩余：P0-3 其余全局单例（`thread`/`input`/`console`/`device`/`block`/`runtime`/`heap`/`xhci` 等）与自造 Cell；P0-4 的 `input/` 按 ps2/hid/ring 拆分与 `arch/cpu.rs` 拆分；P1-3 其余驱动接 `notify_io`；P1-4、P1-5、P1-8、P1-9、P2-1、P2-3、P2-4、P2-5、P3-2、P3-6 等。
+
+### P0-3 第一步：共享 `arch::sync::IrqLock`，收敛自造 `XxxCell` 模板（2026-12-23）
+
+- 背景：按 `docs/REVIEW.md` 重要度继续处理 P0-3（全局单例 + 手工初始化顺序 + 自造 Cell 并发单元）。本轮先消灭 `console::CONSOLE`、`input::RING` 两个最明显的隐式全局，并统一 IRQ 临界区原语、删除重复的 `XxxCell` 模板。
+- 原语统一：新增 `src/kernel/src/arch/sync.rs` 的 `IrqLock<T>`（`const fn new`、`lock`、`try_lock`，guard 在 `Drop` 中清标志并按保存的 IF 恢复中断），从 `arch::interrupts` 移出；`task::sync::SpinLock` 改为 `IrqLock` 的薄封装（`try_lock` 失败时 panic，保留 `lock_depth_enter/leave`、`SPIN_LOCKS` 计数、`released with interrupts enabled` 检查与 selftest 的 `try_lock`/`is_locked`）。`arch` 仍不依赖 `task`。
+- 状态迁移：
+  1. `ui/console.rs`：`ConsoleCell`/`CONSOLE` → `IrqLock<Console>`，`attach`/`write_str`/`pointer_move`/`pointer_abs`/`show`/`hide` 改为持 guard（不再手写 `irq_save/restore` 与 `unsafe { &mut *CONSOLE.0.get() }`）。
+  2. `input/mod.rs`：`RingCell`/`RING` → `IrqLock<Ring>`；新增 `push_event_locked(&mut Ring, _)`/`push_key_locked`，`feed_keyboard_byte(&mut Ring, _)`；`push_event`/`pop`/`reset_ring`/`on_irq`/`poll_ps2`/`on_mouse_irq` 入口各获取一次锁，`poll_ps2` 不再嵌套调用加锁函数；`input/selftest.rs` 直接读 `dropped` 处改用 `RING.lock()`。
+  3. `ui/gfx.rs`：`GfxCell`（`busy` 标志）→ `IrqLock<Option<Gfx>>`，`with_gfx` 用 `try_lock()` 保持“重入/未安装返回 `None`”语义。
+  4. `mm/heap.rs`：`PhysCell`（`busy` 标志）→ `IrqLock<Option<PhysAllocator>>`（`with_phys` 用 `try_lock`）；`KernelHeap`/`HEAP` → `IrqLock<Heap>` 并直接 `impl GlobalAlloc for IrqLock<Heap>`（`alloc`/`dealloc` 持 guard，`stats` 持 guard 读快照）；顶部模块文档改为 `IrqLock` 保护 + “ISR 仍不得分配”规则。
+  5. `arch/cpu.rs`：删除 `GdtCell`/`TssCell`/`IstCell`/`ProbeCell`/`IdtCell`，`GDT`/`TSS`/`IST1_STACK`/`PROBE`/`IDT` 改为 `IrqLock<...>`；`init_tss`/`init_gdt`/`init_idt` 持 guard 取指针，`probe_arm`/`probe_finish`/`probe_handle` 持 guard 读写 `ProbeState`。
+- 剩余（留待后续）：`task/thread` 的 `SchedCell`/`SCHED`（调度器状态跨上下文切换持有，尚未迁移）；`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态；`Mutex`/`Semaphore`/`Completion` 保留内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象。
+- 文档：`docs/DESIGN.md` 升 v0.2.6（C-LAYER-3、C-OWN-1、C-MEM-2、C-CONC-1、§6 表与结构债、§9）；`docs/REVIEW.md` 顶部同步行与 P0-3 状态更新；`docs/ROADMAP.md` 最近更新与下一步。
+- 验证：
+  - 四种特性组合编译 0 警告：生产（无特性）、`disk-write`、`selftest`（只读）、`selftest,disk-write`。
+  - `check_layers.py`：`[layers] ok: 53 files, 13 modules, 38 edges, dependency table respected, graph is acyclic`；`check_fixtures.py` ok。
+  - `check.ps1`（完整构建，2026-12-23 11:18）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7798/7819/7785/7760/7782/7826/7895/7801/7798/7832/7765/7922/7725/7801/7877；usb-apic/usb-legacy/usb-hub 鼠标差 8428/8167/8466）。
+  - 生产构建冒烟（`make-iso.ps1` → `run-qemu.py --iso --run-dir build/prod-smoke`）：`kernel.ready=1`、退出码 0、串口无 `PANIC`/`FATAL`/`[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行；报告 156 键且无 `selftest` 键；`build/SnakeOS.iso` 5,971,968 B（KERNEL.ELF 563,744 B）。
