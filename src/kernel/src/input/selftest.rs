@@ -518,6 +518,85 @@ fn selftest_inner() -> Result<()> {
     if combo_dec.feed(&[0x03, 0x01, 0x05, 0xfb], &mut kout) != (0, None) {
         return Err(Error::corrupt("input selftest: unknown report ID accepted"));
     }
+
+    // 5c. Real-machine MCHOSE G3 V2 boot-mouse interface: the descriptor
+    //     declares report ID 2 (16 buttons, 16-bit relative X/Y, wheel, AC
+    //     pan) although the interface advertises the boot-mouse subclass.
+    //     Captured 9-byte reports must decode as motion / buttons rather
+    //     than the report ID and button bits turning into X deltas.
+    let g3_desc: [u8; 69] = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09,
+        0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10,
+        0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01,
+        0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0,
+    ];
+    let g3_map = match HidReportMap::parse(&g3_desc) {
+        Some(m) => m,
+        None => return Err(Error::corrupt("input selftest: G3 mouse descriptor rejected")),
+    };
+    if g3_map.len() != 1
+        || !g3_map.has_pointer()
+        || g3_map.has_keyboard()
+        || !g3_map.uses_report_ids()
+        || g3_map.max_report_len() != 9
+    {
+        return Err(Error::corrupt("input selftest: G3 mouse report map mismatch"));
+    }
+    let mut g3_dec = HidMapDecoder::new(g3_map);
+    let mut g3_out = [usb_key(Key::Up, false); HID_MAX_KEY_EVENTS];
+    // Motion left: X = -1, no buttons.
+    let (n, ptr) = g3_dec.feed(
+        &[0x02, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00],
+        &mut g3_out,
+    );
+    let want = InputEvent::Mouse(MouseEvent {
+        dx: -1,
+        dy: 0,
+        buttons: 0,
+        source: Source::Usb,
+    });
+    if n != 0 || ptr != Some(want) {
+        return Err(Error::corrupt("input selftest: G3 mouse motion decode mismatch"));
+    }
+    // Left / right / middle button presses carry no motion.
+    for (byte, buttons) in [(0x01u8, 0x1u8), (0x02, 0x2), (0x04, 0x4)] {
+        let (n, ptr) = g3_dec.feed(
+            &[0x02, byte, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &mut g3_out,
+        );
+        let want = InputEvent::Mouse(MouseEvent {
+            dx: 0,
+            dy: 0,
+            buttons,
+            source: Source::Usb,
+        });
+        if n != 0 || ptr != Some(want) {
+            return Err(Error::corrupt("input selftest: G3 mouse button decode mismatch"));
+        }
+    }
+    // Left button held while moving +1/+1; the identical report is a no-op.
+    let (_, ptr) = g3_dec.feed(
+        &[0x02, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00],
+        &mut g3_out,
+    );
+    let want = InputEvent::Mouse(MouseEvent {
+        dx: 1,
+        dy: 1,
+        buttons: 0x1,
+        source: Source::Usb,
+    });
+    if ptr != Some(want) {
+        return Err(Error::corrupt("input selftest: G3 mouse drag decode mismatch"));
+    }
+    // Left button held with no motion: nothing changed, no event.
+    if g3_dec
+        .feed(&[0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], &mut g3_out)
+        .1
+        .is_some()
+    {
+        return Err(Error::corrupt("input selftest: G3 mouse no-op report produced an event"));
+    }
     // A single generic keyboard descriptor (no report ID) also parses.
     let kbd_desc: [u8; 45] = [
         0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25,

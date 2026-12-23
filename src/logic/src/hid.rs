@@ -609,6 +609,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_boot_mouse_with_report_ids() {
+        // Mouse collection under report ID 2 as sent by the MCHOSE G3 V2:
+        // interface 0 advertises the boot-mouse subclass but keeps sending
+        // report-protocol reports. 16 buttons, 16-bit relative X/Y, wheel and
+        // AC pan: an 8-byte body plus the ID byte = 9 bytes on the wire.
+        let desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09,
+            0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+            0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10,
+            0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01,
+            0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0,
+        ];
+        let map = HidReportMap::parse(desc).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.uses_report_ids());
+        assert!(map.has_pointer());
+        assert!(!map.has_keyboard());
+        assert_eq!(map.max_report_len(), 9);
+        match map.get(0).unwrap() {
+            HidReportLayout::Pointer(p) => {
+                assert_eq!(p.report_id, 2);
+                assert_eq!(p.report_bits, 64);
+                assert_eq!(p.buttons_bit, 0);
+                assert_eq!(p.buttons_count, 16);
+                assert_eq!(p.x_bit, 16);
+                assert_eq!(p.x_bits, 16);
+                assert_eq!(p.x_min, -32768);
+                assert_eq!(p.x_max, 32767);
+                assert_eq!(p.y_bit, 32);
+                assert_eq!(p.y_bits, 16);
+                assert_eq!(p.y_min, -32768);
+                assert_eq!(p.y_max, 32767);
+                assert!(!p.absolute);
+                assert_eq!(p.report_len(), 8);
+            }
+            other => panic!("expected pointer layout, got {other:?}"),
+        }
+        let (idx, body) = map
+            .match_report(&[0x02, 0x00, 0x00, 0xff, 0xff, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(body.len(), 8);
+        // The boot-keyboard report ID (1) is not part of this collection.
+        assert!(map.match_report(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
     fn rejects_unusable_descriptors() {
         assert!(HidReportMap::parse(&[]).is_none());
         assert!(HidReportMap::parse(&[0xFE, 0x01, 0x00]).is_none()); // long item

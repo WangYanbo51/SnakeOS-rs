@@ -3365,15 +3365,27 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
             }
             continue;
         }
-        // Boot HID interface (keyboard / mouse). A boot keyboard interface
-        // whose report descriptor also defines a pointer collection (gaming
-        // keyboard macro/mouse keys) is switched to report protocol and
-        // decoded through the report map so both collections work.
-        if info.protocol == HID_PROTOCOL_KEYBOARD {
-            if let Some(parsed) = map {
-                if parsed.has_pointer() {
-                    info.kbd = parsed.has_keyboard();
-                    info.mouse = true;
+        // Boot HID interface (keyboard / mouse). Two cases must use the report
+        // protocol (SET_PROTOCOL wValue 1) and report-descriptor decoding
+        // instead of the fixed boot report format:
+        //  - a boot keyboard whose report descriptor also defines a pointer
+        //    collection (gaming keyboard macro/mouse keys), so both work;
+        //  - a boot mouse whose report descriptor declares report IDs. Such a
+        //    device keeps sending report-protocol reports with an ID prefix
+        //    even though it advertises the boot subclass (real-machine
+        //    MCHOSE G3 V2 iface 0: report ID 2 = 16 buttons, 16-bit X/Y,
+        //    wheel, pan). The 3-byte boot decoder would read the report ID as
+        //    buttons and the button bits as X deltas, so clicks moved the
+        //    pointer right while real motion decoded as no-event.
+        if let Some(parsed) = map {
+            let kbd_with_pointer = info.protocol == HID_PROTOCOL_KEYBOARD && parsed.has_pointer();
+            let mouse_with_ids = info.protocol == HID_PROTOCOL_MOUSE
+                && parsed.uses_report_ids()
+                && parsed.has_pointer();
+            if kbd_with_pointer || mouse_with_ids {
+                info.kbd = parsed.has_keyboard();
+                info.mouse = parsed.has_pointer();
+                let label = if kbd_with_pointer {
                     kprintln!(
                         "[usb] HID boot keyboard iface {} ep {:#04x} also has pointer collection: report protocol ({} report(s), max {} byte(s))",
                         info.interface,
@@ -3381,48 +3393,60 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                         parsed.len(),
                         parsed.max_report_len()
                     );
-                    match setup_hid_endpoint(
-                        ci,
-                        &info,
-                        HidSetup::Map {
-                            map: Box::new(parsed),
-                            boot_iface: true,
-                        },
-                        report_desc,
-                    ) {
-                        Ok(ep) => {
-                            kprintln!(
-                                "[usb] HID keyboard+pointer configured: iface {} ep {:#04x} dci {} mps {} interval {} trb len {} ({} TRBs armed)",
-                                ep.interface,
-                                ep.ep_addr,
-                                ep.ep_dci,
-                                ep.mps,
-                                ep.interval,
-                                ep.trb_len(),
-                                HID_EP_TRBS
-                            );
-                            if let Ok(handle) = ctrl(ci) {
-                                let mut guard = handle.lock();
-                                guard.endpoints.push(ep);
-                            }
-                            usable.push(info);
+                    "keyboard+pointer"
+                } else {
+                    kprintln!(
+                        "[usb] HID boot mouse iface {} ep {:#04x} uses report IDs: report protocol ({} report(s), max {} byte(s))",
+                        info.interface,
+                        info.ep_addr,
+                        parsed.len(),
+                        parsed.max_report_len()
+                    );
+                    "mouse (report map)"
+                };
+                match setup_hid_endpoint(
+                    ci,
+                    &info,
+                    HidSetup::Map {
+                        map: Box::new(parsed),
+                        boot_iface: true,
+                    },
+                    report_desc,
+                ) {
+                    Ok(ep) => {
+                        kprintln!(
+                            "[usb] HID {} configured: iface {} ep {:#04x} dci {} mps {} interval {} trb len {} ({} TRBs armed)",
+                            label,
+                            ep.interface,
+                            ep.ep_addr,
+                            ep.ep_dci,
+                            ep.mps,
+                            ep.interval,
+                            ep.trb_len(),
+                            HID_EP_TRBS
+                        );
+                        if let Ok(handle) = ctrl(ci) {
+                            let mut guard = handle.lock();
+                            guard.endpoints.push(ep);
                         }
-                        Err(e) => {
-                            kprintln!(
-                                "[usb] HID keyboard+pointer iface {} setup failed: {}",
-                                info.interface,
-                                e
-                            );
-                            #[cfg(feature = "selftest")]
-                            {
-                                let mut s = String::new();
-                                let _ = write!(s, "endpoint setup failed: {}", e);
-                                record_skipped(ci, &info, report_desc, s);
-                            }
+                        usable.push(info);
+                    }
+                    Err(e) => {
+                        kprintln!(
+                            "[usb] HID {} iface {} setup failed: {}",
+                            label,
+                            info.interface,
+                            e
+                        );
+                        #[cfg(feature = "selftest")]
+                        {
+                            let mut s = String::new();
+                            let _ = write!(s, "endpoint setup failed: {}", e);
+                            record_skipped(ci, &info, report_desc, s);
                         }
                     }
-                    continue;
                 }
+                continue;
             }
         }
         let kind = if info.protocol == HID_PROTOCOL_KEYBOARD {
