@@ -2,16 +2,16 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成、P1-4 侵入式等待队列、P1-5 持久化 flush、P1-8 分块/降级分配、P2-3 清零契约、P2-5 demo 接口收敛、P3-2 局部刷新、P3-6 完整键码模型、P1-9 构建与验证结构、P2-1 driver data 与多实例统一、P2-4 错误上下文与吞错审计，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成、P1-4 侵入式等待队列、P1-5 持久化 flush、P1-8 分块/降级分配、P2-3 清零契约、P2-5 demo 接口收敛、P3-2 局部刷新、P3-6 完整键码模型、P1-9 构建与验证结构、P2-1 driver data 与多实例统一、P2-4 错误上下文与吞错审计、阶段 7.0 的 `snake-user-abi` 共享 ABI crate 与进程/系统调用契约，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
 
 ## 1. 全局前提
 
-以下契约均以这些前提成立为条件；前提变化（如引入 SMP、用户态）时相关契约必须重新评审。
+以下契约均以这些前提成立为条件；前提变化（如引入 SMP、用户态）时相关契约必须重新评审；用户态自阶段 7 起纳入范围，相关契约见 §5.7。
 
-- **G1** 单核、ring 0，无 SMP、用户态与 POSIX 兼容层；`snake-demo` 与内核同地址空间链接。
+- **G1** 单核；内核 ring 0 + 用户 ring 3（阶段 7 起，见 §5.7）；无 SMP、无 POSIX 兼容层（仅 §5.7 声明的子集）；`snake-demo` 在 7e 迁移前仍与内核同地址空间链接。
 - **G2** x86-64、4 KiB 页；内核加载在固定物理地址，启动早期建立直接映射；QEMU 为回归夹具，真机为补充验证。
 - **G3** 进入 `kmain` 时 IF=0；GDT/IDT、页表、ACPI 解析等只能在关中断下完成的初始化在开中断前结束。
 - **G4** 生产构建不带 `selftest` 特性；回归构建带 `selftest`。写盘策略必须与 `selftest` 正交（见 C-FS-1）。
@@ -71,7 +71,7 @@
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 符合：就绪判定使用 `report.json` 的 `kernel.ready=1` + `boot.source`，`entering demo loop` 仅作展示文案 |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
 | 不在中断里打印、绘制或分配 | 评审约定 | 符合：中断分发只计数不打印（C-LAYER-3）；`arch/cpu/crash.rs` 异常路径改用 COM1 `crash_*` 直写，不经 `log`/控制台 |
-| 现阶段不引入 SMP、用户态、POSIX 兼容层 | 全局前提 G1 | 符合（声明） |
+| 现阶段不引入 SMP 与 POSIX 兼容层；用户态自阶段 7 起纳入，但仅限 §5.7 声明的子集 | 全局前提 G1、§5.7 | 符合（声明） |
 
 ## 5. 契约清单
 
@@ -324,7 +324,7 @@
 #### C-TEST-1 `[report] key=value` 是回归契约
 
 - **边界**：内核 `report!` → `run-qemu.py` → `check.ps1`
-- **承诺**：`[report] key=value` 的 key 与值语义稳定；`check.ps1` 只断言 `report.json` 的 key/value 与截图差；`[kernel]` 自由文案可随时改写。
+- **承诺**：`[report] key=value` 的 key 与值语义稳定；`check.ps1` 只断言 `report.json` 的 key/value 与截图差；`[kernel]` 自由文案可随时改写。阶段 7 起新增报告键按子系统前缀命名：`user.*`（用户程序/ELF 加载）、`proc.*`（进程与生命周期）、`syscall.*`（系统调用分发与计数）、`sh.*`（shell 与管道），与既有 `kernel.*`/`boot.*`/`fs.*` 等并列。
 - **失败语义**：断言失败或缺失 key 即回归 FAIL。
 - **强制**：`check.ps1` + `run-qemu.py` 解析 `report.json`；就绪判定使用 `kernel.ready=1` 与 `boot.source`，不依赖自由文案（`entering demo loop` 仅展示）。
 - **状态**：已强制。
@@ -355,11 +355,11 @@
 
 #### C-TEST-5 纯逻辑可宿主秒级回归
 
-- **边界**：`fat32` / `vfs` 路径 / `partition` / HID 解析 / `iso9660` / `elf` ↔ 宿主 `cargo test`
-- **承诺**：不依赖硬件的纯逻辑抽为宿主可测单元，`cargo test` 秒级回归；QEMU 回归只覆盖硬件集成。
+- **边界**：`fat32` / `vfs` 路径 / `partition` / HID 解析 / `iso9660` / `elf` / `snake-user-abi` ABI 常量与结构布局 ↔ 宿主 `cargo test`
+- **承诺**：不依赖硬件的纯逻辑抽为宿主可测单元，`cargo test` 秒级回归；QEMU 回归只覆盖硬件集成。用户态 ABI 的 syscall 号表、errno 编解码、地址空间布局常量与结构大小/对齐同样以宿主单测锁定。
 - **失败语义**：宿主测试失败即回归 FAIL。
-- **强制**：`snake-logic` 的 `#[cfg(test)]` 单测（`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`）；`scripts/check.ps1` 在 QEMU 链路前运行 `cargo test -p snake-logic`，失败即退出非 0。
-- **状态**：已强制（宿主 crate `snake-logic` 提供纯逻辑实现，内核的 VFS 路径/`fat32`/分区解析/HID report map 与 loader 的 ELF/ISO-9660 均复用；BIOS stage2 的 ISO/ELF 加载仍为独立实现，见 §7）。
+- **强制**：`snake-logic` 与 `snake-user-abi` 的 `#[cfg(test)]` 单测（`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`；`layout`/`syscall`/`errno`/`types`）；`scripts/check.ps1` 在 QEMU 链路前运行 `cargo test -p snake-logic` 与 `cargo test -p snake-user-abi`，失败即退出非 0。
+- **状态**：已强制（宿主 crate `snake-logic` 提供纯逻辑实现，内核的 VFS 路径/`fat32`/分区解析/HID report map 与 loader 的 ELF/ISO-9660 均复用；阶段 7.0 起 `snake-user-abi` 入 workspace 并纳入 `cargo test`/clippy/`rustfmt --check`；BIOS stage2 的 ISO/ELF 加载仍为独立实现，见 §7）。
 
 #### C-DOC-1 契约文档不写死易变事实
 
@@ -368,6 +368,74 @@
 - **失败语义**：文档与实现冲突时以契约条目为准并登记债务，不用现状改写承诺。
 - **强制**：评审约定。
 - **状态**：未强制（约定）。
+
+### 5.7 进程、用户态与系统调用
+
+> 阶段 7 引入用户态后新增的契约。阶段 7.0 先以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`）与本节规范占位，实现随 7a–7g 落地；在此之前状态为“未强制”（C-SYS-1/C-SYS-2 为“部分强制”）。
+
+#### C-MEM-5 用户/内核地址空间隔离
+
+- **边界**：`mm` / `arch::paging` → 进程地址空间
+- **承诺**：每进程独立 PML4；用户态只映射 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`，PML4[0]），内核映射位于高半区（PML4[256..]），任何用户可见页表项不得指向内核页或置 `PTE_USER`；用户地址访问必须经 `copy_from_user`/`copy_to_user` 逐页校验（区间在用户范围、页表存在且 `PTE_USER`），并配合 SMEP/SMAP（`stac`/`clac`）；地址空间切换写 CR3 并刷新 TLB（PCID 不跨地址空间复用）。
+- **失败语义**：非法用户指针返回 `EFAULT`，不 panic、不泄漏内核数据；页表或物理页分配失败返回 `ENOMEM`。
+- **强制**：`snake-user-abi::layout` 编译期断言与宿主单测；阶段 7a 的 `paging`/`vmm` selftest（用户页与内核页隔离、`copy_from_user` 边界）；7a 起启用 SMEP/SMAP。
+- **状态**：未强制（阶段 7a 实现）。
+
+#### C-PROC-1 进程与地址空间生命周期
+
+- **边界**：`task::process` ↔ `mm` / `arch::paging` / `fs::elf`
+- **承诺**：进程 = PID + 独立地址空间 + 内核栈 + 用户上下文（RIP/RSP/RFLAGS/通用寄存器/FPU）+ FD 表 + 父子关系 + 退出状态；`fork` 复制地址空间（COW，`CR3` 只读共享并在写缺页时复制）；`exec` 以新 ELF 映像替换地址空间并按 `CLOEXEC` 处理旧 FD；`exit` 关闭全部 FD、释放用户地址空间与页表、唤醒 `wait` 者；退出后 PID 与槽位可回收，不泄漏物理页/内核栈/TCB。
+- **失败语义**：`fork`/`exec` 资源不足返回 `ENOMEM` 且原进程保持可运行；`wait` 无子进程返回 `ECHILD`。
+- **强制**：阶段 7b 的 `process` selftest（fork/exec/exit/wait 与页账目回零）；`[report] proc.*` 键。
+- **状态**：未强制（阶段 7b 实现）。
+
+#### C-PROC-2 进程崩溃隔离
+
+- **边界**：异常/中断返回路径 ↔ 进程管理
+- **承诺**：ring 3 异常（#PF/#GP/#UD/#DE 等）只终止当前进程并记录原因（`[proc] ... killed by ...`），不进入内核 `fatal`；内核态（ring 0）异常仍按 `crash`/`fatal` 处理；用户态缺页若落在合法 VMA（栈增长/COW/按需分页）则修复后返回，否则杀进程。
+- **失败语义**：无法修复的用户异常 → 当前进程以非零状态退出，`wait` 返回该状态；内核态异常保持 `fatal`。
+- **强制**：阶段 7b 的异常注入 selftest/链路（用户程序故意除零/空指针，shell 继续运行）；`proc.*` 报告键。
+- **状态**：未强制（阶段 7b 实现）。
+
+#### C-SYS-1 系统调用 ABI 与用户指针校验
+
+- **边界**：`snake-user-abi` ↔ 内核 syscall 分发 ↔ 用户程序
+- **承诺**：系统调用号、errno、`Stat`/`TtySize` 等结构布局以 `snake-user-abi` 为唯一来源（内核与用户库共同依赖，不各写一份）；调用约定在 7c 固定为 `SYSCALL` 进入、`rax`=号、`rdi/rsi/rdx/r10/r8/r9`=参数、`rax` 返回负 errno；所有用户指针参数经 `copy_from_user`/`copy_to_user` 校验；未知号返回 `-ENOSYS`。
+- **失败语义**：非法号/参数/指针返回负 errno，不 panic；内核内部错误映射到最接近的 errno 并记录。
+- **强制**：`snake-user-abi` 宿主单测（号唯一/连续、结构大小对齐、errno 编解码）；阶段 7c 分发器 selftest；`syscall.*` 报告键。
+- **状态**：部分强制（ABI crate 与宿主单测已落地，分发器在阶段 7c 实现）。
+
+#### C-SYS-2 错误码与未知调用语义
+
+- **边界**：syscall 分发器 → 用户程序
+- **承诺**：返回值 0/正数为成功，负值为 `-Errno`（`snake-user-abi::errno` 定义）；不使用全局 errno 变量；未知 syscall 号返回 `-ENOSYS` 并计数（`syscall.unknown`）；阶段 7 不引入 `EINTR`（信号语义见 C-IPC-1）。
+- **失败语义**：错误码与 `snake-user-abi::errno` 常量一致；新增错误码须先入 ABI crate 再在内核使用。
+- **强制**：`snake-user-abi::errno` 的 `check`/`error_of`/`errno_name` 宿主单测；阶段 7c selftest。
+- **状态**：部分强制（常量与编解码已落地）。
+
+#### C-USER-1 用户程序映像与加载
+
+- **边界**：`fs::elf` / 内核加载器 ↔ 进程
+- **承诺**：用户程序为静态非 PIE 的 ELF64 `ET_EXEC`，入口与段 VMA 落在 `[USER_BASE, USER_LIMIT)`；加载器校验 ELF 头/程序头/段范围（拒绝内核地址、W+X 段、越界或重叠栈），按 `PT_LOAD` 的 `PF_W` 映射（可写段不置 `PF_X`，W^X）；用户栈 `[USER_STACK_BASE, USER_STACK_TOP)` 64 KiB + 下方 4 KiB guard 页不映射，初始 RSP 16 字节对齐并指向 `argc/argv/envp/auxv` 布局；磁盘上用户程序约定为 `/BIN/*.ELF`（FAT32 8.3 短名，如 `HELLO.ELF`）。
+- **失败语义**：格式错误或不支持（非 `ET_EXEC`、非 x86-64、段越界、W^X 冲突）返回 `ENOEXEC`/`EINVAL`，不留下半建成的地址空间。
+- **强制**：`snake-logic::elf` 宿主测试；阶段 7d 加载器 selftest（坏 ELF 拒绝、W^X、栈布局）；`user.*` 报告键。
+- **状态**：未强制（阶段 7d 实现）。
+
+#### C-IO-1 用户态 I/O 与设备访问
+
+- **边界**：用户程序 ↔ 内核 FS/设备
+- **承诺**：用户程序不直接触碰端口/MMIO/内核页，只能经 syscall 访问：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`）、`/dev/input`（统一输入事件）、`/dev/null`（`/dev/fb0` 视 7e 需要）；文件经 FAT32 与 ramfs 挂载点访问；devfs/ramfs 在 VFS 中作为独立挂载；FD 表每进程独立，0/1/2 默认指向 `/dev/console`。
+- **失败语义**：无设备/无权限/未挂载返回 `ENOENT`/`EACCES`/`EBADF`/`EINVAL` 等 `snake-user-abi::errno` 错误码。
+- **强制**：阶段 7e 的 devfs/ramfs selftest 与用户态链路（`init`/`sh` 经 console 读写）；`user.*` 报告键。
+- **状态**：未强制（阶段 7e 实现）。
+
+#### C-IPC-1 管道、等待与终止语义
+
+- **边界**：进程间 ↔ 内核
+- **承诺**：`pipe()` 返回读写两端 FD（容量 `PIPE_CAPACITY`，阻塞读写，写端全关后读端 EOF，读端全关后写返回 `EPIPE`）；`wait(pid, &status)` 阻塞等待子进程退出并回收；`kill(pid, sig)` 简化为终止目标进程（阶段 7 不实现完整信号机制，不投递用户信号处理器）；不做进程组/会话/终端作业控制。
+- **失败语义**：`wait` 无子进程返回 `ECHILD`；`kill` 目标不存在返回错误（7b 按需在 `snake-user-abi` 增补 errno）。
+- **强制**：阶段 7f 的 pipe/shell 链路与 selftest；`sh.*` 报告键。
+- **状态**：未强制（阶段 7f 实现）。
 
 ## 6. 契约状态汇总
 
@@ -384,6 +452,7 @@
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | `IrqLock<Option<PhysAllocator>>` + `try_lock` + `heap::selftest` | 已强制 | — |
 | C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed`（堆/后缓冲）+ `alloc_stack` 清零 | 已强制 | — |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
+| C-MEM-5 | 用户/内核地址空间隔离 | `snake-user-abi::layout` 断言 + 阶段 7a `vmm` selftest + SMEP/SMAP | 未强制 | 阶段 7a |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install`/`with_gfx` + `GfxProxy` | 已强制 | — |
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
@@ -404,8 +473,15 @@
 | C-TEST-2 | 自测仅开发构建、失败响亮 | `cfg(selftest)` + `selftest!` | 已强制 | — |
 | C-TEST-3 | 双轨进入同一回归且可强制选择 | `check.ps1` 链路 + `BootConfig` | 已强制 | — |
 | C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + `snake-logic` 宿主单测 + report | 部分强制 | — |
-| C-TEST-5 | 纯逻辑可宿主秒级回归 | `snake-logic` 宿主单测 + `cargo test -p snake-logic` | 已强制 | — |
+| C-TEST-5 | 纯逻辑可宿主秒级回归 | `snake-logic`/`snake-user-abi` 宿主单测 + `cargo test -p snake-logic`/`-p snake-user-abi` | 已强制 | — |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
+| C-PROC-1 | 进程与地址空间生命周期 | 阶段 7b `process` selftest + `proc.*` 报告键 | 未强制 | 阶段 7b |
+| C-PROC-2 | 进程崩溃隔离 | 阶段 7b 异常注入链路 + `proc.*` 报告键 | 未强制 | 阶段 7b |
+| C-SYS-1 | 系统调用 ABI 与用户指针校验 | `snake-user-abi` 宿主单测 + 阶段 7c 分发器 selftest | 部分强制 | 阶段 7c |
+| C-SYS-2 | 错误码与未知调用语义 | `snake-user-abi::errno` 宿主单测 + 阶段 7c selftest | 部分强制 | 阶段 7c |
+| C-USER-1 | 用户程序映像与加载 | `snake-logic::elf` 单测 + 阶段 7d 加载器 selftest | 未强制 | 阶段 7d |
+| C-IO-1 | 用户态 I/O 与设备访问 | 阶段 7e devfs/ramfs selftest + 用户态链路 | 未强制 | 阶段 7e |
+| C-IPC-1 | 管道、等待与终止语义 | 阶段 7f pipe/shell 链路 + selftest | 未强制 | 阶段 7f |
 
 未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/`、`arch/cpu/` 与 `drivers/xhci/` 已拆分：`xhci/{mod,regs,ctrl,xfer,enumerate,hub,hid,diag,selftest}.rs`，其余中型文件未再拆）。P1-9/P2-1/P2-4 已收口：`src/bios` 与 `src/bios/mbr` 入 workspace，纯逻辑抽为 `snake-logic`（宿主单测 30 个），`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1` 并接入 `cargo test -p snake-logic`/clippy/`rustfmt --check`；`Device` 以类型化 driver data 归属实例状态、`device::init` 按值接管设备表；`Error` 带 64 字节内联上下文、`best_effort()` 与吞错审计完成。
 
@@ -413,7 +489,10 @@
 
 | 限制 | 声明位置 | 状态 |
 | --- | --- | --- |
-| 单核、ring 0、无 SMP/用户态/POSIX | 全局前提 G1、本文 | 声明 |
+| 单核；内核 ring 0 + 用户 ring 3（阶段 7 起）；无 SMP、无 POSIX 兼容层（仅 §5.7 声明的子集） | 全局前提 G1、§5.7 | 声明 |
+| 不做 KPTI/用户态页表隔离：用户地址空间共享高半区内核映射，仅靠 U/S 位与 SMEP/SMAP 隔离 | §5.7 C-MEM-5 | 声明 |
+| 用户程序仅支持静态非 PIE 的 ELF64 `ET_EXEC`（不做 PIE/ASLR/动态链接） | §5.7 C-USER-1 | 声明 |
+| 无完整 POSIX 信号、作业控制与进程组：`kill` 仅终止进程，不投递用户信号处理器 | §5.7 C-IPC-1 | 声明 |
 | FAT32：512 B 扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1 | `fs/fat32.rs` 模块文档、C-FS-5 | 声明 |
 | 只挂载首个 FAT32 卷、不卸载 | C-FS-5、`fs/runtime.rs` | 声明 |
 | MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85）最多 32 个逻辑分区，超出停止扫描 | `fs/partition.rs` 注释、C-FS-5 | 声明 |
@@ -421,7 +500,7 @@
 | `Key` 覆盖完整 USB HID usage page 0x07（含修饰键）与 `LedState`；USB HID 键盘 LED 输出报告（SET_REPORT）未发送，PS/2 `Pause`（`0xE1` 序列）未解码 | `input/mod.rs`、`input/ps2.rs` 注释 | 声明 |
 | ACPI `_S5_` 为带 AML 上下文校验的最小扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 声明 |
 | FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
-| `snake-demo` 与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
+| `snake-demo` 在阶段 7e 迁移前仍与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
 | BIOS stage2 的 ISO-9660/ELF 加载与 loader 各一份实现；`BootConfig` 偏移断言在 `boot-abi` 与 stage2 各一份；`tools/mkbios.py` 仍直接调 rustc 编译 stage2/mbr（与 workspace 共用同一源码） | `src/bios/stage2.rs`、`src/loader/src/`、C-ABI-1、C-TEST-5 | 声明 |
 | 内核树未批量 rustfmt（`rustfmt --check` 只覆盖 `snake-logic`/`boot-abi`/`demo`/`loader`/`bios` 小 crate）；`loader` 因 `uefi` crate 不在 clippy wrapper 范围，clippy 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr` | `scripts/lib/check-lint.ps1` | 声明 |
 | ACPI 失败注入未做（ACPI 解析只靠正常固件表与 QEMU 链路覆盖） | `arch/acpi.rs`、C-TEST-4 | 声明 |
@@ -437,6 +516,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.13（2026-12-23）**：阶段 7.0 启动：新增共享 ABI crate `src/user-abi`（`snake-user-abi`，`#![forbid(unsafe_code)]`，`layout`/`syscall`/`errno`/`types` 四模块，编译期断言 + 宿主单测，`cargo test -p snake-user-abi` 接入 `check.ps1`，clippy/`rustfmt --check` 门禁同步，`cafed7e`）；G1 修订为内核 ring 0 + 用户 ring 3（阶段 7 起），§4 反目标行同步；新增 §5.7 契约 C-MEM-5/C-PROC-1/C-PROC-2/C-SYS-1/C-SYS-2/C-USER-1/C-IO-1/C-IPC-1（C-SYS-1/2 部分强制，其余未强制）；C-TEST-1 补充阶段 7 报告键前缀约定（`user.*`/`proc.*`/`syscall.*`/`sh.*`）；C-TEST-5 纳入 `snake-user-abi`；§6/§7 同步（KPTI 不做、仅非 PIE ET_EXEC、信号简化）。
 - **v0.2.12（2026-12-23）**：随 `drivers/xhci/mod.rs` 拆分更新（`c14a404`）：`mod.rs` 3710 行拆为 `xhci/{mod,regs,ctrl,xfer,enumerate,hub,hid}.rs`（`mod.rs` 344 行：驱动注册/共享状态/ISR/probe/poll/重导出；`regs.rs` 178 行常量；`ctrl.rs` 944 行控制器生命周期与事件轮询；`xfer.rs` 609 行命令环/EP0/上下文；`enumerate.rs` 799 行端口与设备枚举；`hub.rs` 391 行 USB2 Hub；`hid.rs` 507 行 HID 接口 setup/报告解码/恢复），`on_hid_transfer` 解码块提取为 `HidEndpoint::handle_report`，跨模块项统一 `pub(super)`，对外 API 不变；同步 §6 结构债说明。四种特性组合 0 警告，`check_layers.py` 69 文件/14 模块/42 边，完整回归 17/17 PASS。
 - **v0.2.11（2026-12-23）**：随 REVIEW P1-9/P2-1/P2-4 收口更新：**构建与验证结构（P1-9）**——`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）纳入 workspace members，`cargo check` 0 警告；纯逻辑抽为宿主可测 crate `src/logic`（`snake-logic`，`#![cfg_attr(not(test), no_std)]`/`#![forbid(unsafe_code)]`，`elf`/`fat`/`hid`/`iso9660`/`partition`/`path` 六模块与 30 个 `#[cfg(test)]` 测试），内核的 VFS 路径规范化、`fat32`、分区解析、HID report map 与 loader 的 ELF/ISO-9660 改为复用 `snake_logic`；`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1`，回归顺序为 layering/fixtures guard → `cargo test -p snake-logic` → `Invoke-Lint`（clippy 经 `RUSTC_WORKSPACE_WRAPPER=clippy-driver.exe` 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr`，`rustfmt --check` 覆盖 15 个小 crate 文件）→ 构建 → 15 条 QEMU 链路 + 2 条 ACPI 动作；内核链接参数迁入 `.cargo/config.toml` 并删除 `src/kernel/build.rs`；C-TEST-1 就绪判定用 `report.json` 的 `kernel.ready=1`+`boot.source`。**设备实例（P2-1）**——`Device` 增加类型化 driver data（`set_driver_data`/`driver_data`/`driver_data_mut`、表级 `with_driver_data`/`with_driver_data_mut`），`device::init` 按值接管 `Vec<PciDevice>`（`Kernel` 先 `mem::take` 跑 `pci::selftest`）；NVMe/AHCI 删除 `find_controller()`、按设备实例持有 `Arc<Mutex<Ctrl>>` driver data（AHCI 每槽独立 MSI 向量 `isr0..isr3`），xHCI 删除全局 `CONTROLLERS`、经 `XhciDevice`+`SLOT_DEVICE`+`ctrl(ci)` 支持最多 4 个实例，edu 单实例声明。**错误信号（P2-4）**——`error::Error` 增加 64 字节内联动态上下文（`context`/`context_str`/`context_text`，`Display`/`Debug` 带上下文），新增 `error::best_effort()`，`let _ =`/`unwrap_or` 逐类审计，局部 `allow(dead_code)` 精简到 27 处并逐项注明，clippy 0 警告纳入回归。同步 C-ABI-1、C-DEV-1/2、C-TEST-1/4/5、§4 两行、§6 表与结构债、§7 声明限制；完整回归 17/17 PASS。
 - **v0.2.10（2026-12-23）**：随 REVIEW P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 收口更新：`task::thread` 的 ready/sleep/wait 队列全部改为 TCB 内嵌侵入式链（`WaitQueue`、双向 sleep 链、`wake_ref` O(1) 摘链），`Mutex`/`Semaphore`/`Completion` 去掉 `VecDeque`，`Mutex::unlock` 直接移交所有权，`join` 挂 `joiner: *mut Thread` 阻塞等待、`exit` 直接 `wake_ref(joiner)`；`fs::runtime` 写操作统一 flush 并在模块文档写明 Durability；`PhysAllocator::init` 先合并再判断上限并报告丢弃区间/最大连续块，`heap::grow` 折半降级，`Gfx` 后缓冲 16 段分块 + `present_rows`；`allocate_zeroed` 覆盖堆新段与后缓冲，栈显式清零；`snake-demo` 的 `StorageHost` 收敛为 `session()`/`save_high_score()`，文件路径/格式/报告回调移入 `ui::demo_host`，`draw_scene` 拆分为五个绘制函数；`ui/console` 按脏行 `present_dirty`→`present_rows` 局部刷新；`input` 的 `Key` 扩展为完整 HID usage page 0x07（含修饰键），HID 解码器解析修饰位图、PS/2 补齐主键区/修饰键/小键盘/扩展键，新增 `LedState`/`input::leds()` 与 PS/2 `0xED` LED 同步；同步 C-MEM-1/3、C-CONC-1/2、C-FS-2、C-IN-1、§4、§6、§7。
