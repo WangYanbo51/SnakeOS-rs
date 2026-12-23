@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -226,8 +226,8 @@
 - **边界**：块设备 / USB 驱动 ↔ `task::sync::Completion` / MSI 向量
 - **承诺**：驱动等待完成走中断唤醒（`Completion::wait_timeout` 或等价机制）；轮询只作超时兜底或 legacy 无 MSI 路径；等待超时参数与实现粒度一致。
 - **失败语义**：超时返回 `Kind::Timeout`，不得无限等待。
-- **强制**：`device::wait_until` 由 `notify_io()` 递增 `IO_GENERATION` 并唤醒等待者（`IO_WAITERS`）；`xhci` ISR 已接入，其余驱动仍 1 tick 轮询兜底。
-- **状态**：部分强制 → REVIEW P1-3。
+- **强制**：`device::wait_until` 由 `notify_io()` 递增 `IO_GENERATION` 并唤醒等待者（`IO_WAITERS`）；`device::try_enable_msi`/`try_enable_msix` 在 APIC 后端统一分配向量并编程；`xhci`（MSI-X/MSI）、`ahci`（MSI；ISR 回写 `PxIS` 完成位，错误位留给 `issue()` 检查）与 `nvme`（MSI-X 表项 0 优先、MSI 回退；`INTMC` 解除屏蔽、I/O CQ `IEN=1`）的 ISR 均调用 `notify_io()`；`ahci.irq`/`nvme.irq` 报 `msi`/`poll`，`check.ps1` 在 `storage-apic`/`storage-sata`/`uefi-hdd` 断言 `msi`、`bios-hdd` 断言 `poll`。
+- **状态**：已强制（APIC 后端三类驱动均中断唤醒；legacy PIC 后端或无 MSI/MSI-X 能力时保留 1 tick 轮询兜底，`irq.unhandled=0`）。
 
 #### C-CONC-1 同步原语等待路径可预测
 
@@ -388,7 +388,7 @@
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
 | C-IRQ-2 | 中断向量与 handler 所有权单一 | `interrupts`/`edu` selftest | 已强制 | — |
-| C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci 已接） | 部分强制 | P1-3 |
+| C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci/ahci/nvme ISR）+ `ahci.irq`/`nvme.irq` | 已强制 | — |
 | C-CONC-1 | 同步原语等待路径可预测 | `sync::selftest` | 部分强制 | P1-4 |
 | C-CONC-2 | `join` 阻塞等待 | `thread` selftest | 部分强制 | P1-4 |
 | C-DEV-1 | 设备匹配与资源分发 | `device`/`pci` selftest | 已强制 | P2-1 |
@@ -433,6 +433,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.9（2026-12-23）**：随 REVIEW P1-3 收口更新：`drivers/device.rs` 新增 `try_enable_msi`/`try_enable_msix`（APIC 后端 + 能力检查 + 向量分配与编程，失败记录并释放向量；PIC 后端或无能力返回 `None`）；`drivers/ahci.rs` 接入 MSI（`PxIE` 使能 D2H/PIO/DMA/SDB/错误位、`GHC.IE`，ISR 回写 `PxIS` 完成位并 `notify_io()`，失败路径清 `PxIE`/`GHC.IE` 并释放向量）；`drivers/nvme.rs` 接入 MSI-X（表项 0）/MSI（`INTMC` 解除屏蔽、I/O CQ `IEN=1`，ISR `notify_io()`，失败路径 `INTMS` 屏蔽并释放向量）；新增报告键 `ahci.irq`/`nvme.irq`（`msi`/`poll`/`skipped`/`none`）与 `check.ps1` 对应断言；同步 C-IRQ-3 与 §6 状态表。
 - **v0.2.8（2026-12-23）**：随 REVIEW P0-3 收口更新：新增 `kernel.rs`（`Kernel` 上下文对象与 `Kernel::boot`，承接原 `main.rs` 的全部初始化序列与 `fatal`/`on_timer_tick`/`wait_for_demo`），`main.rs` 收缩为模块声明、日志宏（`selftest!` 改为 `#[macro_export]` 供 `kernel.rs` 导入）、`panic_handler` 与 `kmain -> Kernel::boot`；`Kernel` 持有 `boot`/`mem`/`paging`/`acpi`/`pci_devices`/帧缓冲事实/`ps2`/`loop_note`，初始化拆为 `init_devices_and_interrupts`/`run_selftests`/`start_storage`/`enter_demo` 四步固定顺序；`scripts/check_layers.py` 的 `MODULES`/`ALLOWED` 新增 `kernel`（组装点，允许全部）；同步 C-LAYER-1 依赖表、C-LAYER-2/3/4 状态、C-MEM-4、C-DEV-1 与 §6 结构债说明。`check_layers.py` 文件数 62→63，模块 13→14，依赖边 38→42。
 - **v0.2.7（2026-12-23）**：随 REVIEW P0-3 第二步与 P0-4 收口更新：`task::thread::SCHED` 由 `SchedCell` 迁移到 `IrqLock<Scheduler>`（`IrqLock` 新增 `lock_irq_off`/`release_irq_off` 供跨上下文切换路径释放/重取锁标志；`with_sched`、`wake_locked`、`try_reap_locked` 消除嵌套加锁），自造 `XxxCell` 清零；`input/mod.rs` 拆为 `input/{mod,hid,ps2,ring,selftest}.rs`，`arch/cpu.rs` 拆为 `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`（`arch::cpu::*` 公开路径不变）；同步 C-LAYER-3、§6 结构债说明。`check_layers.py` 文件数 53→62，模块 13 与依赖边 38 不变。
 - **v0.2.6（2026-12-23）**：随 REVIEW P0-3 第一步更新：新增 `arch::sync::IrqLock`（共享 IRQ 临界区原语，`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`ui::console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部改用 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`；同步 C-LAYER-3、C-OWN-1、C-MEM-2、C-CONC-1、§6 表与结构债说明。`check_layers.py` 文件数 52→53（`arch/sync.rs`），模块与依赖边不变。

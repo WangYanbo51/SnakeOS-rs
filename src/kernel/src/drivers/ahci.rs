@@ -18,7 +18,12 @@
 //! 5. register the drive as a `BlockDevice` ("ahci0").
 //!
 //! I/O uses one page-sized bounce buffer (8 sectors at 512 B) with a single
-//! PRDT entry and polls `PxCI` for completion (no interrupts, `PxIE = 0`).
+//! PRDT entry and waits for `PxCI` to clear. On the APIC backend the port is
+//! wired to MSI (vector from the device pool) with `PxIE`/`GHC.IE` enabled:
+//! the ISR acknowledges the port's status bits and calls `device::notify_io`,
+//! so `device::wait_until` wakes on the completion interrupt instead of the
+//! 1 ms tick. On the legacy PIC backend (or when MSI is unavailable) the
+//! driver keeps the polling fallback (`PxIE = 0`, `GHC.IE = 0`).
 //! `READ DMA EXT`, `WRITE DMA EXT` and `FLUSH CACHE EXT` use 48-bit LBA.
 //!
 //! Self-test (only with `--features selftest`): reads the last LBA, writes a
@@ -27,7 +32,9 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::arch::interrupts;
 use crate::fs::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
 use crate::mm::dma::DmaBuffer;
@@ -78,6 +85,14 @@ const TFD_BSY: u32 = 1 << 7;
 /// `PxIS` error bits: INFS (26), IFS (27), HBDS (28), HBFS (29), TFES (30).
 const IS_ERR_MASK: u32 = (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
 
+/// `PxIE` bits enabled with MSI: D2H register FIS (command completion), PIO
+/// setup, DMA setup, set-device-bits and the error bits.
+const IE_D2H: u32 = 1 << 0;
+const IE_PIO: u32 = 1 << 1;
+const IE_DMA: u32 = 1 << 2;
+const IE_SDB: u32 = 1 << 3;
+const IE_MASK: u32 = IE_D2H | IE_PIO | IE_DMA | IE_SDB | IS_ERR_MASK;
+
 /// `PxSIG` of an ATA/SATA disk (ATAPI is 0xEB140101 and is ignored).
 const SIG_ATA: u32 = 0x0000_0101;
 
@@ -109,6 +124,56 @@ fn write32(bar: u64, off: u64, value: u32) {
 
 fn port_base(port: u32) -> u64 {
     PORT_BASE + (port as u64) * PORT_STRIDE
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt wiring (MSI on the APIC backend, polling fallback otherwise)
+// ---------------------------------------------------------------------------
+
+/// Port whose interrupt bits the ISR acknowledges (`IRQ_BAR` = 0 disables the
+/// handler). `init()` brings up a single SATA disk on the first port holding
+/// an ATA device, so one slot is enough.
+static IRQ_BAR: AtomicU64 = AtomicU64::new(0);
+static IRQ_PORT: AtomicU32 = AtomicU32::new(0);
+
+/// MSI handler (runs with IF=0): acknowledge the completion/setup bits
+/// (RW1C) and wake any thread blocked in `device::wait_until`. Error bits
+/// are left set so `issue()` can inspect and clear them after waking.
+fn isr() {
+    let bar = IRQ_BAR.load(Ordering::Acquire);
+    if bar == 0 {
+        return;
+    }
+    let port = IRQ_PORT.load(Ordering::Acquire);
+    let is = read32(bar, port_base(port) + PX_IS);
+    let ack = is & !IS_ERR_MASK;
+    if ack != 0 {
+        write32(bar, port_base(port) + PX_IS, ack);
+    }
+    device::notify_io();
+}
+
+/// Wire the port to MSI and unmask its interrupt bits. Returns the allocated
+/// vector when interrupt delivery is active; `None` keeps the polling
+/// fallback (`PxIE` and `GHC.IE` stay clear).
+fn enable_irq(bar: u64, port: u32, addr: pci::PciAddr) -> Option<u8> {
+    let vector = device::try_enable_msi(addr, isr)?;
+    IRQ_PORT.store(port, Ordering::Release);
+    IRQ_BAR.store(bar, Ordering::Release);
+    let ghc = read32(bar, REG_GHC);
+    write32(bar, REG_GHC, ghc | GHC_AE | GHC_IE);
+    write32(bar, port_base(port) + PX_IE, IE_MASK);
+    Some(vector)
+}
+
+/// Undo [`enable_irq`] when bring-up fails afterwards.
+fn disable_irq(bar: u64, port: u32, vector: u8) {
+    write32(bar, port_base(port) + PX_IE, 0);
+    let ghc = read32(bar, REG_GHC);
+    write32(bar, REG_GHC, (ghc | GHC_AE) & !GHC_IE);
+    IRQ_BAR.store(0, Ordering::Release);
+    IRQ_PORT.store(0, Ordering::Release);
+    let _ = interrupts::free_vector_with_handler(vector);
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +289,8 @@ struct AhciInfo {
     model: String,
     sectors: u64,
     lba_size: u32,
+    /// Completion delivery: "msi" (interrupt-driven) or "poll".
+    irq: &'static str,
 }
 
 struct AhciCtrl {
@@ -379,10 +446,11 @@ impl AhciCtrl {
         Ok(())
     }
 
-    fn bring_up(bar: u64, port: u32) -> Result<(Self, AhciInfo)> {
+    fn bring_up(bar: u64, port: u32, addr: pci::PciAddr) -> Result<(Self, AhciInfo)> {
         let vs = read32(bar, REG_VS);
         let ghc = read32(bar, REG_GHC);
-        // Enable AHCI mode and keep interrupts disabled (we poll).
+        // Enable AHCI mode with interrupts still masked; `enable_irq` turns
+        // them on once the port is wired to a vector.
         let want = (ghc | GHC_AE) & !GHC_IE;
         if want != ghc {
             write32(bar, REG_GHC, want);
@@ -426,9 +494,29 @@ impl AhciCtrl {
             return Err(Error::missing("ahci: port holds a non-ATA device"));
         }
 
+        // Interrupt-driven completions from here on when MSI is available.
+        let irq = enable_irq(bar, port, addr);
+        match ctrl.identify(vs, speed) {
+            Ok(mut info) => {
+                info.irq = if irq.is_some() { "msi" } else { "poll" };
+                Ok((ctrl, info))
+            }
+            Err(e) => {
+                if let Some(vector) = irq {
+                    disable_irq(bar, port, vector);
+                }
+                let _ = ctrl.stop_engines();
+                Err(e)
+            }
+        }
+    }
+
+    /// `IDENTIFY DEVICE` and geometry decoding (runs with the port engine up
+    /// and, when available, the completion interrupt already armed).
+    fn identify(&mut self, vs: u32, speed: u32) -> Result<AhciInfo> {
         // IDENTIFY DEVICE (512 bytes into the bounce buffer).
-        ctrl.issue(ATA_CMD_IDENTIFY, 0xA0, 0, 0, false, 512)?;
-        let p = ctrl.io_data.virt_ptr() as *const u8;
+        self.issue(ATA_CMD_IDENTIFY, 0xA0, 0, 0, false, 512)?;
+        let p = self.io_data.virt_ptr() as *const u8;
         let word0 = rd_u16(p, 0);
         if word0 & 0x8000 != 0 {
             return Err(Error::unsupported("ahci: ATAPI device is not a disk"));
@@ -459,19 +547,19 @@ impl AhciCtrl {
         }
         let serial = ata_string(p, 10, 10);
         let model = ata_string(p, 27, 20);
-        ctrl.lba_size = lba_size;
-        ctrl.num_blocks = sectors;
+        self.lba_size = lba_size;
+        self.num_blocks = sectors;
 
-        let info = AhciInfo {
+        Ok(AhciInfo {
             version: version_string(vs),
-            port,
+            port: self.port,
             speed,
             serial,
             model,
             sectors,
             lba_size: lba_size as u32,
-        };
-        Ok((ctrl, info))
+            irq: "poll",
+        })
     }
 }
 
@@ -558,6 +646,7 @@ fn report_absent() {
     crate::report!("ahci.sectors", "0");
     crate::report!("ahci.lba_size", "0");
     crate::report!("ahci.identify", "skipped");
+    crate::report!("ahci.irq", "skipped");
     crate::report!("ahci.read", "skipped");
     crate::report!("ahci.write", "skipped");
     crate::report!("ahci.flush", "skipped");
@@ -572,6 +661,7 @@ fn report_failed(port: u32) {
     crate::report!("ahci.sectors", "0");
     crate::report!("ahci.lba_size", "0");
     crate::report!("ahci.identify", "failed");
+    crate::report!("ahci.irq", "none");
     crate::report!("ahci.read", "skipped");
     crate::report!("ahci.write", "skipped");
     crate::report!("ahci.flush", "skipped");
@@ -615,7 +705,7 @@ pub fn init() -> Result<()> {
         if pi & (1 << p) == 0 || !port_has_device(bar5.va, p) {
             continue;
         }
-        match AhciCtrl::bring_up(bar5.va, p) {
+        match AhciCtrl::bring_up(bar5.va, p, t.pci) {
             Ok(pair) => {
                 chosen = Some(pair);
                 break;
@@ -674,6 +764,7 @@ pub fn init() -> Result<()> {
     crate::report!("ahci.serial", "{}", info.serial);
     crate::report!("ahci.model", "{}", info.model);
     crate::report!("ahci.identify", "ok");
+    crate::report!("ahci.irq", "{}", info.irq);
 
     #[cfg(feature = "selftest")]
     {

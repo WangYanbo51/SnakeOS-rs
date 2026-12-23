@@ -660,6 +660,8 @@ try {
                 ((RepNum $rep "nvme.namespaces") -ge 1 -and (RepNum $rep "nvme.nsze") -gt 0 -and (Rep $rep "nvme.lba_size") -eq "512" -and (RepNum $rep "nvme.io_depth") -ge 2)
             Add-Check $checks "nvme: read/write/flush round-trip self-test (sector restored)" `
                 ((Rep $rep "nvme.read") -eq "ok" -and (Rep $rep "nvme.write") -eq "ok" -and (Rep $rep "nvme.flush") -eq "ok" -and (Rep $rep "nvme.selftest") -eq "ok")
+            Add-Check $checks "nvme: completions interrupt-driven (MSI-X/MSI on APIC backend)" `
+                ((Rep $rep "nvme.irq") -eq "msi")
             Add-Check $checks "partition: GPT basic-data partition found on NVMe disk (SNAKEOS, LBA 2048, 30687 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "gpt" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "basic-data" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30687" -and (Rep $rep "partition.first.name") -eq "SNAKEOS")
             Add-Check $checks "fs: FAT32 volume mounted on NVMe GPT partition (label SNAKEOS-RS, 30183 clusters x 512 B, HELLO.TXT + DOCS/README.TXT)" `
@@ -685,6 +687,8 @@ try {
                 ((RepNum $rep "ahci.port") -ge 0 -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512")
             Add-Check $checks "ahci: read/write/flush round-trip self-test (sector restored)" `
                 ((Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
+            Add-Check $checks "ahci: completions interrupt-driven (MSI on APIC backend)" `
+                ((Rep $rep "ahci.irq") -eq "msi")
             Add-Check $checks "partition: MBR FAT32 partition found on SATA disk (type 0x0C, LBA 2048, 30720 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "mbr" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "fat32" -and (Rep $rep "partition.first.start") -eq "2048" -and (Rep $rep "partition.first.blocks") -eq "30720" -and (Rep $rep "partition.first.name") -eq "-")
             Add-Check $checks "fs: FAT32 volume mounted on SATA MBR partition (label SNAKEOS-RS, 30214 clusters x 512 B, HELLO.TXT + DOCS/README.TXT)" `
@@ -700,6 +704,9 @@ try {
         } elseif ($mode.HddIso) {
             Add-Check $checks "ahci: hybrid ISO boot disk present, identify + read/write/flush selftest ok" `
                 ((Rep $rep "ahci.present") -eq "1" -and (Rep $rep "ahci.identify") -eq "ok" -and (Rep $rep "ahci.type") -eq "sata" -and (RepNum $rep "ahci.sectors") -gt 0 -and (Rep $rep "ahci.lba_size") -eq "512" -and (Rep $rep "ahci.read") -eq "ok" -and (Rep $rep "ahci.write") -eq "ok" -and (Rep $rep "ahci.flush") -eq "ok" -and (Rep $rep "ahci.selftest") -eq "ok")
+            $wantAhciIrq = if ((Rep $rep "irq.backend") -eq "apic") { "msi" } else { "poll" }
+            Add-Check $checks "ahci: completion path follows the interrupt backend ($wantAhciIrq)" `
+                ((Rep $rep "ahci.irq") -eq $wantAhciIrq)
             Add-Check $checks "partition: hybrid ISO disk has GPT with the EFI System Partition (2880 blocks)" `
                 ((Rep $rep "partition.devices") -eq "1" -and (Rep $rep "partition.scheme") -eq "gpt" -and (Rep $rep "partition.count") -eq "1" -and (Rep $rep "partition.first.type") -eq "other" -and (RepNum $rep "partition.first.start") -gt 0 -and (RepNum $rep "partition.first.blocks") -eq 2880 -and (Rep $rep "partition.first.name") -eq "EFI System")
         } else {

@@ -84,7 +84,7 @@ python scripts\run-qemu.py --keys
 
 ## 回归基线（`scripts\check.ps1`）
 
-`scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 跳过 cargo，`-Timeout 45` 调超时）：
+`scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 跳过 cargo；默认 `-Timeout 0` 自动：每条链路到达 `kernel.ready` 立即结束，panic/FATAL、QEMU 提前退出或串口日志 30s 无进展时提前失败，只有安全上限 300s，`-Timeout N` 才强制硬上限；默认 `-Parallel 0` 自动取 min(8, CPU 数)，`-Parallel 1` 串行）：
 
 - 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；
 - 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest,disk-write`：自测与写盘是两个正交特性）；

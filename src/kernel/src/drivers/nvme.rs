@@ -18,8 +18,13 @@
 //! I/O (read/write/flush) goes through one page-sized bounce buffer: chunks
 //! of at most 4 KiB are DMA'd between the device and the buffer and copied to
 //! or from the caller's slice, so the block API accepts arbitrary buffers.
-//! Completions are polled (no MSI/MSI-X needed); the controller raises no
-//! interrupts because the I/O CQ is created with interrupts disabled.
+//! Completions: on the APIC backend the controller is switched to MSI-X
+//! (table entry 0, when the device exposes MSI-X) or MSI, interrupts are
+//! unmasked (`INTMC`) and the I/O CQ is created with interrupts enabled; the
+//! ISR calls `device::notify_io` so `device::wait_until` in `consume_cqe`
+//! wakes on the completion. On the legacy PIC backend (or without MSI/MSI-X)
+//! all interrupts are masked (`INTMS`) and the driver keeps the 1 ms polling
+//! fallback.
 //!
 //! Self-test (only with `--features selftest`): reads the last LBA, writes a
 //! pattern, reads it back, flushes, then restores the original sector so the
@@ -28,6 +33,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 
+use crate::arch::interrupts;
 use crate::fs::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
 use crate::mm::dma::DmaBuffer;
@@ -44,6 +50,8 @@ pub const DRIVER: device::Driver = device::Driver {
 // Controller registers (offsets from BAR0).
 const REG_CAP: u64 = 0x00;
 const REG_VS: u64 = 0x08;
+const REG_INTMS: u64 = 0x0C;
+const REG_INTMC: u64 = 0x10;
 const REG_CC: u64 = 0x14;
 const REG_CSTS: u64 = 0x1C;
 const REG_AQA: u64 = 0x24;
@@ -138,19 +146,40 @@ struct Target {
     device: u16,
     state: DeviceState,
     bar0: Option<MmioRegion>,
+    /// Virtual address of MSI-X table entry 0, when the table is mapped.
+    msix_table: Option<u64>,
 }
 
 fn find_controller() -> Option<Target> {
     device::with_devices(|devs| {
         let d = devs.iter().find(|d| d.driver == Some("nvme"))?;
+        let msix_table = match pci::msix_info(d.pci) {
+            Some(info) => d.find_mmio(info.table_bar).and_then(|r| {
+                let end = info.table_offset as u64 + (info.entries as u64) * 16;
+                if info.entries >= 1 && end <= r.len {
+                    Some(r.va + info.table_offset as u64)
+                } else {
+                    None
+                }
+            }),
+            None => None,
+        };
         Some(Target {
             pci: d.pci,
             vendor: d.vendor,
             device: d.device,
             state: d.state,
             bar0: d.find_mmio(0).copied(),
+            msix_table,
         })
     })
+}
+
+/// MSI handler (runs with IF=0): a posted CQE is edge-signalled by MSI and
+/// needs no device-side acknowledgement, so just wake the waiter; the CQE
+/// itself is consumed by `consume_cqe` in the woken thread.
+fn isr() {
+    device::notify_io();
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +320,8 @@ struct NvmeInfo {
     nsze: u64,
     lba_size: u32,
     io_depth: u32,
+    /// Completion delivery: "msi" (interrupt-driven) or "poll".
+    irq: &'static str,
 }
 
 struct NvmeCtrl {
@@ -396,7 +427,34 @@ impl NvmeCtrl {
         Ok(cqe)
     }
 
-    fn bring_up(bar: u64, bar_len: u64) -> Result<(Self, NvmeInfo)> {
+    fn bring_up(
+        bar: u64,
+        bar_len: u64,
+        addr: pci::PciAddr,
+        msix_table: Option<u64>,
+    ) -> Result<(Self, NvmeInfo)> {
+        // The vector is handed back through `irq_vector` so a failure after
+        // MSI/MSI-X was enabled can mask the controller and free it again.
+        let mut irq_vector: Option<u8> = None;
+        match Self::bring_up_inner(bar, bar_len, addr, msix_table, &mut irq_vector) {
+            Ok(pair) => Ok(pair),
+            Err(e) => {
+                if let Some(vector) = irq_vector {
+                    write32(bar, REG_INTMS, 0xFFFF_FFFF);
+                    let _ = interrupts::free_vector_with_handler(vector);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn bring_up_inner(
+        bar: u64,
+        bar_len: u64,
+        addr: pci::PciAddr,
+        msix_table: Option<u64>,
+        irq_vector: &mut Option<u8>,
+    ) -> Result<(Self, NvmeInfo)> {
         let cap = read64(bar, REG_CAP);
         let mqes = ((cap & 0xFFFF) as u32) + 1;
         let dstrd = 4u64 << ((cap >> 32) & 0xF);
@@ -448,6 +506,25 @@ impl NvmeCtrl {
         );
         if !device::wait_until(reset_timeout, || read32(bar, REG_CSTS) & CSTS_RDY != 0) {
             return Err(Error::timeout("nvme: controller did not become ready"));
+        }
+
+        // Interrupt delivery: on the APIC backend switch the function to
+        // MSI-X (preferred; QEMU's NVMe exposes MSI-X only) or MSI and
+        // unmask the controller; otherwise mask every vector so the polling
+        // fallback raises nothing. Done before the first admin command so
+        // admin completions are interrupt-driven too.
+        let mut vector = None;
+        if let Some(table_va) = msix_table {
+            vector = device::try_enable_msix(addr, table_va, isr);
+        }
+        if vector.is_none() {
+            vector = device::try_enable_msi(addr, isr);
+        }
+        *irq_vector = vector;
+        if irq_vector.is_some() {
+            write32(bar, REG_INTMC, 0xFFFF_FFFF);
+        } else {
+            write32(bar, REG_INTMS, 0xFFFF_FFFF);
         }
 
         let io_sq = DmaBuffer::alloc(1)?;
@@ -535,6 +612,9 @@ impl NvmeCtrl {
         // 5. Create I/O CQ (qid 1) and SQ (qid 1, paired with CQ 1).
         let cq_phys = ctrl.io_cq.phys();
         let cid = ctrl.next_cid();
+        // cdw11: PC = 1 (physically contiguous), IEN = bit 1 (interrupts on
+        // the I/O CQ only when MSI is active).
+        let cq_flags = 1 | if irq_vector.is_some() { 2 } else { 0 };
         let sqe = make_sqe(
             ADMIN_OP_CREATE_CQ,
             cid,
@@ -542,7 +622,7 @@ impl NvmeCtrl {
             cq_phys,
             0,
             ((io_depth - 1) << 16) | 1,
-            1, // PC = 1 (physically contiguous), interrupts disabled
+            cq_flags,
             0,
         );
         ctrl.admin_cmd(sqe, CMD_TIMEOUT_US)?;
@@ -570,6 +650,7 @@ impl NvmeCtrl {
             nsze,
             lba_size: lba_size as u32,
             io_depth,
+            irq: if irq_vector.is_some() { "msi" } else { "poll" },
         };
         Ok((ctrl, info))
     }
@@ -668,6 +749,7 @@ fn report_absent() {
     crate::report!("nvme.nsze", "0");
     crate::report!("nvme.lba_size", "0");
     crate::report!("nvme.identify", "skipped");
+    crate::report!("nvme.irq", "skipped");
     crate::report!("nvme.read", "skipped");
     crate::report!("nvme.write", "skipped");
     crate::report!("nvme.flush", "skipped");
@@ -681,6 +763,7 @@ fn report_failed() {
     crate::report!("nvme.nsze", "0");
     crate::report!("nvme.lba_size", "0");
     crate::report!("nvme.identify", "failed");
+    crate::report!("nvme.irq", "none");
     crate::report!("nvme.read", "skipped");
     crate::report!("nvme.write", "skipped");
     crate::report!("nvme.flush", "skipped");
@@ -705,7 +788,7 @@ pub fn init() -> Result<()> {
         .bar0
         .ok_or(Error::missing("nvme: BAR0 MMIO not mapped"))?;
 
-    let (ctrl, info) = match NvmeCtrl::bring_up(bar0.va, bar0.len) {
+    let (ctrl, info) = match NvmeCtrl::bring_up(bar0.va, bar0.len, t.pci, t.msix_table) {
         Ok(pair) => pair,
         Err(e) => {
             kprintln!("[nvme] init failed: {}", e);
@@ -749,6 +832,7 @@ pub fn init() -> Result<()> {
     crate::report!("nvme.lba_size", "{}", info.lba_size);
     crate::report!("nvme.io_depth", "{}", info.io_depth);
     crate::report!("nvme.identify", "ok");
+    crate::report!("nvme.irq", "{}", info.irq);
 
     #[cfg(feature = "selftest")]
     {

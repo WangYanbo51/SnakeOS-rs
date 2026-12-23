@@ -198,3 +198,17 @@
   - `check.ps1`（完整构建，2026-12-23 11:52）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7797/7836/7782/7799/7868/7790/7885/7698/7878/7783/7822/7880/7805/7827/7898；usb-apic/usb-legacy/usb-hub 鼠标差 8384/8250/8408）。
   - 生产构建冒烟（`make-iso.ps1` → `run-qemu.py --iso --run-dir build/prod-smoke --timeout 30`）：`ready=true`、`qemu_exit=0`、报告 156 键且无 `selftest` 键、串口无 `PANIC`/`FATAL`/`[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行；`build/SnakeOS.iso` 5,971,968 B（KERNEL.ELF 566,456 B，SHA-256 前缀 `F8F26DF67FA1067A`）；`build/target/.../snake-kernel` 已恢复为 `selftest,disk-write` 构建（933,568 B）。
 - 剩余：P1-3 其余驱动接 `notify_io`；P1-4、P1-5、P1-8、P1-9、P2-1、P2-3、P2-4、P2-5、P3-2、P3-6 等。
+
+### P1-3 收口：AHCI/NVMe 接 MSI/MSI-X，I/O 完成中断唤醒（2026-12-23）
+
+- 背景：按 `docs/REVIEW.md` 修复 P1-3 剩余项——此前只有 `xhci` ISR 调用 `device::notify_io()`，AHCI 与 NVMe 的块 I/O 仍靠 `device::wait_until` 的 1 tick 轮询兜底。
+- 代码：
+  1. `drivers/device.rs`：新增 `try_enable_msi`/`try_enable_msix`（APIC 后端 + 能力检查 + `alloc_vector_with_handler` + `pci::enable_msi`/`enable_msix`；编程失败记录日志并释放向量；PIC 后端或无能力返回 `None`）；`wait_until` 注释更新为 xHCI/AHCI/NVMe ISR 均唤醒。
+  2. `drivers/ahci.rs`：`bring_up` 接收 `PciAddr` 并拆出 `identify()`；`enable_irq` 在 `PxSIG` 确认 ATA 盘后把端口接到 MSI（`PxIE` 使能 D2H/PIO/DMA/SDB/错误位，`GHC.IE` 置位），ISR 回写 `PxIS` 完成位（错误位留给 `issue()` 检查）并 `notify_io()`；bring-up 失败路径 `disable_irq` 清 `PxIE`/`GHC.IE` 并释放向量；新增报告键 `ahci.irq`（`msi`/`poll`/`skipped`/`none`）。
+  3. `drivers/nvme.rs`：`bring_up` 拆为 wrapper + `bring_up_inner`（失败时 `INTMS` 屏蔽并释放向量）；控制器 ready 后优先 MSI-X（`Target.msix_table` 映射表项 0）再 MSI，成功则 `INTMC` 解除屏蔽、I/O CQ 以 `IEN=1` 创建，否则 `INTMS` 屏蔽全部中断保持轮询；ISR 仅 `notify_io()`（MSI/MSI-X 边沿触发无需设备侧 ack）；新增报告键 `nvme.irq`。
+- 文档：`docs/DESIGN.md` 升 v0.2.9（C-IRQ-3、§6、§9）；`docs/REVIEW.md` 顶部同步行与 P1-3 状态改“已修复”；`docs/ROADMAP.md` 最近更新与下一步；`README.md` 回归参数说明。
+- 验证：
+  - 四种特性组合编译 0 警告：生产（无特性）、`disk-write`、`selftest`、`selftest,disk-write`；`check_layers.py`：`[layers] ok: 63 files, 14 modules, 42 edges, dependency table respected, graph is acyclic`；`check_fixtures.py` ok。
+  - 单链路：`storage-sata` `ahci.irq=msi`、`ahci.selftest=ok`、`irq.unhandled=0`；`storage-apic` `nvme.irq=msi`（MSI-X）、`nvme.selftest=ok`；`uefi-hdd` `ahci.irq=msi`；`bios-hdd`（legacy PIC）`ahci.irq=poll`。
+  - `check.ps1`（`-SkipBuild`，58s，2026-12-23 12:10）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7821/7823/7730/7742/7896/7783/7712/7406/7760/7773/7858/7957/7770/7865/7832；usb-apic/usb-legacy/usb-hub 鼠标差 8356/8011/8398）；新增断言“nvme/ahci completions interrupt-driven”与“ahci completion path follows the interrupt backend”全部 PASS。
+- 剩余：P1-4、P1-5、P1-8（核实收尾）、P1-9、P2-1、P2-4 等。

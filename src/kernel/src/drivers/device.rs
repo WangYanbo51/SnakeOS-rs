@@ -445,14 +445,75 @@ fn unregister_io_waiter(tid: u64) {
     }
 }
 
+/// Program MSI delivery for `handler` and log+free the vector on failure.
+fn msi_setup(
+    addr: PciAddr,
+    handler: fn(),
+    program: impl FnOnce(u8, u8) -> Result<()>,
+) -> Option<u8> {
+    let dest = crate::arch::apic::lapic_id();
+    let vector = interrupts::alloc_vector_with_handler(handler).ok()?;
+    match program(dest, vector) {
+        Ok(()) => Some(vector),
+        Err(e) => {
+            kprintln!(
+                "[device] MSI setup failed on {:02x}:{:02x}.{}: {}",
+                addr.bus,
+                addr.dev,
+                addr.func,
+                e
+            );
+            let _ = interrupts::free_vector_with_handler(vector);
+            None
+        }
+    }
+}
+
+/// Switch a PCI function to MSI delivery on the APIC backend, wiring
+/// `handler` to a freshly allocated vector from the device pool.
+///
+/// Returns `Some(vector)` when MSI is active. Returns `None` when the caller
+/// must keep polling: legacy PIC backend (no LAPIC to deliver MSI), no MSI
+/// capability, vector pool exhausted, or programming failure.
+///
+/// The handler runs with IF=0; it must acknowledge the device (if the device
+/// needs an explicit ack) and call [`notify_io`] so threads blocked in
+/// [`wait_until`] wake on the completion instead of the next 1 ms tick.
+pub fn try_enable_msi(addr: PciAddr, handler: fn()) -> Option<u8> {
+    if interrupts::backend() != interrupts::Backend::Apic {
+        return None;
+    }
+    if pci::cap_offset(addr, pci::CAP_MSI).is_none() {
+        return None;
+    }
+    msi_setup(addr, handler, |dest, vector| {
+        pci::enable_msi(addr, dest, vector)
+    })
+}
+
+/// Switch a PCI function to MSI-X delivery through table entry 0 (the table
+/// is mapped at `table_va` by the caller from the device's MMIO BARs). Same
+/// contract and fallback as [`try_enable_msi`].
+pub fn try_enable_msix(addr: PciAddr, table_va: u64, handler: fn()) -> Option<u8> {
+    if interrupts::backend() != interrupts::Backend::Apic {
+        return None;
+    }
+    if pci::msix_info(addr).is_none() {
+        return None;
+    }
+    msi_setup(addr, handler, |dest, vector| {
+        pci::enable_msix(addr, table_va, 0, dest, vector)
+    })
+}
+
 /// Wait until `cond` becomes true or `timeout_us` elapses.
 ///
 /// Polls `cond` and then blocks on the scheduler until either the deadline
-/// arrives or a driver calls [`notify_io`] from its interrupt handler (the
-/// xHCI ISR does), so interrupt-driven completions wake the waiter without
-/// waiting for the next 1 ms tick. Drivers without an interrupt path still
-/// make progress through the deadline / wakeup path. Must be called from a
-/// thread context with interrupts enabled.
+/// arrives or a driver calls [`notify_io`] from its interrupt handler (xHCI,
+/// AHCI and NVMe ISRs do), so interrupt-driven completions wake the waiter
+/// without waiting for the next 1 ms tick. Drivers without an interrupt path
+/// (legacy PIC backend, no MSI) still make progress through the deadline /
+/// wakeup path. Must be called from a thread context with interrupts enabled.
 pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline_us = time::uptime_us().saturating_add(timeout_us);
     let deadline_tick = time::ticks().saturating_add((timeout_us + 999) / 1000);
