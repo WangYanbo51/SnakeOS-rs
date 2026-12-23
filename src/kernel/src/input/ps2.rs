@@ -1,8 +1,8 @@
 //! PS/2 8042 driver, PS/2 decoders and IRQ/poll paths.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
@@ -721,4 +721,3 @@ fn map_extended(sc: u8) -> Option<Key> {
         _ => return None,
     })
 }
-

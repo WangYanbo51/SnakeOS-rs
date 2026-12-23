@@ -21,13 +21,13 @@ use core::ptr;
 
 use boot_abi::PAGE_SIZE;
 
-#[cfg(feature = "selftest")]
-use crate::kprintln;
 use crate::arch::paging::phys_to_virt;
 use crate::arch::sync::IrqLock;
-use crate::mm::mem::PhysAllocator;
 #[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
+#[cfg(feature = "selftest")]
+use crate::kprintln;
+use crate::mm::mem::PhysAllocator;
 
 const ALIGN: usize = 16;
 
@@ -189,9 +189,7 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
     let payload = align_up(layout.size().max(1), ALIGN);
     let align = layout.align().max(ALIGN);
     // Worst case the block needs header + payload + up to (align-1) padding.
-    let need_bytes = payload
-        .saturating_add(HEADER_SIZE)
-        .saturating_add(align);
+    let need_bytes = payload.saturating_add(HEADER_SIZE).saturating_add(align);
     let need_pages = need_bytes.div_ceil(PAGE_SIZE as usize).max(1);
     let mut pages = DEFAULT_GROW_PAGES.max(need_pages);
 
@@ -339,15 +337,20 @@ pub fn selftest() -> Result<()> {
     drop(s);
 
     // 4. Over-aligned allocation (alignment > 16).
-    let layout = Layout::from_size_align(96, 64).map_err(|_| Error::corrupt("heap selftest: bad layout"))?;
+    let layout =
+        Layout::from_size_align(96, 64).map_err(|_| Error::corrupt("heap selftest: bad layout"))?;
     // SAFETY: standard allocator call with a valid non-zero layout.
     let p = unsafe { alloc::alloc::alloc(layout) };
     if p.is_null() {
-        return Err(Error::exhausted("heap selftest: over-aligned allocation failed"));
+        return Err(Error::exhausted(
+            "heap selftest: over-aligned allocation failed",
+        ));
     }
     if !(p as usize).is_multiple_of(64) {
         unsafe { alloc::alloc::dealloc(p, layout) };
-        return Err(Error::corrupt("heap selftest: over-aligned pointer misaligned"));
+        return Err(Error::corrupt(
+            "heap selftest: over-aligned pointer misaligned",
+        ));
     }
     // SAFETY: `p` covers 96 writable bytes.
     unsafe {
@@ -357,7 +360,9 @@ pub fn selftest() -> Result<()> {
         for i in 0..96usize {
             if *p.add(i) != (i as u8) ^ 0x5A {
                 alloc::alloc::dealloc(p, layout);
-                return Err(Error::corrupt("heap selftest: over-aligned readback mismatch"));
+                return Err(Error::corrupt(
+                    "heap selftest: over-aligned readback mismatch",
+                ));
             }
         }
         alloc::alloc::dealloc(p, layout);
@@ -366,7 +371,9 @@ pub fn selftest() -> Result<()> {
     // 5. Leak check: every temporary has been dropped.
     let after = stats();
     if after.used_bytes != base.used_bytes || after.alloc_count != base.alloc_count {
-        return Err(Error::corrupt("heap selftest: leak detected (used bytes not restored)"));
+        return Err(Error::corrupt(
+            "heap selftest: leak detected (used bytes not restored)",
+        ));
     }
 
     // 6. Reuse / no-growth regression: repeated alloc/free cycles with the
@@ -393,7 +400,9 @@ pub fn selftest() -> Result<()> {
         || churned.used_bytes != after.used_bytes
         || churned.alloc_count != after.alloc_count
     {
-        return Err(Error::corrupt("heap selftest: churn leaked or grew the heap"));
+        return Err(Error::corrupt(
+            "heap selftest: churn leaked or grew the heap",
+        ));
     }
 
     kprintln!(

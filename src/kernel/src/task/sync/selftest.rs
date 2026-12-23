@@ -171,31 +171,43 @@ fn comp_waiter_1() {
 pub fn selftest() -> Result<()> {
     let base = thread::stats();
     if base.live != 2 {
-        return Err(Error::corrupt("sync selftest: expected 2 threads before test"));
+        return Err(Error::corrupt(
+            "sync selftest: expected 2 threads before test",
+        ));
     }
 
     // ---- 1. IRQ-safe spinlock --------------------------------------------
     {
         let mut g = SPIN_BASIC.lock();
         if cpu::interrupts_enabled() {
-            return Err(Error::corrupt("sync selftest: spinlock did not disable interrupts"));
+            return Err(Error::corrupt(
+                "sync selftest: spinlock did not disable interrupts",
+            ));
         }
         if SPIN_BASIC.try_lock().is_some() {
-            return Err(Error::corrupt("sync selftest: recursive spinlock acquisition not detected"));
+            return Err(Error::corrupt(
+                "sync selftest: recursive spinlock acquisition not detected",
+            ));
         }
         if !SPIN_BASIC.is_locked() {
             return Err(Error::corrupt("sync selftest: spinlock state not locked"));
         }
         if thread::can_block() {
-            return Err(Error::corrupt("sync selftest: sleep-with-lock predicate did not detect lock"));
+            return Err(Error::corrupt(
+                "sync selftest: sleep-with-lock predicate did not detect lock",
+            ));
         }
         if blocking_allowed() {
-            return Err(Error::corrupt("sync selftest: mutex-in-IRQ predicate did not detect IF=0"));
+            return Err(Error::corrupt(
+                "sync selftest: mutex-in-IRQ predicate did not detect IF=0",
+            ));
         }
         *g = 0x1234_5678_9ABC_DEF0;
     }
     if !cpu::interrupts_enabled() {
-        return Err(Error::corrupt("sync selftest: spinlock release did not restore interrupts"));
+        return Err(Error::corrupt(
+            "sync selftest: spinlock release did not restore interrupts",
+        ));
     }
     {
         let g = SPIN_BASIC.lock();
@@ -208,22 +220,30 @@ pub fn selftest() -> Result<()> {
         let _a = SPIN_NEST_A.lock();
         let b = SPIN_NEST_B.lock();
         if cpu::interrupts_enabled() {
-            return Err(Error::corrupt("sync selftest: nested spinlock did not keep IF=0"));
+            return Err(Error::corrupt(
+                "sync selftest: nested spinlock did not keep IF=0",
+            ));
         }
         drop(b);
         if cpu::interrupts_enabled() {
-            return Err(Error::corrupt("sync selftest: inner spinlock release re-enabled interrupts"));
+            return Err(Error::corrupt(
+                "sync selftest: inner spinlock release re-enabled interrupts",
+            ));
         }
     }
     if !cpu::interrupts_enabled() {
-        return Err(Error::corrupt("sync selftest: outer spinlock release did not restore interrupts"));
+        return Err(Error::corrupt(
+            "sync selftest: outer spinlock release did not restore interrupts",
+        ));
     }
     // IRQ-context predicate via irq_save (what Mutex::lock checks).
     let was = cpu::irq_save();
     let irq_detected = !blocking_allowed() && thread::can_block();
     cpu::irq_restore(was);
     if !irq_detected || !blocking_allowed() || !thread::can_block() {
-        return Err(Error::corrupt("sync selftest: context misuse predicates wrong"));
+        return Err(Error::corrupt(
+            "sync selftest: context misuse predicates wrong",
+        ));
     }
     {
         let mut g = SPIN_COUNTER.lock();
@@ -235,14 +255,17 @@ pub fn selftest() -> Result<()> {
             .map_err(|_| Error::exhausted("sync selftest: spawn spin worker failed"))?;
     }
     for &tid in tids.iter() {
-        thread::join(tid).map_err(|_| Error::exhausted("sync selftest: join spin worker failed"))?;
+        thread::join(tid)
+            .map_err(|_| Error::exhausted("sync selftest: join spin worker failed"))?;
     }
     let spin_total = {
         let g = SPIN_COUNTER.lock();
         *g
     };
     if spin_total != SPIN_WORKERS as u64 * SPIN_ITERS {
-        return Err(Error::corrupt("sync selftest: spinlock counter lost updates"));
+        return Err(Error::corrupt(
+            "sync selftest: spinlock counter lost updates",
+        ));
     }
     kprintln!(
         "[kernel] sync: spinlock ok (IF=0 held, recursive rejected, nested restore, {} threads x {} increments = {})",
@@ -259,17 +282,21 @@ pub fn selftest() -> Result<()> {
             return Err(Error::corrupt("sync selftest: mutex ownership state wrong"));
         }
         if MUTEX_BASIC.try_lock().is_some() {
-            return Err(Error::corrupt("sync selftest: try_lock succeeded on held mutex"));
+            return Err(Error::corrupt(
+                "sync selftest: try_lock succeeded on held mutex",
+            ));
         }
         *g = 77;
     }
     if MUTEX_BASIC.is_locked() || MUTEX_BASIC.owner() != 0 {
-        return Err(Error::corrupt("sync selftest: mutex still locked after guard drop"));
+        return Err(Error::corrupt(
+            "sync selftest: mutex still locked after guard drop",
+        ));
     }
     {
-        let g = MUTEX_BASIC
-            .try_lock()
-            .ok_or(Error::corrupt("sync selftest: try_lock failed on free mutex"))?;
+        let g = MUTEX_BASIC.try_lock().ok_or(Error::corrupt(
+            "sync selftest: try_lock failed on free mutex",
+        ))?;
         if *g != 77 {
             return Err(Error::corrupt("sync selftest: mutex value mismatch"));
         }
@@ -284,7 +311,8 @@ pub fn selftest() -> Result<()> {
             .map_err(|_| Error::exhausted("sync selftest: spawn mutex worker failed"))?;
     }
     for &tid in tids.iter() {
-        thread::join(tid).map_err(|_| Error::exhausted("sync selftest: join mutex worker failed"))?;
+        thread::join(tid)
+            .map_err(|_| Error::exhausted("sync selftest: join mutex worker failed"))?;
     }
     let mutex_total = {
         let g = MUTEX_COUNTER.lock();
@@ -294,7 +322,9 @@ pub fn selftest() -> Result<()> {
         return Err(Error::corrupt("sync selftest: mutex counter lost updates"));
     }
     if MUTEX_COUNTER.is_locked() || MUTEX_COUNTER.waiter_count() != 0 {
-        return Err(Error::corrupt("sync selftest: mutex left locked or with waiters"));
+        return Err(Error::corrupt(
+            "sync selftest: mutex left locked or with waiters",
+        ));
     }
     kprintln!(
         "[kernel] sync: mutex ok ({} threads x {} lock+yield increments = {}, contention blocking ok)",
@@ -306,7 +336,9 @@ pub fn selftest() -> Result<()> {
 
     // ---- 3. semaphore: basic counting + producer/consumer ------------------
     if !SEM_BASIC.try_acquire() || !SEM_BASIC.try_acquire() {
-        return Err(Error::corrupt("sync selftest: semaphore try_acquire failed"));
+        return Err(Error::corrupt(
+            "sync selftest: semaphore try_acquire failed",
+        ));
     }
     if SEM_BASIC.try_acquire() || SEM_BASIC.available() != 0 {
         return Err(Error::corrupt("sync selftest: semaphore over-acquired"));
@@ -314,25 +346,34 @@ pub fn selftest() -> Result<()> {
     SEM_BASIC.release();
     SEM_BASIC.release();
     if SEM_BASIC.available() != 2 || SEM_BASIC.waiter_count() != 0 {
-        return Err(Error::corrupt("sync selftest: semaphore release count wrong"));
+        return Err(Error::corrupt(
+            "sync selftest: semaphore release count wrong",
+        ));
     }
     PRODUCED.store(0, Ordering::Relaxed);
     CONSUMED.store(0, Ordering::Relaxed);
     RING_SUM.store(0, Ordering::Relaxed);
     RING_FAILS.store(0, Ordering::Relaxed);
-    let p0 = thread::spawn(producer_0).map_err(|_| Error::exhausted("sync selftest: spawn producer failed"))?;
-    let p1 = thread::spawn(producer_1).map_err(|_| Error::exhausted("sync selftest: spawn producer failed"))?;
-    let c0 = thread::spawn(consumer).map_err(|_| Error::exhausted("sync selftest: spawn consumer failed"))?;
-    let c1 = thread::spawn(consumer).map_err(|_| Error::exhausted("sync selftest: spawn consumer failed"))?;
+    let p0 = thread::spawn(producer_0)
+        .map_err(|_| Error::exhausted("sync selftest: spawn producer failed"))?;
+    let p1 = thread::spawn(producer_1)
+        .map_err(|_| Error::exhausted("sync selftest: spawn producer failed"))?;
+    let c0 = thread::spawn(consumer)
+        .map_err(|_| Error::exhausted("sync selftest: spawn consumer failed"))?;
+    let c1 = thread::spawn(consumer)
+        .map_err(|_| Error::exhausted("sync selftest: spawn consumer failed"))?;
     for tid in [p0, p1, c0, c1] {
-        thread::join(tid).map_err(|_| Error::exhausted("sync selftest: join producer/consumer failed"))?;
+        thread::join(tid)
+            .map_err(|_| Error::exhausted("sync selftest: join producer/consumer failed"))?;
     }
     let produced = PRODUCED.load(Ordering::Relaxed);
     let consumed = CONSUMED.load(Ordering::Relaxed);
     let ring_fails = RING_FAILS.load(Ordering::Relaxed);
     let total_items = PRODUCERS as u64 * ITEMS_PER_PRODUCER;
     if produced != total_items || consumed != total_items || ring_fails != 0 {
-        return Err(Error::corrupt("sync selftest: producer/consumer count or ring failure"));
+        return Err(Error::corrupt(
+            "sync selftest: producer/consumer count or ring failure",
+        ));
     }
     let mut expected = 0u64;
     for s in 0..PRODUCERS as u64 {
@@ -341,7 +382,9 @@ pub fn selftest() -> Result<()> {
         }
     }
     if RING_SUM.load(Ordering::Relaxed) != expected {
-        return Err(Error::corrupt("sync selftest: producer/consumer checksum mismatch"));
+        return Err(Error::corrupt(
+            "sync selftest: producer/consumer checksum mismatch",
+        ));
     }
     if RING_EMPTY.available() != RING_CAP
         || RING_FULL.available() != 0
@@ -349,7 +392,9 @@ pub fn selftest() -> Result<()> {
         || RING_FULL.waiter_count() != 0
         || RING.lock().len != 0
     {
-        return Err(Error::corrupt("sync selftest: semaphore/buffer state not restored"));
+        return Err(Error::corrupt(
+            "sync selftest: semaphore/buffer state not restored",
+        ));
     }
     kprintln!(
         "[kernel] sync: semaphore ok ({} producers + {} consumers, {} items, capacity {}, checksum ok)",
@@ -362,10 +407,14 @@ pub fn selftest() -> Result<()> {
 
     // ---- 4. completion: timeout, signal, indefinite + timed waiters --------
     if COMP_TIMEOUT.wait_timeout(0) {
-        return Err(Error::corrupt("sync selftest: completion reported done before complete"));
+        return Err(Error::corrupt(
+            "sync selftest: completion reported done before complete",
+        ));
     }
     if COMP_TIMEOUT.waiter_count() != 0 {
-        return Err(Error::timeout("sync selftest: zero-timeout completion left a waiter"));
+        return Err(Error::timeout(
+            "sync selftest: zero-timeout completion left a waiter",
+        ));
     }
     COMP_TIMEOUT_RESULT.store(0, Ordering::Relaxed);
     COMP_TIMEOUT_TICKS.store(0, Ordering::Relaxed);
@@ -375,10 +424,14 @@ pub fn selftest() -> Result<()> {
     let timed_out = COMP_TIMEOUT_RESULT.load(Ordering::Relaxed) == 0;
     let waited = COMP_TIMEOUT_TICKS.load(Ordering::Relaxed);
     if !timed_out || !(30..=80).contains(&waited) {
-        return Err(Error::timeout("sync selftest: completion timeout result/timing wrong"));
+        return Err(Error::timeout(
+            "sync selftest: completion timeout result/timing wrong",
+        ));
     }
     if COMP_TIMEOUT.waiter_count() != 0 || COMP_TIMEOUT.is_completed() {
-        return Err(Error::timeout("sync selftest: completion timeout state wrong"));
+        return Err(Error::timeout(
+            "sync selftest: completion timeout state wrong",
+        ));
     }
     COMP_WAITER_DONE[0].store(0, Ordering::Relaxed);
     COMP_WAITER_DONE[1].store(0, Ordering::Relaxed);
@@ -389,27 +442,36 @@ pub fn selftest() -> Result<()> {
     let deadline = time::ticks() + 200;
     while COMP_SIGNAL.waiter_count() < 2 {
         if time::ticks() > deadline {
-            return Err(Error::corrupt("sync selftest: completion waiters did not block"));
+            return Err(Error::corrupt(
+                "sync selftest: completion waiters did not block",
+            ));
         }
         thread::yield_now();
     }
     if COMP_SIGNAL.is_completed() {
-        return Err(Error::corrupt("sync selftest: completion completed too early"));
+        return Err(Error::corrupt(
+            "sync selftest: completion completed too early",
+        ));
     }
     COMP_SIGNAL.complete();
     for tid in [w0, w1] {
-        thread::join(tid).map_err(|_| Error::exhausted("sync selftest: join completion waiter failed"))?;
+        thread::join(tid)
+            .map_err(|_| Error::exhausted("sync selftest: join completion waiter failed"))?;
     }
     if COMP_WAITER_DONE[0].load(Ordering::Relaxed) != 1
         || COMP_WAITER_DONE[1].load(Ordering::Relaxed) != 1
     {
-        return Err(Error::corrupt("sync selftest: completion waiters did not observe completion"));
+        return Err(Error::corrupt(
+            "sync selftest: completion waiters did not observe completion",
+        ));
     }
     if !COMP_SIGNAL.is_completed()
         || COMP_SIGNAL.waiter_count() != 0
         || !COMP_SIGNAL.wait_timeout(0)
     {
-        return Err(Error::corrupt("sync selftest: completion final state wrong"));
+        return Err(Error::corrupt(
+            "sync selftest: completion final state wrong",
+        ));
     }
     kprintln!(
         "[kernel] sync: completion ok (timeout returned false after {} ticks, 2 waiters woken by complete)",

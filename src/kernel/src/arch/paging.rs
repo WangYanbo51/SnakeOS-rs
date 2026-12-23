@@ -29,9 +29,9 @@ use core::ptr;
 use boot_abi::{BootConfig, PAGE_SIZE, PHYS_MAP_BASE};
 
 use crate::arch::cpu;
+use crate::error::{Error, Result};
 #[cfg(feature = "selftest")]
 use crate::kprintln;
-use crate::error::{Error, Result};
 
 /// Physical page source for the arch layer (page tables, ACPI table pages,
 /// MMIO window mappings). Defined here and implemented by
@@ -178,7 +178,9 @@ struct Mapper<'a> {
 
 impl<'a> Mapper<'a> {
     fn new(alloc: &'a mut dyn PageAlloc) -> Result<Self> {
-        let root = alloc.allocate(1).ok_or(Error::exhausted("out of physical memory for PML4"))?;
+        let root = alloc
+            .allocate(1)
+            .ok_or(Error::exhausted("out of physical memory for PML4"))?;
         // SAFETY: fresh page from conventional RAM, reachable through the
         // direct map (bootstrap tables map phys 0..4 GiB high before this).
         unsafe { zero_phys_page(root) };
@@ -328,10 +330,16 @@ impl<'a> Mapper<'a> {
             return Ok(());
         }
         if (vaddr & (PAGE_SIZE - 1)) != (paddr & (PAGE_SIZE - 1)) {
-            return Err(Error::invalid("map_range: vaddr/paddr page offset mismatch"));
+            return Err(Error::invalid(
+                "map_range: vaddr/paddr page offset mismatch",
+            ));
         }
-        let vend_un = vaddr.checked_add(len).ok_or(Error::invalid("mapping end overflow"))?;
-        let _pend_un = paddr.checked_add(len).ok_or(Error::invalid("mapping end overflow"))?;
+        let vend_un = vaddr
+            .checked_add(len)
+            .ok_or(Error::invalid("mapping end overflow"))?;
+        let _pend_un = paddr
+            .checked_add(len)
+            .ok_or(Error::invalid("mapping end overflow"))?;
         if !canonical_ok(vaddr) || !canonical_ok(vend_un - 1) {
             return Err(Error::invalid("mapping range is not canonical"));
         }
@@ -420,9 +428,7 @@ impl<'a> Mapper<'a> {
         let mut count = 0usize;
         while v < end {
             // Whole 2 MiB aligned range: drop a huge leaf directly.
-            if (v & (HUGE_SIZE - 1)) == 0
-                && v.checked_add(HUGE_SIZE).is_some_and(|e| e <= end)
-            {
+            if (v & (HUGE_SIZE - 1)) == 0 && v.checked_add(HUGE_SIZE).is_some_and(|e| e <= end) {
                 if let Some(pd) = self.existing_pd(v) {
                     let i2 = pd_index(v);
                     let e2 = read_entry(pd, i2);
@@ -448,7 +454,7 @@ impl<'a> Mapper<'a> {
 
     /// Try to merge 512 identical contiguous 4 KiB mappings back into one
     /// 2 MiB leaf and return the (now empty) page-table page to `alloc`.
-#[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
     unsafe fn try_merge_2m(&mut self, vaddr: u64) -> bool {
         if (vaddr & (HUGE_SIZE - 1)) != 0 {
             return false;
@@ -527,11 +533,7 @@ unsafe fn symbol_addr(symbol: *const u8) -> u64 {
 
 /// Build the kernel address space, enable NX/WP (and PCID when supported),
 /// switch CR3, and return facts for logging.
-pub fn init(
-    phys: &mut dyn PageAlloc,
-    cfg: &BootConfig,
-    boot_cfg_addr: u64,
-) -> Result<PagingInfo> {
+pub fn init(phys: &mut dyn PageAlloc, cfg: &BootConfig, boot_cfg_addr: u64) -> Result<PagingInfo> {
     let mut m = Mapper::new(phys)?;
 
     // 1. High-half direct map of every usable RAM descriptor, including RAM
@@ -570,7 +572,13 @@ pub fn init(
     let cfg_end = boot_cfg_addr
         .checked_add(size_of::<BootConfig>() as u64)
         .ok_or(Error::invalid("boot config address overflow"))?;
-    m.map_range(boot_cfg_addr, boot_cfg_addr, cfg_end - boot_cfg_addr, F_RW_NX, false)?;
+    m.map_range(
+        boot_cfg_addr,
+        boot_cfg_addr,
+        cfg_end - boot_cfg_addr,
+        F_RW_NX,
+        false,
+    )?;
     if cfg.memory_map.ptr != 0 && cfg.memory_map.len != 0 {
         let mm_end = cfg
             .memory_map
@@ -587,22 +595,33 @@ pub fn init(
     }
 
     // 3. Kernel image sections in the higher half with exact permissions.
-    let (text_start, text_end, rodata_start, rodata_end, data_start, bss_end, guard_start, guard_end) =
-        unsafe {
-            (
-                symbol_addr(ptr::addr_of!(__text_start)),
-                symbol_addr(ptr::addr_of!(__text_end)),
-                symbol_addr(ptr::addr_of!(__rodata_start)),
-                symbol_addr(ptr::addr_of!(__rodata_end)),
-                symbol_addr(ptr::addr_of!(__data_start)),
-                symbol_addr(ptr::addr_of!(__bss_end)),
-                symbol_addr(ptr::addr_of!(__stack_guard_start)),
-                symbol_addr(ptr::addr_of!(__stack_guard_end)),
-            )
-        };
-    let text_phys = virt_to_phys(text_start).ok_or(Error::invalid("kernel text not in high half"))?;
-    let rodata_phys = virt_to_phys(rodata_start).ok_or(Error::invalid("kernel rodata not in high half"))?;
-    let data_phys = virt_to_phys(data_start).ok_or(Error::invalid("kernel data not in high half"))?;
+    let (
+        text_start,
+        text_end,
+        rodata_start,
+        rodata_end,
+        data_start,
+        bss_end,
+        guard_start,
+        guard_end,
+    ) = unsafe {
+        (
+            symbol_addr(ptr::addr_of!(__text_start)),
+            symbol_addr(ptr::addr_of!(__text_end)),
+            symbol_addr(ptr::addr_of!(__rodata_start)),
+            symbol_addr(ptr::addr_of!(__rodata_end)),
+            symbol_addr(ptr::addr_of!(__data_start)),
+            symbol_addr(ptr::addr_of!(__bss_end)),
+            symbol_addr(ptr::addr_of!(__stack_guard_start)),
+            symbol_addr(ptr::addr_of!(__stack_guard_end)),
+        )
+    };
+    let text_phys =
+        virt_to_phys(text_start).ok_or(Error::invalid("kernel text not in high half"))?;
+    let rodata_phys =
+        virt_to_phys(rodata_start).ok_or(Error::invalid("kernel rodata not in high half"))?;
+    let data_phys =
+        virt_to_phys(data_start).ok_or(Error::invalid("kernel data not in high half"))?;
     m.map_range(text_start, text_phys, text_end - text_start, F_TEXT, false)?;
     m.map_range(
         rodata_start,
@@ -750,11 +769,7 @@ pub fn map_2m(
 
 /// Unmap one 4 KiB page (splitting a huge leaf if needed). Returns whether a
 /// present mapping was removed.
-pub fn unmap_page(
-    phys: &mut dyn PageAlloc,
-    root: u64,
-    vaddr: u64,
-) -> Result<bool> {
+pub fn unmap_page(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> Result<bool> {
     let mut m = Mapper {
         alloc: phys,
         root,
@@ -768,12 +783,7 @@ pub fn unmap_page(
 
 /// Unmap `len` bytes starting at `vaddr`. Whole 2 MiB aligned huge leaves are
 /// dropped in one step; otherwise pages are cleared individually.
-pub fn unmap_range(
-    phys: &mut dyn PageAlloc,
-    root: u64,
-    vaddr: u64,
-    len: u64,
-) -> Result<usize> {
+pub fn unmap_range(phys: &mut dyn PageAlloc, root: u64, vaddr: u64, len: u64) -> Result<usize> {
     let mut m = Mapper {
         alloc: phys,
         root,
@@ -912,9 +922,7 @@ pub fn selftest() -> Result<()> {
 
     // 1. Writing kernel .text: present, write, protection violation (#PF err 0x3).
     let o = cpu::probe_write_byte(text_start_addr);
-    let ok = o.caught
-        && o.cr2 == text_start_addr
-        && (o.error_code & 0x1F) == 0x3;
+    let ok = o.caught && o.cr2 == text_start_addr && (o.error_code & 0x1F) == 0x3;
     report(".text write", o, ok, &mut passed);
 
     // 2. Writing .rodata: present, write, protection violation.

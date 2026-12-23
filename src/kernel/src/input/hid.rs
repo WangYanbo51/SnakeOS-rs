@@ -65,11 +65,7 @@ impl HidKeyboardDecoder {
 
 /// Emit make/break events for the modifier bitmap difference (`prev` ->
 /// `now`): releases first, then presses. Returns the number of events.
-fn diff_modifiers(
-    prev: u8,
-    now: u8,
-    out: &mut [KeyEvent],
-) -> usize {
+fn diff_modifiers(prev: u8, now: u8, out: &mut [KeyEvent]) -> usize {
     let mut n = 0usize;
     let changed = prev ^ now;
     if changed == 0 {
@@ -126,11 +122,7 @@ fn map_hid_modifier(bit: u8) -> Option<Key> {
 /// written to `out` (at most `HID_MAX_KEY_EVENTS`). Empty slots (0) and
 /// duplicate usages inside one report are ignored; unmapped usages still
 /// take part in the diff so their release is tracked.
-fn diff_key_codes(
-    prev: &[u8; 6],
-    keys: &[u8; 6],
-    out: &mut [KeyEvent],
-) -> usize {
+fn diff_key_codes(prev: &[u8; 6], keys: &[u8; 6], out: &mut [KeyEvent]) -> usize {
     let mut n = 0usize;
     for &k in prev.iter() {
         if k != 0 && !keys.contains(&k) {
@@ -405,10 +397,7 @@ fn decode_pointer(
     if layout.absolute {
         let x = (x - layout.x_min).clamp(0, layout.x_max);
         let y = (y - layout.y_min).clamp(0, layout.y_max);
-        if state.have_pos
-            && x == state.prev_x
-            && y == state.prev_y
-            && buttons == state.prev_buttons
+        if state.have_pos && x == state.prev_x && y == state.prev_y && buttons == state.prev_buttons
         {
             return None;
         }
@@ -556,11 +545,8 @@ impl HidMapDecoder {
                     return (0, None);
                 }
                 let mods = if layout.mods_count > 0 {
-                    read_report_bits(
-                        body,
-                        layout.mods_bit as usize,
-                        layout.mods_count as usize,
-                    ) as u8
+                    read_report_bits(body, layout.mods_bit as usize, layout.mods_count as usize)
+                        as u8
                 } else {
                     0
                 };
@@ -592,4 +578,3 @@ impl HidMapDecoder {
         }
     }
 }
-

@@ -36,12 +36,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::interrupts;
-use crate::fs::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
-use crate::mm::dma::DmaBuffer;
-use crate::error::{Error, Result};
-use crate::kprintln;
 use crate::drivers::pci;
+use crate::error::{Error, Result};
+use crate::fs::block::{self, BlockDevice};
+use crate::kprintln;
+use crate::mm::dma::DmaBuffer;
 use crate::task::sync::Mutex;
 
 pub const DRIVER: device::Driver = device::Driver {
@@ -129,7 +129,9 @@ pub fn probe(dev: &mut Device) -> Result<()> {
     let mpsmin = ((cap >> 48) & 0xF) as u32;
     let version = read32(bar0.va, REG_VS);
     if mqes < 2 {
-        return Err(Error::corrupt("nvme: CAP.MQES reports fewer than 2 entries"));
+        return Err(Error::corrupt(
+            "nvme: CAP.MQES reports fewer than 2 entries",
+        ));
     }
     if css & 1 == 0 {
         return Err(Error::unsupported("nvme: NVM command set not supported"));
@@ -267,8 +269,14 @@ fn consume_cqe(
         }
     });
     if !ready {
-        return Err(Error::timeout("nvme: completion timed out")
-            .context(core::format_args!("cq head {} phase {} depth {}", h, p, depth)));
+        return Err(
+            Error::timeout("nvme: completion timed out").context(core::format_args!(
+                "cq head {} phase {} depth {}",
+                h,
+                p,
+                depth
+            )),
+        );
     }
     let cqe = got.ok_or(Error::internal("nvme: completion vanished"))?;
     *head += 1;
@@ -345,7 +353,11 @@ fn trim_ascii(p: *const u8, off: usize, len: usize) -> String {
     let mut s = String::new();
     for i in 0..end {
         let b = rd_u8(p, off + i);
-        s.push(if (0x20..0x7F).contains(&b) { b as char } else { '?' });
+        s.push(if (0x20..0x7F).contains(&b) {
+            b as char
+        } else {
+            '?'
+        });
     }
     while s.ends_with(' ') {
         s.pop();
@@ -443,12 +455,14 @@ impl NvmeCtrl {
                 cqe.sct,
                 cqe.sc
             );
-            return Err(Error::hardware("nvme: admin command failed").context(core::format_args!(
-                "opcode {:#x} sct {} sc {}",
-                entry[0] & 0xFF,
-                cqe.sct,
-                cqe.sc
-            )));
+            return Err(
+                Error::hardware("nvme: admin command failed").context(core::format_args!(
+                    "opcode {:#x} sct {} sc {}",
+                    entry[0] & 0xFF,
+                    cqe.sct,
+                    cqe.sc
+                )),
+            );
         }
         Ok(cqe)
     }
@@ -460,7 +474,13 @@ impl NvmeCtrl {
         self.ring_sq(1, self.io_sq_tail);
         let mut head = self.io_cq_head;
         let mut phase = self.io_cq_phase;
-        let cqe = consume_cqe(&self.io_cq, &mut head, &mut phase, self.io_depth, timeout_us)?;
+        let cqe = consume_cqe(
+            &self.io_cq,
+            &mut head,
+            &mut phase,
+            self.io_depth,
+            timeout_us,
+        )?;
         self.io_cq_head = head;
         self.io_cq_phase = phase;
         self.ring_cq(1, head);
@@ -475,12 +495,14 @@ impl NvmeCtrl {
                 cqe.sct,
                 cqe.sc
             );
-            return Err(Error::hardware("nvme: I/O command failed").context(core::format_args!(
-                "opcode {:#x} sct {} sc {}",
-                entry[0] & 0xFF,
-                cqe.sct,
-                cqe.sc
-            )));
+            return Err(
+                Error::hardware("nvme: I/O command failed").context(core::format_args!(
+                    "opcode {:#x} sct {} sc {}",
+                    entry[0] & 0xFF,
+                    cqe.sct,
+                    cqe.sc
+                )),
+            );
         }
         Ok(cqe)
     }
@@ -548,11 +570,7 @@ impl NvmeCtrl {
         admin_sq.zero();
         let admin_cq = DmaBuffer::alloc(1)?;
         admin_cq.zero();
-        write32(
-            bar,
-            REG_AQA,
-            ((admin_depth - 1) << 16) | (admin_depth - 1),
-        );
+        write32(bar, REG_AQA, ((admin_depth - 1) << 16) | (admin_depth - 1));
         write64(bar, REG_ASQ, admin_sq.phys());
         write64(bar, REG_ACQ, admin_cq.phys());
 
@@ -659,7 +677,9 @@ impl NvmeCtrl {
             return Err(Error::corrupt("nvme: namespace 1 has zero blocks"));
         }
         if lba_size > BOUNCE_BYTES || !BOUNCE_BYTES.is_multiple_of(lba_size) {
-            return Err(Error::unsupported("nvme: LBA size incompatible with 4 KiB page"));
+            return Err(Error::unsupported(
+                "nvme: LBA size incompatible with 4 KiB page",
+            ));
         }
         if namespaces == 0 {
             return Err(Error::corrupt("nvme: controller reports zero namespaces"));
@@ -774,7 +794,11 @@ impl NvmeCtrl {
                 n - 1,
             );
             self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
-                e.context(core::format_args!("nvme write lba {} blocks {}", cur_lba, n))
+                e.context(core::format_args!(
+                    "nvme write lba {} blocks {}",
+                    cur_lba,
+                    n
+                ))
             })?;
             done += bytes;
         }
@@ -804,8 +828,9 @@ impl NvmeBlock {
         device::with_driver_data::<NvmeDevice, _>(self.index, |d| d.ctrl.clone())
             .flatten()
             .ok_or_else(|| {
-                Error::missing("nvme: controller instance is not attached")
-                    .context(core::format_args!("device {} block {}", self.index, self.name))
+                Error::missing("nvme: controller instance is not attached").context(
+                    core::format_args!("device {} block {}", self.index, self.name),
+                )
             })
     }
 }
@@ -956,7 +981,12 @@ pub fn init() -> Result<()> {
         );
         if up == 1 {
             crate::report!("nvme.present", "1");
-            crate::report!("nvme.version", "{}.{}", info.version_major, info.version_minor);
+            crate::report!(
+                "nvme.version",
+                "{}.{}",
+                info.version_major,
+                info.version_minor
+            );
             crate::report!("nvme.serial", "{}", info.serial);
             crate::report!("nvme.model", "{}", info.model);
             crate::report!("nvme.namespaces", "{}", info.namespaces);
@@ -984,8 +1014,8 @@ pub fn init() -> Result<()> {
 #[cfg(feature = "selftest")]
 fn selftest(id: block::DeviceId) -> Result<()> {
     use alloc::vec;
-    let (name, bs, blocks) = block::info(id)
-        .ok_or(Error::missing("nvme selftest: device not registered"))?;
+    let (name, bs, blocks) =
+        block::info(id).ok_or(Error::missing("nvme selftest: device not registered"))?;
     if bs < block::SECTOR_SIZE || blocks < 4 {
         return Err(Error::corrupt("nvme selftest: namespace too small"));
     }
@@ -1000,7 +1030,9 @@ fn selftest(id: block::DeviceId) -> Result<()> {
     let mut back = vec![0u8; bs];
     block::read_blocks(id, last, &mut back)?;
     if back != pattern {
-        return Err(Error::corrupt("nvme selftest: readback mismatch after write"));
+        return Err(Error::corrupt(
+            "nvme selftest: readback mismatch after write",
+        ));
     }
     block::flush(id)?;
     block::write_blocks(id, last, &orig)?;

@@ -1,8 +1,7 @@
 //! CPU feature detection and toggling: PAT write-combining, PCID, SMEP, SMAP.
 
 use super::io::{
-    cpuid, rdmsr, read_cr4, write_cr4, wrmsr, CR4_PCIDE, CR4_PGE, CR4_SMAP, CR4_SMEP,
-    MSR_IA32_PAT,
+    cpuid, rdmsr, read_cr4, write_cr4, wrmsr, CR4_PCIDE, CR4_PGE, CR4_SMAP, CR4_SMEP, MSR_IA32_PAT,
 };
 
 /// IA32_PAT reset value: PA0=WB, PA1=WT, PA2=UC-, PA3=UC, PA4=WB, PA5=WT,

@@ -247,7 +247,6 @@ extern "C" {
     fn isr30();
     fn isr31();
 
-
     fn irq32();
     fn irq33();
     fn irq34();
@@ -285,15 +284,15 @@ extern "C" {
 /// IRQ stub table indexed by `vector - 32`: 32..47 are the PIC/LAPIC
 /// timer/keyboard lines, 48..63 the device/MSI pool.
 static IRQ_STUBS: [unsafe extern "C" fn(); 32] = [
-    irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39, irq40, irq41, irq42, irq43, irq44, irq45,
-    irq46, irq47, irq48, irq49, irq50, irq51, irq52, irq53, irq54, irq55, irq56, irq57, irq58, irq59,
-    irq60, irq61, irq62, irq63,
+    irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39, irq40, irq41, irq42, irq43, irq44,
+    irq45, irq46, irq47, irq48, irq49, irq50, irq51, irq52, irq53, irq54, irq55, irq56, irq57,
+    irq58, irq59, irq60, irq61, irq62, irq63,
 ];
 
 static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
     isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7, isr8, isr9, isr10, isr11, isr12, isr13, isr14,
-    isr15, isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23, isr24, isr25, isr26, isr27, isr28,
-    isr29, isr30, isr31,
+    isr15, isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23, isr24, isr25, isr26, isr27,
+    isr28, isr29, isr30, isr31,
 ];
 
 /// Saved register state + CPU exception frame as laid out by `isr_common`.
@@ -380,13 +379,19 @@ pub(super) fn init_idt() {
             // #DF and #PF get their own IST stack so stack faults are still
             // reported instead of escalating to a triple fault.
             let ist = if i == 8 || i == 14 { 1 } else { 0 };
-            ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as usize as u64, ist));
+            ptr::write(
+                base.add(i),
+                IdtEntry::interrupt_gate(*stub as usize as u64, ist),
+            );
         }
         // Vectors 32..63: 32..47 are the legacy PIC lines / LAPIC timer,
         // keyboard and spurious vectors; 48..63 are the device/MSI pool.
         // Interrupt gates (0x8E: present, DPL 0, clears IF), IST 0.
         for (i, stub) in IRQ_STUBS.iter().enumerate() {
-            ptr::write(base.add(32 + i), IdtEntry::interrupt_gate(*stub as usize as u64, 0));
+            ptr::write(
+                base.add(32 + i),
+                IdtEntry::interrupt_gate(*stub as usize as u64, 0),
+            );
         }
         let idtr = DescriptorTablePointer {
             limit: (256 * size_of::<IdtEntry>() - 1) as u16,

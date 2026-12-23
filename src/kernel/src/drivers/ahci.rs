@@ -37,12 +37,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::interrupts;
-use crate::fs::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
-use crate::mm::dma::DmaBuffer;
-use crate::error::{Error, Kind, Result};
-use crate::kprintln;
 use crate::drivers::pci;
+use crate::error::{Error, Kind, Result};
+use crate::fs::block::{self, BlockDevice};
+use crate::kprintln;
+use crate::mm::dma::DmaBuffer;
 use crate::task::sync::Mutex;
 
 pub const DRIVER: device::Driver = device::Driver {
@@ -231,7 +231,9 @@ pub fn probe(dev: &mut Device) -> Result<()> {
     let cap = read32(bar.va, REG_CAP);
     let ports = ((cap & 0x1F) + 1) as u64;
     if bar.len < PORT_BASE + ports * PORT_STRIDE {
-        return Err(Error::corrupt("ahci: ABAR does not cover implemented ports"));
+        return Err(Error::corrupt(
+            "ahci: ABAR does not cover implemented ports",
+        ));
     }
     let vs = read32(bar.va, REG_VS);
     if (vs >> 16) == 0 {
@@ -427,8 +429,14 @@ impl AhciCtrl {
             let tfd = self.read_port(PX_TFD);
             tfd & (TFD_BSY | TFD_DRQ) == 0
         }) {
-            return Err(Error::timeout("ahci: device stayed busy")
-                .context(core::format_args!("port {} cmd {:#x} lba {}", self.port, cmd, lba)));
+            return Err(
+                Error::timeout("ahci: device stayed busy").context(core::format_args!(
+                    "port {} cmd {:#x} lba {}",
+                    self.port,
+                    cmd,
+                    lba
+                )),
+            );
         }
         self.write_port(PX_IS, 0xFFFF_FFFF);
         self.write_port(PX_SERR, 0xFFFF_FFFF);
@@ -497,8 +505,14 @@ impl AhciCtrl {
         let tfd = self.read_port(PX_TFD);
         self.write_port(PX_IS, 0xFFFF_FFFF);
         if !done {
-            return Err(Error::timeout("ahci: command timed out")
-                .context(core::format_args!("port {} cmd {:#x} lba {}", self.port, cmd, lba)));
+            return Err(
+                Error::timeout("ahci: command timed out").context(core::format_args!(
+                    "port {} cmd {:#x} lba {}",
+                    self.port,
+                    cmd,
+                    lba
+                )),
+            );
         }
         if is & IS_ERR_MASK != 0 || tfd & TFD_ERR != 0 {
             let serr = self.read_port(PX_SERR);
@@ -510,10 +524,17 @@ impl AhciCtrl {
                 serr
             );
             self.write_port(PX_SERR, 0xFFFF_FFFF);
-            return Err(Error::hardware("ahci: command failed").context(core::format_args!(
-                "port {} cmd {:#x} lba {} is {:#x} tfd {:#x} serr {:#x}",
-                self.port, cmd, lba, is, tfd, serr
-            )));
+            return Err(
+                Error::hardware("ahci: command failed").context(core::format_args!(
+                    "port {} cmd {:#x} lba {} is {:#x} tfd {:#x} serr {:#x}",
+                    self.port,
+                    cmd,
+                    lba,
+                    is,
+                    tfd,
+                    serr
+                )),
+            );
         }
         Ok(())
     }
@@ -615,7 +636,9 @@ impl AhciCtrl {
             lba_size = 512usize << exp;
         }
         if lba_size > BOUNCE_BYTES || !BOUNCE_BYTES.is_multiple_of(lba_size) {
-            return Err(Error::unsupported("ahci: sector size incompatible with 4 KiB page"));
+            return Err(Error::unsupported(
+                "ahci: sector size incompatible with 4 KiB page",
+            ));
         }
         let serial = ata_string(p, 10, 10);
         let model = ata_string(p, 27, 20);
@@ -645,14 +668,7 @@ impl AhciCtrl {
             let n = core::cmp::min(remain, chunk_blocks) as u32;
             let bytes = (n as usize) * self.lba_size;
             let cur_lba = lba + (done / self.lba_size) as u64;
-            self.issue(
-                ATA_CMD_READ_DMA_EXT,
-                0x40,
-                cur_lba,
-                n as u16,
-                false,
-                bytes,
-            )?;
+            self.issue(ATA_CMD_READ_DMA_EXT, 0x40, cur_lba, n as u16, false, bytes)?;
             let src = self.io_data.virt_ptr();
             for (i, b) in buf[done..done + bytes].iter_mut().enumerate() {
                 // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
@@ -677,14 +693,7 @@ impl AhciCtrl {
                 // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
                 unsafe { core::ptr::write_volatile(dst.add(i), buf[done + i]) };
             }
-            self.issue(
-                ATA_CMD_WRITE_DMA_EXT,
-                0x40,
-                cur_lba,
-                n as u16,
-                true,
-                bytes,
-            )?;
+            self.issue(ATA_CMD_WRITE_DMA_EXT, 0x40, cur_lba, n as u16, true, bytes)?;
             done += bytes;
         }
         Ok(())
@@ -710,8 +719,9 @@ impl AhciBlock {
         device::with_driver_data::<AhciDevice, _>(self.index, |d| d.ctrl.clone())
             .flatten()
             .ok_or_else(|| {
-                Error::missing("ahci: controller instance is not attached")
-                    .context(core::format_args!("device {} block {}", self.index, self.name))
+                Error::missing("ahci: controller instance is not attached").context(
+                    core::format_args!("device {} block {}", self.index, self.name),
+                )
             })
     }
 }
@@ -926,8 +936,8 @@ pub fn init() -> Result<()> {
 #[cfg(feature = "selftest")]
 fn selftest(id: block::DeviceId) -> Result<()> {
     use alloc::vec;
-    let (name, bs, blocks) = block::info(id)
-        .ok_or(Error::missing("ahci selftest: device not registered"))?;
+    let (name, bs, blocks) =
+        block::info(id).ok_or(Error::missing("ahci selftest: device not registered"))?;
     if bs < block::SECTOR_SIZE || blocks < 4 {
         return Err(Error::corrupt("ahci selftest: disk too small"));
     }
@@ -942,7 +952,9 @@ fn selftest(id: block::DeviceId) -> Result<()> {
     let mut back = vec![0u8; bs];
     block::read_blocks(id, last, &mut back)?;
     if back != pattern {
-        return Err(Error::corrupt("ahci selftest: readback mismatch after write"));
+        return Err(Error::corrupt(
+            "ahci selftest: readback mismatch after write",
+        ));
     }
     block::flush(id)?;
     block::write_blocks(id, last, &orig)?;

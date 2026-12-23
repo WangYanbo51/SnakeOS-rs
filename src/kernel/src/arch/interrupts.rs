@@ -31,7 +31,7 @@
 //! `task`. Unhandled vectors are counted (never printed from an ISR) and can
 //! be inspected through `unhandled_irqs` / `last_unhandled_vector`.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::apic;
@@ -191,7 +191,9 @@ pub fn alloc_vector() -> Result<u8> {
             return Ok(VECTOR_BASE + i);
         }
     }
-    Err(Error::exhausted("irq: vector pool exhausted (48..63 all in use)"))
+    Err(Error::exhausted(
+        "irq: vector pool exhausted (48..63 all in use)",
+    ))
 }
 
 /// Return a vector to the pool.
@@ -647,7 +649,6 @@ fn dispatch_pic(vector: u64) {
     }
 }
 
-
 /// Development-only invariants of the interrupt layer: the vector pool and
 /// handler registry are one ownership step (`alloc_vector_with_handler` /
 /// `free_vector_with_handler`), out-of-range and duplicate operations are
@@ -658,7 +659,9 @@ pub fn selftest() -> Result<()> {
 
     let base = vectors_in_use();
     if base != 0 {
-        return Err(Error::corrupt("irq selftest: vector pool not empty before selftest"));
+        return Err(Error::corrupt(
+            "irq selftest: vector pool not empty before selftest",
+        ));
     }
     let mut got = [0u8; VECTOR_COUNT as usize];
     for slot in got.iter_mut() {
@@ -673,11 +676,15 @@ pub fn selftest() -> Result<()> {
         }
     }
     if alloc_vector_with_handler(selftest_handler).is_ok() {
-        return Err(Error::corrupt("irq selftest: exhausted pool still allocated"));
+        return Err(Error::corrupt(
+            "irq selftest: exhausted pool still allocated",
+        ));
     }
     for v in got.iter() {
         if !vector_registered(*v) {
-            return Err(Error::missing("irq selftest: allocated vector has no handler"));
+            return Err(Error::missing(
+                "irq selftest: allocated vector has no handler",
+            ));
         }
     }
     if free_vector_with_handler(VECTOR_BASE - 1).is_ok()
@@ -688,14 +695,20 @@ pub fn selftest() -> Result<()> {
         return Err(Error::corrupt("irq selftest: out-of-range vector accepted"));
     }
     if register_vector(got[0], selftest_handler).is_ok() {
-        return Err(Error::corrupt("irq selftest: duplicate registration accepted"));
+        return Err(Error::corrupt(
+            "irq selftest: duplicate registration accepted",
+        ));
     }
     free_vector_with_handler(got[0])?;
     if vectors_in_use() != VECTOR_COUNT as u32 - 1 {
-        return Err(Error::corrupt("irq selftest: free did not return the vector"));
+        return Err(Error::corrupt(
+            "irq selftest: free did not return the vector",
+        ));
     }
     if vector_registered(got[0]) || free_vector_with_handler(got[0]).is_ok() {
-        return Err(Error::corrupt("irq selftest: double free accepted or handler left behind"));
+        return Err(Error::corrupt(
+            "irq selftest: double free accepted or handler left behind",
+        ));
     }
     for v in got.iter().skip(1) {
         free_vector_with_handler(*v)?;

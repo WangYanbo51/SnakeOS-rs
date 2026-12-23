@@ -5,8 +5,8 @@ use super::*;
 #[cfg(feature = "selftest")]
 mod selftest_impl {
     use super::*;
-    use crate::fs::block;
     use crate::error::Kind;
+    use crate::fs::block;
 
     const SEC: usize = 512;
     const TOTAL: usize = 261;
@@ -259,7 +259,9 @@ mod selftest_impl {
         }
         let st = fs.stat("/hello.txt")?;
         if st.kind != FileKind::File || st.size != HELLO_CONTENT.len() as u64 || st.readonly {
-            return Err(Error::corrupt("fat32 selftest: case-insensitive stat wrong"));
+            return Err(Error::corrupt(
+                "fat32 selftest: case-insensitive stat wrong",
+            ));
         }
         if fs.stat("/")?.kind != FileKind::Directory {
             return Err(Error::corrupt("fat32 selftest: root stat wrong"));
@@ -279,7 +281,9 @@ mod selftest_impl {
             return Err(Error::corrupt("fat32 selftest: offset read mismatch"));
         }
         if fs.read(h, HELLO_CONTENT.len() as u64, &mut buf)? != 0 {
-            return Err(Error::corrupt("fat32 selftest: read past EOF returned data"));
+            return Err(Error::corrupt(
+                "fat32 selftest: read past EOF returned data",
+            ));
         }
         expect_invalid(
             fs.write(h, 0, b"x"),
@@ -290,10 +294,7 @@ mod selftest_impl {
             fs.read(h, 0, &mut buf),
             "fat32 selftest: read on closed handle succeeded",
         )?;
-        expect_missing(
-            fs.close(h),
-            "fat32 selftest: double close succeeded",
-        )?;
+        expect_missing(fs.close(h), "fat32 selftest: double close succeeded")?;
 
         let mut subents = Vec::new();
         let n = fs.readdir("/SUB", &mut subents)?;
@@ -359,11 +360,15 @@ mod selftest_impl {
         }
         let mut back = vec![0u8; 1200];
         if fs.read(h, 0, &mut back)? != 1200 || back != data {
-            return Err(Error::corrupt("fat32 selftest: multi-cluster readback wrong"));
+            return Err(Error::corrupt(
+                "fat32 selftest: multi-cluster readback wrong",
+            ));
         }
         let mut mid = [0u8; 32];
         if fs.read(h, 600, &mut mid)? != 32 || mid[..] != data[600..632] {
-            return Err(Error::corrupt("fat32 selftest: cross-cluster offset read wrong"));
+            return Err(Error::corrupt(
+                "fat32 selftest: cross-cluster offset read wrong",
+            ));
         }
         if fs.write(h, 500, b"ZZZZ")? != 4 {
             return Err(Error::corrupt("fat32 selftest: overwrite write failed"));
@@ -379,17 +384,23 @@ mod selftest_impl {
         }
         let mut g = [0xFFu8; 5];
         if fs.read(hg, 0, &mut g)? != 5 || g != [0, 0, 0, 0, b'z'] {
-            return Err(Error::corrupt("fat32 selftest: sparse write did not zero-fill"));
+            return Err(Error::corrupt(
+                "fat32 selftest: sparse write did not zero-fill",
+            ));
         }
         fs.close(hg)?;
         fs.unlink("/GAP.TXT")?;
         // Truncate clears the chain and the size.
         let ht = fs.open("/TEST.TXT", OpenFlags::WRITE_TRUNCATE)?;
         if fs.stat("/TEST.TXT")?.size != 0 {
-            return Err(Error::corrupt("fat32 selftest: truncate did not clear size"));
+            return Err(Error::corrupt(
+                "fat32 selftest: truncate did not clear size",
+            ));
         }
         if fs.read(ht, 0, &mut back)? != 0 {
-            return Err(Error::corrupt("fat32 selftest: truncated file still readable"));
+            return Err(Error::corrupt(
+                "fat32 selftest: truncated file still readable",
+            ));
         }
         fs.close(ht)?;
         fs.close(h)?;
@@ -399,7 +410,9 @@ mod selftest_impl {
             "fat32 selftest: unlinked file still visible",
         )?;
         if fs.free_clusters() != free_before {
-            return Err(Error::corrupt("fat32 selftest: cluster free count not restored"));
+            return Err(Error::corrupt(
+                "fat32 selftest: cluster free count not restored",
+            ));
         }
         crate::report!("fs.chain", "ok");
         crate::report!("fs.io", "ok");
@@ -446,7 +459,9 @@ mod selftest_impl {
         }
         let mut many = Vec::new();
         if fs.readdir("/MANY", &mut many)? != 18 {
-            return Err(Error::corrupt("fat32 selftest: grown directory readdir wrong"));
+            return Err(Error::corrupt(
+                "fat32 selftest: grown directory readdir wrong",
+            ));
         }
         fs.unlink("/MANY/F0.TXT")?;
         fs.unlink("/MANY/F17.TXT")?;
@@ -489,9 +504,9 @@ mod selftest_impl {
 
 mod disk_impl {
     use super::*;
+    use crate::error::Kind;
     use crate::fs::block;
     use crate::fs::block_cache::BlockCache;
-    use crate::error::Kind;
     use crate::fs::partition::{self, Partition, PartitionSlice};
 
     struct Outcome {
@@ -552,9 +567,8 @@ mod disk_impl {
         let mut rbuf = [0u8; 64];
         let rgot = fs.read(h, 0, &mut rbuf[..README_CONTENT.len()])?;
         fs.close(h)?;
-        let subdir_ok = has_readme
-            && rgot == README_CONTENT.len()
-            && &rbuf[..rgot] == README_CONTENT;
+        let subdir_ok =
+            has_readme && rgot == README_CONTENT.len() && &rbuf[..rgot] == README_CONTENT;
         Ok(ReadCheck {
             label,
             cluster_bytes,
@@ -571,10 +585,7 @@ mod disk_impl {
     /// for instance); those are not test volumes and must be left untouched.
     fn is_fixture<D: BlockDevice>(fs: &mut Fat32<D>) -> bool {
         let mut buf = [0u8; 64];
-        for (name, expect) in [
-            (HELLO_NAME, HELLO_CONTENT),
-            (README_NAME, README_CONTENT),
-        ] {
+        for (name, expect) in [(HELLO_NAME, HELLO_CONTENT), (README_NAME, README_CONTENT)] {
             let h = match fs.open(name, OpenFlags::READ_ONLY) {
                 Ok(h) => h,
                 Err(_) => return false,
@@ -766,24 +777,27 @@ mod disk_impl {
         let mut outcome: Option<Outcome> = None;
         if devices > 0 {
             let first = block::id_at(0);
-            outcome = first.and_then(|id| block::with_device(id, |dev| -> Result<Option<Outcome>> {
-                let table = match partition::probe(dev) {
-                    Ok(t) => t,
-                    Err(e) if e.kind() == Kind::Missing => return Ok(None),
-                    Err(e) => return Err(e),
-                };
-                for part in &table.partitions {
-                    if part.num_blocks < 16 {
-                        continue;
-                    }
-                    if let Some(o) = mount_and_check(&mut *dev, part)? {
-                        return Ok(Some(o));
-                    }
-                }
-                Ok(None)
-            }))
-            .transpose()?
-            .flatten();
+            outcome = first
+                .and_then(|id| {
+                    block::with_device(id, |dev| -> Result<Option<Outcome>> {
+                        let table = match partition::probe(dev) {
+                            Ok(t) => t,
+                            Err(e) if e.kind() == Kind::Missing => return Ok(None),
+                            Err(e) => return Err(e),
+                        };
+                        for part in &table.partitions {
+                            if part.num_blocks < 16 {
+                                continue;
+                            }
+                            if let Some(o) = mount_and_check(&mut *dev, part)? {
+                                return Ok(Some(o));
+                            }
+                        }
+                        Ok(None)
+                    })
+                })
+                .transpose()?
+                .flatten();
         }
         match outcome {
             Some(o) => {
@@ -798,11 +812,7 @@ mod disk_impl {
                     if o.readdir_ok { "ok" } else { "failed" }
                 );
                 crate::report!("fs.hello", "{}", if o.hello_ok { "ok" } else { "failed" });
-                crate::report!(
-                    "fs.subdir",
-                    "{}",
-                    if o.subdir_ok { "ok" } else { "failed" }
-                );
+                crate::report!("fs.subdir", "{}", if o.subdir_ok { "ok" } else { "failed" });
                 crate::report!(
                     "fs.write",
                     "{}",

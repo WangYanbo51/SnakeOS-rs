@@ -81,7 +81,9 @@ pub(super) fn configure_hub_slot(ci: usize, slot_id: u8, hub_ports: u8) -> Resul
         1_000_000,
     )?;
     if comp.code != COMPLETION_SUCCESS {
-        return Err(Error::hardware("xhci: Configure Endpoint (hub slot) command failed"));
+        return Err(Error::hardware(
+            "xhci: Configure Endpoint (hub slot) command failed",
+        ));
     }
     Ok(())
 }
@@ -97,7 +99,11 @@ pub(super) fn hub_port_status_setup(port: u8) -> [u8; 8] {
 pub(super) fn hub_port_feature_setup(set: bool, port: u8, feature: u16) -> [u8; 8] {
     [
         0x23,
-        if set { HUB_REQ_SET_FEATURE } else { HUB_REQ_CLEAR_FEATURE },
+        if set {
+            HUB_REQ_SET_FEATURE
+        } else {
+            HUB_REQ_CLEAR_FEATURE
+        },
         feature as u8,
         (feature >> 8) as u8,
         port,
@@ -121,11 +127,21 @@ pub(super) fn hub_get_port_status(ci: usize, slot_id: u8, port: u8) -> Result<(u
 }
 
 pub(super) fn hub_set_port_feature(ci: usize, slot_id: u8, port: u8, feature: u16) -> Result<()> {
-    control_no_data(ci, slot_id, hub_port_feature_setup(true, port, feature), 200_000)
+    control_no_data(
+        ci,
+        slot_id,
+        hub_port_feature_setup(true, port, feature),
+        200_000,
+    )
 }
 
 pub(super) fn hub_clear_port_feature(ci: usize, slot_id: u8, port: u8, feature: u16) -> Result<()> {
-    control_no_data(ci, slot_id, hub_port_feature_setup(false, port, feature), 200_000)
+    control_no_data(
+        ci,
+        slot_id,
+        hub_port_feature_setup(false, port, feature),
+        200_000,
+    )
 }
 
 /// Bring up a hub-class device and enumerate its downstream ports (USB 2.0
@@ -177,7 +193,11 @@ pub(super) fn enumerate_hub(
             });
         }
         Err(e) => {
-            kprintln!("[usb] hub slot {}: hub descriptor read failed: {}", slot_id, e);
+            kprintln!(
+                "[usb] hub slot {}: hub descriptor read failed: {}",
+                slot_id,
+                e
+            );
             return Ok(EnumOutcome {
                 #[cfg(feature = "selftest")]
                 slot: slot_id,
@@ -202,7 +222,11 @@ pub(super) fn enumerate_hub(
     // Configure the hub, then mark the slot as a hub (Hub bit + Number of
     // Ports) so the controller can use it as a Transaction Translator.
     if let Err(e) = control_no_data(ci, slot_id, set_configuration_setup(cfg_value), 500_000) {
-        kprintln!("[usb] hub slot {}: SET_CONFIGURATION failed: {}", slot_id, e);
+        kprintln!(
+            "[usb] hub slot {}: SET_CONFIGURATION failed: {}",
+            slot_id,
+            e
+        );
         return Ok(EnumOutcome {
             #[cfg(feature = "selftest")]
             slot: slot_id,
@@ -281,7 +305,12 @@ pub(super) fn enumerate_hub(
     for p in 1..=nports {
         // Clear a stale connect change latch before reading the status.
         // Best effort: clearing a stale latch is optional before the status read.
-        crate::error::best_effort(hub_clear_port_feature(ci, slot_id, p, HUB_FEAT_C_CONNECTION));
+        crate::error::best_effort(hub_clear_port_feature(
+            ci,
+            slot_id,
+            p,
+            HUB_FEAT_C_CONNECTION,
+        ));
         let Ok((status, _change)) = hub_get_port_status(ci, slot_id, p) else {
             continue;
         };
@@ -292,7 +321,12 @@ pub(super) fn enumerate_hub(
         // Best effort: clearing a stale latch is optional before the reset.
         crate::error::best_effort(hub_clear_port_feature(ci, slot_id, p, HUB_FEAT_C_RESET));
         if let Err(e) = hub_set_port_feature(ci, slot_id, p, HUB_FEAT_RESET) {
-            kprintln!("[usb] hub slot {} port {}: reset request failed: {}", slot_id, p, e);
+            kprintln!(
+                "[usb] hub slot {} port {}: reset request failed: {}",
+                slot_id,
+                p,
+                e
+            );
             continue;
         }
         let mut last = (status, 0u16);

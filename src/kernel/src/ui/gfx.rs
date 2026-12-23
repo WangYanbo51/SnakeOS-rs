@@ -6,14 +6,13 @@
 //! native pixel layout the firmware selected (BGRX or RGBX) before hitting the
 //! back buffer.
 
-
 use boot_abi::{PixelFormat, VideoConfig};
 
 use crate::arch::paging::phys_to_virt;
 use crate::arch::sync::IrqLock;
+use crate::error::{Error, Result};
 use crate::mm::mem::PhysAllocator;
 use crate::ui::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
-use crate::error::{Error, Result};
 
 const LAST_CHAR: u8 = 126;
 
@@ -75,12 +74,15 @@ impl Gfx {
     /// map. A contiguous run is preferred; when memory is fragmented the
     /// buffer falls back to several smaller contiguous chunks.
     pub fn new(video: &VideoConfig, fb: u64, phys: &mut PhysAllocator) -> Result<Self> {
-        let format = PixelFormat::from_u32(video.format).ok_or(Error::unsupported("unknown pixel format value"))?;
+        let format = PixelFormat::from_u32(video.format)
+            .ok_or(Error::unsupported("unknown pixel format value"))?;
         let swap_rb = match format {
             PixelFormat::Bgr => false,
             PixelFormat::Rgb => true,
             PixelFormat::Bitmask | PixelFormat::BltOnly => {
-                return Err(Error::unsupported("framebuffer is not 32-bit linear RGB/BGR"))
+                return Err(Error::unsupported(
+                    "framebuffer is not 32-bit linear RGB/BGR",
+                ))
             }
         };
         let w = video.width as usize;
@@ -97,7 +99,9 @@ impl Gfx {
             .and_then(|v| v.checked_mul(4))
             .ok_or(Error::invalid("framebuffer size overflow"))?;
         if video.framebuffer_size < needed {
-            return Err(Error::corrupt("framebuffer is smaller than stride * height * 4"));
+            return Err(Error::corrupt(
+                "framebuffer is smaller than stride * height * 4",
+            ));
         }
         let bytes = w
             .checked_mul(h)
@@ -118,7 +122,9 @@ impl Gfx {
                 for seg in &segments[..segment_count] {
                     phys.deallocate(seg.phys, seg.pages);
                 }
-                return Err(Error::exhausted("back buffer needs too many fragmented chunks"));
+                return Err(Error::exhausted(
+                    "back buffer needs too many fragmented chunks",
+                ));
             }
             // Try the whole remainder first, then progressively smaller runs
             // so a single free block still serves as much as possible.
@@ -135,7 +141,9 @@ impl Gfx {
                 for seg in &segments[..segment_count] {
                     phys.deallocate(seg.phys, seg.pages);
                 }
-                return Err(Error::exhausted("not enough conventional memory for the back buffer"));
+                return Err(Error::exhausted(
+                    "not enough conventional memory for the back buffer",
+                ));
             };
             if segment_count == 0 {
                 first_phys = addr;
@@ -438,4 +446,3 @@ unsafe fn copy_row(dst: *mut u32, src: *const u32, words: usize) {
         options(nostack, preserves_flags),
     );
 }
-

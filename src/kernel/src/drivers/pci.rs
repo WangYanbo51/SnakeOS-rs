@@ -12,14 +12,14 @@
 //! the capability list (PM / MSI / PCIe / MSI-X).
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::cpu;
-use crate::mm::heap;
-use crate::kprintln;
 use crate::arch::vmem::{self, MapFlags, MemType};
 use crate::error::{Error, Result};
+use crate::kprintln;
+use crate::mm::heap;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -97,7 +97,6 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
-
     pub fn has_cap(&self, id: u8) -> bool {
         self.caps.iter().any(|c| c.id == id)
     }
@@ -135,8 +134,7 @@ fn ecam_ptr(addr: PciAddr, off: u8) -> Option<*mut u32> {
     if base == 0 {
         return None;
     }
-    let delta =
-        ((addr.dev as u64) << 15) | ((addr.func as u64) << 12) | ((off as u64) & 0xFC);
+    let delta = ((addr.dev as u64) << 15) | ((addr.func as u64) << 12) | ((off as u64) & 0xFC);
     Some((base + delta) as *mut u32)
 }
 
@@ -649,7 +647,9 @@ pub fn selftest(devs: &[PciDevice]) -> Result<()> {
                 return Err(Error::corrupt("pci selftest: ecam/legacy id mismatch"));
             }
             if ((id_ecam & 0xFFFF) as u16) != d.vendor || ((id_ecam >> 16) as u16) != d.device {
-                return Err(Error::corrupt("pci selftest: stored vendor/device mismatch"));
+                return Err(Error::corrupt(
+                    "pci selftest: stored vendor/device mismatch",
+                ));
             }
             let cls_ecam = read32(d.addr, 0x08);
             let cls_legacy = legacy_read32(d.addr, 0x08);
@@ -708,7 +708,9 @@ pub fn selftest(devs: &[PciDevice]) -> Result<()> {
                 if d.bar_sizes[i] != 0 {
                     let size = d.bar_sizes[i];
                     if !size.is_power_of_two() {
-                        return Err(Error::corrupt("pci selftest: 64-bit BAR size not power of two"));
+                        return Err(Error::corrupt(
+                            "pci selftest: 64-bit BAR size not power of two",
+                        ));
                     }
                     if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
                         return Err(Error::corrupt("pci selftest: 64-bit BAR base misaligned"));

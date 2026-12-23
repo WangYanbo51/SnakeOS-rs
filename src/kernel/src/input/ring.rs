@@ -57,7 +57,11 @@ pub(super) static USB_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn push_event(ev: InputEvent) {
     if matches!(
         ev,
-        InputEvent::PointerAbs(_) | InputEvent::Mouse(MouseEvent { source: Source::Usb, .. })
+        InputEvent::PointerAbs(_)
+            | InputEvent::Mouse(MouseEvent {
+                source: Source::Usb,
+                ..
+            })
     ) {
         USB_POINTER_ACTIVE.store(true, Ordering::Relaxed);
     }
@@ -135,4 +139,3 @@ pub(super) fn reset_ring() {
     r.dropped = 0;
     USB_POINTER_ACTIVE.store(false, Ordering::Relaxed);
 }
-

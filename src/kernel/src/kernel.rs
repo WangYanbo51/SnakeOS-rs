@@ -28,9 +28,9 @@ use crate::mm::mem::{MapSummary, PhysAllocator};
 #[cfg(feature = "selftest")]
 use crate::mm::{dma, mem};
 use crate::serial;
-use crate::task::thread;
 #[cfg(feature = "selftest")]
 use crate::task::sync;
+use crate::task::thread;
 #[cfg(feature = "selftest")]
 use crate::task::time;
 use crate::ui;
@@ -118,7 +118,11 @@ impl Kernel {
         report!("mem.loader_bytes", "{}", summary.loader_bytes);
         report!("mem.dropped_regions", "{}", summary.dropped_regions);
         report!("mem.dropped_bytes", "{}", summary.dropped_bytes);
-        report!("mem.largest_contiguous_bytes", "{}", summary.largest_free_bytes);
+        report!(
+            "mem.largest_contiguous_bytes",
+            "{}",
+            summary.largest_free_bytes
+        );
         kprintln!(
             "[kernel] memory map: {} descriptors, {} MiB conventional ({} KiB in {} dropped range(s)), {} KiB loader-owned, largest contiguous block {} KiB",
             summary.descriptors,
@@ -227,7 +231,10 @@ impl Kernel {
             // Only a missing PAT write-combining entry justifies the UC fallback;
             // any other mapping failure is a real error and stops the boot.
             Err(e) if e.kind() == error::Kind::Unsupported => {
-                kprintln!("[kernel] vmem: framebuffer WC mapping unavailable ({}), using UC", e);
+                kprintln!(
+                    "[kernel] vmem: framebuffer WC mapping unavailable ({}), using UC",
+                    e
+                );
                 match vmem::map_mmio(
                     &mut phys,
                     paging.root,

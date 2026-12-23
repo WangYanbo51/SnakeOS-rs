@@ -247,7 +247,10 @@ pub(super) enum HidSetup {
     /// interface is a boot HID interface (subclass 1) switched to report
     /// protocol so a secondary pointer collection can be read; false for
     /// generic subclass-0 interfaces.
-    Map { map: Box<HidReportMap>, boot_iface: bool },
+    Map {
+        map: Box<HidReportMap>,
+        boot_iface: bool,
+    },
 }
 
 /// TRB transfer length for one report: one or more whole packets of
@@ -286,7 +289,12 @@ pub(super) fn setup_hid_endpoint(
         }
     };
     if need_config {
-        control_no_data(ci, slot_id, set_configuration_setup(info.config_value), 500_000)?;
+        control_no_data(
+            ci,
+            slot_id,
+            set_configuration_setup(info.config_value),
+            500_000,
+        )?;
         if let Ok(handle) = ctrl(ci) {
             let mut guard = handle.lock();
             if let Some(d) = guard.devices.iter_mut().find(|d| d.slot_id == slot_id) {
@@ -461,8 +469,7 @@ pub(super) fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result
             ep_dci,
             reset.code
         );
-        let stop =
-            send_command_ep(ci, slot_id, ep_dci, 0, 0, 0, TRB_STOP_ENDPOINT, 1_000_000)?;
+        let stop = send_command_ep(ci, slot_id, ep_dci, 0, 0, 0, TRB_STOP_ENDPOINT, 1_000_000)?;
         if stop.code != COMPLETION_SUCCESS && stop.code != COMPLETION_CONTEXT_STATE {
             kprintln!(
                 "[usb] HID ep slot {} dci {} stop completion code {}",
@@ -490,7 +497,9 @@ pub(super) fn recover_hid_endpoint(ci: usize, slot_id: u8, ep_dci: u8) -> Result
             ep_dci,
             comp.code
         );
-        return Err(Error::hardware("xhci: Set TR Dequeue Pointer command failed"));
+        return Err(Error::hardware(
+            "xhci: Set TR Dequeue Pointer command failed",
+        ));
     }
     let handle = ctrl(ci)?;
     let mut guard = handle.lock();

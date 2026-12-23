@@ -132,7 +132,10 @@ impl Error {
         if len > 0 {
             len = self.push_str(len, "; ");
         }
-        let mut writer = ContextWriter { buf: &mut self.ctx, len };
+        let mut writer = ContextWriter {
+            buf: &mut self.ctx,
+            len,
+        };
         // Infallible: `ContextWriter::write_str` truncates and returns `Ok`.
         let _ = writer.write_fmt(args);
         self.ctx_len = writer.len as u8;
@@ -142,7 +145,11 @@ impl Error {
     /// Attach a static or borrowed string as dynamic context.
     pub fn context_str(mut self, text: &str) -> Self {
         let len = self.ctx_len as usize;
-        let len = if len > 0 { self.push_str(len, "; ") } else { len };
+        let len = if len > 0 {
+            self.push_str(len, "; ")
+        } else {
+            len
+        };
         let len = self.push_str(len, text);
         self.ctx_len = len as u8;
         self
@@ -204,7 +211,13 @@ impl fmt::Display for Error {
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.ctx_len > 0 {
-            write!(f, "{:?}({:?}, {:?})", self.kind, self.detail, self.context_text())
+            write!(
+                f,
+                "{:?}({:?}, {:?})",
+                self.kind,
+                self.detail,
+                self.context_text()
+            )
         } else {
             write!(f, "{:?}({:?})", self.kind, self.detail)
         }

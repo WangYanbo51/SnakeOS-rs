@@ -56,7 +56,6 @@ pub(super) const CR4_PCIDE: u64 = 1 << 17;
 pub(super) const CR4_SMEP: u64 = 1 << 20;
 pub(super) const CR4_SMAP: u64 = 1 << 21;
 
-
 pub fn read_cr0() -> u64 {
     let value: u64;
     // SAFETY: CR0 is readable in ring 0.

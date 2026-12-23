@@ -35,15 +35,15 @@ mod probe;
 
 #[allow(unused_imports)]
 pub use crash::exception_handler;
+#[cfg(feature = "selftest")]
+#[allow(unused_imports)]
+pub use features::{clac, stac};
 #[allow(unused_imports)]
 pub use features::{
     enable_pcid, features, init_features, pat_supported, pat_wc_enabled, pcid_enabled,
     pcid_supported, set_pat_wc, set_smap, set_smep, smap_enabled, smap_supported, smep_enabled,
     smep_supported, FeatureSet,
 };
-#[cfg(feature = "selftest")]
-#[allow(unused_imports)]
-pub use features::{clac, stac};
 #[allow(unused_imports)]
 pub use idt::ExceptionFrame;
 #[allow(unused_imports)]

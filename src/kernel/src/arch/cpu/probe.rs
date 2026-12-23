@@ -37,13 +37,13 @@ global_asm!(
 );
 #[cfg(feature = "selftest")]
 extern "C" {
-#[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
     fn probe_write_asm(addr: u64) -> u64;
-#[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
     fn probe_write_recover();
-#[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
     fn probe_exec_asm(addr: u64) -> u64;
-#[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
     fn probe_exec_recover();
 }
 // ---------------------------------------------------------------------------

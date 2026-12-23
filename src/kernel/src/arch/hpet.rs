@@ -6,9 +6,9 @@
 //! enabled in non-legacy-replacement mode and serves as a high-resolution
 //! monotonic reference.
 
+use crate::error::{Error, Result};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::error::{Error, Result};
 
 const REG_CAPABILITIES: u64 = 0x000;
 const REG_GENERAL_CONFIG: u64 = 0x010;

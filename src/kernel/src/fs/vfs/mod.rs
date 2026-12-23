@@ -255,12 +255,18 @@ impl MountTable {
     #[allow(dead_code)]
     pub fn lookup(&mut self, path: &str) -> Result<FileStat> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
-        self.mounts[i].fs.lookup(&rel).map_err(|e| with_path(e, path))
+        self.mounts[i]
+            .fs
+            .lookup(&rel)
+            .map_err(|e| with_path(e, path))
     }
 
     pub fn open(&mut self, path: &str, flags: OpenFlags) -> Result<FileHandle> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
-        let mut handle = self.mounts[i].fs.open(&rel, flags).map_err(|e| with_path(e, path))?;
+        let mut handle = self.mounts[i]
+            .fs
+            .open(&rel, flags)
+            .map_err(|e| with_path(e, path))?;
         handle.mount = self.mounts[i].id;
         Ok(handle)
     }
@@ -293,7 +299,10 @@ impl MountTable {
     pub fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
         let mut out = Vec::new();
-        self.mounts[i].fs.readdir(&rel, &mut out).map_err(|e| with_path(e, path))?;
+        self.mounts[i]
+            .fs
+            .readdir(&rel, &mut out)
+            .map_err(|e| with_path(e, path))?;
         Ok(out)
     }
 
@@ -306,13 +315,19 @@ impl MountTable {
     #[allow(dead_code)]
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
-        self.mounts[i].fs.mkdir(&rel).map_err(|e| with_path(e, path))
+        self.mounts[i]
+            .fs
+            .mkdir(&rel)
+            .map_err(|e| with_path(e, path))
     }
 
     #[allow(dead_code)]
     pub fn unlink(&mut self, path: &str) -> Result<()> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
-        self.mounts[i].fs.unlink(&rel).map_err(|e| with_path(e, path))
+        self.mounts[i]
+            .fs
+            .unlink(&rel)
+            .map_err(|e| with_path(e, path))
     }
 
     /// Flush the filesystem mounted with `id` (writes back dirty blocks).

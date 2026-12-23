@@ -43,9 +43,9 @@ use crate::fs::block::{self, BlockDevice};
 use crate::fs::block_cache::BlockCache;
 use crate::fs::fat32::Fat32;
 use crate::fs::partition;
-use crate::fs::vfs::{MountTable, OpenFlags};
 #[cfg(feature = "selftest")]
 use crate::fs::vfs::{DirEntry, FileStat};
+use crate::fs::vfs::{MountTable, OpenFlags};
 use crate::task::sync::Mutex;
 
 /// Whether this build may write to the mounted volume.

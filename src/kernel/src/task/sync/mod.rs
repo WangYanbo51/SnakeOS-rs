@@ -29,12 +29,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::cpu;
 use crate::arch::sync::{IrqLock, IrqLockGuard};
 #[cfg(feature = "selftest")]
+use crate::error::{Error, Result};
+#[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::task::thread::{self, WaitQueue};
 #[cfg(feature = "selftest")]
 use crate::task::time;
-#[cfg(feature = "selftest")]
-use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
 // Stats (status screen + self-test)
@@ -330,10 +330,6 @@ impl<T> Drop for MutexGuard<'_, T> {
     }
 }
 
-
-
-
-
 #[cfg(feature = "selftest")]
 mod semaphore;
 #[cfg(feature = "selftest")]
@@ -342,8 +338,6 @@ pub use semaphore::Semaphore;
 mod completion;
 #[cfg(feature = "selftest")]
 pub use completion::Completion;
-
-
 
 #[cfg(feature = "selftest")]
 mod selftest;

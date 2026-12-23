@@ -184,7 +184,11 @@ pub fn init(acpi: &AcpiInfo) -> Result<ApicInfo> {
     // register. Shifting unconditionally would read 0 for every x2APIC ID
     // below 2^24 and send all IOAPIC / MSI interrupts to the wrong LAPIC.
     let raw_id = lapic_read(REG_ID);
-    let lapic_id = if x2 { raw_id as u8 } else { (raw_id >> 24) as u8 };
+    let lapic_id = if x2 {
+        raw_id as u8
+    } else {
+        (raw_id >> 24) as u8
+    };
     LAPIC_ID.store(lapic_id as u32, Ordering::Relaxed);
 
     // IOAPIC: learn the number of redirection entries and mask them all.
@@ -296,7 +300,9 @@ pub fn start_periodic_timer(acpi: &AcpiInfo, hz: u64) -> Result<TimerInfo> {
         let elapsed = hpet::counter().wrapping_sub(start);
         lapic_write(REG_TIMER_INIT, 0);
         if cur == 0 || cur == 0xFFFF_FFFF {
-            return Err(Error::hardware("LAPIC timer did not count (HPET calibration)"));
+            return Err(Error::hardware(
+                "LAPIC timer did not count (HPET calibration)",
+            ));
         }
         counts = 0xFFFF_FFFF - cur as u64;
         measured_us = ((elapsed as u128 * hpet::period_fs() as u128) / 1_000_000_000u128) as u64;
@@ -328,13 +334,17 @@ pub fn start_periodic_timer(acpi: &AcpiInfo, hz: u64) -> Result<TimerInfo> {
         let cur = lapic_read(REG_TIMER_CURRENT);
         lapic_write(REG_TIMER_INIT, 0);
         if cur == 0 || cur == 0xFFFF_FFFF {
-            return Err(Error::hardware("LAPIC timer did not count (PM timer calibration)"));
+            return Err(Error::hardware(
+                "LAPIC timer did not count (PM timer calibration)",
+            ));
         }
         counts = 0xFFFF_FFFF - cur as u64;
         measured_us = ((elapsed as u128 * 1_000_000u128) / PM_HZ as u128) as u64;
         source = "PM timer";
     } else {
-        return Err(Error::missing("no calibration clock (neither HPET nor PM timer)"));
+        return Err(Error::missing(
+            "no calibration clock (neither HPET nor PM timer)",
+        ));
     }
 
     let counts_per_ms = ((counts as u128 * 1000u128) / measured_us.max(1) as u128) as u32;

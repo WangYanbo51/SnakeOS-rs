@@ -26,16 +26,16 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mm::heap;
 use crate::arch::cpu;
 use crate::arch::interrupts;
-use crate::kprintln;
+use crate::arch::vmem::{self, MapFlags, MemType};
 use crate::drivers::pci::{self, PciAddr, PciDevice};
+use crate::error::{Error, Result};
+use crate::kprintln;
+use crate::mm::heap;
 use crate::task::sync::SpinLock;
 use crate::task::thread;
 use crate::task::time;
-use crate::arch::vmem::{self, MapFlags, MemType};
-use crate::error::{Error, Result};
 
 /// One mapped MMIO BAR window.
 #[derive(Clone, Copy)]
@@ -209,7 +209,14 @@ pub fn stats() -> DeviceStats {
 /// probe and `Err(probe_error)` when the probe failed (state becomes `Failed`).
 fn bind_device(dev: &mut Device, drivers: &[Driver]) -> Result<Option<&'static str>> {
     for drv in drivers {
-        if matches(drv.rule, dev.vendor, dev.device, dev.class, dev.subclass, dev.prog_if) {
+        if matches(
+            drv.rule,
+            dev.vendor,
+            dev.device,
+            dev.class,
+            dev.subclass,
+            dev.prog_if,
+        ) {
             dev.driver = Some(drv.name);
             match (drv.probe)(dev) {
                 Ok(()) => {
@@ -266,13 +273,7 @@ pub fn class_name(class: u8, subclass: u8) -> &'static str {
 /// Map one MMIO BAR into the vmem MMIO window (UC, RW, NX).
 fn map_bar(root: u64, phys: u64, len: u64) -> Result<u64> {
     match heap::with_phys(|p| {
-        vmem::map_mmio(
-            p,
-            root,
-            phys,
-            len,
-            MapFlags::new(MemType::Uc).write(true),
-        )
+        vmem::map_mmio(p, root, phys, len, MapFlags::new(MemType::Uc).write(true))
     }) {
         Some(Ok(va)) => Ok(va),
         Some(Err(e)) => Err(e),
@@ -429,10 +430,7 @@ pub fn with_driver_data<T: 'static, R>(index: usize, f: impl FnOnce(&T) -> R) ->
 }
 
 /// Mutable variant of [`with_driver_data`] (same locking contract).
-pub fn with_driver_data_mut<T: 'static, R>(
-    index: usize,
-    f: impl FnOnce(&mut T) -> R,
-) -> Option<R> {
+pub fn with_driver_data_mut<T: 'static, R>(index: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
     let mut devs = DEVICES.lock();
     devs.get_mut(index)?.driver_data_mut::<T>().map(f)
 }
@@ -601,200 +599,295 @@ mod selftests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-static PROBE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static PROBE_CALLS: AtomicU32 = AtomicU32::new(0);
 
-fn selftest_probe_ok(dev: &mut Device) -> Result<()> {
-    PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
-    dev.vector = Some(interrupts::VECTOR_BASE);
-    Ok(())
-}
-
-fn selftest_probe_fail(_dev: &mut Device) -> Result<()> {
-    Err(Error::hardware("probe failed on purpose"))
-}
-
-fn fake_device(vendor: u16, device: u16, class: u8, subclass: u8) -> Device {
-    Device {
-        pci: PciAddr::new(0, 0, 0),
-        vendor,
-        device,
-        class,
-        subclass,
-        prog_if: 0,
-        name: class_name(class, subclass),
-        driver: None,
-        mmio: Vec::new(),
-        io: Vec::new(),
-        vector: None,
-        state: DeviceState::Unbound,
-        driver_data: None,
-    }
-}
-
-/// Self-test: match rules, probe binding, timeout helpers, the vector
-/// registry contract (via `interrupts`) and the sanity of distributed BAR
-/// resources. Only compiled when the `selftest` feature is enabled.
-pub fn selftest() -> Result<()> {
-    let base_in_use = interrupts::vectors_in_use();
-
-    // ---- 1. match rules and probe binding ---------------------------------
-    if !matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1001, 0x01, 0x00, 0x00) {
-        return Err(Error::corrupt("device selftest: exact match missed"));
-    }
-    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x1AF4, 0x1002, 0x01, 0x00, 0x00) {
-        return Err(Error::corrupt("device selftest: exact match accepted wrong device"));
-    }
-    if matches(MatchRule::VendorDevice(0x1AF4, 0x1001), 0x8086, 0x1001, 0x01, 0x00, 0x00) {
-        return Err(Error::corrupt("device selftest: exact match accepted wrong vendor"));
-    }
-    if !matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x06, 0x01) {
-        return Err(Error::corrupt("device selftest: class wildcard missed"));
-    }
-    if matches(MatchRule::Class(0x01, 0x06), 0x8086, 0x2922, 0x01, 0x05, 0x01) {
-        return Err(Error::corrupt("device selftest: class wildcard accepted wrong subclass"));
-    }
-    if !matches(MatchRule::ClassProgIf(0x0C, 0x03, 0x30), 0x1B36, 0x000D, 0x0C, 0x03, 0x30) {
-        return Err(Error::corrupt("device selftest: class+prog_if rule missed"));
-    }
-    if matches(MatchRule::ClassProgIf(0x0C, 0x03, 0x30), 0x8086, 0x293A, 0x0C, 0x03, 0x20) {
-        return Err(Error::corrupt("device selftest: class+prog_if rule accepted wrong prog_if"));
+    fn selftest_probe_ok(dev: &mut Device) -> Result<()> {
+        PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
+        dev.vector = Some(interrupts::VECTOR_BASE);
+        Ok(())
     }
 
-    let drivers = [
-        Driver {
-            name: "virtio-test",
-            rule: MatchRule::VendorDevice(0x1AF4, 0x1001),
-            probe: selftest_probe_ok,
-        },
-        Driver {
-            name: "storage-test",
-            rule: MatchRule::Class(0x01, 0x06),
-            probe: selftest_probe_fail,
-        },
-    ];
-
-    let mut a = fake_device(0x1AF4, 0x1001, 0x01, 0x00);
-    let mut b = fake_device(0x1234, 0x5678, 0x02, 0x00);
-    let mut c = fake_device(0x8086, 0x2922, 0x01, 0x06);
-    let before = PROBE_CALLS.load(Ordering::Relaxed);
-
-    match bind_device(&mut a, &drivers)? {
-        Some("virtio-test") => {}
-        _ => return Err(Error::corrupt("device selftest: exact driver did not bind")),
-    }
-    if a.state != DeviceState::Bound || a.driver != Some("virtio-test") {
-        return Err(Error::corrupt("device selftest: bound state wrong"));
-    }
-    if a.vector != Some(interrupts::VECTOR_BASE) {
-        return Err(Error::corrupt("device selftest: probe did not run on device"));
-    }
-    if bind_device(&mut b, &drivers)?.is_some() || b.state != DeviceState::Unbound {
-        return Err(Error::corrupt("device selftest: unknown device got bound"));
-    }
-    if bind_device(&mut c, &drivers).is_ok() || c.state != DeviceState::Failed {
-        return Err(Error::corrupt("device selftest: failing probe not reported"));
-    }
-    if c.driver != Some("storage-test") {
-        return Err(Error::corrupt("device selftest: class driver not recorded on failure"));
-    }
-    if PROBE_CALLS.load(Ordering::Relaxed) != before + 1 {
-        return Err(Error::corrupt("device selftest: probe ran unexpected number of times"));
+    fn selftest_probe_fail(_dev: &mut Device) -> Result<()> {
+        Err(Error::hardware("probe failed on purpose"))
     }
 
-    // ---- 3. timeout helpers ----------------------------------------------
-    if !wait_until(10_000, || true) {
-        return Err(Error::corrupt("device selftest: wait_until immediate condition failed"));
-    }
-    if wait_until(0, || false) {
-        return Err(Error::timeout("device selftest: wait_until zero timeout succeeded"));
-    }
-    if poll_until(0, || false) {
-        return Err(Error::timeout("device selftest: poll_until zero timeout succeeded"));
-    }
-    let mut calls = 0u32;
-    if !poll_until(100, || {
-        calls += 1;
-        calls >= 3
-    }) {
-        return Err(Error::corrupt("device selftest: poll_until never saw the condition"));
-    }
-    if calls < 3 {
-        return Err(Error::corrupt("device selftest: poll_until condition calls wrong"));
-    }
-    let before_us = time::uptime_us();
-    if poll_until(4, || false) {
-        return Err(Error::timeout("device selftest: poll_until timeout returned true"));
-    }
-    if time::uptime_us().saturating_sub(before_us) < 3_000 {
-        return Err(Error::timeout("device selftest: poll_until returned before timeout"));
-    }
-
-    // ---- 3. distributed resources are mapped as expected -----------------
-    let root = *ROOT.lock();
-    let devs = DEVICES.lock();
-    let mut total_res = 0usize;
-    for d in devs.iter() {
-        for m in d.mmio.iter() {
-            total_res += 1;
-            if m.len == 0 || !m.len.is_power_of_two() {
-                return Err(Error::corrupt("device selftest: MMIO region length not power of two"));
-            }
-            if m.va == 0 {
-                return Err(Error::missing("device selftest: MMIO region has no VA"));
-            }
-            let Some(q) = vmem::query(root, m.va) else {
-                return Err(Error::missing("device selftest: MMIO region not mapped"));
-            };
-            if q.paddr != (m.phys & !0xFFF) {
-                return Err(Error::corrupt("device selftest: MMIO mapping points at wrong phys"));
-            }
-            if q.mem != Some(MemType::Uc) || !q.write || q.exec || q.user {
-                return Err(Error::corrupt("device selftest: MMIO mapping flags wrong (want UC RW NX)"));
-            }
-        }
-        for io in d.io.iter() {
-            total_res += 1;
-            if io.bar >= 6 {
-                return Err(Error::corrupt("device selftest: IO region has bad BAR index"));
-            }
-            if io.len == 0 || !io.len.is_power_of_two() {
-                return Err(Error::corrupt("device selftest: IO region length not power of two"));
-            }
-            if (io.base as u64) + (io.len as u64) > 0x1_0000 {
-                return Err(Error::corrupt("device selftest: IO region outside 64K port space"));
-            }
+    fn fake_device(vendor: u16, device: u16, class: u8, subclass: u8) -> Device {
+        Device {
+            pci: PciAddr::new(0, 0, 0),
+            vendor,
+            device,
+            class,
+            subclass,
+            prog_if: 0,
+            name: class_name(class, subclass),
+            driver: None,
+            mmio: Vec::new(),
+            io: Vec::new(),
+            vector: None,
+            state: DeviceState::Unbound,
+            driver_data: None,
         }
     }
-    if total_res == 0 {
-        return Err(Error::corrupt("device selftest: no BAR resources distributed"));
-    }
-    if interrupts::vectors_in_use() != base_in_use {
-        return Err(Error::corrupt("device selftest: vector usage changed during selftest"));
-    }
-    let mut total = 0usize;
-    let mut mmio = 0usize;
-    let mut io = 0usize;
-    let mut bound = 0usize;
-    for d in devs.iter() {
-        total += 1;
-        mmio += d.mmio.len();
-        io += d.io.len();
-        if d.state == DeviceState::Bound {
-            bound += 1;
-        }
-    }
-    drop(devs);
 
-    kprintln!(
-        "[kernel] device: model ok (match rules, probe binding, timeout helper, resources)"
-    );
-    crate::report!("device.total", "{}", total);
-    crate::report!("device.mmio", "{}", mmio);
-    crate::report!("device.io", "{}", io);
-    crate::report!("device.bound", "{}", bound);
-    crate::report!("device.selftest", "ok");
-    Ok(())
-}
+    /// Self-test: match rules, probe binding, timeout helpers, the vector
+    /// registry contract (via `interrupts`) and the sanity of distributed BAR
+    /// resources. Only compiled when the `selftest` feature is enabled.
+    pub fn selftest() -> Result<()> {
+        let base_in_use = interrupts::vectors_in_use();
+
+        // ---- 1. match rules and probe binding ---------------------------------
+        if !matches(
+            MatchRule::VendorDevice(0x1AF4, 0x1001),
+            0x1AF4,
+            0x1001,
+            0x01,
+            0x00,
+            0x00,
+        ) {
+            return Err(Error::corrupt("device selftest: exact match missed"));
+        }
+        if matches(
+            MatchRule::VendorDevice(0x1AF4, 0x1001),
+            0x1AF4,
+            0x1002,
+            0x01,
+            0x00,
+            0x00,
+        ) {
+            return Err(Error::corrupt(
+                "device selftest: exact match accepted wrong device",
+            ));
+        }
+        if matches(
+            MatchRule::VendorDevice(0x1AF4, 0x1001),
+            0x8086,
+            0x1001,
+            0x01,
+            0x00,
+            0x00,
+        ) {
+            return Err(Error::corrupt(
+                "device selftest: exact match accepted wrong vendor",
+            ));
+        }
+        if !matches(
+            MatchRule::Class(0x01, 0x06),
+            0x8086,
+            0x2922,
+            0x01,
+            0x06,
+            0x01,
+        ) {
+            return Err(Error::corrupt("device selftest: class wildcard missed"));
+        }
+        if matches(
+            MatchRule::Class(0x01, 0x06),
+            0x8086,
+            0x2922,
+            0x01,
+            0x05,
+            0x01,
+        ) {
+            return Err(Error::corrupt(
+                "device selftest: class wildcard accepted wrong subclass",
+            ));
+        }
+        if !matches(
+            MatchRule::ClassProgIf(0x0C, 0x03, 0x30),
+            0x1B36,
+            0x000D,
+            0x0C,
+            0x03,
+            0x30,
+        ) {
+            return Err(Error::corrupt("device selftest: class+prog_if rule missed"));
+        }
+        if matches(
+            MatchRule::ClassProgIf(0x0C, 0x03, 0x30),
+            0x8086,
+            0x293A,
+            0x0C,
+            0x03,
+            0x20,
+        ) {
+            return Err(Error::corrupt(
+                "device selftest: class+prog_if rule accepted wrong prog_if",
+            ));
+        }
+
+        let drivers = [
+            Driver {
+                name: "virtio-test",
+                rule: MatchRule::VendorDevice(0x1AF4, 0x1001),
+                probe: selftest_probe_ok,
+            },
+            Driver {
+                name: "storage-test",
+                rule: MatchRule::Class(0x01, 0x06),
+                probe: selftest_probe_fail,
+            },
+        ];
+
+        let mut a = fake_device(0x1AF4, 0x1001, 0x01, 0x00);
+        let mut b = fake_device(0x1234, 0x5678, 0x02, 0x00);
+        let mut c = fake_device(0x8086, 0x2922, 0x01, 0x06);
+        let before = PROBE_CALLS.load(Ordering::Relaxed);
+
+        match bind_device(&mut a, &drivers)? {
+            Some("virtio-test") => {}
+            _ => return Err(Error::corrupt("device selftest: exact driver did not bind")),
+        }
+        if a.state != DeviceState::Bound || a.driver != Some("virtio-test") {
+            return Err(Error::corrupt("device selftest: bound state wrong"));
+        }
+        if a.vector != Some(interrupts::VECTOR_BASE) {
+            return Err(Error::corrupt(
+                "device selftest: probe did not run on device",
+            ));
+        }
+        if bind_device(&mut b, &drivers)?.is_some() || b.state != DeviceState::Unbound {
+            return Err(Error::corrupt("device selftest: unknown device got bound"));
+        }
+        if bind_device(&mut c, &drivers).is_ok() || c.state != DeviceState::Failed {
+            return Err(Error::corrupt(
+                "device selftest: failing probe not reported",
+            ));
+        }
+        if c.driver != Some("storage-test") {
+            return Err(Error::corrupt(
+                "device selftest: class driver not recorded on failure",
+            ));
+        }
+        if PROBE_CALLS.load(Ordering::Relaxed) != before + 1 {
+            return Err(Error::corrupt(
+                "device selftest: probe ran unexpected number of times",
+            ));
+        }
+
+        // ---- 3. timeout helpers ----------------------------------------------
+        if !wait_until(10_000, || true) {
+            return Err(Error::corrupt(
+                "device selftest: wait_until immediate condition failed",
+            ));
+        }
+        if wait_until(0, || false) {
+            return Err(Error::timeout(
+                "device selftest: wait_until zero timeout succeeded",
+            ));
+        }
+        if poll_until(0, || false) {
+            return Err(Error::timeout(
+                "device selftest: poll_until zero timeout succeeded",
+            ));
+        }
+        let mut calls = 0u32;
+        if !poll_until(100, || {
+            calls += 1;
+            calls >= 3
+        }) {
+            return Err(Error::corrupt(
+                "device selftest: poll_until never saw the condition",
+            ));
+        }
+        if calls < 3 {
+            return Err(Error::corrupt(
+                "device selftest: poll_until condition calls wrong",
+            ));
+        }
+        let before_us = time::uptime_us();
+        if poll_until(4, || false) {
+            return Err(Error::timeout(
+                "device selftest: poll_until timeout returned true",
+            ));
+        }
+        if time::uptime_us().saturating_sub(before_us) < 3_000 {
+            return Err(Error::timeout(
+                "device selftest: poll_until returned before timeout",
+            ));
+        }
+
+        // ---- 3. distributed resources are mapped as expected -----------------
+        let root = *ROOT.lock();
+        let devs = DEVICES.lock();
+        let mut total_res = 0usize;
+        for d in devs.iter() {
+            for m in d.mmio.iter() {
+                total_res += 1;
+                if m.len == 0 || !m.len.is_power_of_two() {
+                    return Err(Error::corrupt(
+                        "device selftest: MMIO region length not power of two",
+                    ));
+                }
+                if m.va == 0 {
+                    return Err(Error::missing("device selftest: MMIO region has no VA"));
+                }
+                let Some(q) = vmem::query(root, m.va) else {
+                    return Err(Error::missing("device selftest: MMIO region not mapped"));
+                };
+                if q.paddr != (m.phys & !0xFFF) {
+                    return Err(Error::corrupt(
+                        "device selftest: MMIO mapping points at wrong phys",
+                    ));
+                }
+                if q.mem != Some(MemType::Uc) || !q.write || q.exec || q.user {
+                    return Err(Error::corrupt(
+                        "device selftest: MMIO mapping flags wrong (want UC RW NX)",
+                    ));
+                }
+            }
+            for io in d.io.iter() {
+                total_res += 1;
+                if io.bar >= 6 {
+                    return Err(Error::corrupt(
+                        "device selftest: IO region has bad BAR index",
+                    ));
+                }
+                if io.len == 0 || !io.len.is_power_of_two() {
+                    return Err(Error::corrupt(
+                        "device selftest: IO region length not power of two",
+                    ));
+                }
+                if (io.base as u64) + (io.len as u64) > 0x1_0000 {
+                    return Err(Error::corrupt(
+                        "device selftest: IO region outside 64K port space",
+                    ));
+                }
+            }
+        }
+        if total_res == 0 {
+            return Err(Error::corrupt(
+                "device selftest: no BAR resources distributed",
+            ));
+        }
+        if interrupts::vectors_in_use() != base_in_use {
+            return Err(Error::corrupt(
+                "device selftest: vector usage changed during selftest",
+            ));
+        }
+        let mut total = 0usize;
+        let mut mmio = 0usize;
+        let mut io = 0usize;
+        let mut bound = 0usize;
+        for d in devs.iter() {
+            total += 1;
+            mmio += d.mmio.len();
+            io += d.io.len();
+            if d.state == DeviceState::Bound {
+                bound += 1;
+            }
+        }
+        drop(devs);
+
+        kprintln!(
+            "[kernel] device: model ok (match rules, probe binding, timeout helper, resources)"
+        );
+        crate::report!("device.total", "{}", total);
+        crate::report!("device.mmio", "{}", mmio);
+        crate::report!("device.io", "{}", io);
+        crate::report!("device.bound", "{}", bound);
+        crate::report!("device.selftest", "ok");
+        Ok(())
+    }
 }
 
 #[cfg(feature = "selftest")]

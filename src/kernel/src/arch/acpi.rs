@@ -19,8 +19,8 @@ use boot_abi::PAGE_SIZE;
 use crate::arch::cpu;
 use crate::arch::hpet;
 use crate::arch::paging::{self, PageAlloc};
-use crate::kprintln;
 use crate::error::{Error, Result};
+use crate::kprintln;
 
 const MAX_ISO: usize = 16;
 const MAX_TABLES: usize = 64;
@@ -191,7 +191,9 @@ unsafe fn checksum_ok(addr: u64, len: usize) -> bool {
 }
 
 fn map_range(phys: &mut dyn PageAlloc, root: u64, addr: u64, len: u64) -> Result<()> {
-    let end = addr.checked_add(len).ok_or(Error::corrupt("ACPI table address overflow"))?;
+    let end = addr
+        .checked_add(len)
+        .ok_or(Error::corrupt("ACPI table address overflow"))?;
     paging::map_extra(phys, root, addr, end, false)?;
     Ok(())
 }
@@ -386,8 +388,12 @@ fn parse_s5_bytes(bytes: &[u8]) -> Option<(u8, u8)> {
                 continue;
             }
             let mut j = i + 2;
-            let Some(a) = parse_aml_int(bytes, &mut j) else { continue };
-            let Some(b) = parse_aml_int(bytes, &mut j) else { continue };
+            let Some(a) = parse_aml_int(bytes, &mut j) else {
+                continue;
+            };
+            let Some(b) = parse_aml_int(bytes, &mut j) else {
+                continue;
+            };
             if j > end || a > 7 || b > 7 {
                 continue;
             }
@@ -410,8 +416,12 @@ fn parse_s5_bytes(bytes: &[u8]) -> Option<(u8, u8)> {
             continue;
         }
         let mut j = body_start + 1;
-        let Some(a) = parse_aml_int(bytes, &mut j) else { continue };
-        let Some(b) = parse_aml_int(bytes, &mut j) else { continue };
+        let Some(a) = parse_aml_int(bytes, &mut j) else {
+            continue;
+        };
+        let Some(b) = parse_aml_int(bytes, &mut j) else {
+            continue;
+        };
         if j > end || a > 7 || b > 7 {
             continue;
         }
@@ -499,16 +509,26 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
             let len = rd32(rsdp_addr, 20) as u64;
             if (36..=4096).contains(&len) {
                 if map_range(phys, root, rsdp_addr, len).is_err() {
-                    kprintln!("[kernel] acpi: cannot map extended RSDP at {:#x}", rsdp_addr);
+                    kprintln!(
+                        "[kernel] acpi: cannot map extended RSDP at {:#x}",
+                        rsdp_addr
+                    );
                     return;
                 }
                 if !checksum_ok(rsdp_addr, len as usize) {
-                    kprintln!("[kernel] acpi: bad RSDP extended checksum at {:#x}", rsdp_addr);
+                    kprintln!(
+                        "[kernel] acpi: bad RSDP extended checksum at {:#x}",
+                        rsdp_addr
+                    );
                     return;
                 }
                 xsdt_addr = rd64(rsdp_addr, 24);
             } else {
-                kprintln!("[kernel] acpi: RSDP v{} has invalid length {}", revision, len);
+                kprintln!(
+                    "[kernel] acpi: RSDP v{} has invalid length {}",
+                    revision,
+                    len
+                );
                 return;
             }
         }
@@ -527,7 +547,11 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
     }
     let want_sig: &[u8] = if use_xsdt { b"XSDT" } else { b"RSDT" };
     if map_range(phys, root, sdt_addr, 36).is_err() {
-        kprintln!("[kernel] acpi: cannot map {} at {:#x}", if use_xsdt { "XSDT" } else { "RSDT" }, sdt_addr);
+        kprintln!(
+            "[kernel] acpi: cannot map {} at {:#x}",
+            if use_xsdt { "XSDT" } else { "RSDT" },
+            sdt_addr
+        );
         return;
     }
     let sdt_len = unsafe {
@@ -542,7 +566,10 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
         return;
     }
     if map_range(phys, root, sdt_addr, sdt_len).is_err() {
-        kprintln!("[kernel] acpi: cannot map RSDT/XSDT body at {:#x}", sdt_addr);
+        kprintln!(
+            "[kernel] acpi: cannot map RSDT/XSDT body at {:#x}",
+            sdt_addr
+        );
         return;
     }
     let sdt_ok = unsafe { checksum_ok(sdt_addr, sdt_len as usize) };
@@ -582,18 +609,29 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
         // SAFETY: table header is mapped.
         let tlen = unsafe { rd32(ent_addr, 4) as u64 };
         if !(36..=MAX_TABLE_LEN).contains(&tlen) {
-            kprintln!("[kernel] acpi: table at {:#x} has invalid length {}, skipped", ent_addr, tlen);
+            kprintln!(
+                "[kernel] acpi: table at {:#x} has invalid length {}, skipped",
+                ent_addr,
+                tlen
+            );
             skipped += 1;
             continue;
         }
         if map_range(phys, root, ent_addr, tlen).is_err() {
-            kprintln!("[kernel] acpi: cannot map table body at {:#x} ({} bytes), skipped", ent_addr, tlen);
+            kprintln!(
+                "[kernel] acpi: cannot map table body at {:#x} ({} bytes), skipped",
+                ent_addr,
+                tlen
+            );
             skipped += 1;
             continue;
         }
         let checksum_ok_table = unsafe { checksum_ok(ent_addr, tlen as usize) };
         if !checksum_ok_table {
-            kprintln!("[kernel] acpi: table at {:#x} bad checksum, skipped", ent_addr);
+            kprintln!(
+                "[kernel] acpi: table at {:#x} bad checksum, skipped",
+                ent_addr
+            );
             skipped += 1;
             continue;
         }
@@ -621,18 +659,21 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
     }
     info.tables_parsed = parsed;
     if skipped != 0 {
-        kprintln!("[kernel] acpi: {} table entr(y/ies) skipped, {} parsed", skipped, parsed);
+        kprintln!(
+            "[kernel] acpi: {} table entr(y/ies) skipped, {} parsed",
+            skipped,
+            parsed
+        );
     }
 
     // DSDT is pointed to by FADT, not listed in the RSDT/XSDT.
     if dsdt_addr != 0 {
-        let header_ok = map_range(phys, root, dsdt_addr, 36).is_ok()
-            && unsafe { sig_eq(dsdt_addr, b"DSDT") };
+        let header_ok =
+            map_range(phys, root, dsdt_addr, 36).is_ok() && unsafe { sig_eq(dsdt_addr, b"DSDT") };
         if header_ok {
             // SAFETY: DSDT header is mapped.
             let len = unsafe { rd32(dsdt_addr, 4) as u64 };
-            if (36..=MAX_TABLE_LEN).contains(&len)
-                && map_range(phys, root, dsdt_addr, len).is_ok()
+            if (36..=MAX_TABLE_LEN).contains(&len) && map_range(phys, root, dsdt_addr, len).is_ok()
             {
                 info.has_dsdt = true;
                 parse_s5(info, dsdt_addr, len);
@@ -789,53 +830,81 @@ pub fn selftest(info: &AcpiInfo) -> Result<()> {
         return Ok(());
     }
     if i.table_count == 0 || i.tables_parsed == 0 {
-        return Err(Error::corrupt("acpi selftest: RSDP present but no table parsed"));
+        return Err(Error::corrupt(
+            "acpi selftest: RSDP present but no table parsed",
+        ));
     }
     if i.tables_parsed > i.table_count {
-        return Err(Error::corrupt("acpi selftest: parsed more tables than listed"));
+        return Err(Error::corrupt(
+            "acpi selftest: parsed more tables than listed",
+        ));
     }
     if i.has_madt {
         if i.cpu_count == 0 {
             return Err(Error::missing("acpi selftest: MADT lists no enabled CPUs"));
         }
         if i.lapic_base == 0 || i.ioapic_addr == 0 {
-            return Err(Error::missing("acpi selftest: MADT missing LAPIC/IOAPIC address"));
+            return Err(Error::missing(
+                "acpi selftest: MADT missing LAPIC/IOAPIC address",
+            ));
         }
         if !i.apic_mmio_ready {
-            return Err(Error::corrupt("acpi selftest: MADT present but APIC MMIO windows not ready"));
+            return Err(Error::corrupt(
+                "acpi selftest: MADT present but APIC MMIO windows not ready",
+            ));
         }
     }
     if i.has_mcfg && i.mcfg_segments == 0 {
         return Err(Error::missing("acpi selftest: MCFG lists no segments"));
     }
     if i.has_hpet && (!hpet::available() || hpet::period_fs() == 0) {
-        return Err(Error::missing("acpi selftest: HPET table present but counter not initialized"));
+        return Err(Error::missing(
+            "acpi selftest: HPET table present but counter not initialized",
+        ));
     }
     // _S5_ parser: valid Name package decodes; decoys are rejected.
     // 08 5F 53 35 5F 12 06 02 0A 05 0A 00 -> Name(_S5_, Package(2){5, 0})
-    let good = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    let good = [
+        0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00,
+    ];
     if parse_s5_bytes(&good) != Some((5, 0)) {
-        return Err(Error::corrupt("acpi selftest: _S5_ parser rejected a valid package"));
+        return Err(Error::corrupt(
+            "acpi selftest: _S5_ parser rejected a valid package",
+        ));
     }
     // Not preceded by NameOp (e.g. inside a string/buffer): rejected.
-    let no_op = [0x00, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    let no_op = [
+        0x00, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00,
+    ];
     if parse_s5_bytes(&no_op).is_some() {
-        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a non-Name match"));
+        return Err(Error::corrupt(
+            "acpi selftest: _S5_ parser accepted a non-Name match",
+        ));
     }
     // Longer name segment (_S5_X): rejected.
-    let longer = [0x08, b'_', b'S', b'5', b'_', b'X', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    let longer = [
+        0x08, b'_', b'S', b'5', b'_', b'X', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00,
+    ];
     if parse_s5_bytes(&longer).is_some() {
-        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a longer name"));
+        return Err(Error::corrupt(
+            "acpi selftest: _S5_ parser accepted a longer name",
+        ));
     }
     // Package length overruns the table: rejected.
     let truncated = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x3F, 0x02, 0x0A, 0x05];
     if parse_s5_bytes(&truncated).is_some() {
-        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a truncated package"));
+        return Err(Error::corrupt(
+            "acpi selftest: _S5_ parser accepted a truncated package",
+        ));
     }
     // Element count != 2: rejected.
-    let wrong_count = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x03, 0x0A, 0x05, 0x0A, 0x00];
+    let wrong_count = [
+        0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x03, 0x0A, 0x05, 0x0A, 0x00,
+    ];
     if parse_s5_bytes(&wrong_count).is_some() {
-        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a wrong element count"));
+        return Err(Error::corrupt(
+            "acpi selftest: _S5_ parser accepted a wrong element count",
+        ));
     }
     crate::report!("acpi.selftest", "ok");
     Ok(())

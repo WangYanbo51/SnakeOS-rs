@@ -199,7 +199,9 @@ pub(super) fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16
         kbd,
         mouse
     );
-    (devices, hid, kbd, mouse, kbd_ep, kbd_mps, mouse_ep, mouse_mps)
+    (
+        devices, hid, kbd, mouse, kbd_ep, kbd_mps, mouse_ep, mouse_mps,
+    )
 }
 
 /// Parse a configuration descriptor blob and collect boot HID interfaces
@@ -232,8 +234,7 @@ pub(super) fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
                     let protocol = buf[off + 7];
                     let boot = class == HID_CLASS
                         && subclass == HID_SUBCLASS_BOOT
-                        && (protocol == HID_PROTOCOL_KEYBOARD
-                            || protocol == HID_PROTOCOL_MOUSE);
+                        && (protocol == HID_PROTOCOL_KEYBOARD || protocol == HID_PROTOCOL_MOUSE);
                     current = if boot {
                         Some((iface, protocol, false, 0))
                     } else if class == HID_CLASS {
@@ -254,41 +255,40 @@ pub(super) fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
             }
             DESC_ENDPOINT if blen >= 7 => {
                 if let Some((iface, protocol, generic, report_len)) = current {
-                        let addr = buf[off + 2];
-                        let attr = buf[off + 3];
-                        let mps =
-                            ((buf[off + 4] as u16) | ((buf[off + 5] as u16) << 8)) & 0x07FF;
-                        let interval = buf[off + 6];
-                        if addr & 0x80 != 0 && attr & 0x03 == 0x03 {
-                            let ep_num = addr & 0x0F;
-                            let (kbd, mouse) = if generic {
-                                (false, false)
-                            } else {
-                                (
-                                    protocol == HID_PROTOCOL_KEYBOARD,
-                                    protocol == HID_PROTOCOL_MOUSE,
-                                )
-                            };
-                            hids.push(HidInterface {
-                                slot_id,
-                                config_value,
-                                interface: iface,
-                                protocol,
-                                generic,
-                                kbd,
-                                mouse,
-                                ep_addr: addr,
-                                ep_dci: ep_num * 2 + 1,
-                                mps,
-                                interval,
-                                report_len,
-                            });
-                            // Keep `current` open: a HID interface may declare
-                            // more than one Interrupt IN endpoint (composite
-                            // keyboard+mouse interfaces on gaming devices put
-                            // the keyboard and pointer collections on separate
-                            // endpoints). Every one of them is configured.
-                        }
+                    let addr = buf[off + 2];
+                    let attr = buf[off + 3];
+                    let mps = ((buf[off + 4] as u16) | ((buf[off + 5] as u16) << 8)) & 0x07FF;
+                    let interval = buf[off + 6];
+                    if addr & 0x80 != 0 && attr & 0x03 == 0x03 {
+                        let ep_num = addr & 0x0F;
+                        let (kbd, mouse) = if generic {
+                            (false, false)
+                        } else {
+                            (
+                                protocol == HID_PROTOCOL_KEYBOARD,
+                                protocol == HID_PROTOCOL_MOUSE,
+                            )
+                        };
+                        hids.push(HidInterface {
+                            slot_id,
+                            config_value,
+                            interface: iface,
+                            protocol,
+                            generic,
+                            kbd,
+                            mouse,
+                            ep_addr: addr,
+                            ep_dci: ep_num * 2 + 1,
+                            mps,
+                            interval,
+                            report_len,
+                        });
+                        // Keep `current` open: a HID interface may declare
+                        // more than one Interrupt IN endpoint (composite
+                        // keyboard+mouse interfaces on gaming devices put
+                        // the keyboard and pointer collections on separate
+                        // endpoints). Every one of them is configured.
+                    }
                 }
             }
             _ => {}

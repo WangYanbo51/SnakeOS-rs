@@ -29,12 +29,12 @@ use crate::fs::block::{self, BlockDevice};
 use crate::kprintln;
 use crate::task::sync::Mutex;
 
-pub use snake_logic::partition::{Partition, PartitionKind, PartitionTable, Scheme, SECTOR_SIZE};
 #[cfg(feature = "selftest")]
 pub use snake_logic::partition::{
     crc32, GPT_BASIC_DATA, MBR_ENTRY_OFFSET, MBR_ENTRY_SIZE, MBR_TYPE_FAT32_LBA,
     MBR_TYPE_GPT_PROTECTIVE,
 };
+pub use snake_logic::partition::{Partition, PartitionKind, PartitionTable, Scheme, SECTOR_SIZE};
 
 /// Maximum EBR chain depth walked for logical partitions.
 const MAX_EBR_CHAIN: usize = 32;
@@ -99,7 +99,8 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
                 if dev.read_blocks(ebr_lba, &mut ebr).is_err() || !mbr_has_signature(&ebr) {
                     break;
                 }
-                let logical = mbr_entry(&ebr, 0).ok_or(Error::corrupt("partition: sector too small"))?;
+                let logical =
+                    mbr_entry(&ebr, 0).ok_or(Error::corrupt("partition: sector too small"))?;
                 if logical.ptype != 0 && logical.num_blocks != 0 {
                     // The first EBR entry's start is relative to the EBR
                     // itself; the second entry's start is relative to the
@@ -125,7 +126,8 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
                         ),
                     }
                 }
-                let next = mbr_entry(&ebr, 1).ok_or(Error::corrupt("partition: sector too small"))?;
+                let next =
+                    mbr_entry(&ebr, 1).ok_or(Error::corrupt("partition: sector too small"))?;
                 if next.ptype == 0 || next.start_lba == 0 {
                     break;
                 }
@@ -556,14 +558,21 @@ mod selftest_impl {
             return Err(Error::corrupt("partition selftest: MBR FAT32 entry wrong"));
         }
         let p2 = &table.partitions[1];
-        if p2.kind != PartitionKind::Other || p2.bootable || p2.start_lba != 8192 || p2.num_blocks != 1024 {
+        if p2.kind != PartitionKind::Other
+            || p2.bootable
+            || p2.start_lba != 8192
+            || p2.num_blocks != 1024
+        {
             return Err(Error::corrupt("partition selftest: MBR second entry wrong"));
         }
 
         // Partition slice: LBA translation + bounds.
         {
             let mut slice = PartitionSlice::new(&mut disk, p1)?;
-            if slice.start_lba() != 2048 || slice.num_blocks() != 4096 || slice.block_size() != SECTOR_SIZE {
+            if slice.start_lba() != 2048
+                || slice.num_blocks() != 4096
+                || slice.block_size() != SECTOR_SIZE
+            {
                 return Err(Error::corrupt("partition selftest: slice geometry wrong"));
             }
             let mut out = [0u8; SECTOR_SIZE];
@@ -574,18 +583,26 @@ mod selftest_impl {
             let mut back = [0u8; SECTOR_SIZE];
             slice.read_blocks(0, &mut back)?;
             if back != out {
-                return Err(Error::corrupt("partition selftest: slice readback mismatch"));
+                return Err(Error::corrupt(
+                    "partition selftest: slice readback mismatch",
+                ));
             }
             if slice.read_blocks(4096, &mut back).is_ok() {
-                return Err(Error::corrupt("partition selftest: slice read past end accepted"));
+                return Err(Error::corrupt(
+                    "partition selftest: slice read past end accepted",
+                ));
             }
             if slice.write_blocks(4095, &[0u8; SECTOR_SIZE * 2]).is_ok() {
-                return Err(Error::corrupt("partition selftest: slice write past end accepted"));
+                return Err(Error::corrupt(
+                    "partition selftest: slice write past end accepted",
+                ));
             }
         }
         // The write landed at parent LBA 2048 and nowhere else.
         if disk.sector_mut(2048)[0] != 0x3C || disk.sector_mut(2047)[0] != 0 {
-            return Err(Error::corrupt("partition selftest: slice offset translation wrong"));
+            return Err(Error::corrupt(
+                "partition selftest: slice offset translation wrong",
+            ));
         }
 
         // Broken MBR cases: missing signature, entry past end.
@@ -593,7 +610,11 @@ mod selftest_impl {
         bad.sector_mut(0)[510] = 0;
         match probe(&mut bad) {
             Err(e) if e.kind() == Kind::Missing => {}
-            _ => return Err(Error::corrupt("partition selftest: missing signature not rejected")),
+            _ => {
+                return Err(Error::corrupt(
+                    "partition selftest: missing signature not rejected",
+                ))
+            }
         }
         // Out-of-range entry: skipped with a log line, the remaining valid
         // entries still parse.
@@ -684,7 +705,9 @@ mod selftest_impl {
             || g1.num_blocks != 8192
             || g1.name != "SNAKEOS"
         {
-            return Err(Error::corrupt("partition selftest: GPT basic-data entry wrong"));
+            return Err(Error::corrupt(
+                "partition selftest: GPT basic-data entry wrong",
+            ));
         }
         let g2 = &table.partitions[1];
         if g2.kind != PartitionKind::Other || g2.start_lba != 12288 || g2.num_blocks != 1024 {
@@ -699,7 +722,9 @@ mod selftest_impl {
             let mut back = [0u8; SECTOR_SIZE];
             slice.read_blocks(7, &mut back)?;
             if back != out {
-                return Err(Error::corrupt("partition selftest: GPT slice readback mismatch"));
+                return Err(Error::corrupt(
+                    "partition selftest: GPT slice readback mismatch",
+                ));
             }
         }
         if gpt.sector_mut(2048 + 7)[0] != 0x5A {
@@ -710,18 +735,24 @@ mod selftest_impl {
         let mut bad = build_gpt_disk();
         bad.sector_mut(1)[16] ^= 0xFF;
         if probe(&mut bad).is_ok() {
-            return Err(Error::corrupt("partition selftest: bad GPT header CRC accepted"));
+            return Err(Error::corrupt(
+                "partition selftest: bad GPT header CRC accepted",
+            ));
         }
         let mut bad = build_gpt_disk();
         bad.sector_mut(2)[40] ^= 0x01;
         if probe(&mut bad).is_ok() {
-            return Err(Error::corrupt("partition selftest: bad GPT entries CRC accepted"));
+            return Err(Error::corrupt(
+                "partition selftest: bad GPT entries CRC accepted",
+            ));
         }
         // Protective MBR without a valid GPT header.
         let mut bad = build_gpt_disk();
         bad.sector_mut(1)[0] = 0;
         if probe(&mut bad).is_ok() {
-            return Err(Error::corrupt("partition selftest: missing GPT header accepted"));
+            return Err(Error::corrupt(
+                "partition selftest: missing GPT header accepted",
+            ));
         }
 
         kprintln!(

@@ -103,7 +103,11 @@ pub extern "C" fn exception_handler(frame: *mut ExceptionFrame) {
         crash_str(" at cr2=");
         crash_hex(cr2);
         crash_str(" (");
-        crash_str(if p { "protection violation" } else { "non-present page" });
+        crash_str(if p {
+            "protection violation"
+        } else {
+            "non-present page"
+        });
         crash_str(") rip=");
         crash_hex(f.rip);
         crash_str(" err=");

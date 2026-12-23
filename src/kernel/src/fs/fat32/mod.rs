@@ -28,13 +28,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::fs::block::BlockDevice;
 use crate::error::{Error, Result};
+use crate::fs::block::BlockDevice;
 use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
 use snake_logic::fat::{
-    decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, rd16, rd32,
-    set_entry_cluster, set_entry_size, wr16, wr32, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_LFN,
-    ATTR_READ_ONLY, ATTR_VOLUME_ID, FAT_BAD, FAT_EOC,
+    decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, rd16, rd32, set_entry_cluster,
+    set_entry_size, wr16, wr32, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_LFN, ATTR_READ_ONLY,
+    ATTR_VOLUME_ID, FAT_BAD, FAT_EOC,
 };
 
 /// Test volume contents shared with `tools/mkfat.py` (keep in sync; verified
@@ -237,7 +237,11 @@ impl<D: BlockDevice> Fat32<D> {
             }
         }
         self.free_count = free;
-        self.next_free = if first_free == 0 { total + 2 } else { first_free };
+        self.next_free = if first_free == 0 {
+            total + 2
+        } else {
+            first_free
+        };
         Ok(())
     }
 
@@ -282,32 +286,55 @@ impl<D: BlockDevice> Fat32<D> {
 
     fn cluster_lba(&self, cluster: u32) -> Result<u32> {
         if cluster < 2 || cluster >= self.cluster_count + 2 {
-            return Err(Error::corrupt("fat32: cluster out of range")
-                .context(core::format_args!("cluster {} count {}", cluster, self.cluster_count)));
+            return Err(
+                Error::corrupt("fat32: cluster out of range").context(core::format_args!(
+                    "cluster {} count {}",
+                    cluster,
+                    self.cluster_count
+                )),
+            );
         }
         Ok(self.data_start_lba + (cluster - 2) * self.sectors_per_cluster)
     }
 
     fn read_cluster(&mut self, cluster: u32, buf: &mut [u8]) -> Result<()> {
         if buf.len() != self.cluster_bytes as usize {
-            return Err(Error::internal("fat32: cluster buffer size mismatch")
-                .context(core::format_args!("len {} cluster_bytes {}", buf.len(), self.cluster_bytes)));
+            return Err(
+                Error::internal("fat32: cluster buffer size mismatch").context(core::format_args!(
+                    "len {} cluster_bytes {}",
+                    buf.len(),
+                    self.cluster_bytes
+                )),
+            );
         }
         let lba = self.cluster_lba(cluster)?;
-        self.dev
-            .read_blocks(lba as u64, buf)
-            .map_err(|e| e.context(core::format_args!("fat32 read cluster {} lba {}", cluster, lba)))
+        self.dev.read_blocks(lba as u64, buf).map_err(|e| {
+            e.context(core::format_args!(
+                "fat32 read cluster {} lba {}",
+                cluster,
+                lba
+            ))
+        })
     }
 
     fn write_cluster(&mut self, cluster: u32, buf: &[u8]) -> Result<()> {
         if buf.len() != self.cluster_bytes as usize {
-            return Err(Error::internal("fat32: cluster buffer size mismatch")
-                .context(core::format_args!("len {} cluster_bytes {}", buf.len(), self.cluster_bytes)));
+            return Err(
+                Error::internal("fat32: cluster buffer size mismatch").context(core::format_args!(
+                    "len {} cluster_bytes {}",
+                    buf.len(),
+                    self.cluster_bytes
+                )),
+            );
         }
         let lba = self.cluster_lba(cluster)?;
-        self.dev
-            .write_blocks(lba as u64, buf)
-            .map_err(|e| e.context(core::format_args!("fat32 write cluster {} lba {}", cluster, lba)))
+        self.dev.write_blocks(lba as u64, buf).map_err(|e| {
+            e.context(core::format_args!(
+                "fat32 write cluster {} lba {}",
+                cluster,
+                lba
+            ))
+        })
     }
 
     fn fat_entry_location(&self, cluster: u32, copy: u32) -> Result<(u32, usize)> {
@@ -363,8 +390,9 @@ impl<D: BlockDevice> Fat32<D> {
                 break;
             }
             if next == FAT_BAD || next == 0 {
-                return Err(Error::corrupt("fat32: bad cluster in chain")
-                    .context(core::format_args!("first {} cluster {} next {:#x}", first, c, next)));
+                return Err(Error::corrupt("fat32: bad cluster in chain").context(
+                    core::format_args!("first {} cluster {} next {:#x}", first, c, next),
+                ));
             }
             c = next;
         }
@@ -381,12 +409,16 @@ impl<D: BlockDevice> Fat32<D> {
         while i < idx {
             let next = self.read_fat(c)?;
             if is_eoc(next) {
-                return Err(Error::corrupt("fat32: chain shorter than expected")
-                    .context(core::format_args!("first {} want idx {} at {}", first, idx, i)));
+                return Err(
+                    Error::corrupt("fat32: chain shorter than expected").context(
+                        core::format_args!("first {} want idx {} at {}", first, idx, i),
+                    ),
+                );
             }
             if next == FAT_BAD || next < 2 || next >= self.cluster_count + 2 {
-                return Err(Error::corrupt("fat32: bad cluster in chain")
-                    .context(core::format_args!("first {} cluster {} next {:#x}", first, c, next)));
+                return Err(Error::corrupt("fat32: bad cluster in chain").context(
+                    core::format_args!("first {} cluster {} next {:#x}", first, c, next),
+                ));
             }
             c = next;
             i += 1;
@@ -411,7 +443,11 @@ impl<D: BlockDevice> Fat32<D> {
         };
         let mut found = None;
         for pass in 0..2 {
-            let (from, to) = if pass == 0 { (start, total + 2) } else { (2, start) };
+            let (from, to) = if pass == 0 {
+                (start, total + 2)
+            } else {
+                (2, start)
+            };
             for c in from..to {
                 if self.read_fat(c)? == 0 {
                     found = Some(c);
@@ -493,11 +529,7 @@ impl<D: BlockDevice> Fat32<D> {
     /// Read a live (non-deleted, non-LFN, non-volume-label) directory entry.
     fn read_live_entry(&mut self, slot: Slot) -> Result<[u8; 32]> {
         let e = self.read_slot(slot)?;
-        if e[0] == 0x00
-            || e[0] == 0xE5
-            || e[11] == ATTR_LFN
-            || e[11] & ATTR_VOLUME_ID != 0
-        {
+        if e[0] == 0x00 || e[0] == 0xE5 || e[11] == ATTR_LFN || e[11] & ATTR_VOLUME_ID != 0 {
             return Err(Error::missing("fat32: file was removed"));
         }
         Ok(e)
@@ -519,7 +551,13 @@ impl<D: BlockDevice> Fat32<D> {
                 if e[0] == 0x00 {
                     return Ok(out);
                 }
-                out.push((Slot { cluster: c, offset: off }, e));
+                out.push((
+                    Slot {
+                        cluster: c,
+                        offset: off,
+                    },
+                    e,
+                ));
             }
         }
         Ok(out)
@@ -624,11 +662,7 @@ impl<D: BlockDevice> Fat32<D> {
         };
         let entries = self.dir_entries_raw(dir_cluster)?;
         for (slot, e) in entries {
-            if e[0] == 0xE5
-                || e[0] == 0x00
-                || e[11] == ATTR_LFN
-                || e[11] & ATTR_VOLUME_ID != 0
-            {
+            if e[0] == 0xE5 || e[0] == 0x00 || e[11] == ATTR_LFN || e[11] & ATTR_VOLUME_ID != 0 {
                 continue;
             }
             let mut base = [b' '; 8];
@@ -986,7 +1020,11 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         wr16(&mut dotdot, 24, date);
         set_entry_cluster(
             &mut dotdot,
-            if parent == self.root_cluster { 0 } else { parent },
+            if parent == self.root_cluster {
+                0
+            } else {
+                parent
+            },
         );
         buf[0..32].copy_from_slice(&dot);
         buf[32..64].copy_from_slice(&dotdot);

@@ -8,12 +8,12 @@ mod selftest_impl {
     use alloc::collections::BTreeMap;
     use alloc::format;
 
-    use crate::fs::block_cache::BlockCache;
     use crate::error::Kind;
-    use crate::kprintln;
+    use crate::fs::block_cache::BlockCache;
     use crate::fs::partition::{
         self, build_gpt_disk, build_mbr_disk, PartitionKind, PartitionSlice, Scheme,
     };
+    use crate::kprintln;
 
     const MOCK_MAGIC: &[u8; 16] = b"SNAKEOSMOCKFS\0\0\0";
     const MOCK_MAX_FILE: u64 = 1 << 20;
@@ -401,10 +401,7 @@ mod selftest_impl {
             table.read(h, 0, &mut buf),
             "vfs selftest: read on closed handle succeeded",
         )?;
-        expect_missing(
-            table.close(h),
-            "vfs selftest: double close succeeded",
-        )?;
+        expect_missing(table.close(h), "vfs selftest: double close succeeded")?;
 
         // Access-mode enforcement and truncate.
         let hw = table.open("/dir/hello.txt", OpenFlags::WRITE_ONLY)?;
@@ -462,9 +459,7 @@ mod selftest_impl {
         table.write(hc, 0, b"new")?;
         table.close(hc)?;
         if table.stat("/dir/hello.txt")?.size != 3 {
-            return Err(Error::corrupt(
-                "vfs selftest: create+truncate size wrong",
-            ));
+            return Err(Error::corrupt("vfs selftest: create+truncate size wrong"));
         }
         table.unlink("/dir/hello.txt")?;
 
@@ -551,7 +546,9 @@ mod selftest_impl {
         ro_fs.write(hg, 4, b"z")?;
         let mut gbuf = [0xFFu8; 5];
         if ro_fs.read(hg, 0, &mut gbuf)? != 5 || gbuf != [0, 0, 0, 0, b'z'] {
-            return Err(Error::corrupt("vfs selftest: sparse write did not zero-fill"));
+            return Err(Error::corrupt(
+                "vfs selftest: sparse write did not zero-fill",
+            ));
         }
         ro_fs.close(hg)?;
         expect_invalid(

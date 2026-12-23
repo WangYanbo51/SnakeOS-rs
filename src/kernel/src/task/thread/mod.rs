@@ -53,13 +53,13 @@ use alloc::vec::Vec;
 use boot_abi::PAGE_SIZE;
 
 use crate::arch::cpu;
-use crate::arch::sync::IrqLock;
-use crate::mm::heap;
-use crate::kprintln;
 use crate::arch::paging;
-use crate::task::time;
+use crate::arch::sync::IrqLock;
 use crate::arch::vmem;
 use crate::error::{Error, Result};
+use crate::kprintln;
+use crate::mm::heap;
+use crate::task::time;
 
 /// Kernel stack size per thread (vmem-mapped, 8 pages).
 pub const STACK_SIZE: usize = 32 * 1024;
@@ -469,8 +469,8 @@ pub fn init(root: u64) -> Result<()> {
     // SAFETY: single-threaded boot with IF=0; the closure never switches.
     with_sched(|s| unsafe {
         (*s).root = root;
-        let (stack, slot, stack_phys) = alloc_stack(s)
-            .ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
+        let (stack, slot, stack_phys) =
+            alloc_stack(s).ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
         let idle_tcb = make_tcb(2, stack, slot, stack_phys, idle_entry, true);
         (*idle_tcb).state = State::Ready;
         (*s).current = main_tcb;

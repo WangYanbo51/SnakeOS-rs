@@ -192,95 +192,95 @@ pub(crate) fn dump_input() {
         let guard = handle.lock();
         let c = &*guard;
         // Live root-port state of this controller: shows a connected port
-            // that never produced a device (e.g. a device behind a hub or a
-            // port whose reset failed).
-            let mut ports: Vec<String> = Vec::new();
-            for p in 0..c.max_ports {
-                let sc = read32(c.op, OP_PORTSC + (p as u64) * 0x10);
-                let mut s = String::new();
-                if sc & PORTSC_CCS != 0 {
-                    let _ = write!(
-                        s,
-                        "p{}=C{}{}/s{}/l{}",
-                        p + 1,
-                        if sc & PORTSC_PED != 0 { 'E' } else { '-' },
-                        if sc & PORTSC_PP != 0 { 'P' } else { '-' },
-                        (sc >> PORTSC_SPEED_SHIFT) & 0xF,
-                        (sc >> PORTSC_PLS_SHIFT) & 0xF
-                    );
-                } else {
-                    let _ = write!(s, "p{}=---", p + 1);
-                }
-                ports.push(s);
+        // that never produced a device (e.g. a device behind a hub or a
+        // port whose reset failed).
+        let mut ports: Vec<String> = Vec::new();
+        for p in 0..c.max_ports {
+            let sc = read32(c.op, OP_PORTSC + (p as u64) * 0x10);
+            let mut s = String::new();
+            if sc & PORTSC_CCS != 0 {
+                let _ = write!(
+                    s,
+                    "p{}=C{}{}/s{}/l{}",
+                    p + 1,
+                    if sc & PORTSC_PED != 0 { 'E' } else { '-' },
+                    if sc & PORTSC_PP != 0 { 'P' } else { '-' },
+                    (sc >> PORTSC_SPEED_SHIFT) & 0xF,
+                    (sc >> PORTSC_PLS_SHIFT) & 0xF
+                );
+            } else {
+                let _ = write!(s, "p{}=---", p + 1);
             }
-            xhci_ports.push((ci, c.max_ports, ports));
-            for h in c.hubs.iter() {
-                hubs.push((ci, h.slot_id, h.ports, h.connected.clone()));
-            }
-            for d in c.devices.iter() {
-                devs.push(DevDiag {
-                    ctrl: ci,
-                    slot_id: d.slot_id,
-                    vendor: d.vendor,
-                    product: d.product,
-                    class: d.dev_class,
-                    subclass: d.dev_subclass,
-                    protocol: d.dev_protocol,
-                    name: d.product_name.clone(),
-                    hub_slot: d.path.hub_slot,
-                    hub_port: d.path.hub_port,
-                    cfg: cfg_summary(&d.cfg_desc),
-                });
-            }
-            for sk in c.skipped_hid.iter() {
-                skips.push(SkipDiag {
-                    ctrl: sk.ctrl,
-                    slot_id: sk.slot_id,
-                    interface: sk.interface,
-                    ep_addr: sk.ep_addr,
-                    mps: sk.mps,
-                    interval: sk.interval,
-                    report_len: sk.report_len,
-                    desc: sk.desc.clone(),
-                    reason: sk.reason.clone(),
-                });
-            }
-            for ep in c.endpoints.iter() {
-                let (kind, map, layouts) = match &ep.decoder {
-                    HidDecoder::Keyboard(_) => ("boot-kbd", None, Vec::new()),
-                    HidDecoder::BootMouse(_) => ("boot-mouse", None, Vec::new()),
-                    HidDecoder::Map(m) => {
-                        let mut ls = Vec::new();
-                        for i in 0..m.map_len() {
-                            if let Some(l) = m.map_get(i) {
-                                ls.push(layout_text(l));
-                            }
+            ports.push(s);
+        }
+        xhci_ports.push((ci, c.max_ports, ports));
+        for h in c.hubs.iter() {
+            hubs.push((ci, h.slot_id, h.ports, h.connected.clone()));
+        }
+        for d in c.devices.iter() {
+            devs.push(DevDiag {
+                ctrl: ci,
+                slot_id: d.slot_id,
+                vendor: d.vendor,
+                product: d.product,
+                class: d.dev_class,
+                subclass: d.dev_subclass,
+                protocol: d.dev_protocol,
+                name: d.product_name.clone(),
+                hub_slot: d.path.hub_slot,
+                hub_port: d.path.hub_port,
+                cfg: cfg_summary(&d.cfg_desc),
+            });
+        }
+        for sk in c.skipped_hid.iter() {
+            skips.push(SkipDiag {
+                ctrl: sk.ctrl,
+                slot_id: sk.slot_id,
+                interface: sk.interface,
+                ep_addr: sk.ep_addr,
+                mps: sk.mps,
+                interval: sk.interval,
+                report_len: sk.report_len,
+                desc: sk.desc.clone(),
+                reason: sk.reason.clone(),
+            });
+        }
+        for ep in c.endpoints.iter() {
+            let (kind, map, layouts) = match &ep.decoder {
+                HidDecoder::Keyboard(_) => ("boot-kbd", None, Vec::new()),
+                HidDecoder::BootMouse(_) => ("boot-mouse", None, Vec::new()),
+                HidDecoder::Map(m) => {
+                    let mut ls = Vec::new();
+                    for i in 0..m.map_len() {
+                        if let Some(l) = m.map_get(i) {
+                            ls.push(layout_text(l));
                         }
-                        ("map", Some(m.summary()), ls)
                     }
-                };
-                list.push(EpDiag {
-                    ctrl: ci,
-                    slot_id: ep.slot_id,
-                    interface: ep.interface,
-                    ep_addr: ep.ep_addr,
-                    ep_dci: ep.ep_dci,
-                    mps: ep.mps,
-                    interval: ep.interval,
-                    trb_len: ep.trb_len(),
-                    kbd: ep.kbd,
-                    mouse: ep.mouse,
-                    kind,
-                    map,
-                    layouts,
-                    desc: ep.desc_buf[..ep.desc_len as usize].to_vec(),
-                    desc_declared: ep.desc_declared,
-                    reports: ep.report_count,
-                    ptr_reports: ep.ptr_reports,
-                    id_counts: ep.id_counts,
-                    errors: ep.errors,
-                });
-            }
+                    ("map", Some(m.summary()), ls)
+                }
+            };
+            list.push(EpDiag {
+                ctrl: ci,
+                slot_id: ep.slot_id,
+                interface: ep.interface,
+                ep_addr: ep.ep_addr,
+                ep_dci: ep.ep_dci,
+                mps: ep.mps,
+                interval: ep.interval,
+                trb_len: ep.trb_len(),
+                kbd: ep.kbd,
+                mouse: ep.mouse,
+                kind,
+                map,
+                layouts,
+                desc: ep.desc_buf[..ep.desc_len as usize].to_vec(),
+                desc_declared: ep.desc_declared,
+                reports: ep.report_count,
+                ptr_reports: ep.ptr_reports,
+                id_counts: ep.id_counts,
+                errors: ep.errors,
+            });
+        }
     }
     for (ci, n, ports) in xhci_ports.iter() {
         let mut s = String::new();
@@ -323,7 +323,11 @@ pub(crate) fn dump_input() {
                 s,
                 " p{} {}/{}->slot {}",
                 p,
-                if st & HUB_PORT_ENABLE != 0 { "en" } else { "dis" },
+                if st & HUB_PORT_ENABLE != 0 {
+                    "en"
+                } else {
+                    "dis"
+                },
                 spd,
                 child
             );
@@ -386,7 +390,13 @@ pub(crate) fn dump_input() {
             ),
         }
         for (i, l) in e.layouts.iter().enumerate() {
-            kprintln!("[input] usb map iface {} ep {:#04x} report {}: {}", e.interface, e.ep_addr, i, l);
+            kprintln!(
+                "[input] usb map iface {} ep {:#04x} report {}: {}",
+                e.interface,
+                e.ep_addr,
+                i,
+                l
+            );
         }
         let mut ids_text = String::new();
         for (id, count) in e.id_counts.iter().enumerate() {
@@ -467,22 +477,22 @@ pub(crate) fn dump_new_samples() {
         let mut guard = handle.lock();
         let c = &mut *guard;
         for ep in c.endpoints.iter_mut() {
-                while ep.sample_printed < ep.sample_n {
-                    let i = ep.sample_printed as usize;
-                    rows.push((
-                        ep.slot_id,
-                        ep.ep_dci,
-                        i + 1,
-                        ep.sample_n,
-                        ep.sample_len[i],
-                        ep.sample_actual[i],
-                        ep.samples[i],
-                        ep.report_count,
-                        ep.ptr_reports,
-                    ));
-                    ep.sample_printed += 1;
-                }
+            while ep.sample_printed < ep.sample_n {
+                let i = ep.sample_printed as usize;
+                rows.push((
+                    ep.slot_id,
+                    ep.ep_dci,
+                    i + 1,
+                    ep.sample_n,
+                    ep.sample_len[i],
+                    ep.sample_actual[i],
+                    ep.samples[i],
+                    ep.report_count,
+                    ep.ptr_reports,
+                ));
+                ep.sample_printed += 1;
             }
+        }
     }
     for (slot_id, ep_dci, nth, total, len, actual, bytes, reports, ptr_reports) in rows {
         let mut hex = [b' '; 48];

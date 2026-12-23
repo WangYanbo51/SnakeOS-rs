@@ -19,9 +19,9 @@ pub mod nvme;
 pub mod pci;
 pub mod xhci;
 
-use crate::error::Result;
 #[cfg(feature = "selftest")]
 use crate::error::Error;
+use crate::error::Result;
 
 /// Register every built-in driver (names must be unique in the registry).
 pub fn register_all() -> Result<()> {

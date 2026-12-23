@@ -68,7 +68,9 @@ pub(super) fn send_command_ep(
             let mut guard = handle.lock();
             guard.pending_cmd = None;
         }
-        Err(Error::timeout("xhci: command timed out waiting for completion event"))
+        Err(Error::timeout(
+            "xhci: command timed out waiting for completion event",
+        ))
     }
 }
 
@@ -84,7 +86,12 @@ pub(super) fn completion_error(code: u32) -> Error {
 
 /// Wait for the Transfer Event of `(slot_id, ep_id)` and return it. Polls
 /// the event ring like `send_command`, so it works with and without IRQs.
-pub(super) fn wait_transfer(ci: usize, slot_id: u8, ep_id: u8, timeout_us: u64) -> Result<TransferDone> {
+pub(super) fn wait_transfer(
+    ci: usize,
+    slot_id: u8,
+    ep_id: u8,
+    timeout_us: u64,
+) -> Result<TransferDone> {
     let mut got = None;
     let done = device::wait_until(timeout_us, || {
         let Ok(handle) = ctrl(ci) else {
@@ -181,7 +188,12 @@ pub(super) fn control_in(
 /// One control transfer without a data stage on EP0: Setup Stage (IDT, TRT =
 /// no data) + Status Stage (IN, IOC). Used for SET_CONFIGURATION and the HID
 /// class requests (SET_IDLE / SET_PROTOCOL).
-pub(super) fn control_no_data(ci: usize, slot_id: u8, setup: [u8; 8], timeout_us: u64) -> Result<()> {
+pub(super) fn control_no_data(
+    ci: usize,
+    slot_id: u8,
+    setup: [u8; 8],
+    timeout_us: u64,
+) -> Result<()> {
     let setup_d0 = u32::from_le_bytes([setup[0], setup[1], setup[2], setup[3]]);
     let setup_d1 = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
     {
@@ -201,8 +213,12 @@ pub(super) fn control_no_data(ci: usize, slot_id: u8, setup: [u8; 8], timeout_us
             (TRB_SETUP << TRB_TYPE_SHIFT) | TRB_IDT,
         );
         // No data stage: the status stage is IN (device acknowledges with ZLP).
-        dev.ep0
-            .push(0, 0, 0, (TRB_STATUS << TRB_TYPE_SHIFT) | TRB_IOC | TRB_DIR_IN);
+        dev.ep0.push(
+            0,
+            0,
+            0,
+            (TRB_STATUS << TRB_TYPE_SHIFT) | TRB_IOC | TRB_DIR_IN,
+        );
         c.last_transfer = None;
         core::sync::atomic::fence(Ordering::SeqCst);
         write32(db, slot_id as u64 * 4, EP0_DCI as u32);
@@ -283,9 +299,8 @@ pub(super) fn slot_dwords(
     hub_ports: u8,
     context_entries: u8,
 ) -> [u32; 4] {
-    let mut d0 = (path.route & 0xF_FFFF)
-        | ((speed & 0xF) << 20)
-        | (((context_entries as u32) & 0x1F) << 27);
+    let mut d0 =
+        (path.route & 0xF_FFFF) | ((speed & 0xF) << 20) | (((context_entries as u32) & 0x1F) << 27);
     let behind_hub_tt = path.hub_slot != 0 && path.parent_hs && speed <= 2;
     if behind_hub_tt && path.multi_tt {
         d0 |= 1 << 25; // MTT: connected through a high-speed multi-TT hub
@@ -400,7 +415,12 @@ pub(super) fn write_ep_input_context(
 
 /// Add one HID interrupt-IN endpoint context to its slot (Configure Endpoint
 /// command, type 12).
-pub(super) fn configure_endpoint(ci: usize, slot_id: u8, info: &HidInterface, ring_phys: u64) -> Result<()> {
+pub(super) fn configure_endpoint(
+    ci: usize,
+    slot_id: u8,
+    info: &HidInterface,
+    ring_phys: u64,
+) -> Result<()> {
     let phys = {
         let handle = ctrl(ci)?;
         let mut guard = handle.lock();
@@ -471,7 +491,9 @@ pub(super) fn address_device(ci: usize, path: DevPath, speed: u32) -> Result<Usb
         let guard = handle.lock();
         let c = &*guard;
         if slot_id as usize > c.max_slots {
-            return Err(Error::hardware("xhci: Enable Slot returned slot beyond MaxSlots"));
+            return Err(Error::hardware(
+                "xhci: Enable Slot returned slot beyond MaxSlots",
+            ));
         }
         // DCBAA[slot] = device context physical address (software writes it
         // before Address Device).

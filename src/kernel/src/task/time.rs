@@ -141,11 +141,7 @@ pub fn selftest() -> crate::error::Result<()> {
     let day = date & 0x1F;
     let hour = (time >> 11) & 0x1F;
     let minute = (time >> 5) & 0x3F;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-    {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
         return Err(crate::error::Error::corrupt(
             "time: FAT timestamp out of range",
         ));

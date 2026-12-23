@@ -14,14 +14,14 @@ use snake_demo::{
     PlatformInfo, Session, Snapshot, StorageHost, StorageInfo, SyncInfo, ThreadInfo, VideoInfo,
 };
 
-use crate::ui::console;
-use crate::ui::gfx;
-use crate::input;
 use crate::arch::interrupts;
 use crate::drivers::device;
 use crate::fs::{block, runtime};
+use crate::input;
 use crate::mm::{dma, heap};
 use crate::task::{sync, thread, time};
+use crate::ui::console;
+use crate::ui::gfx;
 
 /// Facts gathered at boot that the status screen displays.
 pub struct Info {
@@ -279,7 +279,9 @@ impl Host for KernelHost<'_> {
                 }
             };
             if let input::InputEvent::Key(k) = ev {
-                if k.pressed && (k.key == input::Key::F1 || (self.console_on && k.key == input::Key::Enter)) {
+                if k.pressed
+                    && (k.key == input::Key::F1 || (self.console_on && k.key == input::Key::Enter))
+                {
                     self.toggle_console();
                     continue;
                 }
@@ -412,7 +414,6 @@ impl Host for KernelHost<'_> {
         crate::kprintln!("[kernel] timer: ticks alive (tick={})", ticks);
         crate::report!("timer.alive", "{}", ticks);
     }
-
 }
 
 /// Files the host persists on the kernel filesystem: `/SNAKE.HI` holds the
@@ -514,7 +515,11 @@ impl KernelHost<'_> {
             if saved { "ok" } else { "failed" }
         );
         crate::report!("fs.bootlog", "{}", boots);
-        crate::report!("fs.bootlog.saved", "{}", if saved { "ok" } else { "failed" });
+        crate::report!(
+            "fs.bootlog.saved",
+            "{}",
+            if saved { "ok" } else { "failed" }
+        );
     }
 }
 
@@ -548,11 +553,7 @@ impl StorageHost for KernelHost<'_> {
         }
         let saved = self.write_counter(HISCORE_PATH, score);
         let loaded = self.loaded_high_score;
-        self.report_high_score(
-            loaded,
-            score,
-            if saved { Some(score) } else { None },
-        );
+        self.report_high_score(loaded, score, if saved { Some(score) } else { None });
         saved
     }
 }

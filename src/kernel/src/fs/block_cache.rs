@@ -19,8 +19,8 @@
 
 use alloc::vec::Vec;
 
-use crate::fs::block::{self, BlockDevice};
 use crate::error::{Error, Result};
+use crate::fs::block::{self, BlockDevice};
 
 /// Cache chunk sizes exercised by the cache (any multiple of the device
 /// block size works, these are the two conventional ones).
@@ -179,7 +179,8 @@ impl<D: BlockDevice> BlockCache<D> {
         // Write back a dirty victim before overwriting it.
         if self.entries[slot].valid && self.entries[slot].dirty {
             let victim_lba = self.entries[slot].index * self.per_chunk;
-            self.device.write_blocks(victim_lba, &self.entries[slot].data)?;
+            self.device
+                .write_blocks(victim_lba, &self.entries[slot].data)?;
             self.entries[slot].dirty = false;
             self.stats.writebacks += 1;
         }
@@ -213,8 +214,7 @@ impl<D: BlockDevice> BlockCache<D> {
             let within = (cur % self.per_chunk) as usize * self.device_block_size;
             let slot = self.acquire(chunk)?;
             let take = core::cmp::min(buf.len() - done, self.cache_block_size - within);
-            buf[done..done + take]
-                .copy_from_slice(&self.entries[slot].data[within..within + take]);
+            buf[done..done + take].copy_from_slice(&self.entries[slot].data[within..within + take]);
             done += take;
             cur += (take / self.device_block_size) as u64;
         }
@@ -287,9 +287,9 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
 #[cfg(feature = "selftest")]
 mod selftest_impl {
     use super::*;
-    use alloc::vec;
     use crate::error::Kind;
     use crate::kprintln;
+    use alloc::vec;
 
     const SECTOR: usize = 512;
 
@@ -532,11 +532,11 @@ mod selftest_impl {
         // ---- Invalid geometry arguments -----------------------------------
         let mut odd = CountingDisk::new(60); // not a multiple of 8 sectors
         let checks: [(usize, usize); 5] = [
-            (1000, 4),      // not a multiple of the sector size
-            (256, 4),       // smaller than a device block
-            (4096, 0),      // zero capacity
+            (1000, 4),           // not a multiple of the sector size
+            (256, 4),            // smaller than a device block
+            (4096, 0),           // zero capacity
             (CACHE_BLOCK_4K, 4), // 60 sectors is not a multiple of 8
-            (0, 4),         // zero chunk size
+            (0, 4),              // zero chunk size
         ];
         for (chunk, cap) in checks {
             match BlockCache::new(&mut odd, chunk, cap) {

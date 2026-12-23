@@ -21,11 +21,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
-use crate::mm::heap;
+use crate::error::{Error, Result};
 #[cfg(feature = "selftest")]
 use crate::kprintln;
+use crate::mm::heap;
 use crate::mm::mem::DmaRegion;
-use crate::error::{Error, Result};
 
 /// Highest physical address a 32-bit DMA device can reach (exclusive).
 #[cfg(feature = "selftest")]
@@ -62,7 +62,9 @@ impl DmaBuffer {
     pub fn alloc_aligned(pages: usize, align: u64) -> Result<Self> {
         let region = heap::with_phys(|phys| DmaRegion::alloc_aligned(phys, pages, align))
             .ok_or(Error::missing("dma: physical allocator unavailable"))?
-            .ok_or(Error::exhausted("dma: no aligned contiguous pages below 4 GiB"))?;
+            .ok_or(Error::exhausted(
+                "dma: no aligned contiguous pages below 4 GiB",
+            ))?;
         LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { region })
     }
@@ -173,7 +175,9 @@ impl ScatterList {
             return Err(Error::invalid("dma: zero-length scatter segment"));
         }
         if phys.checked_add(len as u64).is_none() {
-            return Err(Error::invalid("dma: scatter segment overflows address space"));
+            return Err(Error::invalid(
+                "dma: scatter segment overflows address space",
+            ));
         }
         self.segs.push(DmaSeg { phys, len });
         Ok(())
@@ -238,7 +242,10 @@ pub fn selftest() -> Result<()> {
         if !phys.is_multiple_of(PAGE_SIZE) {
             return Err(Error::corrupt("dma: buffer not page aligned"));
         }
-        if phys.checked_add(bytes as u64).is_none_or(|end| end > DMA32_LIMIT) {
+        if phys
+            .checked_add(bytes as u64)
+            .is_none_or(|end| end > DMA32_LIMIT)
+        {
             return Err(Error::corrupt("dma: buffer not below 4 GiB"));
         }
         if buf.virt() != buf.virt_ptr() as u64 || buf.virt() == 0 {
@@ -283,7 +290,9 @@ pub fn selftest() -> Result<()> {
         buf.free()?;
     }
     if free_pages()? != baseline {
-        return Err(Error::corrupt("dma: pool not balanced after page-size test"));
+        return Err(Error::corrupt(
+            "dma: pool not balanced after page-size test",
+        ));
     }
 
     // ---- Alignment and byte-sized requests --------------------------------
@@ -316,8 +325,7 @@ pub fn selftest() -> Result<()> {
         return Err(Error::corrupt("dma: scatter list page split wrong"));
     }
     for (i, seg) in page_list.segs().iter().enumerate() {
-        if seg.phys != buf.phys() + (i * PAGE_SIZE as usize) as u64
-            || seg.len != PAGE_SIZE as usize
+        if seg.phys != buf.phys() + (i * PAGE_SIZE as usize) as u64 || seg.len != PAGE_SIZE as usize
         {
             return Err(Error::corrupt("dma: scatter segment address/length wrong"));
         }
@@ -349,7 +357,9 @@ pub fn selftest() -> Result<()> {
         return Err(Error::corrupt("dma: pool not balanced after scatter test"));
     }
     if live_buffers() != baseline_live {
-        return Err(Error::corrupt("dma: live buffer count not balanced after frees"));
+        return Err(Error::corrupt(
+            "dma: live buffer count not balanced after frees",
+        ));
     }
 
     for d in [
@@ -362,7 +372,9 @@ pub fn selftest() -> Result<()> {
         }
     }
 
-    kprintln!("[kernel] dma: buffer ok (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)");
+    kprintln!(
+        "[kernel] dma: buffer ok (1/4/16 pages, aligned, <4 GiB, zero/readback, pool balanced)"
+    );
     crate::report!("dma.buffer", "ok");
 
     // The device DMA round-trip through QEMU edu lives in

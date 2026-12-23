@@ -97,7 +97,12 @@ fn decode(fields: [u8; 7], status_b: u8) -> Option<DateTime> {
     } else {
         2000 + year_low as u16
     };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
         return None;
     }
     Some(DateTime {

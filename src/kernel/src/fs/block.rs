@@ -77,12 +77,23 @@ pub fn validate_range(block_size: usize, num_blocks: u64, lba: u64, len: usize) 
         return Err(Error::invalid(
             "block: request length is not a positive multiple of the block size",
         )
-        .context(core::format_args!("lba {} len {} block_size {}", lba, len, block_size)));
+        .context(core::format_args!(
+            "lba {} len {} block_size {}",
+            lba,
+            len,
+            block_size
+        )));
     }
     let blocks = (len / block_size) as u64;
     if lba.checked_add(blocks).is_none_or(|end| end > num_blocks) {
-        return Err(Error::invalid("block: request beyond end of device")
-            .context(core::format_args!("lba {} blocks {} num_blocks {}", lba, blocks, num_blocks)));
+        return Err(
+            Error::invalid("block: request beyond end of device").context(core::format_args!(
+                "lba {} blocks {} num_blocks {}",
+                lba,
+                blocks,
+                num_blocks
+            )),
+        );
     }
     Ok(blocks as usize)
 }
@@ -126,11 +137,7 @@ pub fn register(device: Box<dyn BlockDevice>) -> Result<DeviceId> {
     let block_size = device.block_size();
     let num_blocks = device.num_blocks();
     let mut list = DEVICES.lock();
-    if list
-        .iter()
-        .flatten()
-        .any(|e| e.name == name)
-    {
+    if list.iter().flatten().any(|e| e.name == name) {
         return Err(Error::conflict("block: device name already registered"));
     }
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -162,7 +169,11 @@ pub fn register(device: Box<dyn BlockDevice>) -> Result<DeviceId> {
 pub fn remove(id: DeviceId) -> bool {
     let mut list = DEVICES.lock();
     match list.get_mut(id.slot) {
-        Some(entry) if entry.as_ref().is_some_and(|e| e.generation == id.generation) => {
+        Some(entry)
+            if entry
+                .as_ref()
+                .is_some_and(|e| e.generation == id.generation) =>
+        {
             *entry = None;
             true
         }
@@ -228,9 +239,9 @@ fn stale_handle(id: DeviceId) -> Error {
 /// Read blocks from device `id`.
 pub fn read_blocks(id: DeviceId, lba: u64, buf: &mut [u8]) -> Result<()> {
     match with_device(id, |d| d.read_blocks(lba, buf)) {
-        Some(result) => result.map_err(|e| {
-            e.context(core::format_args!("device {} lba {}", id, lba))
-        }),
+        Some(result) => {
+            result.map_err(|e| e.context(core::format_args!("device {} lba {}", id, lba)))
+        }
         None => Err(stale_handle(id)),
     }
 }
@@ -238,9 +249,9 @@ pub fn read_blocks(id: DeviceId, lba: u64, buf: &mut [u8]) -> Result<()> {
 /// Write blocks to device `id`.
 pub fn write_blocks(id: DeviceId, lba: u64, buf: &[u8]) -> Result<()> {
     match with_device(id, |d| d.write_blocks(lba, buf)) {
-        Some(result) => result.map_err(|e| {
-            e.context(core::format_args!("device {} lba {}", id, lba))
-        }),
+        Some(result) => {
+            result.map_err(|e| e.context(core::format_args!("device {} lba {}", id, lba)))
+        }
         None => Err(stale_handle(id)),
     }
 }
@@ -259,123 +270,133 @@ pub fn flush(id: DeviceId) -> Result<()> {
 
 #[cfg(feature = "selftest")]
 mod selftests {
-use super::*;
+    use super::*;
 
-struct MockDisk {
-    data: Vec<u8>,
-    block_size: usize,
-    flushes: u32,
-}
-
-impl BlockDevice for MockDisk {
-    fn name(&self) -> &'static str {
-        "mock0"
+    struct MockDisk {
+        data: Vec<u8>,
+        block_size: usize,
+        flushes: u32,
     }
 
-    fn block_size(&self) -> usize {
-        self.block_size
+    impl BlockDevice for MockDisk {
+        fn name(&self) -> &'static str {
+            "mock0"
+        }
+
+        fn block_size(&self) -> usize {
+            self.block_size
+        }
+
+        fn num_blocks(&self) -> u64 {
+            (self.data.len() / self.block_size) as u64
+        }
+
+        fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+            validate_range(self.block_size, self.num_blocks(), lba, buf.len())?;
+            let off = (lba as usize) * self.block_size;
+            buf.copy_from_slice(&self.data[off..off + buf.len()]);
+            Ok(())
+        }
+
+        fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+            validate_range(self.block_size, self.num_blocks(), lba, buf.len())?;
+            let off = (lba as usize) * self.block_size;
+            self.data[off..off + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
     }
 
-    fn num_blocks(&self) -> u64 {
-        (self.data.len() / self.block_size) as u64
-    }
+    /// Exercise the block registry and range validation with a mock disk.
+    /// Logs one line on success; leaves the registry empty again.
+    pub fn selftest() -> Result<()> {
+        let base = count();
+        if base != 0 {
+            return Err(Error::corrupt(
+                "block selftest: registry not empty at start",
+            ));
+        }
 
-    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
-        validate_range(self.block_size, self.num_blocks(), lba, buf.len())?;
-        let off = (lba as usize) * self.block_size;
-        buf.copy_from_slice(&self.data[off..off + buf.len()]);
+        let disk = MockDisk {
+            data: vec![0u8; SECTOR_SIZE * 8],
+            block_size: SECTOR_SIZE,
+            flushes: 0,
+        };
+        let idx = register(Box::new(disk))?;
+        if count() != base + 1 {
+            return Err(Error::corrupt(
+                "block selftest: register did not add device",
+            ));
+        }
+        if register(Box::new(MockDisk {
+            data: vec![0u8; SECTOR_SIZE],
+            block_size: SECTOR_SIZE,
+            flushes: 0,
+        }))
+        .is_ok()
+        {
+            // Selftest cleanup: the duplicate-name rejection is the error reported.
+            let _ = remove(idx);
+            return Err(Error::corrupt(
+                "block selftest: duplicate device name accepted",
+            ));
+        }
+
+        // Read/write round trip across two blocks starting at LBA 2.
+        let mut out = vec![0u8; SECTOR_SIZE * 2];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = (i as u8) ^ 0xA5;
+        }
+        write_blocks(idx, 2, &out)?;
+        let mut back = vec![0u8; SECTOR_SIZE * 2];
+        read_blocks(idx, 2, &mut back)?;
+        if back != out {
+            return Err(Error::corrupt("block selftest: readback mismatch"));
+        }
+
+        // Reject partial blocks, zero-length requests and out-of-range LBAs.
+        let mut odd = [0u8; 100];
+        if read_blocks(idx, 0, &mut odd).is_ok() {
+            return Err(Error::corrupt("block selftest: partial block accepted"));
+        }
+        let mut one = [0u8; SECTOR_SIZE];
+        if read_blocks(idx, 8, &mut one).is_ok() {
+            return Err(Error::corrupt("block selftest: read past end accepted"));
+        }
+        if read_blocks(idx, 0, &mut []).is_ok() {
+            return Err(Error::corrupt("block selftest: zero-length read accepted"));
+        }
+        if write_blocks(idx, 7, &out).is_ok() {
+            return Err(Error::corrupt("block selftest: write past end accepted"));
+        }
+        flush(idx)?;
+        if with_device(idx, |d| d.name()) != Some("mock0")
+            || info(idx) != Some(("mock0", SECTOR_SIZE, 8))
+        {
+            return Err(Error::corrupt("block selftest: device info mismatch"));
+        }
+
+        if !remove(idx) {
+            return Err(Error::corrupt(
+                "block selftest: valid handle rejected by remove",
+            ));
+        }
+        if count() != base {
+            return Err(Error::corrupt("block selftest: remove left device behind"));
+        }
+        if info(idx).is_some() || id_at(0).is_some() {
+            return Err(Error::corrupt(
+                "block selftest: stale handle still resolves",
+            ));
+        }
+        kprintln!("[kernel] block: abstraction ok (mock disk read/write/flush, bounds, registry)");
+        crate::report!("block.selftest", "ok");
         Ok(())
     }
-
-    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
-        validate_range(self.block_size, self.num_blocks(), lba, buf.len())?;
-        let off = (lba as usize) * self.block_size;
-        self.data[off..off + buf.len()].copy_from_slice(buf);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.flushes += 1;
-        Ok(())
-    }
-}
-
-/// Exercise the block registry and range validation with a mock disk.
-/// Logs one line on success; leaves the registry empty again.
-pub fn selftest() -> Result<()> {
-    let base = count();
-    if base != 0 {
-        return Err(Error::corrupt("block selftest: registry not empty at start"));
-    }
-
-    let disk = MockDisk {
-        data: vec![0u8; SECTOR_SIZE * 8],
-        block_size: SECTOR_SIZE,
-        flushes: 0,
-    };
-    let idx = register(Box::new(disk))?;
-    if count() != base + 1 {
-        return Err(Error::corrupt("block selftest: register did not add device"));
-    }
-    if register(Box::new(MockDisk {
-        data: vec![0u8; SECTOR_SIZE],
-        block_size: SECTOR_SIZE,
-        flushes: 0,
-    }))
-    .is_ok()
-    {
-        // Selftest cleanup: the duplicate-name rejection is the error reported.
-        let _ = remove(idx);
-        return Err(Error::corrupt("block selftest: duplicate device name accepted"));
-    }
-
-    // Read/write round trip across two blocks starting at LBA 2.
-    let mut out = vec![0u8; SECTOR_SIZE * 2];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = (i as u8) ^ 0xA5;
-    }
-    write_blocks(idx, 2, &out)?;
-    let mut back = vec![0u8; SECTOR_SIZE * 2];
-    read_blocks(idx, 2, &mut back)?;
-    if back != out {
-        return Err(Error::corrupt("block selftest: readback mismatch"));
-    }
-
-    // Reject partial blocks, zero-length requests and out-of-range LBAs.
-    let mut odd = [0u8; 100];
-    if read_blocks(idx, 0, &mut odd).is_ok() {
-        return Err(Error::corrupt("block selftest: partial block accepted"));
-    }
-    let mut one = [0u8; SECTOR_SIZE];
-    if read_blocks(idx, 8, &mut one).is_ok() {
-        return Err(Error::corrupt("block selftest: read past end accepted"));
-    }
-    if read_blocks(idx, 0, &mut []).is_ok() {
-        return Err(Error::corrupt("block selftest: zero-length read accepted"));
-    }
-    if write_blocks(idx, 7, &out).is_ok() {
-        return Err(Error::corrupt("block selftest: write past end accepted"));
-    }
-    flush(idx)?;
-    if with_device(idx, |d| d.name()) != Some("mock0") || info(idx) != Some(("mock0", SECTOR_SIZE, 8)) {
-        return Err(Error::corrupt("block selftest: device info mismatch"));
-    }
-
-    if !remove(idx) {
-        return Err(Error::corrupt("block selftest: valid handle rejected by remove"));
-    }
-    if count() != base {
-        return Err(Error::corrupt("block selftest: remove left device behind"));
-    }
-    if info(idx).is_some() || id_at(0).is_some() {
-        return Err(Error::corrupt("block selftest: stale handle still resolves"));
-    }
-    kprintln!(
-        "[kernel] block: abstraction ok (mock disk read/write/flush, bounds, registry)"
-    );
-    crate::report!("block.selftest", "ok");
-    Ok(())
-}
 }
 
 #[cfg(feature = "selftest")]

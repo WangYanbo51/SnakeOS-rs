@@ -211,7 +211,11 @@ pub(super) fn legacy_handover(bar0_va: u64, bar0_len: u64, hccparams1: u32) -> &
 
     // Disable BIOS SMIs and clear pending SMI events.
     let ctrl = read32(bar0_va, off + 4);
-    write32(bar0_va, off + 4, (ctrl & LEGACY_DISABLE_SMI) | LEGACY_SMI_EVENTS);
+    write32(
+        bar0_va,
+        off + 4,
+        (ctrl & LEGACY_DISABLE_SMI) | LEGACY_SMI_EVENTS,
+    );
     status
 }
 
@@ -312,15 +316,28 @@ pub fn init() -> Result<()> {
     let ep_trbs: usize = sums.iter().map(|s| s.ep_trbs).sum();
     let kbd_ready = sums.iter().any(|s| s.kbd_ready);
     let mouse_ready = sums.iter().any(|s| s.mouse_ready);
-    let kbd_info = sums.iter().find(|s| s.kbd_ep != 0).copied().unwrap_or(first);
-    let mouse_info = sums.iter().find(|s| s.mouse_ep != 0).copied().unwrap_or(first);
+    let kbd_info = sums
+        .iter()
+        .find(|s| s.kbd_ep != 0)
+        .copied()
+        .unwrap_or(first);
+    let mouse_info = sums
+        .iter()
+        .find(|s| s.mouse_ep != 0)
+        .copied()
+        .unwrap_or(first);
     let irq_hits = IRQ_COUNT.load(Ordering::Relaxed);
 
     crate::report!("xhci.present", "1");
     crate::report!("xhci.controllers", "{}", sums.len());
     crate::report!("xhci.legacy", "{}", first.legacy);
     crate::report!("xhci.scratchpads", "{}", first.scratchpads);
-    crate::report!("xhci.version", "{}.{}", (first.version >> 8) & 0xFF, first.version & 0xFF);
+    crate::report!(
+        "xhci.version",
+        "{}.{}",
+        (first.version >> 8) & 0xFF,
+        first.version & 0xFF
+    );
     crate::report!("xhci.slots", "{}", first.slots);
     crate::report!("xhci.intrs", "{}", first.intrs);
     crate::report!("xhci.ports", "{}", ports);
@@ -352,8 +369,8 @@ pub fn init() -> Result<()> {
 /// that `init()` aggregates. On error the partially initialised controller
 /// is detached from its device again.
 pub(super) fn bring_up(t: &Target) -> Result<CtrlSummary> {
-    let Some(ci) = (0..MAX_CONTROLLERS)
-        .find(|&slot| SLOT_DEVICE[slot].load(Ordering::Acquire) == usize::MAX)
+    let Some(ci) =
+        (0..MAX_CONTROLLERS).find(|&slot| SLOT_DEVICE[slot].load(Ordering::Acquire) == usize::MAX)
     else {
         return Err(Error::exhausted("xhci: controller table full"));
     };
@@ -510,7 +527,10 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
                         kprintln!("[xhci] MSI-X setup failed ({}), trying MSI/polling", e);
                     }
                 },
-                Err(e) => kprintln!("[xhci] MSI-X vector allocation failed ({}), trying MSI/polling", e),
+                Err(e) => kprintln!(
+                    "[xhci] MSI-X vector allocation failed ({}), trying MSI/polling",
+                    e
+                ),
             }
         }
         if vector.is_none() && pci::cap_offset(t.pci, pci::CAP_MSI).is_some() {
@@ -525,7 +545,10 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
                         kprintln!("[xhci] MSI setup failed ({}), falling back to polling", e);
                     }
                 },
-                Err(e) => kprintln!("[xhci] MSI vector allocation failed ({}), falling back to polling", e),
+                Err(e) => kprintln!(
+                    "[xhci] MSI vector allocation failed ({}), falling back to polling",
+                    e
+                ),
             }
         }
     }
@@ -536,7 +559,9 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         return Err(Error::timeout("xhci: controller did not start (HCH set)"));
     }
     if !device::wait_until(1_000_000, || read32(op, OP_USBSTS) & STS_CNR == 0) {
-        return Err(Error::timeout("xhci: controller not ready after start (CNR)"));
+        return Err(Error::timeout(
+            "xhci: controller not ready after start (CNR)",
+        ));
     }
     // Enable the interrupter once the controller is running. Writing both
     // IMAN bits enables IE and clears any stale pending bit regardless of
@@ -589,7 +614,9 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
     // ---- No-Op command self-test -------------------------------------------
     let comp = send_command(ci, 0, 0, 0, 0, TRB_NOOP_CMD, 1_000_000)?;
     if comp.code != COMPLETION_SUCCESS {
-        return Err(Error::hardware("xhci: No-Op command completion code not success"));
+        return Err(Error::hardware(
+            "xhci: No-Op command completion code not success",
+        ));
     }
     // Give the interrupt handler a moment to observe the completion event.
     if vector.is_some() {
@@ -759,9 +786,9 @@ pub(super) fn speed_name(speed: u32) -> &'static str {
 /// Context after the first 8-byte device descriptor read.
 pub(super) fn ep0_mps_for_speed(speed: u32) -> u16 {
     match speed {
-        3 => 64,  // high speed
+        3 => 64,      // high speed
         4 | 5 => 512, // super speed / super speed+
-        _ => 8,   // low / full speed
+        _ => 8,       // low / full speed
     }
 }
 

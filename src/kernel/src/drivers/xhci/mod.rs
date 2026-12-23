@@ -68,8 +68,8 @@
 //! - [`hid`]: HID interface setup, report decoding and endpoint recovery.
 //! - `diag`/`selftest`: boot diagnostics and self-tests (selftest builds only).
 
-use alloc::string::String;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "selftest")]
@@ -77,17 +77,16 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::apic;
+use crate::arch::interrupts;
 use crate::drivers::device::{self, Device, Driver, MatchRule, MmioRegion};
-use crate::mm::dma::DmaBuffer;
+use crate::drivers::pci;
 use crate::error::{Error, Result};
 use crate::input::{
-    self, HidKeyboardDecoder, HidMapDecoder, HidMouseDecoder, HidPointerLayout,
-    HidReportLayout, HidReportMap, InputEvent, Key, KeyEvent, HID_KBD_REPORT_LEN,
-    HID_MAX_KEY_EVENTS,
+    self, HidKeyboardDecoder, HidMapDecoder, HidMouseDecoder, HidPointerLayout, HidReportLayout,
+    HidReportMap, InputEvent, Key, KeyEvent, HID_KBD_REPORT_LEN, HID_MAX_KEY_EVENTS,
 };
-use crate::arch::interrupts;
 use crate::kprintln;
-use crate::drivers::pci;
+use crate::mm::dma::DmaBuffer;
 use crate::task::sync::Mutex;
 
 mod ctrl;
@@ -117,12 +116,10 @@ pub const DRIVER: Driver = Driver {
 const MAX_CONTROLLERS: usize = 4;
 
 /// Operational register base of each controller, for the interrupt handler.
-static OP_BASE: [AtomicU64; MAX_CONTROLLERS] =
-    [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
+static OP_BASE: [AtomicU64; MAX_CONTROLLERS] = [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
 
 /// Interrupter 0 register base of each controller, for the interrupt handler.
-static IR0_BASE: [AtomicU64; MAX_CONTROLLERS] =
-    [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
+static IR0_BASE: [AtomicU64; MAX_CONTROLLERS] = [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
 
 /// Set by the ISR, cleared by the thread-context event consumer.
 static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -274,7 +271,9 @@ pub fn probe(dev: &mut Device) -> Result<()> {
         return Err(Error::corrupt("xhci: capability header out of range"));
     }
     if max_slots == 0 || max_intrs == 0 || max_ports == 0 {
-        return Err(Error::corrupt("xhci: HCSPARAMS1 reports zero slots/intrs/ports"));
+        return Err(Error::corrupt(
+            "xhci: HCSPARAMS1 reports zero slots/intrs/ports",
+        ));
     }
     if dboff + 4 > bar0.len || rtsoff + RT_IR0 + RT_IR0_SPAN > bar0.len {
         return Err(Error::corrupt("xhci: doorbell/runtime window outside BAR0"));
