@@ -19,129 +19,25 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::fs::block::{self, BlockDevice};
+use snake_logic::partition::{
+    gpt_entry_table_sectors, mbr_entries, mbr_entry, mbr_has_signature, mbr_is_protective,
+    parse_gpt_entries, parse_gpt_header, PartitionError,
+};
+
 use crate::error::{Error, Result};
+use crate::fs::block::{self, BlockDevice};
 use crate::kprintln;
 use crate::task::sync::Mutex;
 
-/// Sector size required by the partition layer (bytes).
-pub const SECTOR_SIZE: usize = 512;
+pub use snake_logic::partition::{Partition, PartitionKind, PartitionTable, Scheme, SECTOR_SIZE};
+#[cfg(feature = "selftest")]
+pub use snake_logic::partition::{
+    crc32, GPT_BASIC_DATA, MBR_ENTRY_OFFSET, MBR_ENTRY_SIZE, MBR_TYPE_FAT32_LBA,
+    MBR_TYPE_GPT_PROTECTIVE,
+};
 
-const MBR_ENTRY_OFFSET: usize = 446;
-const MBR_ENTRY_SIZE: usize = 16;
-const MBR_SIGNATURE_OFFSET: usize = 510;
-const MBR_SIGNATURE: u16 = 0xAA55;
-
-/// MBR partition types.
-pub const MBR_TYPE_FAT32: u8 = 0x0B;
-pub const MBR_TYPE_FAT32_LBA: u8 = 0x0C;
-pub const MBR_TYPE_GPT_PROTECTIVE: u8 = 0xEE;
-
-/// Extended-partition container types (CHS/LBA/Linux).
-const MBR_TYPE_EXTENDED: [u8; 3] = [0x05, 0x0F, 0x85];
 /// Maximum EBR chain depth walked for logical partitions.
 const MAX_EBR_CHAIN: usize = 32;
-
-fn mbr_kind(ptype: u8) -> PartitionKind {
-    match ptype {
-        MBR_TYPE_FAT32 | MBR_TYPE_FAT32_LBA => PartitionKind::Fat32,
-        _ => PartitionKind::Other,
-    }
-}
-
-/// GPT partition type GUID for "basic data" (the generic data partition that
-/// FAT32/exFAT/NTFS live in). On-disk layout is mixed-endian (first three
-/// fields little-endian).
-pub const GPT_BASIC_DATA: [u8; 16] = [
-    0xA2, 0xD0, 0xA0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
-];
-
-const GPT_HEADER_SIZE_MIN: usize = 92;
-const GPT_ENTRY_SIZE_MIN: usize = 128;
-const GPT_MAX_ENTRIES: u32 = 1024;
-const GPT_MAX_TABLE_BYTES: usize = 1024 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Scheme {
-    Mbr,
-    Gpt,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PartitionKind {
-    /// MBR type 0x0B/0x0C (FAT32).
-    Fat32,
-    /// GPT basic data partition GUID.
-    BasicData,
-    /// Any other non-empty partition.
-    Other,
-}
-
-#[derive(Clone)]
-pub struct Partition {
-    /// 1-based slot number in the table.
-    pub index: usize,
-    pub kind: PartitionKind,
-    /// MBR type byte (0 for GPT entries).
-    #[allow(dead_code)]
-    pub mbr_type: u8,
-    #[allow(dead_code)]
-    pub bootable: bool,
-    pub start_lba: u64,
-    pub num_blocks: u64,
-    /// GPT partition name (empty for MBR).
-    pub name: String,
-}
-
-#[derive(Clone)]
-pub struct PartitionTable {
-    pub scheme: Scheme,
-    pub partitions: Vec<Partition>,
-    #[allow(dead_code)]
-    pub disk_guid: Option<[u8; 16]>,
-}
-
-/// Standard CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) used by GPT.
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn rd_u16(p: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([p[off], p[off + 1]])
-}
-
-fn rd_u32(p: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]])
-}
-
-fn rd_u64(p: &[u8], off: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&p[off..off + 8]);
-    u64::from_le_bytes(b)
-}
-
-fn gpt_name(bytes: &[u8]) -> String {
-    let mut s = String::new();
-    for chunk in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if u == 0 {
-            break;
-        }
-        s.push(if (0x20..0x7F).contains(&u) { u as u8 as char } else { '?' });
-    }
-    while s.ends_with(' ') {
-        s.pop();
-    }
-    s
-}
 
 /// Parse the partition table of `dev` (512-byte blocks). Returns
 /// `Error::missing` when LBA 0 carries no MBR signature.
@@ -154,17 +50,10 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<PartitionTable> {
     }
     let mut mbr = [0u8; SECTOR_SIZE];
     dev.read_blocks(0, &mut mbr)?;
-    if rd_u16(&mbr, MBR_SIGNATURE_OFFSET) != MBR_SIGNATURE {
+    if !mbr_has_signature(&mbr) {
         return Err(Error::missing("partition: no MBR signature"));
     }
-    let mut protective = false;
-    for i in 0..4 {
-        let off = MBR_ENTRY_OFFSET + i * MBR_ENTRY_SIZE;
-        if mbr[off + 4] == MBR_TYPE_GPT_PROTECTIVE {
-            protective = true;
-        }
-    }
-    if protective {
+    if mbr_is_protective(&mbr) {
         parse_gpt(dev)
     } else {
         parse_mbr(dev, &mbr)
@@ -179,28 +68,24 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
     let total = dev.num_blocks();
     let mut partitions = Vec::new();
     let mut next_logical_index = 5usize;
-    for i in 0..4 {
-        let off = MBR_ENTRY_OFFSET + i * MBR_ENTRY_SIZE;
-        let status = mbr[off];
-        let ptype = mbr[off + 4];
-        let start = rd_u32(mbr, off + 8) as u64;
-        let count = rd_u32(mbr, off + 12) as u64;
-        if ptype == 0 {
+    let entries = mbr_entries(mbr).ok_or(Error::corrupt("partition: sector too small"))?;
+    for (i, e) in entries.iter().enumerate() {
+        if e.is_empty() {
             continue;
         }
-        if MBR_TYPE_EXTENDED.contains(&ptype) {
-            if start == 0 || start >= total {
+        if e.is_extended() {
+            if e.start_lba == 0 || e.start_lba >= total {
                 kprintln!(
                     "[storage] partition: extended container #{} outside disk, skipped",
                     i + 1
                 );
                 continue;
             }
-            let base = start;
+            let base = e.start_lba;
             let mut ebr_lba = base;
             let mut seen = [0u64; MAX_EBR_CHAIN];
             let mut seen_len = 0usize;
-            for _ in 0..MAX_EBR_CHAIN {
+            while seen_len < MAX_EBR_CHAIN {
                 if seen[..seen_len].contains(&ebr_lba) {
                     kprintln!(
                         "[storage] partition: EBR chain loops at LBA {}, stopped",
@@ -211,29 +96,25 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
                 seen[seen_len] = ebr_lba;
                 seen_len += 1;
                 let mut ebr = [0u8; SECTOR_SIZE];
-                if dev.read_blocks(ebr_lba, &mut ebr).is_err()
-                    || rd_u16(&ebr, MBR_SIGNATURE_OFFSET) != MBR_SIGNATURE
-                {
+                if dev.read_blocks(ebr_lba, &mut ebr).is_err() || !mbr_has_signature(&ebr) {
                     break;
                 }
-                let ltype = ebr[MBR_ENTRY_OFFSET + 4];
-                let rel_start = rd_u32(&ebr, MBR_ENTRY_OFFSET + 8) as u64;
-                let rel_count = rd_u32(&ebr, MBR_ENTRY_OFFSET + 12) as u64;
-                if ltype != 0 && rel_count != 0 {
+                let logical = mbr_entry(&ebr, 0).ok_or(Error::corrupt("partition: sector too small"))?;
+                if logical.ptype != 0 && logical.num_blocks != 0 {
                     // The first EBR entry's start is relative to the EBR
                     // itself; the second entry's start is relative to the
                     // extended container base (handled below).
-                    let lstart = ebr_lba.checked_add(rel_start);
-                    let lend = lstart.and_then(|s| s.checked_add(rel_count));
+                    let lstart = ebr_lba.checked_add(logical.start_lba);
+                    let lend = lstart.and_then(|s| s.checked_add(logical.num_blocks));
                     match (lstart, lend) {
-                        (Some(s), Some(e)) if s != 0 && e <= total => {
+                        (Some(s), Some(end)) if s != 0 && end <= total => {
                             partitions.push(Partition {
                                 index: next_logical_index,
-                                kind: mbr_kind(ltype),
-                                mbr_type: ltype,
-                                bootable: ebr[MBR_ENTRY_OFFSET] & 0x80 != 0,
+                                kind: logical.kind(),
+                                mbr_type: logical.ptype,
+                                bootable: logical.bootable(),
                                 start_lba: s,
-                                num_blocks: rel_count,
+                                num_blocks: logical.num_blocks,
                                 name: String::new(),
                             });
                             next_logical_index += 1;
@@ -244,13 +125,11 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
                         ),
                     }
                 }
-                let next_off = MBR_ENTRY_OFFSET + MBR_ENTRY_SIZE;
-                let next_type = ebr[next_off + 4];
-                let next_rel = rd_u32(&ebr, next_off + 8) as u64;
-                if next_type == 0 || next_rel == 0 {
+                let next = mbr_entry(&ebr, 1).ok_or(Error::corrupt("partition: sector too small"))?;
+                if next.ptype == 0 || next.start_lba == 0 {
                     break;
                 }
-                match base.checked_add(next_rel) {
+                match base.checked_add(next.start_lba) {
                     Some(n) if n < total => ebr_lba = n,
                     _ => {
                         kprintln!("[storage] partition: next EBR outside disk, stopped");
@@ -260,12 +139,12 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
             }
             continue;
         }
-        if count == 0 {
+        if e.num_blocks == 0 {
             continue;
         }
-        let end = start.checked_add(count);
+        let end = e.start_lba.checked_add(e.num_blocks);
         match end {
-            Some(e) if start != 0 && e <= total => {}
+            Some(x) if e.start_lba != 0 && x <= total => {}
             _ => {
                 kprintln!(
                     "[storage] partition: MBR entry #{} outside disk, skipped",
@@ -276,11 +155,11 @@ fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<Parti
         }
         partitions.push(Partition {
             index: i + 1,
-            kind: mbr_kind(ptype),
-            mbr_type: ptype,
-            bootable: status & 0x80 != 0,
-            start_lba: start,
-            num_blocks: count,
+            kind: e.kind(),
+            mbr_type: e.ptype,
+            bootable: e.bootable(),
+            start_lba: e.start_lba,
+            num_blocks: e.num_blocks,
             name: String::new(),
         });
     }
@@ -301,87 +180,26 @@ fn parse_gpt(dev: &mut dyn BlockDevice) -> Result<PartitionTable> {
     if &hdr[0..8] != b"EFI PART" {
         return Err(Error::corrupt("partition: missing GPT header signature"));
     }
-    let revision = rd_u32(&hdr, 8);
-    let header_size = rd_u32(&hdr, 12) as usize;
-    let header_crc = rd_u32(&hdr, 16);
-    if !(GPT_HEADER_SIZE_MIN..=SECTOR_SIZE).contains(&header_size) {
-        return Err(Error::corrupt("partition: bad GPT header size"));
-    }
-    let mut copy = [0u8; SECTOR_SIZE];
-    copy[..header_size].copy_from_slice(&hdr[..header_size]);
-    copy[16..20].fill(0);
-    if crc32(&copy[..header_size]) != header_crc {
-        return Err(Error::corrupt("partition: GPT header CRC mismatch"));
-    }
-    if (revision >> 16) != 1 {
-        return Err(Error::unsupported("partition: unsupported GPT revision"));
-    }
-    let current_lba = rd_u64(&hdr, 24);
-    if current_lba != 1 {
-        return Err(Error::corrupt("partition: GPT header not at LBA 1"));
-    }
-    let first_usable = rd_u64(&hdr, 40);
-    let last_usable = rd_u64(&hdr, 48);
-    let entry_lba = rd_u64(&hdr, 72);
-    let num_entries = rd_u32(&hdr, 80);
-    let entry_size = rd_u32(&hdr, 84) as usize;
-    let entries_crc = rd_u32(&hdr, 88);
-    if num_entries == 0 || num_entries > GPT_MAX_ENTRIES {
-        return Err(Error::corrupt("partition: bad GPT entry count"));
-    }
-    if !(GPT_ENTRY_SIZE_MIN..=SECTOR_SIZE).contains(&entry_size) || entry_size % 8 != 0 {
-        return Err(Error::corrupt("partition: bad GPT entry size"));
-    }
-    let bytes = (num_entries as usize)
-        .checked_mul(entry_size)
-        .ok_or(Error::corrupt("partition: GPT entry table too large"))?;
-    if bytes > GPT_MAX_TABLE_BYTES {
-        return Err(Error::corrupt("partition: GPT entry table too large"));
-    }
-    let sectors = bytes.div_ceil(SECTOR_SIZE);
+    let header = parse_gpt_header(&hdr).map_err(gpt_error)?;
+    let sectors = gpt_entry_table_sectors(&header).map_err(gpt_error)?;
     let mut raw = vec![0u8; sectors * SECTOR_SIZE];
-    dev.read_blocks(entry_lba, &mut raw)?;
-    if crc32(&raw[..bytes]) != entries_crc {
-        return Err(Error::corrupt("partition: GPT entry array CRC mismatch"));
-    }
-
-    let mut partitions = Vec::new();
-    for i in 0..num_entries as usize {
-        let e = &raw[i * entry_size..i * entry_size + GPT_ENTRY_SIZE_MIN];
-        let type_guid = &e[0..16];
-        if type_guid.iter().all(|&b| b == 0) {
-            continue;
-        }
-        let first = rd_u64(e, 32);
-        let last = rd_u64(e, 40);
-        if last < first {
-            return Err(Error::corrupt("partition: GPT entry has last < first"));
-        }
-        if first < first_usable || last > last_usable || last >= total {
-            return Err(Error::corrupt("partition: GPT entry outside usable range"));
-        }
-        let kind = if type_guid == GPT_BASIC_DATA {
-            PartitionKind::BasicData
-        } else {
-            PartitionKind::Other
-        };
-        partitions.push(Partition {
-            index: i + 1,
-            kind,
-            mbr_type: 0,
-            bootable: false,
-            start_lba: first,
-            num_blocks: last - first + 1,
-            name: gpt_name(&e[56..128]),
-        });
-    }
-    let mut guid = [0u8; 16];
-    guid.copy_from_slice(&hdr[56..72]);
+    dev.read_blocks(header.entry_lba, &mut raw)?;
+    let partitions = parse_gpt_entries(&raw, &header, total).map_err(gpt_error)?;
     Ok(PartitionTable {
         scheme: Scheme::Gpt,
         partitions,
-        disk_guid: Some(guid),
+        disk_guid: Some(header.disk_guid),
     })
+}
+
+/// Map a pure-logic partition rejection to a kernel error: unsupported
+/// revisions are `Unsupported`, every other structural problem is `Corrupt`.
+fn gpt_error(e: PartitionError) -> Error {
+    if e == PartitionError::UnsupportedRevision {
+        Error::unsupported(e.describe())
+    } else {
+        Error::corrupt(e.describe())
+    }
 }
 
 /// A `BlockDevice` view of one partition: LBAs are offset by `start_lba`
@@ -501,8 +319,11 @@ pub fn probe_all() -> Result<()> {
             probed.push(None);
             continue;
         };
-        let result = block::with_device(id, |dev| probe(dev))
-            .unwrap_or(Err(Error::missing("partition: device disappeared")));
+        let result = match block::with_device(id, |dev| probe(dev)) {
+            Some(result) => result,
+            None => Err(Error::missing("partition: device disappeared")
+                .context(core::format_args!("device {}", id))),
+        };
         probed.push(match &result {
             Ok(t) => Some(t.clone()),
             Err(_) => None,

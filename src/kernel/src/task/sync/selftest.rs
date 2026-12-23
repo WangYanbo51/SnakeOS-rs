@@ -374,7 +374,7 @@ pub fn selftest() -> Result<()> {
     thread::join(t).map_err(|_| Error::timeout("sync selftest: join timeout waiter failed"))?;
     let timed_out = COMP_TIMEOUT_RESULT.load(Ordering::Relaxed) == 0;
     let waited = COMP_TIMEOUT_TICKS.load(Ordering::Relaxed);
-    if !timed_out || waited < 30 || waited > 80 {
+    if !timed_out || !(30..=80).contains(&waited) {
         return Err(Error::timeout("sync selftest: completion timeout result/timing wrong"));
     }
     if COMP_TIMEOUT.waiter_count() != 0 || COMP_TIMEOUT.is_completed() {

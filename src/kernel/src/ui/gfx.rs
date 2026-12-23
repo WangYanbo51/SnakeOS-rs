@@ -1,12 +1,11 @@
 //! Framebuffer graphics: back buffer in RAM + full-frame present, filled
-//! rectangles, 8x16 bitmap text and a `fmt::Write` adapter for printf-style
+//! rectangles and 8x16 bitmap text for console output (printf-style
 //! status lines.
 //!
 //! Colors are passed around as `0x00RRGGBB`; they are converted once to the
 //! native pixel layout the firmware selected (BGRX or RGBX) before hitting the
 //! back buffer.
 
-use core::fmt;
 
 use boot_abi::{PixelFormat, VideoConfig};
 
@@ -440,44 +439,3 @@ unsafe fn copy_row(dst: *mut u32, src: *const u32, words: usize) {
     );
 }
 
-/// `fmt::Write` adapter: formats straight into the back buffer at a cursor.
-/// Not used by the kernel itself anymore (the demo formats through its own
-/// `Canvas`), kept as a small helper for in-kernel diagnostics.
-#[allow(dead_code)]
-pub struct TextWriter<'a> {
-    gfx: &'a mut Gfx,
-    x: usize,
-    y: usize,
-    scale: usize,
-    rgb: u32,
-}
-
-#[allow(dead_code)]
-impl<'a> TextWriter<'a> {
-    pub fn new(gfx: &'a mut Gfx, x: usize, y: usize, scale: usize, rgb: u32) -> Self {
-        Self {
-            gfx,
-            x,
-            y,
-            scale,
-            rgb,
-        }
-    }
-}
-
-impl fmt::Write for TextWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for ch in s.chars() {
-            let code = ch as u32;
-            let b = if (0x20..0x7F).contains(&code) {
-                code as u8
-            } else {
-                b'?'
-            };
-            self.gfx
-                .draw_char(self.x as i32, self.y as i32, b, self.scale, self.rgb);
-            self.x += GLYPH_W * self.scale;
-        }
-        Ok(())
-    }
-}

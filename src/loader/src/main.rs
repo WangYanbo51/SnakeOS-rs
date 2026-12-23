@@ -240,9 +240,7 @@ fn run() -> Result<(), LoaderError> {
     }
     println!(
         "[loader] memory map buffer: low copy at {:#x} ({} pages, probe {} bytes)",
-        low_ptr,
-        low_pages,
-        probe_len
+        low_ptr, low_pages, probe_len
     );
 
     println!("[loader] exiting boot services...");
@@ -337,8 +335,9 @@ fn configure_video() -> Result<VideoConfig, LoaderError> {
             best = Some((mode, area, capped));
         }
     }
-    let (mode, _, _) =
-        best.ok_or(LoaderError::Message("no usable RGB/BGR linear graphics mode"))?;
+    let (mode, _, _) = best.ok_or(LoaderError::Message(
+        "no usable RGB/BGR linear graphics mode",
+    ))?;
     let (want_w, want_h) = mode.info().resolution();
     println!("[loader] switching graphics mode to {want_w}x{want_h}");
     gop.set_mode(&mode)?;

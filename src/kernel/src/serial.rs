@@ -13,7 +13,7 @@ pub fn init() {
     unsafe {
         outb(COM1 + 1, 0x00); // disable interrupts
         outb(COM1 + 3, 0x80); // DLAB on
-        outb(COM1 + 0, 0x03); // divisor 3 = 38400 baud
+        outb(COM1, 0x03); // divisor 3 = 38400 baud
         outb(COM1 + 1, 0x00);
         outb(COM1 + 3, 0x03); // 8 bits, no parity, one stop bit
         outb(COM1 + 2, 0xC7); // FIFO enabled, cleared

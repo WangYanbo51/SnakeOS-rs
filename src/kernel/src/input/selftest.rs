@@ -257,7 +257,8 @@ fn selftest_inner() -> Result<()> {
     {
         return Err(Error::corrupt("input selftest: HID extended usage decode mismatch"));
     }
-    // Lock keys toggle the decoder's LED state on press.
+    // Lock keys toggle the decoder's LED state on press. Release reports
+    // only need to clear state; the returned event count is not asserted.
     let _ = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
     let n = kbd.feed(&[0, 0, 0x39, 0, 0, 0, 0, 0], &mut out);
     if n != 1 || out[0] != usb_key(Key::CapsLock, true) || !kbd.leds().caps_lock() {

@@ -7,11 +7,23 @@
 //! - MSI vectors come from the 16-entry pool (48..=63) owned by `interrupts`.
 //!
 //! Drivers register a `MatchRule` (`vendor:device` exact or `class:subclass`)
-//! plus a `probe` callback. `init()` walks every device once and binds the
-//! first matching driver; a failing probe leaves the device in `Failed` state
-//! without disturbing the remaining devices.
+//! plus a `probe` callback. `init()` takes ownership of the enumerated
+//! `Vec<PciDevice>`, walks every function once and binds the first matching
+//! driver; a failing probe leaves the device in `Failed` state without
+//! disturbing the remaining devices.
+//!
+//! **Driver-private data:** each `Device` carries a typed, driver-owned slot
+//! ([`Device::set_driver_data`] / [`Device::driver_data`] /
+//! [`Device::driver_data_mut`], plus the table-level [`with_driver_data`] and
+//! [`with_driver_data_mut`]). A driver's `probe` attaches its per-instance
+//! descriptor and later runtime state there, so every instance is owned by its
+//! device instead of living in ad-hoc driver globals. Drivers that can bind
+//! more than one function (NVMe, AHCI, xHCI) enumerate all bound instances
+//! through the device table in the same way.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mm::heap;
@@ -30,7 +42,7 @@ use crate::error::{Error, Result};
 pub struct MmioRegion {
     /// BAR index (0..5) inside the function's configuration header.
     pub bar: u8,
-    /// Physical base programmed into the BAR.
+    /// Physical base programmed into the BAR (kept for mapping checks).
     #[allow(dead_code)]
     pub phys: u64,
     /// Virtual address returned by `vmem::map_mmio` (UC, RW, NX).
@@ -39,14 +51,12 @@ pub struct MmioRegion {
     pub len: u64,
 }
 
-/// One I/O BAR port range.
+/// One I/O BAR port range (recorded for diagnostics and selftests).
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub struct IoRegion {
-    #[allow(dead_code)]
     pub bar: u8,
-    #[allow(dead_code)]
     pub base: u16,
-    #[allow(dead_code)]
     pub len: u16,
 }
 
@@ -77,37 +87,55 @@ pub struct Device {
     #[cfg(feature = "selftest")]
     pub vector: Option<u8>,
     pub state: DeviceState,
+    /// Driver-private instance state attached by the bound driver's probe.
+    driver_data: Option<Box<dyn Any>>,
 }
 
 impl Device {
-    #[allow(dead_code)]
-    pub fn has_mmio(&self) -> bool {
-        !self.mmio.is_empty()
-    }
-
-    #[allow(dead_code)]
-    pub fn has_io(&self) -> bool {
-        !self.io.is_empty()
-    }
-
     /// Virtual address of the mapping for BAR `bar`, if it was distributed.
-    #[allow(dead_code)]
     pub fn find_mmio(&self, bar: u8) -> Option<&MmioRegion> {
         self.mmio.iter().find(|m| m.bar == bar)
+    }
+
+    /// Attach driver-private instance state, replacing any previous value.
+    pub fn set_driver_data<T: 'static>(&mut self, data: T) {
+        self.driver_data = Some(Box::new(data));
+    }
+
+    /// Driver-private instance state, if the bound driver attached state of
+    /// this type.
+    pub fn driver_data<T: 'static>(&self) -> Option<&T> {
+        self.driver_data.as_ref()?.downcast_ref::<T>()
+    }
+
+    /// Mutable access to the driver-private instance state.
+    pub fn driver_data_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.driver_data.as_mut()?.downcast_mut::<T>()
     }
 }
 
 /// How a driver selects the devices it can drive.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MatchRule {
-    /// Exact `vendor:device` pair (e.g. QEMU pci-testdev 1b36:0005).
+    /// Exact `vendor:device` pair (used by the selftest-only `edu` driver).
     #[allow(dead_code)]
     VendorDevice(u16, u16),
-    /// `class:subclass` wildcard: matches any vendor/device of that class.
+    /// `class:subclass` wildcard: matches any vendor/device of that class
+    /// (used by the device-model selftest).
     #[allow(dead_code)]
     Class(u8, u8),
     /// `class:subclass` plus programming interface (e.g. xHCI 0c:03:30).
     ClassProgIf(u8, u8, u8),
+}
+
+/// Statistics snapshot for the status screen.
+#[derive(Clone, Copy)]
+pub struct DeviceStats {
+    pub total: usize,
+    pub bound: usize,
+    pub mmio_regions: usize,
+    pub io_regions: usize,
+    pub vectors_in_use: u32,
 }
 
 /// A registered driver: match rule + probe callback.
@@ -116,17 +144,6 @@ pub struct Driver {
     pub name: &'static str,
     pub rule: MatchRule,
     pub probe: fn(&mut Device) -> Result<()>,
-}
-
-/// Statistics snapshot for the status screen / logs.
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub struct DeviceStats {
-    pub total: usize,
-    pub bound: usize,
-    pub mmio_regions: usize,
-    pub io_regions: usize,
-    pub vectors_in_use: u32,
 }
 
 static DEVICES: SpinLock<Vec<Device>> = SpinLock::new(Vec::new());
@@ -139,7 +156,6 @@ static ROOT: SpinLock<u64> = SpinLock::new(0);
 // ---------------------------------------------------------------------------
 
 /// Register a driver; names must be unique.
-#[allow(dead_code)]
 pub fn register_driver(driver: Driver) -> Result<()> {
     let mut list = DRIVERS.lock();
     if list.iter().any(|d| d.name == driver.name) {
@@ -162,6 +178,28 @@ pub fn matches(
         MatchRule::VendorDevice(v, d) => vendor == v && device == d,
         MatchRule::Class(c, s) => class == c && subclass == s,
         MatchRule::ClassProgIf(c, s, p) => class == c && subclass == s && prog_if == p,
+    }
+}
+
+/// Snapshot of the device model for the status screen.
+pub fn stats() -> DeviceStats {
+    let devs = DEVICES.lock();
+    let mut mmio_regions = 0usize;
+    let mut io_regions = 0usize;
+    let mut bound = 0usize;
+    for d in devs.iter() {
+        mmio_regions += d.mmio.len();
+        io_regions += d.io.len();
+        if d.state == DeviceState::Bound {
+            bound += 1;
+        }
+    }
+    DeviceStats {
+        total: devs.len(),
+        bound,
+        mmio_regions,
+        io_regions,
+        vectors_in_use: interrupts::vectors_in_use(),
     }
 }
 
@@ -245,15 +283,17 @@ fn map_bar(root: u64, phys: u64, len: u64) -> Result<u64> {
 /// Build the device table from the enumerated PCI functions, map every MMIO
 /// BAR and record I/O port ranges, then bind registered drivers.
 ///
-/// Must run after `pci::init` (and `heap::init`); runs with IF=0.
-pub fn init(root: u64, pci_devs: &[PciDevice]) -> Result<()> {
+/// Takes ownership of the `Vec<PciDevice>` produced by `pci::init`: the
+/// device table is the single persistent owner of device state. Must run after
+/// `pci::init` (and `heap::init`); runs with IF=0.
+pub fn init(root: u64, pci_devs: Vec<PciDevice>) -> Result<()> {
     *ROOT.lock() = root;
 
     let mut out: Vec<Device> = Vec::new();
     let mut mmio_regions = 0usize;
     let mut io_regions = 0usize;
 
-    for pd in pci_devs {
+    for pd in pci_devs.iter() {
         let mut dev = Device {
             pci: pd.addr,
             vendor: pd.vendor,
@@ -268,6 +308,7 @@ pub fn init(root: u64, pci_devs: &[PciDevice]) -> Result<()> {
             #[cfg(feature = "selftest")]
             vector: None,
             state: DeviceState::Unbound,
+            driver_data: None,
         };
 
         let kind = pd.header_type & 0x7F;
@@ -374,32 +415,26 @@ pub fn init(root: u64, pci_devs: &[PciDevice]) -> Result<()> {
 }
 
 /// Run `f` with the device table (interrupts disabled inside).
-#[allow(dead_code)]
 pub fn with_devices<R>(f: impl FnOnce(&[Device]) -> R) -> R {
     let devs = DEVICES.lock();
     f(&devs)
 }
 
-#[allow(dead_code)]
-pub fn stats() -> DeviceStats {
+/// Run `f` on the driver-private state of device `index`. The closure must
+/// not block or do I/O (the device table lock is held); clone an `Arc` out of
+/// the state and operate on it after the closure returns when needed.
+pub fn with_driver_data<T: 'static, R>(index: usize, f: impl FnOnce(&T) -> R) -> Option<R> {
     let devs = DEVICES.lock();
-    let mut mmio_regions = 0usize;
-    let mut io_regions = 0usize;
-    let mut bound = 0usize;
-    for d in devs.iter() {
-        mmio_regions += d.mmio.len();
-        io_regions += d.io.len();
-        if d.state == DeviceState::Bound {
-            bound += 1;
-        }
-    }
-    DeviceStats {
-        total: devs.len(),
-        bound,
-        mmio_regions,
-        io_regions,
-        vectors_in_use: interrupts::vectors_in_use(),
-    }
+    devs.get(index)?.driver_data::<T>().map(f)
+}
+
+/// Mutable variant of [`with_driver_data`] (same locking contract).
+pub fn with_driver_data_mut<T: 'static, R>(
+    index: usize,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut devs = DEVICES.lock();
+    devs.get_mut(index)?.driver_data_mut::<T>().map(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +476,7 @@ fn register_io_waiter(tid: u64) -> bool {
 
 fn unregister_io_waiter(tid: u64) {
     for slot in IO_WAITERS.iter() {
+        // Atomic CAS: the slot is ours or already cleared by notify_io.
         let _ = slot.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
@@ -463,7 +499,7 @@ fn msi_setup(
                 addr.func,
                 e
             );
-            let _ = interrupts::free_vector_with_handler(vector);
+            crate::error::best_effort(interrupts::free_vector_with_handler(vector));
             None
         }
     }
@@ -483,9 +519,7 @@ pub fn try_enable_msi(addr: PciAddr, handler: fn()) -> Option<u8> {
     if interrupts::backend() != interrupts::Backend::Apic {
         return None;
     }
-    if pci::cap_offset(addr, pci::CAP_MSI).is_none() {
-        return None;
-    }
+    pci::cap_offset(addr, pci::CAP_MSI)?;
     msi_setup(addr, handler, |dest, vector| {
         pci::enable_msi(addr, dest, vector)
     })
@@ -498,9 +532,7 @@ pub fn try_enable_msix(addr: PciAddr, table_va: u64, handler: fn()) -> Option<u8
     if interrupts::backend() != interrupts::Backend::Apic {
         return None;
     }
-    if pci::msix_info(addr).is_none() {
-        return None;
-    }
+    pci::msix_info(addr)?;
     msi_setup(addr, handler, |dest, vector| {
         pci::enable_msix(addr, table_va, 0, dest, vector)
     })
@@ -516,7 +548,7 @@ pub fn try_enable_msix(addr: PciAddr, table_va: u64, handler: fn()) -> Option<u8
 /// wakeup path. Must be called from a thread context with interrupts enabled.
 pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline_us = time::uptime_us().saturating_add(timeout_us);
-    let deadline_tick = time::ticks().saturating_add((timeout_us + 999) / 1000);
+    let deadline_tick = time::ticks().saturating_add(timeout_us.div_ceil(1000));
     let tid = thread::current_tid();
     loop {
         // Snapshot the generation *before* polling `cond`: an interrupt that
@@ -595,6 +627,7 @@ fn fake_device(vendor: u16, device: u16, class: u8, subclass: u8) -> Device {
         io: Vec::new(),
         vector: None,
         state: DeviceState::Unbound,
+        driver_data: None,
     }
 }
 

@@ -5,7 +5,7 @@
 这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、没有自己的页表与保护等问题，并把整个工程放进一个 Cargo workspace。
 
 > 文档：
-> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.4，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
+> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.11，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
 > - [docs/REVIEW.md](docs/REVIEW.md)：代码评审与债务清单（P0–P3，基线 `f4e41cf`）
 > - [docs/ROADMAP.md](docs/ROADMAP.md)：路线图、能力对照与逐提交记录
 
@@ -14,7 +14,7 @@ SnakeOS-rs
 ├─ src/
 │  ├─ boot-abi/  Loader 与内核共享的 Boot ABI（BootConfig / VideoConfig / 内存映射迭代器）
 │  ├─ loader/    UEFI 引导器（uefi-rs），编译为 BOOTX64.EFI
-│  ├─ bios/      传统 BIOS 引导器：mbr.rs（hybrid MBR 512 字节引导扇区）+ stage2.rs（VBE/E820/ISO-9660/ELF/长模式跳板）+ 链接脚本
+│  ├─ bios/      传统 BIOS 引导器（workspace 成员 snake-bios / snake-bios-mbr）：mbr.rs（hybrid MBR 512 字节引导扇区）+ stage2.rs（VBE/E820/ISO-9660/ELF/长模式跳板）+ 链接脚本
 │  ├─ kernel/    裸机内核（no_std + alloc），高半区 ET_EXEC：VMA 0xFFFF8000_04000000，物理 LMA 0x04000000
 │  │  └─ src/    arch/（cpu/interrupts/paging/vmem/acpi/apic/hpet）
 │  │             drivers/（pci/device/edu/nvme/ahci/xhci）
@@ -22,8 +22,9 @@ SnakeOS-rs
 │  │             input/（PS/2 + USB HID 统一输入核心）
 │  │             mm/（mem/heap/dma） task/（thread/sync/time） ui/（gfx/console/demo_host）
 │  │             log.rs（日志/报告底座，仅依赖 core）、serial.rs、entry.rs、error.rs、diag.rs（启动/运行期诊断汇总）、main.rs
-│  └─ demo/      与内核解耦的演示程序 crate（snake-demo，只依赖 Host/Canvas trait）
-├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线）、check_layers.py（模块依赖图守卫）、run-qemu.py（打包 + 启动 + 截图 + 断言）
+│  ├─ demo/      与内核解耦的演示程序 crate（snake-demo，只依赖 Host/Canvas trait）
+│  └─ logic/     纯逻辑宿主可测 crate（snake-logic：elf / fat / hid / iso9660 / partition / path，`cargo test -p snake-logic` 秒级回归）
+├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线，拆分模块在 scripts/lib/：helpers/modes/runner/assertions/lint）、check_layers.py（模块依赖图守卫）、check_fixtures.py（FAT32 夹具常量守卫）、run-qemu.py（打包 + 启动 + 截图 + 断言）
 ├─ tools/        mkfat.py（纯 Python FAT12/FAT16/FAT32 镜像生成）、mkdisk.py（GPT/MBR 数据盘）、mkbios.py（组装 BIOS stage2 镜像）、mkiso.py（纯 Python ISO-9660 + El Torito + hybrid MBR/GPT）、ppm2png.py、gen_font.py、fetch_qemu.py、fonts/
 ├─ docs/         DESIGN.md、REVIEW.md、ROADMAP.md
 ├─ build/        构建产物（gitignore）：target/、esp.img、SnakeOS.iso、数据盘、报告、截图、日志
@@ -63,6 +64,7 @@ $env:RUSTUP_HOME = "$PWD\.tools\toolchain\rustup"
 $env:CARGO_HOME  = "$PWD\.tools\toolchain\cargo"
 .\.tools\toolchain\cargo\bin\cargo.exe build --release -p snake-loader --target x86_64-unknown-uefi
 .\.tools\toolchain\cargo\bin\cargo.exe build --release -p snake-kernel --target x86_64-unknown-none
+.\.tools\toolchain\cargo\bin\cargo.exe test -p snake-logic
 python scripts\run-qemu.py --keys
 ```
 
@@ -80,13 +82,15 @@ python scripts\run-qemu.py --keys
 | `build/screen-1.png` / `screen-2.png` | QEMU `screendump` 抓到的两帧画面（按键/鼠标前后像素差断言） |
 | `build/baseline/` | `check.ps1` 的每条链路日志、截图与 `report.json` 副本，`summary.txt` 记录 commit 与结果 |
 
-`scripts/run-qemu.py --keys` 会等内核打印 `entering demo loop`，然后通过 QEMU monitor 注入方向键，检查串口日志里是否出现内核解码出的事件，并对比前后截图。全部通过才返回 0。
+`scripts/run-qemu.py --keys` 会等内核在 `report.json` 报告 `kernel.ready=1`（并核对 `boot.source`）后，通过 QEMU monitor 注入方向键，检查串口日志里是否出现内核解码出的事件，并对比前后截图。全部通过才返回 0。
 
 ## 回归基线（`scripts\check.ps1`）
 
-`scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 跳过 cargo；默认 `-Timeout 0` 自动：每条链路到达 `kernel.ready` 立即结束，panic/FATAL、QEMU 提前退出或串口日志 30s 无进展时提前失败，只有安全上限 300s，`-Timeout N` 才强制硬上限；默认 `-Parallel 0` 自动取 min(8, CPU 数)，`-Parallel 1` 串行）：
+`scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 只跳过 cargo 构建，宿主单测与 lint 仍执行；默认 `-Timeout 0` 自动：每条链路到达 `kernel.ready` 立即结束，panic/FATAL、QEMU 提前退出或串口日志 30s 无进展时提前失败，只有安全上限 300s，`-Timeout N` 才强制硬上限；默认 `-Parallel 0` 自动取 min(8, CPU 数)，`-Parallel 1` 串行）：
 
-- 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；
+- 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；随后跑 **fixtures guard**（`scripts/check_fixtures.py`）核对 `tools/mkfat.py` 与内核/测试共用的 FAT32 夹具常量；
+- **宿主单测**（`cargo test -p snake-logic`）：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path` 纯逻辑秒级回归，失败立即退出；
+- **静态检查**（`scripts/lib/check-lint.ps1`）：clippy 经 `RUSTC_WORKSPACE_WRAPPER=clippy-driver.exe` 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr`（`--features snake-kernel/selftest,snake-kernel/disk-write`，出现任何 warning 即失败），`rustfmt --edition 2021 --check` 覆盖 `logic`/`boot-abi`/`demo`/`loader`/`bios` 小 crate；
 - 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest,disk-write`：自测与写盘是两个正交特性）；
 - 依次跑 **15 条 QEMU 链路**并逐项断言（断言数据只取 `report.json` 的 key/value、退出码、解码事件与截图差，不断言自由日志文案）：
   1. `uefi-disk`：UEFI 磁盘（OVMF + virtio-blk），legacy PIC/PIT
@@ -180,7 +184,7 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 
 ## 已验证
 
-- `scripts\check.ps1`：layering guard（`check_layers.py`：63 文件、14 模块、42 边、无环）通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
+- `scripts\check.ps1`：layering guard（`check_layers.py`：63 文件、14 模块、42 边、无环）与 fixtures guard 通过；`cargo test -p snake-logic` 30 个宿主单测通过；clippy（`kernel`/`demo`/`logic`/`bios`/`bios-mbr`）0 警告、`rustfmt --check` 15 个文件通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`，局部 `allow(dead_code)` 27 处逐项注明）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
 - `scripts\make-iso.ps1`：生成生产 ISO `build/SnakeOS.iso`（无 `selftest` 特性，严格只读挂载 FAT32，不写盘、不 flush；ISO 内不含自测报告）；
 - 真机验证：UEFI 路径已在实机上启动并进入 demo（PS/2 与 USB 键盘；USB Hub 下游鼠标枚举已在 QEMU 回归覆盖，实机复测待确认，日志线索见 `docs/ROADMAP.md`）；`docs/REVIEW.md` 记录了当前代码评审的遗留债务与修复顺序。
 
@@ -193,4 +197,6 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 - 输入：`Key` 覆盖完整 USB HID usage page 0x07（含 0xE0..=0xE7 修饰键）并提供 `LedState`/`input::leds()`，PS/2 通过 `0xED` 同步锁键 LED（P3-6 已修复）；USB HID 键盘 LED 输出报告（SET_REPORT）尚未发送、PS/2 `Pause`（`0xE1` 序列）未解码；USB Hub 最深 3 级，SuperSpeed Hub 下游端口跳过；无 HIDI2C 触控板与 USB 大容量存储驱动（后者仅枚举）。
 - I/O 等待：NVMe/AHCI/xHCI 在 APIC 后端由 MSI/MSI-X 中断唤醒，legacy PIC 由 1 ms 轮询兜底，`Completion` 已接入等待闭环（P1-3 已修复）；同步原语（`Mutex`/`Semaphore`/`Completion`）使用侵入式 `WaitQueue`，`join` 以 `joiner` 指针阻塞等待（P1-4 已修复）。
 - 内存：`PhysAllocator` 最多 64 个区域，相邻/重叠区间先合并，超限区间计入 `dropped_regions`/`dropped_bytes`（P1-8 已修复）；`heap::grow` 连续物理页分配失败时按 `pages/2` 降级；页清零责任按调用方写入契约（P2-3 已修复）；`heap::with_phys` 使用独立物理分配器状态（P1-1 已修复）。
-- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6）与 `docs/REVIEW.md`（P0–P3）；P0–P3 共 29 条中 26 条已修复，剩余 P1-9（`bios` 入 workspace / 纯逻辑宿主单测 / clippy·fmt / `Error` 动态上下文）、P2-1（`Device` 无 driver-private data、`device::init` 拷贝设备表、NVMe/AHCI 只取首个控制器）、P2-4（`Error` 动态上下文与 `let _`/`unwrap_or` 吞错审计）；之后进入用户态与系统调用阶段。
+- 构建与验证：`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）已入 workspace，纯逻辑在宿主可测 crate `snake-logic`（P1-9 已修复）；声明限制：BIOS stage2 的 ISO-9660/ELF 加载与 `BootConfig` 偏移断言仍与 `boot-abi`/loader 各一份实现、`tools/mkbios.py` 仍直接调 rustc 编译同一源码、内核树未批量 rustfmt、`loader` 因 `uefi` crate 不在 clippy 范围、ACPI 失败注入未做（见 `docs/DESIGN.md` §7）。
+- 设备与错误信号：`Device` 以类型化 driver data 归属实例状态，`device::init` 按值接管设备表，NVMe/AHCI/xHCI 统一按实例持有控制器（AHCI 每槽独立 MSI 向量，xHCI 最多 4 个控制器），`edu` 单实例（P2-1 已修复）；`Error` 带 64 字节内联动态上下文并提供 `best_effort()`，`let _ =`/`unwrap_or` 已逐类审计（P2-4 已修复）。
+- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6、范围声明 §7）与 `docs/REVIEW.md`（P0–P3）；P0–P3 共 29 条已全部收口；之后进入用户态与系统调用阶段。

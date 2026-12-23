@@ -98,7 +98,7 @@ impl Completion {
         let ticks = if timeout_ms == 0 {
             0
         } else {
-            (timeout_ms + ms_per_tick - 1) / ms_per_tick
+            timeout_ms.div_ceil(ms_per_tick)
         };
         let deadline = time::ticks().saturating_add(ticks);
         loop {

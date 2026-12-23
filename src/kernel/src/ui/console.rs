@@ -162,7 +162,7 @@ impl Console {
         self.mark_dirty(y0, y0 + self.line_h());
     }
 
-    fn newline(&mut self, mut g: Option<&mut Gfx>) {
+    fn newline(&mut self, g: Option<&mut Gfx>) {
         self.cx = 0;
         if self.cy + 1 < self.rows {
             self.cy += 1;
@@ -176,7 +176,7 @@ impl Console {
             }
             self.cells[rows - 1] = [0u8; MAX_COLS];
             if self.visible {
-                if let Some(g) = g.as_deref_mut() {
+                if let Some(g) = g {
                     g.scroll_up(self.line_h(), BG);
                     let full = rows * self.line_h();
                     self.mark_dirty(0, full);
@@ -254,9 +254,9 @@ impl Console {
         let x1 = (self.ptr_x + PTR_W as i32 * s).max(0) as usize;
         let y1 = (self.ptr_y + PTR_H as i32 * s).max(0) as usize;
         let cx0 = (x0 / cw).min(self.cols - 1);
-        let cx1 = ((x1 + cw - 1) / cw).min(self.cols);
+        let cx1 = x1.div_ceil(cw).min(self.cols);
         let cy0 = (y0 / lh).min(self.rows - 1);
-        let cy1 = ((y1 + lh - 1) / lh).min(self.rows);
+        let cy1 = y1.div_ceil(lh).min(self.rows);
         for cy in cy0..cy1 {
             for cx in cx0..cx1 {
                 let px = (cx * cw) as i32;
@@ -277,8 +277,7 @@ impl Console {
             return;
         }
         let s = self.scale as i32;
-        for row in 0..PTR_H {
-            let bits = PTR_ROWS[row];
+        for (row, &bits) in PTR_ROWS.iter().enumerate() {
             let mut col = 0usize;
             while col < PTR_W {
                 if bits & (1 << (PTR_W - 1 - col)) != 0 {

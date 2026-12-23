@@ -3,17 +3,23 @@
 
 use super::*;
 
+// Note: every `let _ = write!(s, ...)` in this module targets a `String`,
+// whose `fmt::Write` implementation is infallible.
+
 /// Aggregate endpoint readiness across controllers for the boot-screen input
 /// summary: (configured endpoints, any keyboard, any mouse/pointer).
 pub(crate) fn ready_summary() -> (usize, bool, bool) {
-    let guard = CONTROLLERS.lock();
     let mut configured = 0usize;
     let mut kbd = false;
     let mut mouse = false;
-    for c in guard.iter() {
-        configured += c.endpoints.len();
-        kbd |= c.endpoints.iter().any(|e| e.has_keyboard());
-        mouse |= c.endpoints.iter().any(|e| e.has_mouse());
+    for ci in 0..MAX_CONTROLLERS {
+        let Ok(handle) = ctrl(ci) else {
+            continue;
+        };
+        let guard = handle.lock();
+        configured += guard.endpoints.len();
+        kbd |= guard.endpoints.iter().any(|e| e.has_keyboard());
+        mouse |= guard.endpoints.iter().any(|e| e.has_mouse());
     }
     (configured, kbd, mouse)
 }
@@ -176,12 +182,16 @@ pub(crate) fn dump_input() {
     let mut devs: Vec<DevDiag> = Vec::new();
     let mut list: Vec<EpDiag> = Vec::new();
     let mut skips: Vec<SkipDiag> = Vec::new();
-    let mut hubs: Vec<(usize, u8, u8, Vec<(u8, u16, u8)>)> = Vec::new();
+    type HubDiag = (usize, u8, u8, Vec<(u8, u16, u8)>);
+    let mut hubs: Vec<HubDiag> = Vec::new();
     let mut xhci_ports: Vec<(usize, usize, Vec<String>)> = Vec::new();
-    {
-        let guard = CONTROLLERS.lock();
-        for (ci, c) in guard.iter().enumerate() {
-            // Live root-port state of this controller: shows a connected port
+    for ci in 0..MAX_CONTROLLERS {
+        let Ok(handle) = ctrl(ci) else {
+            continue;
+        };
+        let guard = handle.lock();
+        let c = &*guard;
+        // Live root-port state of this controller: shows a connected port
             // that never produced a device (e.g. a device behind a hub or a
             // port whose reset failed).
             let mut ports: Vec<String> = Vec::new();
@@ -271,7 +281,6 @@ pub(crate) fn dump_input() {
                     errors: ep.errors,
                 });
             }
-        }
     }
     for (ci, n, ports) in xhci_ports.iter() {
         let mut s = String::new();
@@ -449,11 +458,15 @@ pub(crate) fn dump_new_samples() {
     if !SAMPLE_PENDING.swap(false, Ordering::Relaxed) {
         return;
     }
-    let mut rows: Vec<(u8, u8, usize, u8, u8, u8, [u8; 16], u32, u32)> = Vec::new();
-    {
-        let mut guard = CONTROLLERS.lock();
-        for c in guard.iter_mut() {
-            for ep in c.endpoints.iter_mut() {
+    type SampleRow = (u8, u8, usize, u8, u8, u8, [u8; 16], u32, u32);
+    let mut rows: Vec<SampleRow> = Vec::new();
+    for ci in 0..MAX_CONTROLLERS {
+        let Ok(handle) = ctrl(ci) else {
+            continue;
+        };
+        let mut guard = handle.lock();
+        let c = &mut *guard;
+        for ep in c.endpoints.iter_mut() {
                 while ep.sample_printed < ep.sample_n {
                     let i = ep.sample_printed as usize;
                     rows.push((
@@ -470,7 +483,6 @@ pub(crate) fn dump_new_samples() {
                     ep.sample_printed += 1;
                 }
             }
-        }
     }
     for (slot_id, ep_dci, nth, total, len, actual, bytes, reports, ptr_reports) in rows {
         let mut hex = [b' '; 48];

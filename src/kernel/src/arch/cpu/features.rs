@@ -128,6 +128,9 @@ pub fn enable_pcid() -> bool {
 /// them. PCID is enabled separately after CR3 is switched to the kernel's own
 /// page tables (`enable_pcid`).
 pub fn init_features() {
+    // Best effort: when a feature cannot be enabled the kernel keeps its
+    // existing behaviour (UC fallback for PAT, no SMEP/SMAP protection) and
+    // the probe results reported at boot show what is active.
     if pat_supported() {
         let _ = set_pat_wc(true);
     }

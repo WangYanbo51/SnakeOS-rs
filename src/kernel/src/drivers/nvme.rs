@@ -32,6 +32,8 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::arch::interrupts;
 use crate::fs::block::{self, BlockDevice};
@@ -40,6 +42,7 @@ use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Result};
 use crate::kprintln;
 use crate::drivers::pci;
+use crate::task::sync::Mutex;
 
 pub const DRIVER: device::Driver = device::Driver {
     name: "nvme",
@@ -137,41 +140,81 @@ pub fn probe(dev: &mut Device) -> Result<()> {
     if (version >> 16) == 0 {
         return Err(Error::corrupt("nvme: invalid version register"));
     }
+    dev.set_driver_data(NvmeDevice {
+        pci: dev.pci,
+        vendor: dev.vendor,
+        device: dev.device,
+        bar0,
+        msix_table: msix_table_va(dev),
+        ctrl: None,
+        block: None,
+        lba_size: 0,
+        num_blocks: 0,
+    });
     Ok(())
 }
 
-struct Target {
+/// Virtual address of MSI-X table entry 0, when the table is mapped.
+fn msix_table_va(dev: &Device) -> Option<u64> {
+    let info = pci::msix_info(dev.pci)?;
+    let r = dev.find_mmio(info.table_bar)?;
+    let end = info.table_offset as u64 + (info.entries as u64) * 16;
+    if info.entries >= 1 && end <= r.len {
+        Some(r.va + info.table_offset as u64)
+    } else {
+        None
+    }
+}
+
+/// Per-device driver state: the descriptor attached by `probe` plus the
+/// runtime controller handle attached by `init` once the controller is up.
+/// The device table is the single owner of every NVMe instance.
+pub struct NvmeDevice {
     pci: pci::PciAddr,
     vendor: u16,
     device: u16,
-    state: DeviceState,
-    bar0: Option<MmioRegion>,
+    bar0: MmioRegion,
     /// Virtual address of MSI-X table entry 0, when the table is mapped.
+    msix_table: Option<u64>,
+    ctrl: Option<Arc<Mutex<NvmeCtrl>>>,
+    block: Option<block::DeviceId>,
+    lba_size: usize,
+    num_blocks: u64,
+}
+
+/// Snapshot of one bound controller used by `init()`.
+struct Target {
+    dev_index: usize,
+    pci: pci::PciAddr,
+    vendor: u16,
+    device: u16,
+    bar0: MmioRegion,
     msix_table: Option<u64>,
 }
 
-fn find_controller() -> Option<Target> {
+/// Maximum number of NVMe controllers brought up (same policy as xHCI).
+const MAX_CONTROLLERS: usize = 4;
+/// Block-device names assigned in bring-up order (unique registry names).
+const NAMES: [&str; MAX_CONTROLLERS] = ["nvme0", "nvme1", "nvme2", "nvme3"];
+
+/// Collect every PCI function bound to the NVMe driver (in device-table
+/// order), mirroring the multi-instance policy of the xHCI driver.
+fn find_controllers() -> Vec<Target> {
     device::with_devices(|devs| {
-        let d = devs.iter().find(|d| d.driver == Some("nvme"))?;
-        let msix_table = match pci::msix_info(d.pci) {
-            Some(info) => d.find_mmio(info.table_bar).and_then(|r| {
-                let end = info.table_offset as u64 + (info.entries as u64) * 16;
-                if info.entries >= 1 && end <= r.len {
-                    Some(r.va + info.table_offset as u64)
-                } else {
-                    None
-                }
-            }),
-            None => None,
-        };
-        Some(Target {
-            pci: d.pci,
-            vendor: d.vendor,
-            device: d.device,
-            state: d.state,
-            bar0: d.find_mmio(0).copied(),
-            msix_table,
-        })
+        devs.iter()
+            .enumerate()
+            .filter(|(_, d)| d.driver == Some("nvme") && d.state == DeviceState::Bound)
+            .filter_map(|(index, d)| {
+                d.driver_data::<NvmeDevice>().map(|inst| Target {
+                    dev_index: index,
+                    pci: inst.pci,
+                    vendor: inst.vendor,
+                    device: inst.device,
+                    bar0: inst.bar0,
+                    msix_table: inst.msix_table,
+                })
+            })
+            .collect()
     })
 }
 
@@ -224,7 +267,8 @@ fn consume_cqe(
         }
     });
     if !ready {
-        return Err(Error::timeout("nvme: completion timed out"));
+        return Err(Error::timeout("nvme: completion timed out")
+            .context(core::format_args!("cq head {} phase {} depth {}", h, p, depth)));
     }
     let cqe = got.ok_or(Error::internal("nvme: completion vanished"))?;
     *head += 1;
@@ -245,6 +289,8 @@ fn write_sqe(sq: &DmaBuffer, index: u32, entry: &[u32; 16]) {
 }
 
 /// Build a submission queue entry from the fields used by this driver.
+// SQE fields are passed explicitly to keep the command layout visible.
+#[allow(clippy::too_many_arguments)]
 fn make_sqe(
     opcode: u8,
     cid: u16,
@@ -387,7 +433,8 @@ impl NvmeCtrl {
         self.admin_cq_phase = phase;
         self.ring_cq(0, head);
         if cqe.cid != cid {
-            return Err(Error::corrupt("nvme: admin completion CID mismatch"));
+            return Err(Error::corrupt("nvme: admin completion CID mismatch")
+                .context(core::format_args!("want {} got {}", cid, cqe.cid)));
         }
         if cqe.sc != 0 || cqe.sct != 0 {
             kprintln!(
@@ -396,7 +443,12 @@ impl NvmeCtrl {
                 cqe.sct,
                 cqe.sc
             );
-            return Err(Error::hardware("nvme: admin command failed"));
+            return Err(Error::hardware("nvme: admin command failed").context(core::format_args!(
+                "opcode {:#x} sct {} sc {}",
+                entry[0] & 0xFF,
+                cqe.sct,
+                cqe.sc
+            )));
         }
         Ok(cqe)
     }
@@ -413,7 +465,8 @@ impl NvmeCtrl {
         self.io_cq_phase = phase;
         self.ring_cq(1, head);
         if cqe.cid != cid {
-            return Err(Error::corrupt("nvme: I/O completion CID mismatch"));
+            return Err(Error::corrupt("nvme: I/O completion CID mismatch")
+                .context(core::format_args!("want {} got {}", cid, cqe.cid)));
         }
         if cqe.sc != 0 || cqe.sct != 0 {
             kprintln!(
@@ -422,7 +475,12 @@ impl NvmeCtrl {
                 cqe.sct,
                 cqe.sc
             );
-            return Err(Error::hardware("nvme: I/O command failed"));
+            return Err(Error::hardware("nvme: I/O command failed").context(core::format_args!(
+                "opcode {:#x} sct {} sc {}",
+                entry[0] & 0xFF,
+                cqe.sct,
+                cqe.sc
+            )));
         }
         Ok(cqe)
     }
@@ -441,7 +499,7 @@ impl NvmeCtrl {
             Err(e) => {
                 if let Some(vector) = irq_vector {
                     write32(bar, REG_INTMS, 0xFFFF_FFFF);
-                    let _ = interrupts::free_vector_with_handler(vector);
+                    crate::error::best_effort(interrupts::free_vector_with_handler(vector));
                 }
                 Err(e)
             }
@@ -458,7 +516,7 @@ impl NvmeCtrl {
         let cap = read64(bar, REG_CAP);
         let mqes = ((cap & 0xFFFF) as u32) + 1;
         let dstrd = 4u64 << ((cap >> 32) & 0xF);
-        let to = ((cap >> 24) & 0xFF) as u64;
+        let to = (cap >> 24) & 0xFF;
         let css = ((cap >> 37) & 0x7F) as u32;
         let mpsmin = ((cap >> 48) & 0xF) as u32;
         let version = read32(bar, REG_VS);
@@ -563,7 +621,7 @@ impl NvmeCtrl {
         let sqe = make_sqe(ADMIN_OP_IDENTIFY, cid, 0, id.phys(), 0, 1, 0, 0);
         let res = ctrl.admin_cmd(sqe, CMD_TIMEOUT_US);
         if let Err(e) = res {
-            let _ = id.free();
+            crate::error::best_effort(id.free());
             return Err(e);
         }
         let idp = id.virt_ptr() as *const u8;
@@ -579,7 +637,7 @@ impl NvmeCtrl {
         let sqe = make_sqe(ADMIN_OP_IDENTIFY, cid, 1, ns.phys(), 0, 0, 0, 0);
         let res = ctrl.admin_cmd(sqe, CMD_TIMEOUT_US);
         if let Err(e) = res {
-            let _ = ns.free();
+            crate::error::best_effort(ns.free());
             return Err(e);
         }
         let nsp = ns.virt_ptr() as *const u8;
@@ -590,7 +648,7 @@ impl NvmeCtrl {
         let lbads = (lbaf >> 16) & 0xFF;
         ns.free()?;
 
-        if lbads < 9 || lbads > 12 {
+        if !(9..=12).contains(&lbads) {
             return Err(Error::unsupported("nvme: unsupported LBA data size"));
         }
         let lba_size = 1usize << lbads;
@@ -600,7 +658,7 @@ impl NvmeCtrl {
         if nsze == 0 {
             return Err(Error::corrupt("nvme: namespace 1 has zero blocks"));
         }
-        if lba_size > BOUNCE_BYTES || BOUNCE_BYTES % lba_size != 0 {
+        if lba_size > BOUNCE_BYTES || !BOUNCE_BYTES.is_multiple_of(lba_size) {
             return Err(Error::unsupported("nvme: LBA size incompatible with 4 KiB page"));
         }
         if namespaces == 0 {
@@ -656,19 +714,7 @@ impl NvmeCtrl {
     }
 }
 
-impl BlockDevice for NvmeCtrl {
-    fn name(&self) -> &'static str {
-        "nvme0"
-    }
-
-    fn block_size(&self) -> usize {
-        self.lba_size
-    }
-
-    fn num_blocks(&self) -> u64 {
-        self.num_blocks
-    }
-
+impl NvmeCtrl {
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
         let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
@@ -689,7 +735,9 @@ impl BlockDevice for NvmeCtrl {
                 (cur_lba >> 32) as u32,
                 n - 1,
             );
-            self.io_cmd(sqe, CMD_TIMEOUT_US)?;
+            self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
+                e.context(core::format_args!("nvme read lba {} blocks {}", cur_lba, n))
+            })?;
             let src = self.io_data.virt_ptr();
             for (i, b) in buf[done..done + bytes].iter_mut().enumerate() {
                 // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
@@ -725,7 +773,9 @@ impl BlockDevice for NvmeCtrl {
                 (cur_lba >> 32) as u32,
                 n - 1,
             );
-            self.io_cmd(sqe, CMD_TIMEOUT_US)?;
+            self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
+                e.context(core::format_args!("nvme write lba {} blocks {}", cur_lba, n))
+            })?;
             done += bytes;
         }
         Ok(())
@@ -736,6 +786,59 @@ impl BlockDevice for NvmeCtrl {
         let sqe = make_sqe(IO_OP_FLUSH, cid, self.nsid, 0, 0, 0, 0, 0);
         self.io_cmd(sqe, CMD_TIMEOUT_US)?;
         Ok(())
+    }
+}
+
+/// Block-device handle registered for one NVMe controller. The controller
+/// state itself lives in the owning `Device`'s driver data; this handle only
+/// carries the registry metadata and resolves the controller on each call.
+struct NvmeBlock {
+    index: usize,
+    name: &'static str,
+    lba_size: usize,
+    num_blocks: u64,
+}
+
+impl NvmeBlock {
+    fn ctrl(&self) -> Result<Arc<Mutex<NvmeCtrl>>> {
+        device::with_driver_data::<NvmeDevice, _>(self.index, |d| d.ctrl.clone())
+            .flatten()
+            .ok_or_else(|| {
+                Error::missing("nvme: controller instance is not attached")
+                    .context(core::format_args!("device {} block {}", self.index, self.name))
+            })
+    }
+}
+
+impl BlockDevice for NvmeBlock {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn block_size(&self) -> usize {
+        self.lba_size
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.read_blocks(lba, buf)
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.write_blocks(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.flush()
     }
 }
 
@@ -771,72 +874,107 @@ fn report_failed() {
     crate::report!("nvme.selftest", "failed");
 }
 
-/// Bring up the NVMe controller and register it as a block device. Runs from
-/// a thread context with interrupts enabled, after the self-tests.
+/// Bring up every bound NVMe controller and register each as a block device.
+/// Runs from a thread context with interrupts enabled, after the self-tests.
+/// The report keys describe the first controller that came up; additional
+/// controllers are logged and registered as `nvme1`, `nvme2`, ...
 pub fn init() -> Result<()> {
-    let Some(t) = find_controller() else {
+    let targets = find_controllers();
+    if targets.is_empty() {
         kprintln!("[nvme] skipped (no NVMe controller)");
         report_absent();
         return Ok(());
-    };
-    if t.state != DeviceState::Bound {
-        kprintln!("[nvme] skipped (controller not bound)");
-        report_absent();
-        return Ok(());
     }
-    let bar0 = t
-        .bar0
-        .ok_or(Error::missing("nvme: BAR0 MMIO not mapped"))?;
-
-    let (ctrl, info) = match NvmeCtrl::bring_up(bar0.va, bar0.len, t.pci, t.msix_table) {
-        Ok(pair) => pair,
-        Err(e) => {
-            kprintln!("[nvme] init failed: {}", e);
-            report_failed();
-            return Ok(());
+    let mut up = 0usize;
+    for t in targets.iter() {
+        if up >= MAX_CONTROLLERS {
+            kprintln!(
+                "[nvme] {:02x}:{:02x}.{} skipped (limit {} controllers)",
+                t.pci.bus,
+                t.pci.dev,
+                t.pci.func,
+                MAX_CONTROLLERS
+            );
+            continue;
         }
-    };
+        let (ctrl, info) = match NvmeCtrl::bring_up(t.bar0.va, t.bar0.len, t.pci, t.msix_table) {
+            Ok(pair) => pair,
+            Err(e) => {
+                kprintln!(
+                    "[nvme] {:02x}:{:02x}.{} init failed: {}",
+                    t.pci.bus,
+                    t.pci.dev,
+                    t.pci.func,
+                    e
+                );
+                continue;
+            }
+        };
+        let name = NAMES[up];
+        // Single-core kernel: controllers are guarded by IRQ-safe locks, so
+        // `Arc` only provides shared ownership (no cross-thread Send bound).
+        #[allow(clippy::arc_with_non_send_sync)]
+        let handle = Arc::new(Mutex::new(ctrl));
+        let block_dev = NvmeBlock {
+            index: t.dev_index,
+            name,
+            lba_size: info.lba_size as usize,
+            num_blocks: info.nsze,
+        };
+        let idx = match block::register(Box::new(block_dev)) {
+            Ok(i) => i,
+            Err(e) => {
+                kprintln!("[nvme] {} register failed: {}", name, e);
+                continue;
+            }
+        };
+        device::with_driver_data_mut::<NvmeDevice, _>(t.dev_index, |d| {
+            d.ctrl = Some(handle);
+            d.block = Some(idx);
+            d.lba_size = info.lba_size as usize;
+            d.num_blocks = info.nsze;
+        });
+        up += 1;
 
-    let idx = match block::register(Box::new(ctrl)) {
-        Ok(i) => i,
-        Err(e) => {
-            kprintln!("[nvme] register failed: {}", e);
-            report_failed();
-            return Ok(());
+        kprintln!(
+            "[nvme] {:02x}:{:02x}.{} {:04x}:{:04x} NVMe {}.{} ready: {} block(s) x {} B, serial \"{}\", model \"{}\", admin depth {}, io depth {}, block index {} ({})",
+            t.pci.bus,
+            t.pci.dev,
+            t.pci.func,
+            t.vendor,
+            t.device,
+            info.version_major,
+            info.version_minor,
+            info.nsze,
+            info.lba_size,
+            info.serial,
+            info.model,
+            ADMIN_DEPTH,
+            info.io_depth,
+            idx,
+            name
+        );
+        if up == 1 {
+            crate::report!("nvme.present", "1");
+            crate::report!("nvme.version", "{}.{}", info.version_major, info.version_minor);
+            crate::report!("nvme.serial", "{}", info.serial);
+            crate::report!("nvme.model", "{}", info.model);
+            crate::report!("nvme.namespaces", "{}", info.namespaces);
+            crate::report!("nvme.nsze", "{}", info.nsze);
+            crate::report!("nvme.lba_size", "{}", info.lba_size);
+            crate::report!("nvme.io_depth", "{}", info.io_depth);
+            crate::report!("nvme.identify", "ok");
+            crate::report!("nvme.irq", "{}", info.irq);
         }
-    };
 
-    kprintln!(
-        "[nvme] {:02x}:{:02x}.{} {:04x}:{:04x} NVMe {}.{} ready: {} block(s) x {} B, serial \"{}\", model \"{}\", admin depth {}, io depth {}, block index {}",
-        t.pci.bus,
-        t.pci.dev,
-        t.pci.func,
-        t.vendor,
-        t.device,
-        info.version_major,
-        info.version_minor,
-        info.nsze,
-        info.lba_size,
-        info.serial,
-        info.model,
-        ADMIN_DEPTH,
-        info.io_depth,
-        idx
-    );
-    crate::report!("nvme.present", "1");
-    crate::report!("nvme.version", "{}.{}", info.version_major, info.version_minor);
-    crate::report!("nvme.serial", "{}", info.serial);
-    crate::report!("nvme.model", "{}", info.model);
-    crate::report!("nvme.namespaces", "{}", info.namespaces);
-    crate::report!("nvme.nsze", "{}", info.nsze);
-    crate::report!("nvme.lba_size", "{}", info.lba_size);
-    crate::report!("nvme.io_depth", "{}", info.io_depth);
-    crate::report!("nvme.identify", "ok");
-    crate::report!("nvme.irq", "{}", info.irq);
-
-    #[cfg(feature = "selftest")]
-    {
-        selftest(idx)?;
+        #[cfg(feature = "selftest")]
+        {
+            selftest(idx)?;
+        }
+    }
+    if up == 0 {
+        kprintln!("[nvme] no controller came up");
+        report_failed();
     }
     Ok(())
 }

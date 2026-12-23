@@ -176,19 +176,19 @@ pub fn selftest() -> Result<()> {
             || entry.vector_ctrl & 0x1 != 0
         {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            let _ = interrupts::free_vector_with_handler(v2);
+            crate::error::best_effort(interrupts::free_vector_with_handler(v2));
             return Err(Error::corrupt("edu selftest: MSI-X table entry readback mismatch"));
         }
         let ctrl = pci::read16(maddr, info.cap + 0x2);
         if ctrl & (1 << 15) == 0 || ctrl & (1 << 14) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            let _ = interrupts::free_vector_with_handler(v2);
+            crate::error::best_effort(interrupts::free_vector_with_handler(v2));
             return Err(Error::corrupt("edu selftest: MSI-X enable/function-mask bits wrong"));
         }
         pci::disable_msix(maddr)?;
         if pci::read16(maddr, info.cap + 0x2) & (1 << 15) != 0 {
             restore_msix_state(maddr, info.cap, table_va, &orig_entry, orig_ctrl, orig_cmd);
-            let _ = interrupts::free_vector_with_handler(v2);
+            crate::error::best_effort(interrupts::free_vector_with_handler(v2));
             return Err(Error::corrupt("edu selftest: MSI-X still enabled after disable"));
         }
         // Put entry 0, the capability control register and the command
@@ -202,7 +202,7 @@ pub fn selftest() -> Result<()> {
             || pci::read16(maddr, info.cap + 0x2) != orig_ctrl
             || pci::command(maddr) != orig_cmd
         {
-            let _ = interrupts::free_vector_with_handler(v2);
+            crate::error::best_effort(interrupts::free_vector_with_handler(v2));
             return Err(Error::corrupt("edu selftest: MSI-X state not restored"));
         }
         interrupts::free_vector_with_handler(v2)?;
@@ -264,7 +264,7 @@ fn edu_msi_selftest() -> Result<Option<u32>> {
 
     let vector = interrupts::alloc_vector_with_handler(msi_handler)?;
     if vector != interrupts::VECTOR_BASE {
-        let _ = interrupts::free_vector_with_handler(vector);
+        crate::error::best_effort(interrupts::free_vector_with_handler(vector));
         return Err(Error::corrupt("edu selftest: expected vector 48 from an empty pool"));
     }
     let dest = apic::lapic_id();
@@ -378,7 +378,7 @@ pub fn dma_selftest() -> Result<()> {
     let phys = buf.phys();
     let len: usize = 256;
     if phys & !DMA_MASK_28 != 0 || phys + (len as u64) - 1 > DMA_MASK_28 {
-        let _ = buf.free();
+        crate::error::best_effort(buf.free());
         kprintln!(
             "[kernel] dma: edu copy skipped (buffer {:#x} outside 28-bit dma_mask)",
             phys

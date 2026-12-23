@@ -133,6 +133,8 @@ fn emit(args: fmt::Arguments, prefix: &str, suffix: &str) {
     }
     let _guard = enter();
     let mut out = Fanout;
+    // Fanout sinks are `fn(&str)`: they cannot report failure, so the
+    // formatting results are structurally infallible.
     let _ = out.write_str(prefix);
     let _ = out.write_fmt(args);
     let _ = out.write_str(suffix);

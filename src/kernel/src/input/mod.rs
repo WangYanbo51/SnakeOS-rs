@@ -71,6 +71,8 @@ pub use selftest::selftest;
 /// user-mode programs get letters, digits, punctuation, modifiers, lock
 /// keys, function keys, navigation cluster, keypad and modifier keys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// Complete HID usage-page key model: every decoded key is represented even
+// when the demo only reacts to a subset.
 #[allow(dead_code)]
 pub enum Key {
     // Letters (HID 0x04..=0x1D).

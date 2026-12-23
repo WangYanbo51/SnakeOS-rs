@@ -39,9 +39,11 @@ static ACCESS: AtomicU8 = AtomicU8::new(ACCESS_NONE);
 static ECAM_BUS_VA: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
 pub const CAP_MSI: u8 = 0x05;
+/// PCI Express capability ID (spec constant, not consumed by current drivers).
 #[allow(dead_code)]
 pub const CAP_PCIE: u8 = 0x10;
 pub const CAP_MSIX: u8 = 0x11;
+/// Power Management capability ID (spec constant, not consumed yet).
 #[allow(dead_code)]
 pub const CAP_PM: u8 = 0x01;
 
@@ -82,6 +84,7 @@ pub struct PciDevice {
     pub class: u8,
     pub subclass: u8,
     pub prog_if: u8,
+    /// Revision ID from config space (recorded during enumeration).
     #[allow(dead_code)]
     pub revision: u8,
     /// Raw header-type byte (bit 7 = multifunction, bits 6:0 = layout).
@@ -94,19 +97,9 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
-    /// 24-bit class code: class << 16 | subclass << 8 | prog_if.
-    #[allow(dead_code)]
-    pub fn class_code(&self) -> u32 {
-        ((self.class as u32) << 16) | ((self.subclass as u32) << 8) | (self.prog_if as u32)
-    }
 
     pub fn has_cap(&self, id: u8) -> bool {
         self.caps.iter().any(|c| c.id == id)
-    }
-
-    #[allow(dead_code)]
-    pub fn find_cap(&self, id: u8) -> Option<u8> {
-        self.caps.iter().find(|c| c.id == id).map(|c| c.off)
     }
 }
 
@@ -201,21 +194,10 @@ pub fn read8(addr: PciAddr, off: u8) -> u8 {
 }
 
 /// Write a 16-bit configuration register (read-modify-write).
-#[allow(dead_code)]
 pub fn write16(addr: PciAddr, off: u8, value: u16) {
     let aligned = off & !0x3;
     let shift = ((off & 0x2) as u32) * 8;
     let mask = 0xFFFFu32 << shift;
-    let cur = read32(addr, aligned);
-    write32(addr, aligned, (cur & !mask) | ((value as u32) << shift));
-}
-
-/// Write an 8-bit configuration register (read-modify-write).
-#[allow(dead_code)]
-pub fn write8(addr: PciAddr, off: u8, value: u8) {
-    let aligned = off & !0x3;
-    let shift = ((off & 0x3) as u32) * 8;
-    let mask = 0xFFu32 << shift;
     let cur = read32(addr, aligned);
     write32(addr, aligned, (cur & !mask) | ((value as u32) << shift));
 }
@@ -325,6 +307,7 @@ pub struct MsixInfo {
     pub entries: u16,
     pub table_bar: u8,
     pub table_offset: u32,
+    /// Pending Bit Array BAR/offset (spec fields recorded for diagnostics).
     #[allow(dead_code)]
     pub pba_bar: u8,
     #[allow(dead_code)]
@@ -349,7 +332,7 @@ pub fn msix_info(addr: PciAddr) -> Option<MsixInfo> {
     let pba = read32(addr, off + 0x8);
     Some(MsixInfo {
         cap: off,
-        entries: ((ctrl & 0x7FF) as u16) + 1,
+        entries: (ctrl & 0x7FF) + 1,
         table_bar: (table & 0x7) as u8,
         table_offset: table & !0x7,
         pba_bar: (pba & 0x7) as u8,
@@ -738,18 +721,16 @@ pub fn selftest(devs: &[PciDevice]) -> Result<()> {
                 }
                 i += 2;
                 continue;
-            } else if ((cur >> 1) & 3) == 0 {
-                if d.bar_sizes[i] != 0 {
-                    let size = d.bar_sizes[i];
-                    if !size.is_power_of_two() {
-                        return Err(Error::corrupt("pci selftest: BAR size not power of two"));
-                    }
-                    if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
-                        return Err(Error::corrupt("pci selftest: BAR base misaligned"));
-                    }
-                    if ((cur & !0xFu32) as u64) != d.bars[i] {
-                        return Err(Error::corrupt("pci selftest: BAR not restored"));
-                    }
+            } else if ((cur >> 1) & 3) == 0 && d.bar_sizes[i] != 0 {
+                let size = d.bar_sizes[i];
+                if !size.is_power_of_two() {
+                    return Err(Error::corrupt("pci selftest: BAR size not power of two"));
+                }
+                if d.bars[i] != 0 && (d.bars[i] & (size - 1)) != 0 {
+                    return Err(Error::corrupt("pci selftest: BAR base misaligned"));
+                }
+                if ((cur & !0xFu32) as u64) != d.bars[i] {
+                    return Err(Error::corrupt("pci selftest: BAR not restored"));
                 }
             }
             i += 1;

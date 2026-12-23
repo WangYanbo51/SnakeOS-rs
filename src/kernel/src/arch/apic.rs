@@ -164,6 +164,7 @@ pub fn init(acpi: &AcpiInfo) -> Result<ApicInfo> {
     lapic_write(REG_TPR, 0);
     lapic_write(REG_SVR, (1 << 8) | SPURIOUS_VECTOR as u32);
     lapic_write(REG_ESR, 0);
+    // Reading the ESR acknowledges any latched error; the value is unused.
     let _ = lapic_read(REG_ESR);
 
     // Mask every LVT source; the timer setup unmasks its own entry later.

@@ -25,6 +25,8 @@ use crate::error::{Error, Result};
 
 /// Kind of a directory entry / inode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// VFS API type: constructed by filesystem backends for lookup/stat/readdir.
+#[allow(dead_code)]
 pub enum FileKind {
     File,
     Directory,
@@ -32,6 +34,7 @@ pub enum FileKind {
 
 /// Metadata returned by `lookup` and `stat`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub struct FileStat {
     pub size: u64,
     pub kind: FileKind,
@@ -40,6 +43,7 @@ pub struct FileStat {
 
 /// One entry returned by `readdir`.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub struct DirEntry {
     pub name: String,
     pub kind: FileKind,
@@ -62,28 +66,28 @@ impl OpenFlags {
         create: false,
         truncate: false,
     };
-    #[allow(dead_code)]
+    #[cfg(feature = "selftest")]
     pub const WRITE_ONLY: Self = Self {
         read: false,
         write: true,
         create: false,
         truncate: false,
     };
-    #[allow(dead_code)]
+    #[cfg(feature = "selftest")]
     pub const READ_WRITE: Self = Self {
         read: true,
         write: true,
         create: false,
         truncate: false,
     };
-    #[allow(dead_code)]
+    #[cfg(feature = "selftest")]
     pub const CREATE: Self = Self {
         read: true,
         write: true,
         create: true,
         truncate: false,
     };
-    #[allow(dead_code)]
+    #[cfg(feature = "selftest")]
     pub const WRITE_TRUNCATE: Self = Self {
         read: true,
         write: true,
@@ -109,6 +113,7 @@ pub struct FileHandle {
 /// Filesystem backend interface.
 pub trait Vfs {
     /// Resolve `path` and return its metadata (fails with `Missing` if absent).
+    #[allow(dead_code)]
     fn lookup(&mut self, path: &str) -> Result<FileStat>;
     /// Open an existing file or create one (`flags.create`).
     fn open(&mut self, path: &str, flags: OpenFlags) -> Result<FileHandle>;
@@ -119,12 +124,16 @@ pub trait Vfs {
     /// Release a handle; using it afterwards must fail.
     fn close(&mut self, handle: FileHandle) -> Result<()>;
     /// List a directory into `out`; returns the number of entries appended.
+    #[allow(dead_code)]
     fn readdir(&mut self, path: &str, out: &mut Vec<DirEntry>) -> Result<usize>;
     /// Metadata of `path`.
+    #[allow(dead_code)]
     fn stat(&mut self, path: &str) -> Result<FileStat>;
     /// Create a directory.
+    #[allow(dead_code)]
     fn mkdir(&mut self, path: &str) -> Result<()>;
     /// Remove a regular file (directories are rejected).
+    #[allow(dead_code)]
     fn unlink(&mut self, path: &str) -> Result<()>;
     /// Write back cached modifications to the medium. In-memory backends keep
     /// the default no-op.
@@ -140,67 +149,28 @@ pub trait Vfs {
 
 /// Normalize an absolute path: collapse repeated slashes, drop `.`, resolve
 /// `..` (clamped at the root) and reject relative/empty/NUL/oversized paths.
-/// The result always starts with `/`; the root is `"/"`.
+/// The result always starts with `/`; the root is `"/"`. The pure algorithm
+/// lives in `snake_logic::path` (host-tested).
 pub fn normalize_path(path: &str) -> Result<String> {
-    if path.is_empty() {
-        return Err(Error::invalid("vfs: empty path"));
-    }
-    if !path.starts_with('/') {
-        return Err(Error::invalid("vfs: path must be absolute"));
-    }
-    if path.len() > 1024 {
-        return Err(Error::invalid("vfs: path too long"));
-    }
-    if path.contains('\0') {
-        return Err(Error::invalid("vfs: path contains NUL"));
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => {
-                if c.len() > 255 {
-                    return Err(Error::invalid("vfs: path component too long"));
-                }
-                parts.push(c);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Ok(String::from("/"));
-    }
-    let mut out = String::new();
-    for p in parts {
-        out.push('/');
-        out.push_str(p);
-    }
-    Ok(out)
+    snake_logic::path::normalize(path).map_err(|e| Error::invalid(e.describe()))
 }
 
 /// Split a normalized, non-root path into `(parent, name)`.
 #[cfg(feature = "selftest")]
 fn split_parent(path: &str) -> Result<(&str, &str)> {
-    if path == "/" {
-        return Err(Error::invalid("vfs: root has no parent"));
-    }
-    let idx = path
-        .rfind('/')
-        .ok_or(Error::invalid("vfs: path must be absolute"))?;
-    let parent = if idx == 0 { "/" } else { &path[..idx] };
-    let name = &path[idx + 1..];
-    if name.is_empty() {
-        return Err(Error::invalid("vfs: path has no file name"));
-    }
-    Ok((parent, name))
+    snake_logic::path::split_parent(path).map_err(|e| Error::invalid(e.describe()))
 }
 
 struct Mount {
     id: u32,
     point: String,
     fs: Box<dyn Vfs>,
+}
+
+/// Attach the requested path to a VFS error (kept separate so `map_err`
+/// closures stay one-liners).
+fn with_path(e: Error, path: &str) -> Error {
+    e.context(core::format_args!("path {}", path))
 }
 
 /// Mount table: maps absolute paths onto mounted filesystems. The runtime
@@ -258,10 +228,8 @@ impl MountTable {
         let mut best: Option<(usize, usize)> = None;
         for (i, m) in self.mounts.iter().enumerate() {
             let point = m.point.as_str();
-            let matches = point == "/"
-                || norm == point
-                || (norm.starts_with(point) && norm.as_bytes().get(point.len()) == Some(&b'/'));
-            if matches && best.map_or(true, |(_, len)| point.len() > len) {
+            let matches = snake_logic::path::is_under_mount(&norm, point);
+            if matches && best.is_none_or(|(_, len)| point.len() > len) {
                 best = Some((i, point.len()));
             }
         }
@@ -284,53 +252,67 @@ impl MountTable {
             .ok_or(Error::invalid("vfs: stale file handle"))
     }
 
+    #[allow(dead_code)]
     pub fn lookup(&mut self, path: &str) -> Result<FileStat> {
-        let (i, rel) = self.resolve(path)?;
-        self.mounts[i].fs.lookup(&rel)
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
+        self.mounts[i].fs.lookup(&rel).map_err(|e| with_path(e, path))
     }
 
     pub fn open(&mut self, path: &str, flags: OpenFlags) -> Result<FileHandle> {
-        let (i, rel) = self.resolve(path)?;
-        let mut handle = self.mounts[i].fs.open(&rel, flags)?;
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
+        let mut handle = self.mounts[i].fs.open(&rel, flags).map_err(|e| with_path(e, path))?;
         handle.mount = self.mounts[i].id;
         Ok(handle)
     }
 
     pub fn read(&mut self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let i = self.mount_index_by_id(handle.mount)?;
-        self.mounts[i].fs.read(handle, offset, buf)
+        self.mounts[i]
+            .fs
+            .read(handle, offset, buf)
+            .map_err(|e| e.context(core::format_args!("handle {} offset {}", handle.id, offset)))
     }
 
     pub fn write(&mut self, handle: FileHandle, offset: u64, buf: &[u8]) -> Result<usize> {
         let i = self.mount_index_by_id(handle.mount)?;
-        self.mounts[i].fs.write(handle, offset, buf)
+        self.mounts[i]
+            .fs
+            .write(handle, offset, buf)
+            .map_err(|e| e.context(core::format_args!("handle {} offset {}", handle.id, offset)))
     }
 
     pub fn close(&mut self, handle: FileHandle) -> Result<()> {
         let i = self.mount_index_by_id(handle.mount)?;
-        self.mounts[i].fs.close(handle)
+        self.mounts[i]
+            .fs
+            .close(handle)
+            .map_err(|e| e.context(core::format_args!("handle {}", handle.id)))
     }
 
+    #[allow(dead_code)]
     pub fn readdir(&mut self, path: &str) -> Result<Vec<DirEntry>> {
-        let (i, rel) = self.resolve(path)?;
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
         let mut out = Vec::new();
-        self.mounts[i].fs.readdir(&rel, &mut out)?;
+        self.mounts[i].fs.readdir(&rel, &mut out).map_err(|e| with_path(e, path))?;
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn stat(&mut self, path: &str) -> Result<FileStat> {
-        let (i, rel) = self.resolve(path)?;
-        self.mounts[i].fs.stat(&rel)
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
+        self.mounts[i].fs.stat(&rel).map_err(|e| with_path(e, path))
     }
 
+    #[allow(dead_code)]
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
-        let (i, rel) = self.resolve(path)?;
-        self.mounts[i].fs.mkdir(&rel)
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
+        self.mounts[i].fs.mkdir(&rel).map_err(|e| with_path(e, path))
     }
 
+    #[allow(dead_code)]
     pub fn unlink(&mut self, path: &str) -> Result<()> {
-        let (i, rel) = self.resolve(path)?;
-        self.mounts[i].fs.unlink(&rel)
+        let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
+        self.mounts[i].fs.unlink(&rel).map_err(|e| with_path(e, path))
     }
 
     /// Flush the filesystem mounted with `id` (writes back dirty blocks).

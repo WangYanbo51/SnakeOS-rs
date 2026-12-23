@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成、P1-4 侵入式等待队列、P1-5 持久化 flush、P1-8 分块/降级分配、P2-3 清零契约、P2-5 demo 接口收敛、P3-2 局部刷新、P3-6 完整键码模型，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成、P1-4 侵入式等待队列、P1-5 持久化 flush、P1-8 分块/降级分配、P2-3 清零契约、P2-5 demo 接口收敛、P3-2 局部刷新、P3-6 完整键码模型、P1-9 构建与验证结构、P2-1 driver data 与多实例统一、P2-4 错误上下文与吞错审计，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -65,10 +65,10 @@
 | --- | --- | --- |
 | 不在 `ExitBootServices` 后调用固件服务，不借固件栈/页表 | 评审约定（可补“内核源码不得出现 0x510/0x511”grep） | 符合，未自动检查 |
 | 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 符合：`edu`、自测入口、`diag` 模块、xHCI 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均 `cfg(feature = "selftest")`；生产构建无 selftest 报告键、无诊断输出，0 警告 |
-| 不静默降级、不吞错 | `error::Kind` 分支评审；ACPI 失败逐条记录 | 部分：`let _ =`/`unwrap_or` 未审计（P2-4） |
+| 不静默降级、不吞错 | `error::Kind` 分支评审；`error::best_effort()` 标注；ACPI 失败逐条记录 | 符合：`Error` 带 64 字节内联动态上下文，关键失败点附加上下文；`let _ =`/`unwrap_or` 已逐类审计（尽力而为路径改 `best_effort()` 或注明原因，真实错误向上传播）；clippy 0 警告 |
 | 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | 符合：`StorageHost` 只暴露 `session()`/`save_high_score()`；文件路径、文本格式与 `[report]` 回调全部归 `ui::demo_host::KernelHost`；`Host` 仅画布/事件/快照/帧同步 |
 | 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测、`edu` 与 `diag` 不编译不运行，生产构建 0 警告） |
-| 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
+| 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 符合：就绪判定使用 `report.json` 的 `kernel.ready=1` + `boot.source`，`entering demo loop` 仅作展示文案 |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
 | 不在中断里打印、绘制或分配 | 评审约定 | 符合：中断分发只计数不打印（C-LAYER-3）；`arch/cpu/crash.rs` 异常路径改用 COM1 `crash_*` 直写，不经 `log`/控制台 |
 | 现阶段不引入 SMP、用户态、POSIX 兼容层 | 全局前提 G1 | 符合（声明） |
@@ -85,7 +85,7 @@
 - **承诺**：`BootConfig` 为 `#[repr(C)]`，字段偏移与大小固定；`BOOT_MAGIC` 与 `BOOT_ABI_VERSION` 必须匹配；引导层只写这一份结构，内核只读这一份结构。
 - **失败语义**：magic/版本不匹配不得继续启动（`fatal`）；布局变化必须提升 `BOOT_ABI_VERSION` 并同步两侧断言。
 - **强制**：`boot-abi` 的 `offset_of!`/`size_of` 编译期断言 + 入口版本检查；stage2 侧另有一份偏移断言。
-- **状态**：已强制（布局）；两份断言重复维护 → REVIEW P1-9。
+- **状态**：已强制（布局）；stage2 的偏移断言与 `boot-abi` 重复维护，列为声明限制（§7）。
 
 #### C-ABI-2 自持运行时
 
@@ -253,15 +253,15 @@
 - **承诺**：驱动以 `MatchRule` + `probe` 回调注册；`device::init` 统一映射 MMIO BAR（UC/RW/NX）、记录 I/O 端口范围并匹配驱动；设备表初始化后只读。
 - **失败语义**：BAR 映射或匹配失败返回 `Error`；无匹配驱动不是错误。
 - **强制**：`device::selftest`、`pci::selftest`（ECAM/legacy 交叉校验、BAR 大小为 2 的幂且对齐、cap 链唯一终止）。
-- **状态**：已强制（`device::init` 拷贝设备表、`kernel.rs` 的 `Kernel` 仍持 `pci_devices` → REVIEW P2-1）。
+- **状态**：已强制（`device::init(root, pci_devs: Vec<PciDevice>)` 按值接管设备表；`Kernel` 在 `device::init` 前 `core::mem::take` 出 `pci_devices` 跑 `pci::selftest`；设备表初始化后只读）。
 
 #### C-DEV-2 设备实例状态归属驱动实例
 
 - **边界**：`drivers::device::Device` ↔ 各驱动
 - **承诺**：每个设备实例的私有状态由对应驱动按实例持有，并能从设备句柄取回；多实例策略一致（要么都支持多实例，要么明确单实例并拒绝第二个）。
 - **失败语义**：实例状态缺失或类型不符返回 `Error`，不 panic。
-- **强制**：无（`Device` 无 driver data；xHCI 全局 `CONTROLLERS` 支持 4 个，NVMe/AHCI 只取首个）。
-- **状态**：未强制 → REVIEW P2-1。
+- **强制**：`Device::set_driver_data<T: 'static>`/`driver_data<T>()`/`driver_data_mut<T>()` 与表级 `with_driver_data`/`with_driver_data_mut`；`device`/`pci` selftest 与驱动 bring-up selftest；评审约定（驱动实例状态只挂 driver data，不设驱动私有全局控制器表）。
+- **状态**：已强制（NVMe/AHCI 每个绑定设备一个实例、控制器状态挂 driver data，删除只取首个匹配的 `find_controller()`，AHCI 每个控制器槽独立 MSI 向量 `isr0..isr3`；xHCI 删除全局 `CONTROLLERS`，每控制器一个 `XhciDevice` driver data 经 `SLOT_DEVICE` 槽位表与 `ctrl(ci)` 访问，最多 4 个实例、bring-up 失败回滚槽位；edu 保持单实例，见 §7）。
 
 #### C-DEV-3 不破坏设备原有状态
 
@@ -326,8 +326,8 @@
 - **边界**：内核 `report!` → `run-qemu.py` → `check.ps1`
 - **承诺**：`[report] key=value` 的 key 与值语义稳定；`check.ps1` 只断言 `report.json` 的 key/value 与截图差；`[kernel]` 自由文案可随时改写。
 - **失败语义**：断言失败或缺失 key 即回归 FAIL。
-- **强制**：`check.ps1` + `run-qemu.py` 解析；仍有一处时序依赖自由文案 `entering demo loop`。
-- **状态**：部分强制 → REVIEW P1-9。
+- **强制**：`check.ps1` + `run-qemu.py` 解析 `report.json`；就绪判定使用 `kernel.ready=1` 与 `boot.source`，不依赖自由文案（`entering demo loop` 仅展示）。
+- **状态**：已强制。
 
 #### C-TEST-2 自测仅开发构建编译、失败响亮
 
@@ -350,16 +350,16 @@
 - **边界**：内核不变量 ↔ 编译期断言 / selftest / 回归
 - **承诺**：内存保护、分配器账目、线程与同步、PCI/设备、MSI/MSI-X、DMA、输入解码、xHCI 端点、FAT32 卷、数据盘挂载读写等关键不变量至少有一种可执行检验；失败响亮。
 - **失败语义**：selftest 返回 `Err` → `fatal`。
-- **强制**：`boot-abi` 编译期断言、各模块 `selftest`、`[report]` 与截图差。
-- **状态**：部分强制（ACPI 失败注入、无宿主单测 → REVIEW P1-9）。
+- **强制**：`boot-abi` 编译期断言、各模块 `selftest`、`snake-logic` 宿主单测（见 C-TEST-5）、`[report]` 与截图差。
+- **状态**：部分强制（纯逻辑宿主单测已落地；ACPI 失败注入未做，见 §7）。
 
 #### C-TEST-5 纯逻辑可宿主秒级回归
 
 - **边界**：`fat32` / `vfs` 路径 / `partition` / HID 解析 / `iso9660` / `elf` ↔ 宿主 `cargo test`
 - **承诺**：不依赖硬件的纯逻辑抽为宿主可测单元，`cargo test` 秒级回归；QEMU 回归只覆盖硬件集成。
 - **失败语义**：宿主测试失败即回归 FAIL。
-- **强制**：无（kernel 为 bin 且 `test = false`，无 `#[cfg(test)]`）。
-- **状态**：未强制 → REVIEW P1-9。
+- **强制**：`snake-logic` 的 `#[cfg(test)]` 单测（`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`）；`scripts/check.ps1` 在 QEMU 链路前运行 `cargo test -p snake-logic`，失败即退出非 0。
+- **状态**：已强制（宿主 crate `snake-logic` 提供纯逻辑实现，内核的 VFS 路径/`fat32`/分区解析/HID report map 与 loader 的 ELF/ISO-9660 均复用；BIOS stage2 的 ISO/ELF 加载仍为独立实现，见 §7）。
 
 #### C-DOC-1 契约文档不写死易变事实
 
@@ -391,8 +391,8 @@
 | C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci/ahci/nvme ISR）+ `ahci.irq`/`nvme.irq` | 已强制 | — |
 | C-CONC-1 | 同步原语等待路径可预测 | 侵入式 `WaitQueue` + 双向 sleep 链 + `wake_ref` + `sync::selftest` | 已强制 | — |
 | C-CONC-2 | `join` 阻塞等待 | `joiner: *mut Thread` + `block_current`/`wake_ref` + `thread` selftest | 已强制 | — |
-| C-DEV-1 | 设备匹配与资源分发 | `device`/`pci` selftest | 已强制 | P2-1 |
-| C-DEV-2 | 设备实例状态归属驱动实例 | 无 | 未强制 | P2-1 |
+| C-DEV-1 | 设备匹配与资源分发 | `device`/`pci` selftest + 按值接管 `Vec<PciDevice>` | 已强制 | — |
+| C-DEV-2 | 设备实例状态归属驱动实例 | `Device` driver data + 驱动 bring-up selftest | 已强制 | — |
 | C-DEV-3 | 不破坏设备原有状态 | `pci`/`edu` selftest | 已强制 | — |
 | C-IN-1 | 输入核心独立且双后端统一 | `input::selftest`（含完整 usage 表/修饰键/LED）+ `check.ps1` | 部分强制 | — |
 | C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write` feature + `check.ps1` | 部分强制 | — |
@@ -400,14 +400,14 @@
 | C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest（共享 `MountTable`） | 已强制 | — |
 | C-FS-4 | 块设备句柄稳定且锁不跨 I/O | `DeviceId{slot,generation}` + 每设备锁 | 已强制 | — |
 | C-FS-5 | 存储格式支持范围明确 | `partition`/`fat32` selftest + 数据盘链路 | 已强制 | — |
-| C-TEST-1 | `[report]` 是回归契约 | `check.ps1` + `report.json` | 部分强制 | P1-9 |
+| C-TEST-1 | `[report]` 是回归契约 | `check.ps1` + `report.json`（`kernel.ready`/`boot.source`） | 已强制 | — |
 | C-TEST-2 | 自测仅开发构建、失败响亮 | `cfg(selftest)` + `selftest!` | 已强制 | — |
 | C-TEST-3 | 双轨进入同一回归且可强制选择 | `check.ps1` 链路 + `BootConfig` | 已强制 | — |
-| C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + report | 部分强制 | P1-9 |
-| C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
+| C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + `snake-logic` 宿主单测 + report | 部分强制 | — |
+| C-TEST-5 | 纯逻辑可宿主秒级回归 | `snake-logic` 宿主单测 + `cargo test -p snake-logic` | 已强制 | — |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）。P1-9/P2-1/P2-4 已收口：`src/bios` 与 `src/bios/mbr` 入 workspace，纯逻辑抽为 `snake-logic`（宿主单测 30 个），`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1` 并接入 `cargo test -p snake-logic`/clippy/`rustfmt --check`；`Device` 以类型化 driver data 归属实例状态、`device::init` 按值接管设备表；`Error` 带 64 字节内联上下文、`best_effort()` 与吞错审计完成。
 
 ## 7. 范围与限制
 
@@ -422,6 +422,10 @@
 | ACPI `_S5_` 为带 AML 上下文校验的最小扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 声明 |
 | FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
 | `snake-demo` 与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
+| BIOS stage2 的 ISO-9660/ELF 加载与 loader 各一份实现；`BootConfig` 偏移断言在 `boot-abi` 与 stage2 各一份；`tools/mkbios.py` 仍直接调 rustc 编译 stage2/mbr（与 workspace 共用同一源码） | `src/bios/stage2.rs`、`src/loader/src/`、C-ABI-1、C-TEST-5 | 声明 |
+| 内核树未批量 rustfmt（`rustfmt --check` 只覆盖 `snake-logic`/`boot-abi`/`demo`/`loader`/`bios` 小 crate）；`loader` 因 `uefi` crate 不在 clippy wrapper 范围，clippy 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr` | `scripts/lib/check-lint.ps1` | 声明 |
+| ACPI 失败注入未做（ACPI 解析只靠正常固件表与 QEMU 链路覆盖） | `arch/acpi.rs`、C-TEST-4 | 声明 |
+| `edu` 设备保持单实例（QEMU 仅一个 edu 设备） | `drivers/edu.rs` 模块文档、C-DEV-2 | 声明 |
 
 ## 8. 评审五问
 
@@ -433,6 +437,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.11（2026-12-23）**：随 REVIEW P1-9/P2-1/P2-4 收口更新：**构建与验证结构（P1-9）**——`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）纳入 workspace members，`cargo check` 0 警告；纯逻辑抽为宿主可测 crate `src/logic`（`snake-logic`，`#![cfg_attr(not(test), no_std)]`/`#![forbid(unsafe_code)]`，`elf`/`fat`/`hid`/`iso9660`/`partition`/`path` 六模块与 30 个 `#[cfg(test)]` 测试），内核的 VFS 路径规范化、`fat32`、分区解析、HID report map 与 loader 的 ELF/ISO-9660 改为复用 `snake_logic`；`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1`，回归顺序为 layering/fixtures guard → `cargo test -p snake-logic` → `Invoke-Lint`（clippy 经 `RUSTC_WORKSPACE_WRAPPER=clippy-driver.exe` 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr`，`rustfmt --check` 覆盖 15 个小 crate 文件）→ 构建 → 15 条 QEMU 链路 + 2 条 ACPI 动作；内核链接参数迁入 `.cargo/config.toml` 并删除 `src/kernel/build.rs`；C-TEST-1 就绪判定用 `report.json` 的 `kernel.ready=1`+`boot.source`。**设备实例（P2-1）**——`Device` 增加类型化 driver data（`set_driver_data`/`driver_data`/`driver_data_mut`、表级 `with_driver_data`/`with_driver_data_mut`），`device::init` 按值接管 `Vec<PciDevice>`（`Kernel` 先 `mem::take` 跑 `pci::selftest`）；NVMe/AHCI 删除 `find_controller()`、按设备实例持有 `Arc<Mutex<Ctrl>>` driver data（AHCI 每槽独立 MSI 向量 `isr0..isr3`），xHCI 删除全局 `CONTROLLERS`、经 `XhciDevice`+`SLOT_DEVICE`+`ctrl(ci)` 支持最多 4 个实例，edu 单实例声明。**错误信号（P2-4）**——`error::Error` 增加 64 字节内联动态上下文（`context`/`context_str`/`context_text`，`Display`/`Debug` 带上下文），新增 `error::best_effort()`，`let _ =`/`unwrap_or` 逐类审计，局部 `allow(dead_code)` 精简到 27 处并逐项注明，clippy 0 警告纳入回归。同步 C-ABI-1、C-DEV-1/2、C-TEST-1/4/5、§4 两行、§6 表与结构债、§7 声明限制；完整回归 17/17 PASS。
 - **v0.2.10（2026-12-23）**：随 REVIEW P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 收口更新：`task::thread` 的 ready/sleep/wait 队列全部改为 TCB 内嵌侵入式链（`WaitQueue`、双向 sleep 链、`wake_ref` O(1) 摘链），`Mutex`/`Semaphore`/`Completion` 去掉 `VecDeque`，`Mutex::unlock` 直接移交所有权，`join` 挂 `joiner: *mut Thread` 阻塞等待、`exit` 直接 `wake_ref(joiner)`；`fs::runtime` 写操作统一 flush 并在模块文档写明 Durability；`PhysAllocator::init` 先合并再判断上限并报告丢弃区间/最大连续块，`heap::grow` 折半降级，`Gfx` 后缓冲 16 段分块 + `present_rows`；`allocate_zeroed` 覆盖堆新段与后缓冲，栈显式清零；`snake-demo` 的 `StorageHost` 收敛为 `session()`/`save_high_score()`，文件路径/格式/报告回调移入 `ui::demo_host`，`draw_scene` 拆分为五个绘制函数；`ui/console` 按脏行 `present_dirty`→`present_rows` 局部刷新；`input` 的 `Key` 扩展为完整 HID usage page 0x07（含修饰键），HID 解码器解析修饰位图、PS/2 补齐主键区/修饰键/小键盘/扩展键，新增 `LedState`/`input::leds()` 与 PS/2 `0xED` LED 同步；同步 C-MEM-1/3、C-CONC-1/2、C-FS-2、C-IN-1、§4、§6、§7。
 - **v0.2.9（2026-12-23）**：随 REVIEW P1-3 收口更新：`drivers/device.rs` 新增 `try_enable_msi`/`try_enable_msix`（APIC 后端 + 能力检查 + 向量分配与编程，失败记录并释放向量；PIC 后端或无能力返回 `None`）；`drivers/ahci.rs` 接入 MSI（`PxIE` 使能 D2H/PIO/DMA/SDB/错误位、`GHC.IE`，ISR 回写 `PxIS` 完成位并 `notify_io()`，失败路径清 `PxIE`/`GHC.IE` 并释放向量）；`drivers/nvme.rs` 接入 MSI-X（表项 0）/MSI（`INTMC` 解除屏蔽、I/O CQ `IEN=1`，ISR `notify_io()`，失败路径 `INTMS` 屏蔽并释放向量）；新增报告键 `ahci.irq`/`nvme.irq`（`msi`/`poll`/`skipped`/`none`）与 `check.ps1` 对应断言；同步 C-IRQ-3 与 §6 状态表。
 - **v0.2.8（2026-12-23）**：随 REVIEW P0-3 收口更新：新增 `kernel.rs`（`Kernel` 上下文对象与 `Kernel::boot`，承接原 `main.rs` 的全部初始化序列与 `fatal`/`on_timer_tick`/`wait_for_demo`），`main.rs` 收缩为模块声明、日志宏（`selftest!` 改为 `#[macro_export]` 供 `kernel.rs` 导入）、`panic_handler` 与 `kmain -> Kernel::boot`；`Kernel` 持有 `boot`/`mem`/`paging`/`acpi`/`pci_devices`/帧缓冲事实/`ps2`/`loop_note`，初始化拆为 `init_devices_and_interrupts`/`run_selftests`/`start_storage`/`enter_demo` 四步固定顺序；`scripts/check_layers.py` 的 `MODULES`/`ALLOWED` 新增 `kernel`（组装点，允许全部）；同步 C-LAYER-1 依赖表、C-LAYER-2/3/4 状态、C-MEM-4、C-DEV-1 与 §6 结构债说明。`check_layers.py` 文件数 62→63，模块 13→14，依赖边 38→42。

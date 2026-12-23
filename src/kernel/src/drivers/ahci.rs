@@ -32,6 +32,8 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::interrupts;
@@ -41,6 +43,7 @@ use crate::mm::dma::DmaBuffer;
 use crate::error::{Error, Kind, Result};
 use crate::kprintln;
 use crate::drivers::pci;
+use crate::task::sync::Mutex;
 
 pub const DRIVER: device::Driver = device::Driver {
     name: "ahci",
@@ -130,21 +133,27 @@ fn port_base(port: u32) -> u64 {
 // Interrupt wiring (MSI on the APIC backend, polling fallback otherwise)
 // ---------------------------------------------------------------------------
 
-/// Port whose interrupt bits the ISR acknowledges (`IRQ_BAR` = 0 disables the
-/// handler). `init()` brings up a single SATA disk on the first port holding
-/// an ATA device, so one slot is enough.
-static IRQ_BAR: AtomicU64 = AtomicU64::new(0);
-static IRQ_PORT: AtomicU32 = AtomicU32::new(0);
+/// Maximum number of AHCI controllers brought up (same policy as NVMe/xHCI).
+const MAX_CONTROLLERS: usize = 4;
+/// Block-device names assigned in bring-up order (unique registry names).
+const NAMES: [&str; MAX_CONTROLLERS] = ["ahci0", "ahci1", "ahci2", "ahci3"];
 
-/// MSI handler (runs with IF=0): acknowledge the completion/setup bits
-/// (RW1C) and wake any thread blocked in `device::wait_until`. Error bits
-/// are left set so `issue()` can inspect and clear them after waking.
-fn isr() {
-    let bar = IRQ_BAR.load(Ordering::Acquire);
+/// ABAR/port each controller slot's ISR acknowledges (`IRQ_BAR[slot]` = 0
+/// disables the handler). Each brought-up controller owns its own vector and
+/// handler, so several controllers can be interrupt-driven at once.
+static IRQ_BAR: [AtomicU64; MAX_CONTROLLERS] = [const { AtomicU64::new(0) }; MAX_CONTROLLERS];
+static IRQ_PORT: [AtomicU32; MAX_CONTROLLERS] = [const { AtomicU32::new(0) }; MAX_CONTROLLERS];
+
+/// MSI handler for controller `slot` (runs with IF=0): acknowledge the
+/// completion/setup bits (RW1C) and wake any thread blocked in
+/// `device::wait_until`. Error bits are left set so `issue()` can inspect and
+/// clear them after waking.
+fn isr_for(slot: usize) {
+    let bar = IRQ_BAR[slot].load(Ordering::Acquire);
     if bar == 0 {
         return;
     }
-    let port = IRQ_PORT.load(Ordering::Acquire);
+    let port = IRQ_PORT[slot].load(Ordering::Acquire);
     let is = read32(bar, port_base(port) + PX_IS);
     let ack = is & !IS_ERR_MASK;
     if ack != 0 {
@@ -153,13 +162,40 @@ fn isr() {
     device::notify_io();
 }
 
+fn isr0() {
+    isr_for(0);
+}
+
+fn isr1() {
+    isr_for(1);
+}
+
+fn isr2() {
+    isr_for(2);
+}
+
+fn isr3() {
+    isr_for(3);
+}
+
+/// Vector handler registered for controller `slot` (`try_enable_msi` takes a
+/// plain `fn()` with no context).
+fn isr_handler(slot: usize) -> fn() {
+    match slot {
+        0 => isr0,
+        1 => isr1,
+        2 => isr2,
+        _ => isr3,
+    }
+}
+
 /// Wire the port to MSI and unmask its interrupt bits. Returns the allocated
 /// vector when interrupt delivery is active; `None` keeps the polling
 /// fallback (`PxIE` and `GHC.IE` stay clear).
-fn enable_irq(bar: u64, port: u32, addr: pci::PciAddr) -> Option<u8> {
-    let vector = device::try_enable_msi(addr, isr)?;
-    IRQ_PORT.store(port, Ordering::Release);
-    IRQ_BAR.store(bar, Ordering::Release);
+fn enable_irq(bar: u64, port: u32, addr: pci::PciAddr, slot: usize) -> Option<u8> {
+    let vector = device::try_enable_msi(addr, isr_handler(slot))?;
+    IRQ_PORT[slot].store(port, Ordering::Release);
+    IRQ_BAR[slot].store(bar, Ordering::Release);
     let ghc = read32(bar, REG_GHC);
     write32(bar, REG_GHC, ghc | GHC_AE | GHC_IE);
     write32(bar, port_base(port) + PX_IE, IE_MASK);
@@ -167,13 +203,13 @@ fn enable_irq(bar: u64, port: u32, addr: pci::PciAddr) -> Option<u8> {
 }
 
 /// Undo [`enable_irq`] when bring-up fails afterwards.
-fn disable_irq(bar: u64, port: u32, vector: u8) {
+fn disable_irq(bar: u64, port: u32, vector: u8, slot: usize) {
     write32(bar, port_base(port) + PX_IE, 0);
     let ghc = read32(bar, REG_GHC);
     write32(bar, REG_GHC, (ghc | GHC_AE) & !GHC_IE);
-    IRQ_BAR.store(0, Ordering::Release);
-    IRQ_PORT.store(0, Ordering::Release);
-    let _ = interrupts::free_vector_with_handler(vector);
+    IRQ_BAR[slot].store(0, Ordering::Release);
+    IRQ_PORT[slot].store(0, Ordering::Release);
+    crate::error::best_effort(interrupts::free_vector_with_handler(vector));
 }
 
 // ---------------------------------------------------------------------------
@@ -201,27 +237,58 @@ pub fn probe(dev: &mut Device) -> Result<()> {
     if (vs >> 16) == 0 {
         return Err(Error::corrupt("ahci: invalid version register"));
     }
+    dev.set_driver_data(AhciDevice {
+        pci: dev.pci,
+        vendor: dev.vendor,
+        device: dev.device,
+        bar5: bar,
+        ctrl: None,
+        block: None,
+        lba_size: 0,
+        num_blocks: 0,
+    });
     Ok(())
 }
 
-struct Target {
+/// Per-device driver state: the descriptor attached by `probe` plus the
+/// runtime controller handle attached by `init` once the port is up. The
+/// device table is the single owner of every AHCI instance.
+pub struct AhciDevice {
     pci: pci::PciAddr,
     vendor: u16,
     device: u16,
-    state: DeviceState,
-    bar5: Option<MmioRegion>,
+    bar5: MmioRegion,
+    ctrl: Option<Arc<Mutex<AhciCtrl>>>,
+    block: Option<block::DeviceId>,
+    lba_size: usize,
+    num_blocks: u64,
 }
 
-fn find_controller() -> Option<Target> {
+/// Snapshot of one bound controller used by `init()`.
+struct Target {
+    dev_index: usize,
+    pci: pci::PciAddr,
+    vendor: u16,
+    device: u16,
+    bar5: MmioRegion,
+}
+
+/// Collect every PCI function bound to the AHCI driver (device-table order).
+fn find_controllers() -> Vec<Target> {
     device::with_devices(|devs| {
-        let d = devs.iter().find(|d| d.driver == Some("ahci"))?;
-        Some(Target {
-            pci: d.pci,
-            vendor: d.vendor,
-            device: d.device,
-            state: d.state,
-            bar5: d.find_mmio(5).copied(),
-        })
+        devs.iter()
+            .enumerate()
+            .filter(|(_, d)| d.driver == Some("ahci") && d.state == DeviceState::Bound)
+            .filter_map(|(index, d)| {
+                d.driver_data::<AhciDevice>().map(|inst| Target {
+                    dev_index: index,
+                    pci: inst.pci,
+                    vendor: inst.vendor,
+                    device: inst.device,
+                    bar5: inst.bar5,
+                })
+            })
+            .collect()
     })
 }
 
@@ -360,7 +427,8 @@ impl AhciCtrl {
             let tfd = self.read_port(PX_TFD);
             tfd & (TFD_BSY | TFD_DRQ) == 0
         }) {
-            return Err(Error::timeout("ahci: device stayed busy"));
+            return Err(Error::timeout("ahci: device stayed busy")
+                .context(core::format_args!("port {} cmd {:#x} lba {}", self.port, cmd, lba)));
         }
         self.write_port(PX_IS, 0xFFFF_FFFF);
         self.write_port(PX_SERR, 0xFFFF_FFFF);
@@ -429,7 +497,8 @@ impl AhciCtrl {
         let tfd = self.read_port(PX_TFD);
         self.write_port(PX_IS, 0xFFFF_FFFF);
         if !done {
-            return Err(Error::timeout("ahci: command timed out"));
+            return Err(Error::timeout("ahci: command timed out")
+                .context(core::format_args!("port {} cmd {:#x} lba {}", self.port, cmd, lba)));
         }
         if is & IS_ERR_MASK != 0 || tfd & TFD_ERR != 0 {
             let serr = self.read_port(PX_SERR);
@@ -441,12 +510,15 @@ impl AhciCtrl {
                 serr
             );
             self.write_port(PX_SERR, 0xFFFF_FFFF);
-            return Err(Error::hardware("ahci: command failed"));
+            return Err(Error::hardware("ahci: command failed").context(core::format_args!(
+                "port {} cmd {:#x} lba {} is {:#x} tfd {:#x} serr {:#x}",
+                self.port, cmd, lba, is, tfd, serr
+            )));
         }
         Ok(())
     }
 
-    fn bring_up(bar: u64, port: u32, addr: pci::PciAddr) -> Result<(Self, AhciInfo)> {
+    fn bring_up(bar: u64, port: u32, addr: pci::PciAddr, slot: usize) -> Result<(Self, AhciInfo)> {
         let vs = read32(bar, REG_VS);
         let ghc = read32(bar, REG_GHC);
         // Enable AHCI mode with interrupts still masked; `enable_irq` turns
@@ -490,12 +562,12 @@ impl AhciCtrl {
         // PxSIG is only valid while the port engine is running: reject ATAPI
         // (CD-ROM) and other non-ATA devices before issuing any command.
         if ctrl.read_port(PX_SIG) != SIG_ATA {
-            let _ = ctrl.stop_engines();
+            crate::error::best_effort(ctrl.stop_engines());
             return Err(Error::missing("ahci: port holds a non-ATA device"));
         }
 
         // Interrupt-driven completions from here on when MSI is available.
-        let irq = enable_irq(bar, port, addr);
+        let irq = enable_irq(bar, port, addr, slot);
         match ctrl.identify(vs, speed) {
             Ok(mut info) => {
                 info.irq = if irq.is_some() { "msi" } else { "poll" };
@@ -503,9 +575,9 @@ impl AhciCtrl {
             }
             Err(e) => {
                 if let Some(vector) = irq {
-                    disable_irq(bar, port, vector);
+                    disable_irq(bar, port, vector, slot);
                 }
-                let _ = ctrl.stop_engines();
+                crate::error::best_effort(ctrl.stop_engines());
                 Err(e)
             }
         }
@@ -542,7 +614,7 @@ impl AhciCtrl {
             }
             lba_size = 512usize << exp;
         }
-        if lba_size > BOUNCE_BYTES || BOUNCE_BYTES % lba_size != 0 {
+        if lba_size > BOUNCE_BYTES || !BOUNCE_BYTES.is_multiple_of(lba_size) {
             return Err(Error::unsupported("ahci: sector size incompatible with 4 KiB page"));
         }
         let serial = ata_string(p, 10, 10);
@@ -563,19 +635,7 @@ impl AhciCtrl {
     }
 }
 
-impl BlockDevice for AhciCtrl {
-    fn name(&self) -> &'static str {
-        "ahci0"
-    }
-
-    fn block_size(&self) -> usize {
-        self.lba_size
-    }
-
-    fn num_blocks(&self) -> u64 {
-        self.num_blocks
-    }
-
+impl AhciCtrl {
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
         let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
@@ -635,6 +695,59 @@ impl BlockDevice for AhciCtrl {
     }
 }
 
+/// Block-device handle registered for one AHCI disk. The controller state
+/// lives in the owning `Device`'s driver data; this handle only carries the
+/// registry metadata and resolves the controller on each call.
+struct AhciBlock {
+    index: usize,
+    name: &'static str,
+    lba_size: usize,
+    num_blocks: u64,
+}
+
+impl AhciBlock {
+    fn ctrl(&self) -> Result<Arc<Mutex<AhciCtrl>>> {
+        device::with_driver_data::<AhciDevice, _>(self.index, |d| d.ctrl.clone())
+            .flatten()
+            .ok_or_else(|| {
+                Error::missing("ahci: controller instance is not attached")
+                    .context(core::format_args!("device {} block {}", self.index, self.name))
+            })
+    }
+}
+
+impl BlockDevice for AhciBlock {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn block_size(&self) -> usize {
+        self.lba_size
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.read_blocks(lba, buf)
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.write_blocks(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let ctrl = self.ctrl()?;
+        let mut guard = ctrl.lock();
+        guard.flush()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Driver entry point
 // ---------------------------------------------------------------------------
@@ -678,97 +791,132 @@ fn speed_text(spd: u32) -> &'static str {
     }
 }
 
-/// Bring up the first SATA disk on the AHCI controller and register it as a
-/// block device. Runs from a thread context with interrupts enabled, after
-/// the self-tests.
+/// Bring up the first SATA disk on every bound AHCI controller and register
+/// each as a block device. Runs from a thread context with interrupts enabled,
+/// after the self-tests. Report keys describe the first disk that came up;
+/// additional controllers are logged and registered as `ahci1`, `ahci2`, ...
 pub fn init() -> Result<()> {
-    let Some(t) = find_controller() else {
+    let targets = find_controllers();
+    if targets.is_empty() {
         kprintln!("[ahci] skipped (no AHCI controller)");
         report_absent();
         return Ok(());
-    };
-    if t.state != DeviceState::Bound {
-        kprintln!("[ahci] skipped (controller not bound)");
-        report_absent();
-        return Ok(());
     }
-    let bar5 = t
-        .bar5
-        .ok_or(Error::missing("ahci: ABAR (BAR5) MMIO not mapped"))?;
-
-    let cap = read32(bar5.va, REG_CAP);
-    let pi = read32(bar5.va, REG_PI);
-    let count = ((cap & 0x1F) + 1).min(32);
-    let mut chosen: Option<(AhciCtrl, AhciInfo)> = None;
-    let mut failed: Option<u32> = None;
-    for p in 0..count {
-        if pi & (1 << p) == 0 || !port_has_device(bar5.va, p) {
+    let mut up = 0usize;
+    let mut failed_port: Option<u32> = None;
+    for t in targets.iter() {
+        if up >= MAX_CONTROLLERS {
+            kprintln!(
+                "[ahci] {:02x}:{:02x}.{} skipped (limit {} controllers)",
+                t.pci.bus,
+                t.pci.dev,
+                t.pci.func,
+                MAX_CONTROLLERS
+            );
             continue;
         }
-        match AhciCtrl::bring_up(bar5.va, p, t.pci) {
-            Ok(pair) => {
-                chosen = Some(pair);
-                break;
+        let bar5 = t.bar5;
+        let cap = read32(bar5.va, REG_CAP);
+        let pi = read32(bar5.va, REG_PI);
+        let count = ((cap & 0x1F) + 1).min(32);
+        let mut chosen: Option<(AhciCtrl, AhciInfo)> = None;
+        for p in 0..count {
+            if pi & (1 << p) == 0 || !port_has_device(bar5.va, p) {
+                continue;
             }
-            // A non-ATA device (e.g. the boot CD-ROM) is simply not our disk.
-            Err(e) if e.kind() == Kind::Missing => {}
-            Err(e) => {
-                kprintln!("[ahci] port {} init failed: {}", p, e);
-                failed = Some(p);
+            match AhciCtrl::bring_up(bar5.va, p, t.pci, up) {
+                Ok(pair) => {
+                    chosen = Some(pair);
+                    break;
+                }
+                // A non-ATA device (e.g. the boot CD-ROM) is simply not our disk.
+                Err(e) if e.kind() == Kind::Missing => {}
+                Err(e) => {
+                    kprintln!(
+                        "[ahci] {:02x}:{:02x}.{} port {} init failed: {}",
+                        t.pci.bus,
+                        t.pci.dev,
+                        t.pci.func,
+                        p,
+                        e
+                    );
+                    failed_port = Some(p);
+                }
             }
         }
+        let Some((ctrl, info)) = chosen else {
+            continue;
+        };
+        let name = NAMES[up];
+        // Single-core kernel: controllers are guarded by IRQ-safe locks, so
+        // `Arc` only provides shared ownership (no cross-thread Send bound).
+        #[allow(clippy::arc_with_non_send_sync)]
+        let handle = Arc::new(Mutex::new(ctrl));
+        let block_dev = AhciBlock {
+            index: t.dev_index,
+            name,
+            lba_size: info.lba_size as usize,
+            num_blocks: info.sectors,
+        };
+        let idx = match block::register(Box::new(block_dev)) {
+            Ok(i) => i,
+            Err(e) => {
+                kprintln!("[ahci] {} register failed: {}", name, e);
+                failed_port = Some(info.port);
+                continue;
+            }
+        };
+        device::with_driver_data_mut::<AhciDevice, _>(t.dev_index, |d| {
+            d.ctrl = Some(handle);
+            d.block = Some(idx);
+            d.lba_size = info.lba_size as usize;
+            d.num_blocks = info.sectors;
+        });
+        up += 1;
+
+        kprintln!(
+            "[ahci] {:02x}:{:02x}.{} {:04x}:{:04x} AHCI {} ready: port {}, {} block(s) x {} B, {}, serial \"{}\", model \"{}\", block index {} ({})",
+            t.pci.bus,
+            t.pci.dev,
+            t.pci.func,
+            t.vendor,
+            t.device,
+            info.version,
+            info.port,
+            info.sectors,
+            info.lba_size,
+            speed_text(info.speed),
+            info.serial,
+            info.model,
+            idx,
+            name
+        );
+        if up == 1 {
+            crate::report!("ahci.present", "1");
+            crate::report!("ahci.version", "{}", info.version);
+            crate::report!("ahci.port", "{}", info.port);
+            crate::report!("ahci.type", "sata");
+            crate::report!("ahci.speed", "{}", info.speed);
+            crate::report!("ahci.sectors", "{}", info.sectors);
+            crate::report!("ahci.lba_size", "{}", info.lba_size);
+            crate::report!("ahci.serial", "{}", info.serial);
+            crate::report!("ahci.model", "{}", info.model);
+            crate::report!("ahci.identify", "ok");
+            crate::report!("ahci.irq", "{}", info.irq);
+        }
+
+        #[cfg(feature = "selftest")]
+        {
+            selftest(idx)?;
+        }
     }
-    let Some((ctrl, info)) = chosen else {
-        if let Some(p) = failed {
+    if up == 0 {
+        if let Some(p) = failed_port {
             report_failed(p);
         } else {
             kprintln!("[ahci] skipped (no SATA disk attached)");
             report_absent();
         }
-        return Ok(());
-    };
-    let port = info.port;
-
-    let idx = match block::register(Box::new(ctrl)) {
-        Ok(i) => i,
-        Err(e) => {
-            kprintln!("[ahci] register failed: {}", e);
-            report_failed(port);
-            return Ok(());
-        }
-    };
-
-    kprintln!(
-        "[ahci] {:02x}:{:02x}.{} {:04x}:{:04x} AHCI {} ready: port {}, {} block(s) x {} B, {}, serial \"{}\", model \"{}\", block index {}",
-        t.pci.bus,
-        t.pci.dev,
-        t.pci.func,
-        t.vendor,
-        t.device,
-        info.version,
-        info.port,
-        info.sectors,
-        info.lba_size,
-        speed_text(info.speed),
-        info.serial,
-        info.model,
-        idx
-    );
-    crate::report!("ahci.present", "1");
-    crate::report!("ahci.version", "{}", info.version);
-    crate::report!("ahci.port", "{}", info.port);
-    crate::report!("ahci.type", "sata");
-    crate::report!("ahci.speed", "{}", info.speed);
-    crate::report!("ahci.sectors", "{}", info.sectors);
-    crate::report!("ahci.lba_size", "{}", info.lba_size);
-    crate::report!("ahci.serial", "{}", info.serial);
-    crate::report!("ahci.model", "{}", info.model);
-    crate::report!("ahci.identify", "ok");
-    crate::report!("ahci.irq", "{}", info.irq);
-
-    #[cfg(feature = "selftest")]
-    {
-        selftest(idx)?;
     }
     Ok(())
 }

@@ -1,0 +1,14 @@
+[package]
+name = "snake-bios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "snake_bios_stage2"
+path = "stage2.rs"
+test = false
+bench = false
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }

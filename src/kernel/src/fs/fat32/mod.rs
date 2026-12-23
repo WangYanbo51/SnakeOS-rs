@@ -31,6 +31,11 @@ use alloc::vec::Vec;
 use crate::fs::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
+use snake_logic::fat::{
+    decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, rd16, rd32,
+    set_entry_cluster, set_entry_size, wr16, wr32, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_LFN,
+    ATTR_READ_ONLY, ATTR_VOLUME_ID, FAT_BAD, FAT_EOC,
+};
 
 /// Test volume contents shared with `tools/mkfat.py` (keep in sync; verified
 /// by `scripts/check_fixtures.py` during the baseline run).
@@ -52,34 +57,10 @@ pub const PERSIST_NAME: &str = "/PERSIST.TXT";
 pub const PERSIST_CONTENT: &[u8] = b"snakeos-fat32-persist-v1\n";
 
 const SECTOR_SIZE: usize = 512;
-const FAT_EOC: u32 = 0x0FFF_FFFF;
-const FAT_EOC_MIN: u32 = 0x0FFF_FFF8;
-const FAT_BAD: u32 = 0x0FFF_FFF7;
-const ATTR_READ_ONLY: u8 = 0x01;
-const ATTR_VOLUME_ID: u8 = 0x08;
-const ATTR_DIRECTORY: u8 = 0x10;
-const ATTR_ARCHIVE: u8 = 0x20;
-const ATTR_LFN: u8 = 0x0F;
 /// Timestamp written into new directory entries: the CMOS RTC wall clock,
 /// with a fixed fallback when no usable RTC is present (see `task::time`).
 fn entry_timestamp() -> (u16, u16) {
     crate::task::time::fat_now()
-}
-
-fn rd16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-fn rd32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-fn wr16(b: &mut [u8], off: usize, v: u16) {
-    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-fn wr32(b: &mut [u8], off: usize, v: u32) {
-    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 /// Location of one 32-byte directory entry: cluster number and byte offset
@@ -103,139 +84,14 @@ struct RawEntry {
     slot: Slot,
     attr: u8,
     first_cluster: u32,
+    /// File size from the directory entry (read by `stat`/`readdir`).
+    #[allow(dead_code)]
     size: u32,
-}
-
-fn entry_cluster(e: &[u8; 32]) -> u32 {
-    ((rd16(e, 20) as u32) << 16) | rd16(e, 26) as u32
-}
-
-fn entry_size(e: &[u8; 32]) -> u32 {
-    rd32(e, 28)
-}
-
-fn set_entry_cluster(e: &mut [u8; 32], cluster: u32) {
-    wr16(e, 20, (cluster >> 16) as u16);
-    wr16(e, 26, (cluster & 0xFFFF) as u16);
-}
-
-fn set_entry_size(e: &mut [u8; 32], size: u32) {
-    wr32(e, 28, size);
-}
-
-fn is_eoc(v: u32) -> bool {
-    v >= FAT_EOC_MIN
-}
-
-fn valid_83_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'$' | b'%'
-                | b'\''
-                | b'-'
-                | b'_'
-                | b'@'
-                | b'~'
-                | b'`'
-                | b'!'
-                | b'('
-                | b')'
-                | b'{'
-                | b'}'
-                | b'^'
-                | b'#'
-                | b'&'
-        )
 }
 
 /// Encode an 8.3 name into padded uppercase `(base[8], ext[3])`.
 fn parse_83(name: &str) -> Result<([u8; 8], [u8; 3])> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || name == "." || name == ".." {
-        return Err(Error::invalid("fat32: invalid 8.3 name"));
-    }
-    let mut base = [b' '; 8];
-    let mut ext = [b' '; 3];
-    let (base_part, ext_part) = match bytes.iter().position(|&b| b == b'.') {
-        Some(i) => {
-            let rest = &bytes[i + 1..];
-            if rest.is_empty() || rest.contains(&b'.') {
-                return Err(Error::invalid("fat32: invalid 8.3 name"));
-            }
-            (&bytes[..i], rest)
-        }
-        None => (bytes, &b""[..]),
-    };
-    if base_part.is_empty() || base_part.len() > 8 || ext_part.len() > 3 {
-        return Err(Error::invalid("fat32: invalid 8.3 name"));
-    }
-    for (i, &b) in base_part.iter().enumerate() {
-        if !valid_83_char(b) {
-            return Err(Error::invalid("fat32: invalid 8.3 name"));
-        }
-        base[i] = b.to_ascii_uppercase();
-    }
-    for (i, &b) in ext_part.iter().enumerate() {
-        if !valid_83_char(b) {
-            return Err(Error::invalid("fat32: invalid 8.3 name"));
-        }
-        ext[i] = b.to_ascii_uppercase();
-    }
-    Ok((base, ext))
-}
-
-/// True for the "." and ".." directory self-entries (hidden from readdir).
-fn is_dot_entry(e: &[u8; 32]) -> bool {
-    if e[0] != b'.' {
-        return false;
-    }
-    let dots = if e[1] == b'.' { 2 } else { 1 };
-    e[dots..8].iter().all(|&b| b == b' ')
-}
-
-/// Decode an 8.3 entry name for `readdir`/`stat` display (honouring the NT
-/// lowercase flags in `NTRes`).
-fn decode_display(e: &[u8; 32]) -> String {
-    let nt = e[12];
-    let mut base = [0u8; 8];
-    base.copy_from_slice(&e[0..8]);
-    if base[0] == 0x05 {
-        base[0] = 0xE5;
-    }
-    let mut bend = 8;
-    while bend > 0 && base[bend - 1] == b' ' {
-        bend -= 1;
-    }
-    let mut s = String::new();
-    for &b in &base[..bend] {
-        if b == 0xE5 || b < 0x20 || b >= 0x7F {
-            s.push('?');
-        } else if nt & 0x08 != 0 {
-            s.push((b as char).to_ascii_lowercase());
-        } else {
-            s.push(b as char);
-        }
-    }
-    let mut ext = [0u8; 3];
-    ext.copy_from_slice(&e[8..11]);
-    let mut eend = 3;
-    while eend > 0 && ext[eend - 1] == b' ' {
-        eend -= 1;
-    }
-    if eend > 0 {
-        s.push('.');
-        for &b in &ext[..eend] {
-            if b < 0x20 || b >= 0x7F {
-                s.push('?');
-            } else if nt & 0x10 != 0 {
-                s.push((b as char).to_ascii_lowercase());
-            } else {
-                s.push(b as char);
-            }
-        }
-    }
-    s
+    snake_logic::fat::parse_83(name).ok_or_else(|| Error::invalid("fat32: invalid 8.3 name"))
 }
 
 /// A mounted FAT32 volume on a block device.
@@ -409,7 +265,7 @@ impl<D: BlockDevice> Fat32<D> {
         }
         let mut s = String::new();
         for &b in &self.label[..end] {
-            if b < 0x20 || b >= 0x7F {
+            if !(0x20..0x7F).contains(&b) {
                 s.push('?');
             } else {
                 s.push(b as char);
@@ -426,25 +282,32 @@ impl<D: BlockDevice> Fat32<D> {
 
     fn cluster_lba(&self, cluster: u32) -> Result<u32> {
         if cluster < 2 || cluster >= self.cluster_count + 2 {
-            return Err(Error::corrupt("fat32: cluster out of range"));
+            return Err(Error::corrupt("fat32: cluster out of range")
+                .context(core::format_args!("cluster {} count {}", cluster, self.cluster_count)));
         }
         Ok(self.data_start_lba + (cluster - 2) * self.sectors_per_cluster)
     }
 
     fn read_cluster(&mut self, cluster: u32, buf: &mut [u8]) -> Result<()> {
         if buf.len() != self.cluster_bytes as usize {
-            return Err(Error::internal("fat32: cluster buffer size mismatch"));
+            return Err(Error::internal("fat32: cluster buffer size mismatch")
+                .context(core::format_args!("len {} cluster_bytes {}", buf.len(), self.cluster_bytes)));
         }
         let lba = self.cluster_lba(cluster)?;
-        self.dev.read_blocks(lba as u64, buf)
+        self.dev
+            .read_blocks(lba as u64, buf)
+            .map_err(|e| e.context(core::format_args!("fat32 read cluster {} lba {}", cluster, lba)))
     }
 
     fn write_cluster(&mut self, cluster: u32, buf: &[u8]) -> Result<()> {
         if buf.len() != self.cluster_bytes as usize {
-            return Err(Error::internal("fat32: cluster buffer size mismatch"));
+            return Err(Error::internal("fat32: cluster buffer size mismatch")
+                .context(core::format_args!("len {} cluster_bytes {}", buf.len(), self.cluster_bytes)));
         }
         let lba = self.cluster_lba(cluster)?;
-        self.dev.write_blocks(lba as u64, buf)
+        self.dev
+            .write_blocks(lba as u64, buf)
+            .map_err(|e| e.context(core::format_args!("fat32 write cluster {} lba {}", cluster, lba)))
     }
 
     fn fat_entry_location(&self, cluster: u32, copy: u32) -> Result<(u32, usize)> {
@@ -480,24 +343,28 @@ impl<D: BlockDevice> Fat32<D> {
     /// Collect the cluster chain starting at `first` (bounded against cycles).
     fn chain(&mut self, first: u32) -> Result<Vec<u32>> {
         if first < 2 || first >= self.cluster_count + 2 {
-            return Err(Error::corrupt("fat32: bad chain start"));
+            return Err(Error::corrupt("fat32: bad chain start")
+                .context(core::format_args!("first {}", first)));
         }
         let mut out = Vec::new();
         let mut c = first;
         loop {
             if c < 2 || c >= self.cluster_count + 2 {
-                return Err(Error::corrupt("fat32: bad cluster in chain"));
+                return Err(Error::corrupt("fat32: bad cluster in chain")
+                    .context(core::format_args!("first {} cluster {}", first, c)));
             }
             out.push(c);
             if out.len() > self.cluster_count as usize {
-                return Err(Error::corrupt("fat32: cluster chain cycle"));
+                return Err(Error::corrupt("fat32: cluster chain cycle")
+                    .context(core::format_args!("first {} at {}", first, c)));
             }
             let next = self.read_fat(c)?;
             if is_eoc(next) {
                 break;
             }
             if next == FAT_BAD || next == 0 {
-                return Err(Error::corrupt("fat32: bad cluster in chain"));
+                return Err(Error::corrupt("fat32: bad cluster in chain")
+                    .context(core::format_args!("first {} cluster {} next {:#x}", first, c, next)));
             }
             c = next;
         }
@@ -506,22 +373,26 @@ impl<D: BlockDevice> Fat32<D> {
 
     fn nth_cluster(&mut self, first: u32, idx: u64) -> Result<u32> {
         if first < 2 || first >= self.cluster_count + 2 {
-            return Err(Error::corrupt("fat32: bad first cluster"));
+            return Err(Error::corrupt("fat32: bad first cluster")
+                .context(core::format_args!("first {}", first)));
         }
         let mut c = first;
         let mut i = 0u64;
         while i < idx {
             let next = self.read_fat(c)?;
             if is_eoc(next) {
-                return Err(Error::corrupt("fat32: chain shorter than expected"));
+                return Err(Error::corrupt("fat32: chain shorter than expected")
+                    .context(core::format_args!("first {} want idx {} at {}", first, idx, i)));
             }
             if next == FAT_BAD || next < 2 || next >= self.cluster_count + 2 {
-                return Err(Error::corrupt("fat32: bad cluster in chain"));
+                return Err(Error::corrupt("fat32: bad cluster in chain")
+                    .context(core::format_args!("first {} cluster {} next {:#x}", first, c, next)));
             }
             c = next;
             i += 1;
             if i > self.cluster_count as u64 {
-                return Err(Error::corrupt("fat32: cluster chain cycle"));
+                return Err(Error::corrupt("fat32: cluster chain cycle")
+                    .context(core::format_args!("first {} at {}", first, c)));
             }
         }
         Ok(c)
@@ -593,7 +464,7 @@ impl<D: BlockDevice> Fat32<D> {
     }
 
     fn slot_sector(&self, slot: Slot) -> Result<(u32, usize)> {
-        if slot.offset >= self.cluster_bytes as usize || slot.offset % 32 != 0 {
+        if slot.offset >= self.cluster_bytes as usize || !slot.offset.is_multiple_of(32) {
             return Err(Error::internal("fat32: bad directory slot"));
         }
         let base = self.cluster_lba(slot.cluster)?;
@@ -711,6 +582,7 @@ impl<D: BlockDevice> Fat32<D> {
     }
 
     /// Mark a short entry deleted and drop any LFN entries directly before it.
+    #[allow(dead_code)]
     fn delete_slot(&mut self, dir_cluster: u32, slot: Slot) -> Result<()> {
         let chain = self.chain(dir_cluster)?;
         let per = (self.cluster_bytes / 32) as usize;
@@ -1122,7 +994,8 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         match self.create_entry(parent, &base, &ext, ATTR_DIRECTORY, dir_cluster, 0) {
             Ok(_) => Ok(()),
             Err(e) => {
-                let _ = self.free_chain(dir_cluster);
+                // Roll back the fresh directory cluster; the original error wins.
+                crate::error::best_effort(self.free_chain(dir_cluster));
                 Err(e)
             }
         }

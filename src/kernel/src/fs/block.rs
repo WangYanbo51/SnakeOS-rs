@@ -73,14 +73,16 @@ impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
 
 /// Validate an I/O request against a device geometry; returns the block count.
 pub fn validate_range(block_size: usize, num_blocks: u64, lba: u64, len: usize) -> Result<usize> {
-    if block_size == 0 || len == 0 || len % block_size != 0 {
+    if block_size == 0 || len == 0 || !len.is_multiple_of(block_size) {
         return Err(Error::invalid(
             "block: request length is not a positive multiple of the block size",
-        ));
+        )
+        .context(core::format_args!("lba {} len {} block_size {}", lba, len, block_size)));
     }
     let blocks = (len / block_size) as u64;
-    if lba.checked_add(blocks).map_or(true, |end| end > num_blocks) {
-        return Err(Error::invalid("block: request beyond end of device"));
+    if lba.checked_add(blocks).is_none_or(|end| end > num_blocks) {
+        return Err(Error::invalid("block: request beyond end of device")
+            .context(core::format_args!("lba {} blocks {} num_blocks {}", lba, blocks, num_blocks)));
     }
     Ok(blocks as usize)
 }
@@ -96,7 +98,7 @@ pub struct DeviceId {
 
 impl core::fmt::Display for DeviceId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.slot)
+        write!(f, "{}#{}", self.slot, self.generation)
     }
 }
 
@@ -137,6 +139,9 @@ pub fn register(device: Box<dyn BlockDevice>) -> Result<DeviceId> {
         name,
         block_size,
         num_blocks,
+        // Single-core kernel: devices are guarded by IRQ-safe locks, so `Arc`
+        // only provides shared ownership (no cross-thread Send bound).
+        #[allow(clippy::arc_with_non_send_sync)]
         cell: Arc::new(DeviceCell {
             device: Mutex::new(device),
         }),
@@ -153,7 +158,7 @@ pub fn register(device: Box<dyn BlockDevice>) -> Result<DeviceId> {
 
 /// Remove a device by handle (used by the self-test). Returns whether the
 /// handle was still valid; stale handles never remove a reused slot.
-#[allow(dead_code)]
+#[cfg(feature = "selftest")]
 pub fn remove(id: DeviceId) -> bool {
     let mut list = DEVICES.lock();
     match list.get_mut(id.slot) {
@@ -211,25 +216,41 @@ pub fn with_device<R>(id: DeviceId, f: impl FnOnce(&mut dyn BlockDevice) -> R) -
         e.cell.clone()
     };
     let mut dev = cell.device.lock();
-    Some(f((&mut *dev).as_mut()))
+    Some(f((*dev).as_mut()))
+}
+
+/// Stale or out-of-range handle error, carrying the handle's slot/generation.
+fn stale_handle(id: DeviceId) -> Error {
+    Error::missing("block: device handle is stale or out of range")
+        .context(core::format_args!("device {}", id))
 }
 
 /// Read blocks from device `id`.
 pub fn read_blocks(id: DeviceId, lba: u64, buf: &mut [u8]) -> Result<()> {
-    with_device(id, |d| d.read_blocks(lba, buf))
-        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
+    match with_device(id, |d| d.read_blocks(lba, buf)) {
+        Some(result) => result.map_err(|e| {
+            e.context(core::format_args!("device {} lba {}", id, lba))
+        }),
+        None => Err(stale_handle(id)),
+    }
 }
 
 /// Write blocks to device `id`.
 pub fn write_blocks(id: DeviceId, lba: u64, buf: &[u8]) -> Result<()> {
-    with_device(id, |d| d.write_blocks(lba, buf))
-        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
+    match with_device(id, |d| d.write_blocks(lba, buf)) {
+        Some(result) => result.map_err(|e| {
+            e.context(core::format_args!("device {} lba {}", id, lba))
+        }),
+        None => Err(stale_handle(id)),
+    }
 }
 
 /// Flush device `id`.
 pub fn flush(id: DeviceId) -> Result<()> {
-    with_device(id, |d| d.flush())
-        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
+    match with_device(id, |d| d.flush()) {
+        Some(result) => result.map_err(|e| e.context(core::format_args!("device {}", id))),
+        None => Err(stale_handle(id)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +324,7 @@ pub fn selftest() -> Result<()> {
     }))
     .is_ok()
     {
+        // Selftest cleanup: the duplicate-name rejection is the error reported.
         let _ = remove(idx);
         return Err(Error::corrupt("block selftest: duplicate device name accepted"));
     }

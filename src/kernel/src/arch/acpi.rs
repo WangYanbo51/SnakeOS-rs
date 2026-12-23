@@ -145,9 +145,9 @@ impl AcpiInfo {
     /// Overrides; defaults to the identity mapping (edge, active-high) when
     /// no override exists.
     pub fn isa_gsi(&self, isa: u8) -> (u32, u16) {
-        for i in 0..self.iso_count {
-            if self.iso[i].source == isa {
-                return (self.iso[i].gsi, self.iso[i].flags);
+        for entry in &self.iso[..self.iso_count] {
+            if entry.source == isa {
+                return (entry.gsi, entry.flags);
             }
         }
         (isa as u32, 0)
@@ -659,8 +659,7 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut Acpi
             info.ioapic_gsi_base,
             info.iso_count
         );
-        for i in 0..info.iso_count {
-            let iso = info.iso[i];
+        for iso in &info.iso[..info.iso_count] {
             kprintln!(
                 "[kernel] acpi: MADT ISO isa{} -> gsi{} flags {:#x}",
                 iso.source,

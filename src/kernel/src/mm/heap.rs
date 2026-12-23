@@ -192,7 +192,7 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
     let need_bytes = payload
         .saturating_add(HEADER_SIZE)
         .saturating_add(align);
-    let need_pages = ((need_bytes + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize).max(1);
+    let need_pages = need_bytes.div_ceil(PAGE_SIZE as usize).max(1);
     let mut pages = DEFAULT_GROW_PAGES.max(need_pages);
 
     loop {
@@ -330,6 +330,7 @@ pub fn selftest() -> Result<()> {
     let mut s = String::new();
     s.push_str("SnakeOS-rs heap: ");
     for i in 0..64u32 {
+        // fmt::Write for String is infallible.
         let _ = write!(s, "{:02x}", i);
     }
     if s.len() != "SnakeOS-rs heap: ".len() + 128 || !s.starts_with("SnakeOS-rs heap: 00") {
@@ -344,7 +345,7 @@ pub fn selftest() -> Result<()> {
     if p.is_null() {
         return Err(Error::exhausted("heap selftest: over-aligned allocation failed"));
     }
-    if (p as usize) % 64 != 0 {
+    if !(p as usize).is_multiple_of(64) {
         unsafe { alloc::alloc::dealloc(p, layout) };
         return Err(Error::corrupt("heap selftest: over-aligned pointer misaligned"));
     }

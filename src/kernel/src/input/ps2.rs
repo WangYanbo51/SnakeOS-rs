@@ -260,6 +260,7 @@ fn drain_output() {
         if st & ST_OBF == 0 {
             break;
         }
+        // Read and discard the stale output byte.
         let _ = unsafe { inb(KB_DATA) };
     }
 }
@@ -408,6 +409,7 @@ pub fn init(ps2: bool) {
     // arrive even though IRQ1 is wired correctly. Attempted even when the
     // command-byte readback failed: some EC-emulated 8042s accept 0xAE/0xF4
     // without answering 0x20.
+    // Best effort: some EC-emulated 8042s do not acknowledge these commands.
     let _ = kbd_write_cmd(0xAE);
     let _ = wait_input_empty();
     drain_output();
@@ -478,6 +480,7 @@ pub fn on_irq() {
     #[cfg(feature = "selftest")]
     {
         PS2_IRQ_HITS.fetch_add(1, Ordering::Relaxed);
+        // Selftest diagnostic only: keep the first byte seen, ignore the CAS result.
         let _ = PS2_FIRST_BYTE.compare_exchange(
             u32::MAX,
             byte as u32,
@@ -554,6 +557,7 @@ pub fn poll_ps2() -> bool {
                 #[cfg(feature = "selftest")]
                 {
                     PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
+                    // Selftest diagnostic only: keep the first polled byte.
                     let _ = PS2_POLL_FIRST.compare_exchange(
                         u32::MAX,
                         byte as u32,

@@ -42,6 +42,8 @@
 //! translates them to the device's sector size.
 
 #![no_std]
+// Boot-assembly constants are referenced from `global_asm!` strings, which
+// rustc's dead-code analysis cannot see.
 #![allow(dead_code)]
 
 use core::arch::global_asm;
@@ -61,15 +63,24 @@ const SOURCE_BIOS: u32 = BOOT_SOURCE_BIOS;
 const OFF_MAGIC: u32 = offset_of!(BootConfig, magic) as u32;
 const OFF_VERSION: u32 = offset_of!(BootConfig, version) as u32;
 const OFF_SOURCE: u32 = offset_of!(BootConfig, boot_source) as u32;
-const OFF_VIDEO_FB: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer)) as u32;
-const OFF_VIDEO_SIZE: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer_size)) as u32;
-const OFF_VIDEO_STRIDE: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, stride)) as u32;
-const OFF_VIDEO_WIDTH: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, width)) as u32;
-const OFF_VIDEO_HEIGHT: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, height)) as u32;
-const OFF_VIDEO_FORMAT: u32 = (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, format)) as u32;
-const OFF_MM_PTR: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, ptr)) as u32;
-const OFF_MM_DESC_SIZE: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_size)) as u32;
-const OFF_MM_DESC_VERSION: u32 = (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_version)) as u32;
+const OFF_VIDEO_FB: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer)) as u32;
+const OFF_VIDEO_SIZE: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, framebuffer_size)) as u32;
+const OFF_VIDEO_STRIDE: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, stride)) as u32;
+const OFF_VIDEO_WIDTH: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, width)) as u32;
+const OFF_VIDEO_HEIGHT: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, height)) as u32;
+const OFF_VIDEO_FORMAT: u32 =
+    (offset_of!(BootConfig, video) + offset_of!(boot_abi::VideoConfig, format)) as u32;
+const OFF_MM_PTR: u32 =
+    (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, ptr)) as u32;
+const OFF_MM_DESC_SIZE: u32 =
+    (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_size)) as u32;
+const OFF_MM_DESC_VERSION: u32 =
+    (offset_of!(BootConfig, memory_map) + offset_of!(boot_abi::MemoryMapInfo, desc_version)) as u32;
 const OFF_ACPI_RSDP: u32 = offset_of!(BootConfig, acpi_rsdp) as u32;
 const OFF_KERNEL_BASE: u32 = offset_of!(BootConfig, kernel_base) as u32;
 const OFF_KERNEL_ENTRY: u32 = offset_of!(BootConfig, kernel_entry) as u32;

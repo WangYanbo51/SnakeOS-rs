@@ -31,8 +31,8 @@ fn worker_entry() {
     // it, which only holds if each thread really runs on its own stack.
     let mut buf = [0u64; 128];
     let base = (tid as u64) << 32;
-    for i in 0..buf.len() {
-        buf[i] = base | i as u64;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = base | i as u64;
     }
     let marker = &buf[0] as *const u64 as u64;
     STACK_MARKERS[tid].store(marker, Ordering::Relaxed);
@@ -71,8 +71,8 @@ fn worker_entry() {
     }
 
     // Stack buffer must still be intact after all the switching and joins.
-    for i in 0..buf.len() {
-        if buf[i] != (base | i as u64) {
+    for (i, &v) in buf.iter().enumerate() {
+        if v != (base | i as u64) {
             FAILURES.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -344,7 +344,7 @@ pub fn selftest_preempt() -> Result<()> {
     let t1 = time::ticks();
     let idle1 = idle_loops();
     let delta = t1.wrapping_sub(t0);
-    if delta < SLEEP_TEST_TICKS || delta > SLEEP_TEST_TICKS + 2 {
+    if !(SLEEP_TEST_TICKS..=SLEEP_TEST_TICKS + 2).contains(&delta) {
         return Err(Error::corrupt("preempt selftest: sleep/wake timing off"));
     }
     if idle1 <= idle0 {
@@ -387,7 +387,7 @@ fn guard_worker() {
     let Some((lo, hi)) = current_stack_range() else {
         return;
     };
-    let guard = lo - PAGE_SIZE as u64;
+    let guard = lo - PAGE_SIZE;
     GUARD_STACK_LO.store(lo, Ordering::Relaxed);
     GUARD_STACK_HI.store(hi, Ordering::Relaxed);
     GUARD_ADDR.store(guard, Ordering::Relaxed);

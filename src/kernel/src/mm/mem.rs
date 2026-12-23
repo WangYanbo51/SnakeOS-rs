@@ -424,8 +424,7 @@ impl PhysAllocator {
         // already merged on insert; this also covers equal starts).
         let mut regions = [Region::EMPTY; MAX_REGIONS];
         let mut merged = 0usize;
-        for i in 0..count {
-            let (s, e) = ranges[i];
+        for &(s, e) in &ranges[..count] {
             if merged > 0 && s <= regions[merged - 1].end {
                 if e > regions[merged - 1].end {
                     regions[merged - 1].end = e;
@@ -478,9 +477,9 @@ impl PhysAllocator {
             let start = regions[i].start;
             let end = regions[i].end;
             let total_pages = ((end - start) / PAGE_SIZE) as usize;
-            let words = (total_pages + 63) / 64;
+            let words = total_pages.div_ceil(64);
             let bytes = words * 8;
-            let pages = (bytes + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
+            let pages = bytes.div_ceil(PAGE_SIZE as usize);
             let need = pages as u64 * PAGE_SIZE;
 
             let mut placed = None;
@@ -543,8 +542,7 @@ impl PhysAllocator {
 
         // Zero every bitmap and mark tail bits (past total_pages) as used so
         // scans can never return them.
-        for i in 0..merged {
-            let r = &mut regions[i];
+        for r in &mut regions[..merged] {
             for w in 0..r.words {
                 // SAFETY: bitmap storage is live conventional RAM.
                 unsafe {
@@ -564,8 +562,7 @@ impl PhysAllocator {
         for i in 0..merged {
             let addr = meta_addrs[i];
             let pages = meta_pages[i];
-            for ri in 0..merged {
-                let r = &mut regions[ri];
+            for r in &mut regions[..merged] {
                 if addr >= r.start && addr < r.end {
                     let first = ((addr - r.start) / PAGE_SIZE) as usize;
                     mark_bits(r, first, pages, true);
@@ -581,8 +578,7 @@ impl PhysAllocator {
         let mut high_pages = 0usize;
         let mut max_phys_end = 0u64;
         let mut largest_free = 0usize;
-        for i in 0..merged {
-            let r = &regions[i];
+        for r in &regions[..merged] {
             total_pages += r.total_pages;
             free_pages += r.free_pages;
             if r.end > max_phys_end {
@@ -704,7 +700,7 @@ impl PhysAllocator {
             let lo = if min_start <= region.start {
                 0
             } else {
-                ((min_start - region.start + PAGE_SIZE - 1) / PAGE_SIZE) as usize
+                (min_start - region.start).div_ceil(PAGE_SIZE) as usize
             };
             if lo >= region.total_pages {
                 continue;

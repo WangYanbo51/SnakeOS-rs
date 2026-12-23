@@ -421,7 +421,7 @@ impl<'a> Mapper<'a> {
         while v < end {
             // Whole 2 MiB aligned range: drop a huge leaf directly.
             if (v & (HUGE_SIZE - 1)) == 0
-                && v.checked_add(HUGE_SIZE).map_or(false, |e| e <= end)
+                && v.checked_add(HUGE_SIZE).is_some_and(|e| e <= end)
             {
                 if let Some(pd) = self.existing_pd(v) {
                     let i2 = pd_index(v);
@@ -499,6 +499,8 @@ impl<'a> Mapper<'a> {
             cpu::invlpg(vaddr + i * PAGE_SIZE);
         }
         let pt_phys = e2 & PTE_ADDR_MASK;
+        // The page table was allocated when the 2 MiB entry was split, so
+        // the deallocation cannot fail; the bool result is not actionable.
         let _ = self.alloc.deallocate(pt_phys, 1);
         self.table_pages = self.table_pages.saturating_sub(1);
         self.mapped_2m += 1;
@@ -623,10 +625,10 @@ pub fn init(
     // SAFETY: `m` owns the fresh page tables; unmap only edits leaf entries.
     unsafe {
         while guard < guard_limit {
-            let _ = m.unmap_page(guard)?;
+            m.unmap_page(guard)?;
             guard += PAGE_SIZE;
         }
-        let _ = m.unmap_page(0);
+        m.unmap_page(0)?;
     }
 
     let root = m.root;
@@ -642,6 +644,7 @@ pub fn init(
     }
     // PCID (if CPUID advertises it) is enabled only after our own CR3 is
     // loaded: the single kernel address space uses PCID 0.
+    // PCID is an optimisation: failure keeps the single PCID-0 setup.
     let _ = cpu::enable_pcid();
 
     Ok(PagingInfo {
@@ -665,6 +668,7 @@ pub fn init(
 ///   WB, RW, NX);
 /// - device MMIO windows (LAPIC 0xFEE0_0000, IOAPIC 0xFEC0_0000, HPET
 ///   0xFED0_0000: `mmio_uc == true`: UC, RW, NX).
+///
 /// Missing intermediate tables are allocated from `phys`; an existing 2 MiB
 /// leaf is split when a smaller range inside it must be remapped. Affected
 /// pages are invalidated in the TLB afterwards. Returns the number of 4 KiB
@@ -864,6 +868,7 @@ pub fn query(root: u64, vaddr: u64) -> Option<MappingInfo> {
 // ---------------------------------------------------------------------------
 
 #[repr(align(64))]
+// Holds executable-looking bytes for the NX probe; only its address matters.
 #[allow(dead_code)]
 struct ProbeBytes([u8; 64]);
 

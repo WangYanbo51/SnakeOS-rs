@@ -1,0 +1,11 @@
+[package]
+name = "snake-bios-mbr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "snake_bios_mbr"
+path = "../mbr.rs"
+test = false
+bench = false

@@ -276,9 +276,15 @@ impl<'a> Iterator for MemoryIterator<'a> {
             ty: u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
             pad: u32::from_le_bytes([d[4], d[5], d[6], d[7]]),
             phys_start: u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]),
-            virt_start: u64::from_le_bytes([d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]]),
-            page_count: u64::from_le_bytes([d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]]),
-            attributes: u64::from_le_bytes([d[32], d[33], d[34], d[35], d[36], d[37], d[38], d[39]]),
+            virt_start: u64::from_le_bytes([
+                d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23],
+            ]),
+            page_count: u64::from_le_bytes([
+                d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31],
+            ]),
+            attributes: u64::from_le_bytes([
+                d[32], d[33], d[34], d[35], d[36], d[37], d[38], d[39],
+            ]),
         };
         self.offset = end;
         Some(desc)

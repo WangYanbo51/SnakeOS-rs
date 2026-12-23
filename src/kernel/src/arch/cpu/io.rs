@@ -231,7 +231,6 @@ pub fn sti() {
 }
 
 #[inline]
-#[allow(dead_code)]
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
     // SAFETY: pushfq/popfq are unprivileged and net-zero on the stack.

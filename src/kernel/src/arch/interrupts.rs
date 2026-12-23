@@ -76,7 +76,8 @@ pub const VECTOR_BASE: u8 = 48;
 pub const VECTOR_COUNT: u8 = 16;
 
 /// Device handlers indexed by vector number; only 48..=63 are ever populated.
-static VECTOR_HANDLERS: IrqLock<[Option<fn()>; 64]> = IrqLock::new([None; 64]);
+type HandlerTable = [Option<fn()>; 64];
+static VECTOR_HANDLERS: IrqLock<HandlerTable> = IrqLock::new([None; 64]);
 /// Bit `i` set = vector `VECTOR_BASE + i` is allocated (owned by `interrupts`,
 /// never by drivers or the device model).
 static VECTOR_BITS: IrqLock<u16> = IrqLock::new(0);
@@ -195,7 +196,7 @@ pub fn alloc_vector() -> Result<u8> {
 
 /// Return a vector to the pool.
 pub fn free_vector(vector: u8) -> Result<()> {
-    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+    if !(VECTOR_BASE..VECTOR_BASE + VECTOR_COUNT).contains(&vector) {
         return Err(Error::invalid("irq: vector outside device pool 48..63"));
     }
     let mut bits = VECTOR_BITS.lock();
@@ -214,7 +215,7 @@ pub fn vectors_in_use() -> u32 {
 
 /// Register a device interrupt handler for `vector` (48..=63).
 pub fn register_vector(vector: u8, handler: fn()) -> Result<()> {
-    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+    if !(VECTOR_BASE..VECTOR_BASE + VECTOR_COUNT).contains(&vector) {
         return Err(Error::invalid("irq: vector outside device pool 48..63"));
     }
     let mut table = VECTOR_HANDLERS.lock();
@@ -227,7 +228,7 @@ pub fn register_vector(vector: u8, handler: fn()) -> Result<()> {
 
 /// Remove a previously registered device handler. Returns true if one was set.
 pub fn unregister_vector(vector: u8) -> bool {
-    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+    if !(VECTOR_BASE..VECTOR_BASE + VECTOR_COUNT).contains(&vector) {
         return false;
     }
     let mut table = VECTOR_HANDLERS.lock();
@@ -237,7 +238,7 @@ pub fn unregister_vector(vector: u8) -> bool {
 /// Whether a handler is currently registered for `vector`.
 #[cfg(feature = "selftest")]
 pub fn vector_registered(vector: u8) -> bool {
-    if vector < VECTOR_BASE || vector >= VECTOR_BASE + VECTOR_COUNT {
+    if !(VECTOR_BASE..VECTOR_BASE + VECTOR_COUNT).contains(&vector) {
         return false;
     }
     let table = VECTOR_HANDLERS.lock();
@@ -248,7 +249,8 @@ pub fn vector_registered(vector: u8) -> bool {
 pub fn alloc_vector_with_handler(handler: fn()) -> Result<u8> {
     let vector = alloc_vector()?;
     if let Err(e) = register_vector(vector, handler) {
-        let _ = free_vector(vector);
+        // Roll back the allocation; the registration error is the one reported.
+        crate::error::best_effort(free_vector(vector));
         return Err(e);
     }
     Ok(vector)
@@ -595,7 +597,7 @@ fn dispatch_apic(vector: u64) {
 
 /// Legacy PIC backend dispatch: vector = 32 + IRQ number.
 fn dispatch_pic(vector: u64) {
-    if vector < IRQ_BASE || vector >= IRQ_BASE + 16 {
+    if !(IRQ_BASE..IRQ_BASE + 16).contains(&vector) {
         return;
     }
     let irq = vector - IRQ_BASE;

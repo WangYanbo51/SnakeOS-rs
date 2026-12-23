@@ -35,6 +35,7 @@
 //! that as "optional persistence unavailable".
 
 use alloc::boxed::Box;
+#[cfg(feature = "selftest")]
 use alloc::vec::Vec;
 
 use crate::error::{Error, Kind, Result};
@@ -42,7 +43,9 @@ use crate::fs::block::{self, BlockDevice};
 use crate::fs::block_cache::BlockCache;
 use crate::fs::fat32::Fat32;
 use crate::fs::partition;
-use crate::fs::vfs::{DirEntry, FileStat, MountTable, OpenFlags};
+use crate::fs::vfs::{MountTable, OpenFlags};
+#[cfg(feature = "selftest")]
+use crate::fs::vfs::{DirEntry, FileStat};
 use crate::task::sync::Mutex;
 
 /// Whether this build may write to the mounted volume.
@@ -368,7 +371,7 @@ pub fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
 /// Read-only builds reject this without touching the disk.
 pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
     if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only"));
+        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
     }
     with_mounted(|m| {
         let handle = m.table.open(path, OpenFlags::CREATE_TRUNCATE)?;
@@ -390,14 +393,14 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
     })
 }
 
-/// Metadata of `path`.
-#[allow(dead_code)]
+/// Metadata of `path` (self-test builds only until a user-mode consumer exists).
+#[cfg(feature = "selftest")]
 pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
 }
 
-/// List a directory, appending entries to `out`.
-#[allow(dead_code)]
+/// List a directory, appending entries to `out` (self-test builds only).
+#[cfg(feature = "selftest")]
 pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     with_mounted(|m| {
         let entries = m.table.readdir(path)?;
@@ -407,36 +410,18 @@ pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     })
 }
 
-/// Create a directory and flush the volume. Rejected on read-only builds.
-#[allow(dead_code)]
-pub fn mkdir(path: &str) -> Result<()> {
-    if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only"));
-    }
-    with_mounted(|m| {
-        m.table.mkdir(path)?;
-        m.table.flush(m.mount_id)
-    })
-}
-
-/// Remove a regular file and flush the volume. Rejected on read-only builds.
-#[allow(dead_code)]
+/// Remove a regular file and flush the volume. Rejected on read-only builds
+/// (self-test builds only until a user-mode consumer exists).
+#[cfg(feature = "selftest")]
 pub fn remove(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only"));
+        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
     }
     with_mounted(|m| {
         m.table.unlink(path)?;
         m.table.flush(m.mount_id)
     })
 }
-
-/// Whether `path` exists.
-#[allow(dead_code)]
-pub fn exists(path: &str) -> bool {
-    with_mounted(|m| Ok(m.table.lookup(path).is_ok())).unwrap_or(false)
-}
-
 /// Exercise the runtime API against the mounted volume (selftest builds):
 /// read the fixture `HELLO.TXT`, then write/stat/read/list/unlink a 700-byte
 /// file through the same functions the demo uses.

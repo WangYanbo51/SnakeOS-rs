@@ -63,6 +63,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "snake-bios"
+version = "0.1.0"
+dependencies = [
+ "boot-abi",
+]
+
+[[package]]
+name = "snake-bios-mbr"
+version = "0.1.0"
+
+[[package]]
 name = "snake-demo"
 version = "0.1.0"
 
@@ -72,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "boot-abi",
  "snake-demo",
+ "snake-logic",
 ]
 
 [[package]]
@@ -79,7 +91,15 @@ name = "snake-loader"
 version = "0.1.0"
 dependencies = [
  "boot-abi",
+ "snake-logic",
  "uefi",
+]
+
+[[package]]
+name = "snake-logic"
+version = "0.1.0"
+dependencies = [
+ "boot-abi",
 ]
 
 [[package]]

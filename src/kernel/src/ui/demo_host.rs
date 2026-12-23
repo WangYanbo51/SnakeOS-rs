@@ -266,10 +266,7 @@ impl Host for KernelHost<'_> {
                     crate::drivers::poll();
                     #[cfg(feature = "selftest")]
                     crate::diag::poll();
-                    match input::pop() {
-                        Some(ev) => ev,
-                        None => return None,
-                    }
+                    input::pop()?
                 }
             };
             if let input::InputEvent::Key(k) = ev {
@@ -366,7 +363,7 @@ impl Host for KernelHost<'_> {
         self.abs_events = self.abs_events.wrapping_add(1);
         let buttons_changed = ev.buttons != self.abs_buttons;
         self.abs_buttons = ev.buttons;
-        if self.abs_events <= 4 || buttons_changed || self.abs_events % 16 == 0 {
+        if self.abs_events <= 4 || buttons_changed || self.abs_events.is_multiple_of(16) {
             crate::kprintln!(
                 "[kernel] pointer event: x={}/{} y={}/{} buttons={:#x} ({})",
                 ev.x,

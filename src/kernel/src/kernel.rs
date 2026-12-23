@@ -64,8 +64,11 @@ impl Kernel {
         // two output sinks (serial first, framebuffer console second). Early
         // lines are buffered by the console grid until `attach()`.
         log::set_irq_guard(cpu::irq_save, cpu::irq_restore);
-        let _ = log::register_sink(serial::sink);
-        let _ = log::register_sink(ui::console::sink);
+        // Sink registration cannot fail on a fresh boot (fixed table); if it
+        // ever did, there is no output path left to report it, so halt.
+        if !log::register_sink(serial::sink) || !log::register_sink(ui::console::sink) {
+            cpu::halt_loop();
+        }
         kprintln!();
         kprintln!("==============================================");
         kprintln!(" SnakeOS-rs kernel  (Rust / x86-64 / no_std)");
@@ -312,7 +315,12 @@ impl Kernel {
         if let Err(e) = drivers_register_all() {
             fatal(e);
         }
-        if let Err(e) = device::init(self.paging.root, &self.pci_devices) {
+        // The PCI self-test inspects the raw enumeration table (BAR probe
+        // results, capability chains), so it runs before `device::init` takes
+        // ownership of it.
+        selftest!(pci::selftest(&self.pci_devices));
+        let pci_devices = core::mem::take(&mut self.pci_devices);
+        if let Err(e) = device::init(self.paging.root, pci_devices) {
             fatal(e);
         }
 
@@ -384,7 +392,6 @@ impl Kernel {
         selftest!(thread::selftest_stack_and_detach());
         selftest!(thread::selftest_churn_and_stress());
         selftest!(sync::selftest());
-        selftest!(pci::selftest(&self.pci_devices));
         selftest!(device::selftest());
         selftest!(drivers_selftest());
         selftest!(dma::selftest());

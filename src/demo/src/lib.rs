@@ -441,7 +441,9 @@ pub fn run(host: &mut dyn Host) -> ! {
                         score = score.saturating_add(1);
                         if score > best {
                             best = score;
-                            let _ = host.save_high_score(best);
+                            // Host reports persistence itself; a read-only
+                            // host returns false and keeps the score in memory.
+                            host.save_high_score(best);
                         }
                     }
                     last_source = k.source;
@@ -505,6 +507,9 @@ pub fn run(host: &mut dyn Host) -> ! {
     }
 }
 
+// Scene drawing takes the full render state as explicit parameters; keeping
+// them flat matches the other demo helpers.
+#[allow(clippy::too_many_arguments)]
 fn draw_scene(
     canvas: &mut dyn Canvas,
     s: &Snapshot,
@@ -666,7 +671,15 @@ fn draw_info_panel(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout) {
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "acpi");
     if s.platform.acpi_rsdp != 0 {
-        text!(canvas, value_x, y as usize, 1, TEXT, "rsdp {:#012x}", s.platform.acpi_rsdp);
+        text!(
+            canvas,
+            value_x,
+            y as usize,
+            1,
+            TEXT,
+            "rsdp {:#012x}",
+            s.platform.acpi_rsdp
+        );
     } else {
         canvas.draw_text(value_x, y as usize, 1, TEXT, "not published by firmware");
     }
@@ -761,7 +774,15 @@ fn draw_play_field(canvas: &mut dyn Canvas, l: &Layout, bx: i32, by: i32) {
 }
 
 /// Footer status line (controls, pointer, frame/box counters).
-fn draw_footer(canvas: &mut dyn Canvas, l: &Layout, frames: u64, bx: i32, by: i32, cursor: &Cursor, last_source: &str) {
+fn draw_footer(
+    canvas: &mut dyn Canvas,
+    l: &Layout,
+    frames: u64,
+    bx: i32,
+    by: i32,
+    cursor: &Cursor,
+    last_source: &str,
+) {
     let w = l.w;
     let h = l.h;
     // ---- footer -----------------------------------------------------------

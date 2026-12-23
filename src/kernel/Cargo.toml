@@ -22,3 +22,4 @@ disk-write = []
 [dependencies]
 boot-abi = { path = "../boot-abi" }
 snake-demo = { path = "../demo" }
+snake-logic = { path = "../logic" }

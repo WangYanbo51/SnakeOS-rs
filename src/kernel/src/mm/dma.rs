@@ -235,10 +235,10 @@ pub fn selftest() -> Result<()> {
         }
         let phys = buf.phys();
         let bytes = buf.len();
-        if phys % PAGE_SIZE as u64 != 0 {
+        if !phys.is_multiple_of(PAGE_SIZE) {
             return Err(Error::corrupt("dma: buffer not page aligned"));
         }
-        if phys.checked_add(bytes as u64).map_or(true, |end| end > DMA32_LIMIT) {
+        if phys.checked_add(bytes as u64).is_none_or(|end| end > DMA32_LIMIT) {
             return Err(Error::corrupt("dma: buffer not below 4 GiB"));
         }
         if buf.virt() != buf.virt_ptr() as u64 || buf.virt() == 0 {

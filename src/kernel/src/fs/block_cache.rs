@@ -75,7 +75,7 @@ impl<D: BlockDevice> BlockCache<D> {
         if device_block_size == 0 {
             return Err(Error::invalid("cache: device block size is zero"));
         }
-        if cache_block_size == 0 || cache_block_size % device_block_size != 0 {
+        if cache_block_size == 0 || !cache_block_size.is_multiple_of(device_block_size) {
             return Err(Error::invalid(
                 "cache: chunk size is not a positive multiple of the device block size",
             ));
@@ -85,7 +85,7 @@ impl<D: BlockDevice> BlockCache<D> {
         }
         let per_chunk = (cache_block_size / device_block_size) as u64;
         let device_blocks = device.num_blocks();
-        if device_blocks == 0 || device_blocks % per_chunk != 0 {
+        if device_blocks == 0 || !device_blocks.is_multiple_of(per_chunk) {
             return Err(Error::invalid(
                 "cache: device size is not a multiple of the chunk size",
             ));
@@ -521,8 +521,8 @@ mod selftest_impl {
                 ));
             }
         }
-        if &small.data[3 * SECTOR..4 * SECTOR] != &s1[..]
-            || &small.data[4 * SECTOR..5 * SECTOR] != &s2[..]
+        if small.data[3 * SECTOR..4 * SECTOR] != s1[..]
+            || small.data[4 * SECTOR..5 * SECTOR] != s2[..]
         {
             return Err(Error::corrupt(
                 "cache selftest: 512 B chunk writeback missing",

@@ -342,6 +342,7 @@ unsafe fn alloc_stack(s: *mut Scheduler) -> Option<(*mut u8, u64, u64)> {
             STACK_SIZE as u64,
             vmem::MapFlags::new(vmem::MemType::Wb).write(true),
         ) {
+            // Roll back the stack pages; the mapping error is returned below.
             let _ = phys.deallocate(paddr, STACK_PAGES);
             return Err(e);
         }
@@ -379,6 +380,8 @@ unsafe fn free_stack(s: *mut Scheduler, slot: u64, stack_phys: u64) {
     heap::with_phys(|phys| {
         if let Ok(unmapped) = vmem::unmap(phys, root, stack_va, STACK_SIZE as u64) {
             if unmapped == STACK_PAGES {
+                // Best effort: the stack slot is only recycled when the
+                // unmap fully succeeded; a leaked page is accounted in phys.
                 let _ = phys.deallocate(stack_phys, STACK_PAGES);
             }
         }
@@ -562,6 +565,7 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
     // Resumed: reclaim the lock flag (IF is still 0; the thread that switched
     // to us released it right before its own `snake_context_switch`).
     unsafe {
+        // IF is already 0 across the switch; the saved state is not needed.
         let _ = SCHED.lock_irq_off();
     }
 }
@@ -616,6 +620,7 @@ pub fn block_until_tick(wake_tick: u64) {
     unsafe {
         let s = SCHED.lock_irq_off();
         if !(*s).current.is_null() {
+            // External wake and tick expiry both just return here.
             let _ = block_locked(s, Some(wake_tick));
         }
         SCHED.release_irq_off();
@@ -659,6 +664,7 @@ pub fn block_current() {
     unsafe {
         let s = SCHED.lock_irq_off();
         if !(*s).current.is_null() {
+            // Woken by wake()/wake_ref(); the signaled flag is not needed.
             let _ = block_locked(s, None);
         }
         SCHED.release_irq_off();

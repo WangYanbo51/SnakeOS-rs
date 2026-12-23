@@ -264,7 +264,7 @@ mod selftest_impl {
         if fs.stat("/")?.kind != FileKind::Directory {
             return Err(Error::corrupt("fat32 selftest: root stat wrong"));
         }
-        if fs.lookup("/RO.TXT")?.readonly != true {
+        if !fs.lookup("/RO.TXT")?.readonly {
             return Err(Error::corrupt("fat32 selftest: readonly attribute wrong"));
         }
 
@@ -275,7 +275,7 @@ mod selftest_impl {
             return Err(Error::corrupt("fat32 selftest: HELLO.TXT read mismatch"));
         }
         let got = fs.read(h, 6, &mut buf)?;
-        if got != HELLO_CONTENT.len() - 6 || &buf[..got] != &HELLO_CONTENT[6..] {
+        if got != HELLO_CONTENT.len() - 6 || buf[..got] != HELLO_CONTENT[6..] {
             return Err(Error::corrupt("fat32 selftest: offset read mismatch"));
         }
         if fs.read(h, HELLO_CONTENT.len() as u64, &mut buf)? != 0 {
@@ -362,7 +362,7 @@ mod selftest_impl {
             return Err(Error::corrupt("fat32 selftest: multi-cluster readback wrong"));
         }
         let mut mid = [0u8; 32];
-        if fs.read(h, 600, &mut mid)? != 32 || &mid[..] != &data[600..632] {
+        if fs.read(h, 600, &mut mid)? != 32 || mid[..] != data[600..632] {
             return Err(Error::corrupt("fat32 selftest: cross-cluster offset read wrong"));
         }
         if fs.write(h, 500, b"ZZZZ")? != 4 {
@@ -566,7 +566,7 @@ mod disk_impl {
             && read_back == 1200
             && back == pattern
             && read_mid == 32
-            && &mid[..] == &pattern[600..632];
+            && mid[..] == pattern[600..632];
         let ht = fs.open("/TEST.TXT", OpenFlags::WRITE_TRUNCATE)?;
         fs.close(ht)?;
         if fs.stat("/TEST.TXT")?.size != 0 {

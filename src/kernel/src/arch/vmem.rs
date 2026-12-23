@@ -230,21 +230,23 @@ pub fn map_mmio(
     let offset = paddr & (PAGE_SIZE - 1);
     let start_phys = paddr - offset;
     let total = offset.checked_add(len).ok_or(Error::invalid("map_mmio: length overflow"))?;
-    let pages = ((total + PAGE_SIZE - 1) / PAGE_SIZE) as usize;
+    let pages = total.div_ceil(PAGE_SIZE) as usize;
     let pte_flags = flags.pte_flags()?;
     let va = alloc_va(pages).ok_or(Error::exhausted("map_mmio: virtual MMIO window exhausted"))?;
-    let mut mapped = 0usize;
     for i in 0..pages {
         let v = va + (i as u64) * PAGE_SIZE;
         let p = start_phys + (i as u64) * PAGE_SIZE;
         if let Err(e) = paging::map_4k(phys, root, v, p, pte_flags) {
             // Best-effort rollback of partial mappings.
-            for j in 0..mapped {
-                let _ = paging::unmap_page(phys, root, va + (j as u64) * PAGE_SIZE);
+            for j in 0..i {
+                crate::error::best_effort(paging::unmap_page(
+                    phys,
+                    root,
+                    va + (j as u64) * PAGE_SIZE,
+                ));
             }
             return Err(e);
         }
-        mapped += 1;
     }
     Ok(va + offset)
 }
@@ -262,7 +264,7 @@ pub fn unmap(
     let start = va & !(PAGE_SIZE - 1);
     let offset = va - start;
     let total = offset.checked_add(len).ok_or(Error::invalid("unmap: length overflow"))?;
-    let pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+    let pages = total.div_ceil(PAGE_SIZE);
     paging::unmap_range(phys, root, start, pages * PAGE_SIZE)
 }
 
@@ -437,7 +439,7 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
     // The effective U/S bit must be user on every level (x86 ANDs it across
     // PML4E/PDPTE/PDE/PTE) or SMEP/SMAP would never fire.
     let q_user = query(root, va_user).ok_or(Error::missing("vmem selftest: user mapping missing"))?;
-    if !q_user.user || q_user.exec == false || q_user.write == false || q_user.mem != Some(MemType::Wb) {
+    if !q_user.user || !q_user.exec || !q_user.write || q_user.mem != Some(MemType::Wb) {
         return Err(Error::corrupt("vmem selftest: user page mapping metadata mismatch"));
     }
     let smep_was = cpu::smep_enabled();
@@ -457,6 +459,7 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
         if o.caught {
             return Err(Error::corrupt("vmem selftest: SMEP-off still faulted"));
         }
+        // Best-effort restore of the pre-test SMEP state.
         let _ = cpu::set_smep(smep_was);
     }
     if cpu::smap_supported() {
@@ -481,6 +484,7 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
         if o.caught {
             return Err(Error::corrupt("vmem selftest: SMAP-off still faulted"));
         }
+        // Best-effort restore of the pre-test SMAP state.
         let _ = cpu::set_smap(smap_was);
     }
     unmap(phys, root, va_user, PAGE_SIZE)?;

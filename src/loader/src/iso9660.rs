@@ -15,13 +15,12 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use snake_logic::iso9660::{
+    is_kernel_ident, next_record, parse_pvd, ISO_BLOCK, MAX_DIR_BYTES, MAX_KERNEL_BYTES, PVD_LBA,
+};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::proto::media::block::BlockIO;
 
-const ISO_BLOCK: usize = 2048;
-const PVD_LBA: u64 = 16;
-const MAX_DIR_BYTES: usize = 1024 * 1024;
-const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
 const READ_CHUNK_BLOCKS: usize = 32;
 
 pub enum IsoError {
@@ -44,10 +43,6 @@ impl IsoError {
             Self::TooLarge => "/KERNEL.ELF has an unreasonable size",
         }
     }
-}
-
-fn le32(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// Read `/KERNEL.ELF` from the first ISO-9660 block device that has it.
@@ -87,27 +82,20 @@ pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
         }
         let unit = (ISO_BLOCK / block_size as usize) as u64;
 
-        let mut pvd = vec![0u8; ISO_BLOCK];
-        if bio.read_blocks(media_id, PVD_LBA * unit, &mut pvd).is_err() {
+        let mut pvd_raw = vec![0u8; ISO_BLOCK];
+        if bio
+            .read_blocks(media_id, PVD_LBA * unit, &mut pvd_raw)
+            .is_err()
+        {
             continue;
         }
-        if pvd[0] != 1 || &pvd[1..6] != b"CD001" || pvd[6] != 1 {
-            continue;
-        }
-        if u16::from_le_bytes([pvd[128], pvd[129]]) != ISO_BLOCK as u16 {
-            continue;
-        }
+        let pvd = match parse_pvd(&pvd_raw) {
+            Ok(pvd) => pvd,
+            Err(_) => continue,
+        };
         saw_iso = true;
 
-        // Root directory record: 34 bytes at offset 156 in the PVD.
-        let root_len = pvd[156] as usize;
-        if root_len < 34 {
-            continue;
-        }
-        let root_extent = u64::from(le32(&pvd[158..162]));
-        let root_size = le32(&pvd[166..170]) as usize;
-
-        match find_kernel(&mut bio, media_id, unit, root_extent, root_size)? {
+        match find_kernel(&mut bio, media_id, unit, pvd.root_extent, pvd.root_size)? {
             Some(data) => return Ok(data),
             None => continue,
         }
@@ -138,40 +126,25 @@ fn find_kernel(
 
         let mut off = 0usize;
         while off < ISO_BLOCK {
-            let len = buf[off] as usize;
-            if len == 0 {
-                // Zero padding at the end of the directory block.
-                break;
-            }
-            if len < 34 || off + len > ISO_BLOCK {
-                return Err(IsoError::BadStructure);
-            }
-            let rec = &buf[off..off + len];
-            let ident_len = rec[32] as usize;
-            if 33 + ident_len <= len
-                && (rec[25] & 0x02) == 0 // not a directory
-                && is_kernel_ident(&rec[33..33 + ident_len])
-            {
-                let extent = u64::from(le32(&rec[2..6]));
-                let size = le32(&rec[10..14]) as usize;
-                if size == 0 || size > MAX_KERNEL_BYTES {
-                    return Err(IsoError::TooLarge);
+            let (rec, next) = match next_record(&buf, off) {
+                Ok(Some(v)) => v,
+                Ok(None) => break, // zero padding at the end of the directory block
+                Err(_) => return Err(IsoError::BadStructure),
+            };
+            if !rec.is_dir {
+                if let Some(ident) = rec.ident {
+                    if is_kernel_ident(ident) {
+                        if rec.size == 0 || rec.size > MAX_KERNEL_BYTES {
+                            return Err(IsoError::TooLarge);
+                        }
+                        return read_file(bio, media_id, unit, rec.extent, rec.size).map(Some);
+                    }
                 }
-                return read_file(bio, media_id, unit, extent, size).map(Some);
             }
-            off += len;
+            off = next;
         }
     }
     Ok(None)
-}
-
-/// ISO-9660 identifiers are uppercase and carry a `;1` version suffix.
-fn is_kernel_ident(ident: &[u8]) -> bool {
-    let name = match ident.iter().position(|&b| b == b';') {
-        Some(pos) => &ident[..pos],
-        None => ident,
-    };
-    name.len() == 10 && name.eq_ignore_ascii_case(b"KERNEL.ELF")
 }
 
 fn read_file(
@@ -188,8 +161,12 @@ fn read_file(
         let n = (blocks - done).min(READ_CHUNK_BLOCKS);
         let start = done * ISO_BLOCK;
         let end = start + n * ISO_BLOCK;
-        bio.read_blocks(media_id, (extent + done as u64) * unit, &mut data[start..end])
-            .map_err(|_| IsoError::Io)?;
+        bio.read_blocks(
+            media_id,
+            (extent + done as u64) * unit,
+            &mut data[start..end],
+        )
+        .map_err(|_| IsoError::Io)?;
         done += n;
     }
     data.truncate(size);

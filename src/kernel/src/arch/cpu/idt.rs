@@ -301,6 +301,8 @@ static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
 /// lowest address), then the stub-pushed vector/error_code, then the
 /// CPU-pushed RIP/CS/RFLAGS.
 #[repr(C)]
+// Layout pushed by the exception stubs; fields are consumed by assembly
+// and the crash dump, not all by Rust code.
 #[allow(dead_code)]
 pub struct ExceptionFrame {
     pub r15: u64,
@@ -378,13 +380,13 @@ pub(super) fn init_idt() {
             // #DF and #PF get their own IST stack so stack faults are still
             // reported instead of escalating to a triple fault.
             let ist = if i == 8 || i == 14 { 1 } else { 0 };
-            ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as u64, ist));
+            ptr::write(base.add(i), IdtEntry::interrupt_gate(*stub as usize as u64, ist));
         }
         // Vectors 32..63: 32..47 are the legacy PIC lines / LAPIC timer,
         // keyboard and spurious vectors; 48..63 are the device/MSI pool.
         // Interrupt gates (0x8E: present, DPL 0, clears IF), IST 0.
         for (i, stub) in IRQ_STUBS.iter().enumerate() {
-            ptr::write(base.add(32 + i), IdtEntry::interrupt_gate(*stub as u64, 0));
+            ptr::write(base.add(32 + i), IdtEntry::interrupt_gate(*stub as usize as u64, 0));
         }
         let idtr = DescriptorTablePointer {
             limit: (256 * size_of::<IdtEntry>() - 1) as u16,

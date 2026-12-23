@@ -1,0 +1,172 @@
+//! VFS path normalization: collapse repeated slashes, drop `.`, resolve `..`
+//! (clamped at the root) and reject relative/empty/NUL/oversized paths.
+//!
+//! The normalized result always starts with `/`; the root is `"/"`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Maximum accepted input path length (bytes).
+pub const MAX_PATH_LEN: usize = 1024;
+/// Maximum length of one path component (bytes).
+pub const MAX_COMPONENT_LEN: usize = 255;
+
+/// Why a path was rejected by [`normalize`] / [`split_parent`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathError {
+    Empty,
+    NotAbsolute,
+    TooLong,
+    Nul,
+    ComponentTooLong,
+    NoParent,
+    NoFileName,
+}
+
+impl PathError {
+    /// Short human-readable description (also used as the kernel `Error`
+    /// detail when the wrapper maps a rejection to `Error::invalid`).
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Empty => "vfs: empty path",
+            Self::NotAbsolute => "vfs: path must be absolute",
+            Self::TooLong => "vfs: path too long",
+            Self::Nul => "vfs: path contains NUL",
+            Self::ComponentTooLong => "vfs: path component too long",
+            Self::NoParent => "vfs: root has no parent",
+            Self::NoFileName => "vfs: path has no file name",
+        }
+    }
+}
+
+/// Normalize an absolute path. Returns the canonical absolute path, or the
+/// reason it was rejected.
+pub fn normalize(path: &str) -> Result<String, PathError> {
+    if path.is_empty() {
+        return Err(PathError::Empty);
+    }
+    if !path.starts_with('/') {
+        return Err(PathError::NotAbsolute);
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Err(PathError::TooLong);
+    }
+    if path.contains('\0') {
+        return Err(PathError::Nul);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => {
+                if c.len() > MAX_COMPONENT_LEN {
+                    return Err(PathError::ComponentTooLong);
+                }
+                parts.push(c);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(String::from("/"));
+    }
+    let mut out = String::new();
+    for p in parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    Ok(out)
+}
+
+/// Split a normalized, non-root path into `(parent, name)`.
+pub fn split_parent(path: &str) -> Result<(&str, &str), PathError> {
+    if path == "/" {
+        return Err(PathError::NoParent);
+    }
+    if !path.starts_with('/') {
+        return Err(PathError::NotAbsolute);
+    }
+    let idx = path.rfind('/').ok_or(PathError::NotAbsolute)?;
+    let parent = if idx == 0 { "/" } else { &path[..idx] };
+    let name = &path[idx + 1..];
+    if name.is_empty() {
+        return Err(PathError::NoFileName);
+    }
+    Ok((parent, name))
+}
+
+/// True when normalized path `norm` lies at or below mount point `point`
+/// (both absolute and normalized), compared on component boundaries.
+pub fn is_under_mount(norm: &str, point: &str) -> bool {
+    point == "/"
+        || norm == point
+        || (norm.starts_with(point) && norm.as_bytes().get(point.len()) == Some(&b'/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn normalizes_common_paths() {
+        assert_eq!(normalize("/").unwrap(), "/");
+        assert_eq!(normalize("///").unwrap(), "/");
+        assert_eq!(normalize("/a/b").unwrap(), "/a/b");
+        assert_eq!(normalize("/a//b/./c").unwrap(), "/a/b/c");
+        assert_eq!(normalize("/a/b/../c").unwrap(), "/a/c");
+        assert_eq!(normalize("/a/../../b").unwrap(), "/b");
+        assert_eq!(normalize("/..").unwrap(), "/");
+        assert_eq!(normalize("/.").unwrap(), "/");
+        assert_eq!(normalize("/docs/readme.txt").unwrap(), "/docs/readme.txt");
+    }
+
+    #[test]
+    fn rejects_bad_paths() {
+        assert_eq!(normalize(""), Err(PathError::Empty));
+        assert_eq!(normalize("relative/path"), Err(PathError::NotAbsolute));
+        assert_eq!(normalize("/a\0b"), Err(PathError::Nul));
+        let long = "/".to_string() + &"a".repeat(MAX_PATH_LEN);
+        assert_eq!(normalize(&long), Err(PathError::TooLong));
+        let component = "/".to_string() + &"a".repeat(MAX_COMPONENT_LEN + 1);
+        assert_eq!(normalize(&component), Err(PathError::ComponentTooLong));
+        // Exactly at the limits is accepted.
+        let ok_component = "/".to_string() + &"a".repeat(MAX_COMPONENT_LEN);
+        assert_eq!(
+            normalize(&ok_component).unwrap().len(),
+            MAX_COMPONENT_LEN + 1
+        );
+        // 1 + 255 + 1 + 255 + 1 + 255 + 1 + 255 = MAX_PATH_LEN bytes.
+        let ok_len = alloc::format!(
+            "/{}/{}/{}/{}",
+            "a".repeat(255),
+            "b".repeat(255),
+            "c".repeat(255),
+            "d".repeat(255)
+        );
+        assert_eq!(ok_len.len(), MAX_PATH_LEN);
+        assert_eq!(normalize(&ok_len).unwrap(), ok_len);
+    }
+
+    #[test]
+    fn splits_parent_and_name() {
+        assert_eq!(split_parent("/a"), Ok(("/", "a")));
+        assert_eq!(split_parent("/a/b"), Ok(("/a", "b")));
+        assert_eq!(split_parent("/a/b/c.txt"), Ok(("/a/b", "c.txt")));
+        assert_eq!(split_parent("/"), Err(PathError::NoParent));
+        assert_eq!(split_parent("a"), Err(PathError::NotAbsolute));
+        assert_eq!(split_parent("/a/"), Err(PathError::NoFileName));
+    }
+
+    #[test]
+    fn mount_prefix_matches_on_component_boundaries() {
+        assert!(is_under_mount("/", "/"));
+        assert!(is_under_mount("/a", "/"));
+        assert!(is_under_mount("/mnt/data", "/mnt/data"));
+        assert!(is_under_mount("/mnt/data/file", "/mnt/data"));
+        assert!(!is_under_mount("/mnt/database", "/mnt/data"));
+        assert!(!is_under_mount("/mnt", "/mnt/data"));
+    }
+}

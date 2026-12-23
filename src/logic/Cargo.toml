@@ -1,0 +1,12 @@
+[package]
+name = "snake-logic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "snake_logic"
+path = "src/lib.rs"
+
+[dependencies]
+boot-abi = { path = "../boot-abi" }
