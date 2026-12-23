@@ -275,6 +275,17 @@ static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 /// builds only: production keeps no raw HID samples).
 #[cfg(feature = "selftest")]
 static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
+/// `hid-diag` builds: raw `[hidd]` report logging is meant for the boot
+/// console. Once the demo owns the screen the console is hidden, so the
+/// serial cost of those lines only stalls the demo loop; disable them.
+#[cfg(feature = "hid-diag")]
+static HID_DIAG_LOGGING: AtomicBool = AtomicBool::new(true);
+
+/// Enable/disable raw `[hidd]` report logging (`hid-diag` builds only).
+#[cfg(feature = "hid-diag")]
+pub(crate) fn set_hid_diag_logging(on: bool) {
+    HID_DIAG_LOGGING.store(on, Ordering::Relaxed);
+}
 
 /// Result of one command TRB: completion code + Slot ID from the event.
 #[derive(Clone, Copy)]
@@ -673,6 +684,9 @@ impl HidEndpoint {
     /// samples and no-event reports have separate caps to keep the compact
     /// boot summary visible next to the log.
     fn diag_observe(&mut self, raw: &[u8], ev: Option<&InputEvent>) {
+        if !HID_DIAG_LOGGING.load(Ordering::Relaxed) {
+            return;
+        }
         let shown = raw.len().min(HID_DIAG_RAW_MAX);
         let d = &mut self.diag;
         if d.last_len as usize == raw.len() && d.last_raw[..shown] == raw[..shown] {
