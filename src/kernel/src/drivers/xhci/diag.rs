@@ -116,7 +116,7 @@ fn layout_text(l: HidReportLayout) -> String {
     s
 }
 
-fn hex_text(bytes: &[u8], out: &mut [u8]) -> usize {
+pub(super) fn hex_text(bytes: &[u8], out: &mut [u8]) -> usize {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut pos = 0usize;
     for &b in bytes {
@@ -179,6 +179,10 @@ fn cfg_summary(cfg: &[u8]) -> String {
 /// descriptor hex. Printed near the end of boot so it stays visible instead
 /// of scrolling away with the enumeration logs.
 pub(crate) fn dump_input() {
+    if cfg!(feature = "hid-diag") {
+        // `hid-diag` builds print the compact `dump_hid_diag` panel instead.
+        return;
+    }
     let mut devs: Vec<DevDiag> = Vec::new();
     let mut list: Vec<EpDiag> = Vec::new();
     let mut skips: Vec<SkipDiag> = Vec::new();
@@ -455,6 +459,11 @@ pub(crate) fn dump_input() {
 /// (also in the demo, via F1) show what a mouse endpoint actually sends.
 /// Cheap when nothing new arrived: one atomic swap, no controller lock.
 pub(crate) fn dump_new_samples() {
+    if cfg!(feature = "hid-diag") {
+        // `hid-diag` builds log raw pointer reports directly from
+        // `on_hid_transfer` (`[hidd] ...` lines) instead of the sample buffer.
+        return;
+    }
     if !SAMPLE_PENDING.swap(false, Ordering::Relaxed) {
         return;
     }
@@ -500,5 +509,202 @@ pub(crate) fn dump_new_samples() {
             ptr_reports,
             text
         );
+    }
+}
+
+/// Compact one-screen HID diagnostic panel (`hid-diag` builds only): device
+/// and interface list, configured HID endpoints with decoder kind and parsed
+/// report layouts, report descriptors for pointer-capable boot interfaces and
+/// small pointer maps plus skipped HID interfaces. Raw pointer reports are
+/// logged below it by `HidEndpoint::diag_observe` as they arrive
+/// (`[hidd] btn|mov|abs|raw ...` lines).
+#[cfg(feature = "hid-diag")]
+pub(crate) fn dump_hid_diag() {
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("[hidd] ==== SnakeOS HID diag ===="));
+    for ci in 0..MAX_CONTROLLERS {
+        let Ok(handle) = ctrl(ci) else {
+            continue;
+        };
+        let guard = handle.lock();
+        let c = &*guard;
+        let mut ports = String::new();
+        for p in 0..c.max_ports {
+            let sc = read32(c.op, OP_PORTSC + (p as u64) * 0x10);
+            if sc & PORTSC_CCS != 0 {
+                let _ = write!(
+                    ports,
+                    " p{}=s{}{}",
+                    p + 1,
+                    (sc >> PORTSC_SPEED_SHIFT) & 0xF,
+                    if sc & PORTSC_PED != 0 { "E" } else { "-" }
+                );
+            }
+        }
+        let mut s = String::new();
+        let _ = write!(s, "[hidd] xhci #{} ports {}:{}", ci, c.max_ports, ports);
+        out.push(s);
+        for d in c.devices.iter() {
+            let via = if d.path.hub_slot != 0 {
+                let mut v = String::new();
+                let _ = write!(v, " hub {}:{}", d.path.hub_slot, d.path.hub_port);
+                v
+            } else {
+                String::new()
+            };
+            let mut s = String::new();
+            let _ = write!(
+                s,
+                "[hidd] dev #{} s{} {:04x}:{:04x} {:02x}:{:02x}:{:02x} \"{}\"{} |{}",
+                ci,
+                d.slot_id,
+                d.vendor,
+                d.product,
+                d.dev_class,
+                d.dev_subclass,
+                d.dev_protocol,
+                d.product_name,
+                via,
+                cfg_summary(&d.cfg_desc)
+            );
+            out.push(s);
+        }
+        for h in c.hubs.iter() {
+            let mut s = String::new();
+            let _ = write!(s, "[hidd] hub s{} {}p:", h.slot_id, h.ports);
+            for (p, st, child) in h.connected.iter() {
+                let speed = if st & HUB_PORT_HIGH_SPEED != 0 {
+                    "H"
+                } else if st & HUB_PORT_LOW_SPEED != 0 {
+                    "L"
+                } else {
+                    "F"
+                };
+                let _ = write!(
+                    s,
+                    " p{} {}{}->s{}",
+                    p,
+                    if st & HUB_PORT_ENABLE != 0 { "en" } else { "dis" },
+                    speed,
+                    child
+                );
+            }
+            out.push(s);
+        }
+        for ep in c.endpoints.iter() {
+            let (kind, extra, layouts) = match &ep.decoder {
+                HidDecoder::Keyboard(_) => ("boot-kbd", String::new(), Vec::new()),
+                HidDecoder::BootMouse(_) => ("boot-mouse", String::new(), Vec::new()),
+                HidDecoder::Map(m) => {
+                    let sm = m.summary();
+                    let mut e = String::new();
+                    let _ = write!(
+                        e,
+                        " reports {} ids {} max {} ptr {}",
+                        sm.0,
+                        u8::from(sm.1),
+                        sm.2,
+                        u8::from(sm.4)
+                    );
+                    let mut ls = Vec::new();
+                    for i in 0..m.map_len() {
+                        if let Some(l) = m.map_get(i) {
+                            ls.push(layout_text(l));
+                        }
+                    }
+                    ("map", e, ls)
+                }
+            };
+            let mut s = String::new();
+            let _ = write!(
+                s,
+                "[hidd] ep #{} s{} i{} e{:02x} d{} mps {} int {} trb {} {} mouse {}{} desc {}/{} B",
+                ep.ctrl,
+                ep.slot_id,
+                ep.interface,
+                ep.ep_addr,
+                ep.ep_dci,
+                ep.mps,
+                ep.interval,
+                ep.trb_len(),
+                kind,
+                u8::from(ep.mouse),
+                extra,
+                ep.desc_len,
+                ep.desc_declared
+            );
+            out.push(s);
+            for (i, l) in layouts.iter().enumerate() {
+                let mut s = String::new();
+                let _ = write!(
+                    s,
+                    "[hidd] lay i{} e{:02x} r{}: {}",
+                    ep.interface, ep.ep_addr, i, l
+                );
+                out.push(s);
+            }
+            // Raw descriptor hex where the decoder has no parsed layout
+            // (boot mouse) and for small pointer maps; larger maps are already
+            // summarised by their layout lines.
+            let show_desc =
+                kind == "boot-mouse" || (kind == "map" && ep.mouse && ep.desc_len <= 80);
+            if show_desc {
+                let desc = &ep.desc_buf[..ep.desc_len as usize];
+                let mut off = 0usize;
+                while off < desc.len() {
+                    let n = (desc.len() - off).min(32);
+                    let mut hex = [0u8; 96];
+                    let pos = hex_text(&desc[off..off + n], &mut hex);
+                    let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
+                    let mut s = String::new();
+                    let _ = write!(
+                        s,
+                        "[hidd] dsc i{} e{:02x} @{}: {}",
+                        ep.interface, ep.ep_addr, off, text
+                    );
+                    out.push(s);
+                    off += n;
+                }
+            }
+        }
+        for sk in c.skipped_hid.iter() {
+            let mut s = String::new();
+            let _ = write!(
+                s,
+                "[hidd] skip #{} s{} i{} e{:02x} mps {} int {} desc {}/{}: {}",
+                sk.ctrl,
+                sk.slot_id,
+                sk.interface,
+                sk.ep_addr,
+                sk.mps,
+                sk.interval,
+                sk.desc.len(),
+                sk.report_len,
+                sk.reason
+            );
+            out.push(s);
+            let desc = &sk.desc[..sk.desc.len().min(128)];
+            let mut off = 0usize;
+            while off < desc.len() {
+                let n = (desc.len() - off).min(32);
+                let mut hex = [0u8; 96];
+                let pos = hex_text(&desc[off..off + n], &mut hex);
+                let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
+                let mut s = String::new();
+                let _ = write!(
+                    s,
+                    "[hidd] skd i{} e{:02x} @{}: {}",
+                    sk.interface, sk.ep_addr, off, text
+                );
+                out.push(s);
+                off += n;
+            }
+        }
+    }
+    out.push(String::from(
+        "[hidd] now move the mouse and click L / R / M; [hidd] raw lines follow",
+    ));
+    for line in out.iter() {
+        kprintln!("{}", line);
     }
 }

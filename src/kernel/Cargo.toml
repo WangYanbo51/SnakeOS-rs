@@ -18,6 +18,11 @@ selftest = []
 # builds with this feature may write to / flush the mounted volume. Production
 # (real-hardware) builds enable neither feature and stay strictly read-only.
 disk-write = []
+# Real-machine HID diagnostics (implies `selftest`, stays read-only): replaces
+# the verbose boot HID dump with a compact one-screen summary and logs a
+# bounded number of raw pointer reports (`[hidd] ...`) to the console so a
+# single photo shows what a mouse actually sends and how it is decoded.
+hid-diag = ["selftest"]
 
 [dependencies]
 boot-abi = { path = "../boot-abi" }
