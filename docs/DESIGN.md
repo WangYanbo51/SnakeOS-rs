@@ -126,14 +126,15 @@
 | `drivers/` | `arch/`、`mm/`、`task/`、`input/`、`fs/`（仅 `block` 接口）、`error`、`log` |
 | `diag.rs`（仅 `selftest` 构建） | `arch/`、`drivers/`、`input/`、`error`、`log` |
 | `ui/` | 以上全部 + `log` |
-| `main.rs` | 组装点，允许全部（`drivers/mod.rs` 属于 `drivers/`，按 `drivers/` 约束） |
+| `kernel.rs` | 组装点与 `Kernel` 上下文对象，允许全部（启动资源持有者与固定初始化顺序） |
+| `main.rs` | 组装点（入口、日志宏、panic handler），允许全部（`drivers/mod.rs` 属于 `drivers/`，按 `drivers/` 约束） |
 
 #### C-LAYER-2 日志/报告底座独立于 `ui`
 
 - **边界**：`kprint!`/`kprintln!`/`report!` → 所有模块
 - **承诺**：宏只调用独立 `log` 底座的写入函数；serial / console 等 sink 由上层注册；宏展开不得引用 `ui::console` 或任何具体 UI 类型；写入不分配、不截断，格式化直接扇出到已注册 sink。
 - **失败语义**：无 sink 时丢弃并计数，不 panic；写入不分配。
-- **强制**：`scripts/check_layers.py` 禁止 `macro_rules!` 展开到 `$crate::log` 以外的模块；`log.rs` 只依赖 core，`main.rs` 在启动最早阶段注册 `serial::sink` / `ui::console::sink` 并注入 `arch::cpu::irq_save/irq_restore`。
+- **强制**：`scripts/check_layers.py` 禁止 `macro_rules!` 展开到 `$crate::log` 以外的模块；`log.rs` 只依赖 core，`kernel.rs` 的 `Kernel::boot` 在启动最早阶段注册 `serial::sink` / `ui::console::sink` 并注入 `arch::cpu::irq_save/irq_restore`。
 - **状态**：已强制（`kprint!`/`kprintln!`/`report!` 只调 `log::write_fmt`/`write_line`/`report`；无 sink 时丢弃，`selftest` 构建计入 `log::dropped()` 并由 `diag::boot_summary` 在非零时告警）。
 
 #### C-LAYER-3 中断分发只有注册机制
@@ -142,15 +143,15 @@
 - **承诺**：`arch` 只负责中断控制器、向量分配与 EOI；timer/keyboard/mouse/设备向量一律经注册的 handler 或 hook 接入，`arch` 不引用 `input`、`task` 等上层模块。
 - **失败语义**：未注册向量只计数/置标志，不在 ISR 打印；注册冲突返回 `Error`。
 - **强制**：`scripts/check_layers.py` 依赖表白名单禁止 `arch → input/task/mm`；`arch::interrupts` 只暴露 `set_timer_hook`/`set_keyboard_handler`/`set_mouse_handler`/`set_preempt_hook` 与向量池注册；`interrupts::selftest` 报告 `irq.unhandled`（非零时附 `irq.last_unhandled_vector`）。
-- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch::sync::IrqLock` 是 `arch` 自持的共享 IRQ 临界区原语（`task::sync::SpinLock` 在其上叠加 lock-depth 与误用检测），`arch` 不依赖 `task::sync`；异常处理（`cpu.rs`）改用 COM1 `crash_*` 直写，不经 `log`/控制台（C-IRQ-1））。
+- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `kernel.rs`（`Kernel::init_devices_and_interrupts`）注册的 hook 接入；`arch::sync::IrqLock` 是 `arch` 自持的共享 IRQ 临界区原语（`task::sync::SpinLock` 在其上叠加 lock-depth 与误用检测），`arch` 不依赖 `task::sync`；异常处理（`cpu.rs`）改用 COM1 `crash_*` 直写，不经 `log`/控制台（C-IRQ-1））。
 
 #### C-LAYER-4 组装点集中
 
 - **边界**：具体驱动/后端 ↔ 子系统
-- **承诺**：只有 `main.rs` 与 `drivers/mod.rs` 负责把具体驱动与后端接起来；子系统之间通过接口/注册表交互，不直接探测对方内部状态。
+- **承诺**：只有 `kernel.rs`（`Kernel` 上下文对象）与 `drivers/mod.rs` 负责把具体驱动与后端接起来；`main.rs` 只保留入口、日志宏与 panic handler；子系统之间通过接口/注册表交互，不直接探测对方内部状态。
 - **失败语义**：组装失败经 `fatal` 停机并说明阶段。
 - **强制**：评审约定；`scripts/check_layers.py` 的依赖表强制下层不反向依赖组装点。
-- **状态**：部分强制（日志 sink、PS/2 初始化、中断 hook 与 `input` 初始化已集中在 `main.rs`；驱动/子系统接口注入仍为评审约定）。
+- **状态**：部分强制（日志 sink、BootConfig 校验、内存/分页/ACPI/帧缓冲/堆/线程/PCI 初始化、设备模型、PS/2 初始化、中断 hook 与 `input` 初始化、自测/存储启动与进入 demo 已全部集中在 `kernel.rs` 的 `Kernel::boot` 及其方法；驱动/子系统接口注入仍为评审约定）。
 
 ### 5.3 内存与所有权
 
@@ -183,7 +184,7 @@
 - **边界**：`arch::paging` / `arch::vmem` → 全部内核代码
 - **承诺**：内核页表保持 W^X；CPU 支持时启用 SMEP/SMAP；MMIO 只映射到独立窗口（`MMIO_WINDOW_SIZE`），不占用直接映射；帧缓冲 WC 仅在 `Kind::Unsupported` 时回退 UC，其余映射错误停机。
 - **失败语义**：映射失败 `fatal`；WC→UC 回退必须记录并可通过 `[report] vmem.fb_mem` 观察。
-- **强制**：`paging`/`vmem` selftest（RO/NX/SMEP/SMAP 故障捕获、2 MiB 拆分/合并）；`main.rs` 的 WC 回退分支。
+- **强制**：`paging`/`vmem` selftest（RO/NX/SMEP/SMAP 故障捕获、2 MiB 拆分/合并）；`kernel.rs` 的 WC 回退分支。
 - **状态**：已强制。
 
 #### C-OWN-1 渲染目标唯一所有权
@@ -252,7 +253,7 @@
 - **承诺**：驱动以 `MatchRule` + `probe` 回调注册；`device::init` 统一映射 MMIO BAR（UC/RW/NX）、记录 I/O 端口范围并匹配驱动；设备表初始化后只读。
 - **失败语义**：BAR 映射或匹配失败返回 `Error`；无匹配驱动不是错误。
 - **强制**：`device::selftest`、`pci::selftest`（ECAM/legacy 交叉校验、BAR 大小为 2 的幂且对齐、cap 链唯一终止）。
-- **状态**：已强制（`device::init` 拷贝设备表、`main.rs` 仍持 `pci_devs` → REVIEW P2-1）。
+- **状态**：已强制（`device::init` 拷贝设备表、`kernel.rs` 的 `Kernel` 仍持 `pci_devices` → REVIEW P2-1）。
 
 #### C-DEV-2 设备实例状态归属驱动实例
 
@@ -406,7 +407,7 @@
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；尚无统一 `Kernel` 上下文对象，初始化顺序仍在 `main.rs`）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
 
 ## 7. 范围与限制
 
@@ -432,6 +433,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.8（2026-12-23）**：随 REVIEW P0-3 收口更新：新增 `kernel.rs`（`Kernel` 上下文对象与 `Kernel::boot`，承接原 `main.rs` 的全部初始化序列与 `fatal`/`on_timer_tick`/`wait_for_demo`），`main.rs` 收缩为模块声明、日志宏（`selftest!` 改为 `#[macro_export]` 供 `kernel.rs` 导入）、`panic_handler` 与 `kmain -> Kernel::boot`；`Kernel` 持有 `boot`/`mem`/`paging`/`acpi`/`pci_devices`/帧缓冲事实/`ps2`/`loop_note`，初始化拆为 `init_devices_and_interrupts`/`run_selftests`/`start_storage`/`enter_demo` 四步固定顺序；`scripts/check_layers.py` 的 `MODULES`/`ALLOWED` 新增 `kernel`（组装点，允许全部）；同步 C-LAYER-1 依赖表、C-LAYER-2/3/4 状态、C-MEM-4、C-DEV-1 与 §6 结构债说明。`check_layers.py` 文件数 62→63，模块 13→14，依赖边 38→42。
 - **v0.2.7（2026-12-23）**：随 REVIEW P0-3 第二步与 P0-4 收口更新：`task::thread::SCHED` 由 `SchedCell` 迁移到 `IrqLock<Scheduler>`（`IrqLock` 新增 `lock_irq_off`/`release_irq_off` 供跨上下文切换路径释放/重取锁标志；`with_sched`、`wake_locked`、`try_reap_locked` 消除嵌套加锁），自造 `XxxCell` 清零；`input/mod.rs` 拆为 `input/{mod,hid,ps2,ring,selftest}.rs`，`arch/cpu.rs` 拆为 `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`（`arch::cpu::*` 公开路径不变）；同步 C-LAYER-3、§6 结构债说明。`check_layers.py` 文件数 53→62，模块 13 与依赖边 38 不变。
 - **v0.2.6（2026-12-23）**：随 REVIEW P0-3 第一步更新：新增 `arch::sync::IrqLock`（共享 IRQ 临界区原语，`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`ui::console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部改用 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`；同步 C-LAYER-3、C-OWN-1、C-MEM-2、C-CONC-1、§6 表与结构债说明。`check_layers.py` 文件数 52→53（`arch/sync.rs`），模块与依赖边不变。
 - **v0.2.5（2026-12-23）**：随评审批量修复与 REVIEW P0-2 收尾更新：P0-2 已修复——`diag` 模块、`xhci` 诊断记录/样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法只在 `selftest` 构建编译，生产构建无诊断汇总/每帧轮询/诊断计数；同步 C-LAYER-1/2/3、C-MEM-1/2/3、C-OWN-1/2、C-IRQ-1/3、C-FS-3/4/5、C-TEST-2、§4、§6 与 §7（EBR 链、RTC 时间戳、`_S5_` 上下文校验、WASD 别名）。
