@@ -504,9 +504,19 @@ mod disk_impl {
         write_ok: bool,
         mkdir_ok: bool,
         persist: &'static str,
+        writable: bool,
     }
 
-    fn check_fs<D: BlockDevice>(fs: &mut Fat32<D>) -> Result<Outcome> {
+    struct ReadCheck {
+        label: String,
+        cluster_bytes: u32,
+        clusters: u32,
+        readdir_ok: bool,
+        hello_ok: bool,
+        subdir_ok: bool,
+    }
+
+    fn check_reads<D: BlockDevice>(fs: &mut Fat32<D>) -> Result<ReadCheck> {
         let label = fs.label();
         let cluster_bytes = fs.cluster_bytes();
         let clusters = fs.cluster_count();
@@ -545,6 +555,50 @@ mod disk_impl {
         let subdir_ok = has_readme
             && rgot == README_CONTENT.len()
             && &rbuf[..rgot] == README_CONTENT;
+        Ok(ReadCheck {
+            label,
+            cluster_bytes,
+            clusters,
+            readdir_ok,
+            hello_ok,
+            subdir_ok,
+        })
+    }
+
+    /// True only when the mounted volume carries the SnakeOS FAT32 fixture
+    /// (`HELLO.TXT` and `DOCS/README.TXT` with the expected contents). Real
+    /// machines have FAT32 volumes of their own (the EFI system partition,
+    /// for instance); those are not test volumes and must be left untouched.
+    fn is_fixture<D: BlockDevice>(fs: &mut Fat32<D>) -> bool {
+        let mut buf = [0u8; 64];
+        for (name, expect) in [
+            (HELLO_NAME, HELLO_CONTENT),
+            (README_NAME, README_CONTENT),
+        ] {
+            let h = match fs.open(name, OpenFlags::READ_ONLY) {
+                Ok(h) => h,
+                Err(_) => return false,
+            };
+            let got = fs.read(h, 0, &mut buf[..expect.len()]);
+            crate::error::best_effort(fs.close(h));
+            match got {
+                Ok(n) if n == expect.len() && &buf[..n] == expect => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn check_fs<D: BlockDevice>(fs: &mut Fat32<D>) -> Result<Outcome> {
+        let ReadCheck {
+            label,
+            cluster_bytes,
+            clusters,
+            readdir_ok,
+            hello_ok,
+            subdir_ok,
+        } = check_reads(fs)?;
+        let mut buf = [0u8; 64];
 
         // Multi-cluster create/write/read/overwrite/truncate/unlink.
         let mut pattern = Vec::with_capacity(1200);
@@ -651,6 +705,35 @@ mod disk_impl {
             write_ok,
             mkdir_ok,
             persist,
+            writable: true,
+        })
+    }
+
+    /// Read-only verification for selftest builds without `disk-write`
+    /// (e.g. `hid-diag`): the fixture volume is checked without writing or
+    /// flushing anything.
+    fn check_fs_readonly<D: BlockDevice>(fs: &mut Fat32<D>) -> Result<Outcome> {
+        let r = check_reads(fs)?;
+        if !r.readdir_ok || !r.hello_ok || !r.subdir_ok {
+            return Err(Error::corrupt("fat32: disk self-test failed"));
+        }
+        crate::kprintln!(
+            "[fat32] mounted: label \"{}\", {} clusters x {} B, HELLO.TXT + DOCS/README.TXT ok, write/mkdir skipped (read-only build)",
+            r.label,
+            r.clusters,
+            r.cluster_bytes
+        );
+        Ok(Outcome {
+            label: r.label,
+            cluster_bytes: r.cluster_bytes,
+            clusters: r.clusters,
+            readdir_ok: r.readdir_ok,
+            hello_ok: r.hello_ok,
+            subdir_ok: r.subdir_ok,
+            write_ok: true,
+            mkdir_ok: true,
+            persist: "skipped",
+            writable: false,
         })
     }
 
@@ -662,7 +745,21 @@ mod disk_impl {
             Err(e) if matches!(e.kind(), Kind::Unsupported | Kind::Corrupt) => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok(Some(check_fs(&mut fs)?))
+        // Only the SnakeOS fixture volume is a test target. Any other FAT32
+        // partition (a real machine's EFI system partition, for example) is
+        // skipped read-only instead of failing the boot or being written to.
+        if !is_fixture(&mut fs) {
+            crate::kprintln!(
+                "[fat32] skipping FAT32 partition #{}: not a SnakeOS test volume",
+                part.index
+            );
+            return Ok(None);
+        }
+        if cfg!(feature = "disk-write") {
+            Ok(Some(check_fs(&mut fs)?))
+        } else {
+            Ok(Some(check_fs_readonly(&mut fs)?))
+        }
     }
 
     pub fn run() -> Result<()> {
@@ -707,8 +804,28 @@ mod disk_impl {
                     "{}",
                     if o.subdir_ok { "ok" } else { "failed" }
                 );
-                crate::report!("fs.write", "{}", if o.write_ok { "ok" } else { "failed" });
-                crate::report!("fs.mkdir", "{}", if o.mkdir_ok { "ok" } else { "failed" });
+                crate::report!(
+                    "fs.write",
+                    "{}",
+                    if !o.writable {
+                        "skipped"
+                    } else if o.write_ok {
+                        "ok"
+                    } else {
+                        "failed"
+                    }
+                );
+                crate::report!(
+                    "fs.mkdir",
+                    "{}",
+                    if !o.writable {
+                        "skipped"
+                    } else if o.mkdir_ok {
+                        "ok"
+                    } else {
+                        "failed"
+                    }
+                );
                 crate::report!("fs.persist", "{}", o.persist);
             }
             None => {

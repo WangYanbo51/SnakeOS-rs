@@ -442,8 +442,26 @@ mod api_impl {
             return Ok(());
         }
         let mut hello = [0u8; 64];
-        let n = read_file(HELLO_NAME, &mut hello)?;
-        let hello_ok = n == HELLO_CONTENT.len() && &hello[..n] == HELLO_CONTENT;
+        // Only the SnakeOS fixture volume is exercised. On a real machine
+        // `mount()` may have picked another FAT32 partition (e.g. the EFI
+        // system partition); never fail the boot or write to it.
+        let hello_ok = match read_file(HELLO_NAME, &mut hello) {
+            Ok(n) => n == HELLO_CONTENT.len() && &hello[..n] == HELLO_CONTENT,
+            Err(_) => false,
+        };
+        if !hello_ok {
+            crate::report!("fs.api", "skipped");
+            return Ok(());
+        }
+        if !WRITE_ENABLED {
+            // Read-only build: the fixture was read back correctly; the
+            // write half is skipped instead of touching the volume.
+            crate::kprintln!(
+                "[fs] runtime api read ok (HELLO.TXT); write checks skipped (read-only build)"
+            );
+            crate::report!("fs.api", "read-only");
+            return Ok(());
+        }
 
         let mut pattern = Vec::with_capacity(700);
         for i in 0..700usize {
