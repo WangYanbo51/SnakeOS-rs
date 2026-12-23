@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use crate::fs::block::{self, BlockDevice};
 use crate::error::{Error, Result};
 use crate::kprintln;
+use crate::task::sync::Mutex;
 
 /// Sector size required by the partition layer (bytes).
 pub const SECTOR_SIZE: usize = 512;
@@ -35,6 +36,18 @@ const MBR_SIGNATURE: u16 = 0xAA55;
 pub const MBR_TYPE_FAT32: u8 = 0x0B;
 pub const MBR_TYPE_FAT32_LBA: u8 = 0x0C;
 pub const MBR_TYPE_GPT_PROTECTIVE: u8 = 0xEE;
+
+/// Extended-partition container types (CHS/LBA/Linux).
+const MBR_TYPE_EXTENDED: [u8; 3] = [0x05, 0x0F, 0x85];
+/// Maximum EBR chain depth walked for logical partitions.
+const MAX_EBR_CHAIN: usize = 32;
+
+fn mbr_kind(ptype: u8) -> PartitionKind {
+    match ptype {
+        MBR_TYPE_FAT32 | MBR_TYPE_FAT32_LBA => PartitionKind::Fat32,
+        _ => PartitionKind::Other,
+    }
+}
 
 /// GPT partition type GUID for "basic data" (the generic data partition that
 /// FAT32/exFAT/NTFS live in). On-disk layout is mixed-endian (first three
@@ -158,31 +171,112 @@ pub fn probe(dev: &mut dyn BlockDevice) -> Result<PartitionTable> {
     }
 }
 
+/// Parse the four primary MBR entries plus the bounded EBR chain of an
+/// extended partition (types 0x05/0x0F/0x85). A single entry that overflows or
+/// lies outside the disk is skipped with a log line instead of failing the
+/// whole disk; logical partitions are numbered from 5.
 fn parse_mbr(dev: &mut dyn BlockDevice, mbr: &[u8; SECTOR_SIZE]) -> Result<PartitionTable> {
     let total = dev.num_blocks();
     let mut partitions = Vec::new();
+    let mut next_logical_index = 5usize;
     for i in 0..4 {
         let off = MBR_ENTRY_OFFSET + i * MBR_ENTRY_SIZE;
         let status = mbr[off];
         let ptype = mbr[off + 4];
         let start = rd_u32(mbr, off + 8) as u64;
         let count = rd_u32(mbr, off + 12) as u64;
-        if ptype == 0 || count == 0 {
+        if ptype == 0 {
             continue;
         }
-        let end = start
-            .checked_add(count)
-            .ok_or(Error::corrupt("partition: MBR entry overflows"))?;
-        if start == 0 || end > total {
-            return Err(Error::corrupt("partition: MBR entry outside disk"));
+        if MBR_TYPE_EXTENDED.contains(&ptype) {
+            if start == 0 || start >= total {
+                kprintln!(
+                    "[storage] partition: extended container #{} outside disk, skipped",
+                    i + 1
+                );
+                continue;
+            }
+            let base = start;
+            let mut ebr_lba = base;
+            let mut seen = [0u64; MAX_EBR_CHAIN];
+            let mut seen_len = 0usize;
+            for _ in 0..MAX_EBR_CHAIN {
+                if seen[..seen_len].contains(&ebr_lba) {
+                    kprintln!(
+                        "[storage] partition: EBR chain loops at LBA {}, stopped",
+                        ebr_lba
+                    );
+                    break;
+                }
+                seen[seen_len] = ebr_lba;
+                seen_len += 1;
+                let mut ebr = [0u8; SECTOR_SIZE];
+                if dev.read_blocks(ebr_lba, &mut ebr).is_err()
+                    || rd_u16(&ebr, MBR_SIGNATURE_OFFSET) != MBR_SIGNATURE
+                {
+                    break;
+                }
+                let ltype = ebr[MBR_ENTRY_OFFSET + 4];
+                let rel_start = rd_u32(&ebr, MBR_ENTRY_OFFSET + 8) as u64;
+                let rel_count = rd_u32(&ebr, MBR_ENTRY_OFFSET + 12) as u64;
+                if ltype != 0 && rel_count != 0 {
+                    // The first EBR entry's start is relative to the EBR
+                    // itself; the second entry's start is relative to the
+                    // extended container base (handled below).
+                    let lstart = ebr_lba.checked_add(rel_start);
+                    let lend = lstart.and_then(|s| s.checked_add(rel_count));
+                    match (lstart, lend) {
+                        (Some(s), Some(e)) if s != 0 && e <= total => {
+                            partitions.push(Partition {
+                                index: next_logical_index,
+                                kind: mbr_kind(ltype),
+                                mbr_type: ltype,
+                                bootable: ebr[MBR_ENTRY_OFFSET] & 0x80 != 0,
+                                start_lba: s,
+                                num_blocks: rel_count,
+                                name: String::new(),
+                            });
+                            next_logical_index += 1;
+                        }
+                        _ => kprintln!(
+                            "[storage] partition: logical entry in EBR at LBA {} outside disk, skipped",
+                            ebr_lba
+                        ),
+                    }
+                }
+                let next_off = MBR_ENTRY_OFFSET + MBR_ENTRY_SIZE;
+                let next_type = ebr[next_off + 4];
+                let next_rel = rd_u32(&ebr, next_off + 8) as u64;
+                if next_type == 0 || next_rel == 0 {
+                    break;
+                }
+                match base.checked_add(next_rel) {
+                    Some(n) if n < total => ebr_lba = n,
+                    _ => {
+                        kprintln!("[storage] partition: next EBR outside disk, stopped");
+                        break;
+                    }
+                }
+            }
+            continue;
         }
-        let kind = match ptype {
-            MBR_TYPE_FAT32 | MBR_TYPE_FAT32_LBA => PartitionKind::Fat32,
-            _ => PartitionKind::Other,
-        };
+        if count == 0 {
+            continue;
+        }
+        let end = start.checked_add(count);
+        match end {
+            Some(e) if start != 0 && e <= total => {}
+            _ => {
+                kprintln!(
+                    "[storage] partition: MBR entry #{} outside disk, skipped",
+                    i + 1
+                );
+                continue;
+            }
+        }
         partitions.push(Partition {
             index: i + 1,
-            kind,
+            kind: mbr_kind(ptype),
             mbr_type: ptype,
             bootable: status & 0x80 != 0,
             start_lba: start,
@@ -371,6 +465,17 @@ pub fn kind_name(kind: PartitionKind) -> &'static str {
     }
 }
 
+/// Partition tables captured by the last `probe_all` scan, indexed by block
+/// device index, so later users (the runtime filesystem) reuse the scan
+/// instead of re-reading LBA 0 of every disk.
+static PROBED: Mutex<Vec<Option<PartitionTable>>> = Mutex::new(Vec::new());
+
+/// Cached partition table of block device `index` from the last `probe_all`
+/// scan (`None` when the device had no table or was not scanned).
+pub fn cached_table(index: usize) -> Option<PartitionTable> {
+    PROBED.lock().get(index).and_then(|t| t.clone())
+}
+
 /// Probe every registered block device for a partition table (runs after the
 /// storage drivers have registered their devices).
 ///
@@ -386,12 +491,22 @@ pub fn probe_all() -> Result<()> {
     if devices == 0 {
         report_none("none");
     }
+    let mut probed: Vec<Option<PartitionTable>> = Vec::with_capacity(devices);
     for index in 0..devices {
-        let Some((name, block_size, num_blocks)) = block::info(index) else {
+        let Some(id) = block::id_at(index) else {
+            probed.push(None);
             continue;
         };
-        let result = block::with_device(index, |dev| probe(dev))
+        let Some((name, block_size, num_blocks)) = block::info(id) else {
+            probed.push(None);
+            continue;
+        };
+        let result = block::with_device(id, |dev| probe(dev))
             .unwrap_or(Err(Error::missing("partition: device disappeared")));
+        probed.push(match &result {
+            Ok(t) => Some(t.clone()),
+            Err(_) => None,
+        });
         match &result {
             Ok(table) => {
                 kprintln!(
@@ -449,6 +564,7 @@ pub fn probe_all() -> Result<()> {
             }
         }
     }
+    *PROBED.lock() = probed;
     Ok(())
 }
 
@@ -658,10 +774,77 @@ mod selftest_impl {
             Err(e) if e.kind() == Kind::Missing => {}
             _ => return Err(Error::corrupt("partition selftest: missing signature not rejected")),
         }
+        // Out-of-range entry: skipped with a log line, the remaining valid
+        // entries still parse.
         let mut bad = build_mbr_disk();
         put_mbr_entry(bad.sector_mut(0), 0, 0x80, MBR_TYPE_FAT32_LBA, 16000, 4096);
-        if probe(&mut bad).is_ok() {
-            return Err(Error::corrupt("partition selftest: out-of-range MBR entry accepted"));
+        let table = probe(&mut bad)?;
+        if table.partitions.len() != 1 || table.partitions[0].index != 2 {
+            return Err(Error::corrupt(
+                "partition selftest: out-of-range MBR entry not skipped",
+            ));
+        }
+
+        // Extended partition with an EBR chain of two logical partitions:
+        // #5 FAT32 at base+2048, #6 other at base+4096 (next EBR link).
+        let mut ebr_disk = MemDisk::new(20000);
+        {
+            let s0 = ebr_disk.sector_mut(0);
+            s0[510] = 0x55;
+            s0[511] = 0xAA;
+            put_mbr_entry(s0, 0, 0x00, 0x0F, 10000, 8000);
+        }
+        {
+            let e = ebr_disk.sector_mut(10000);
+            e[510] = 0x55;
+            e[511] = 0xAA;
+            put_mbr_entry(e, 0, 0x00, MBR_TYPE_FAT32_LBA, 2048, 1024);
+            // Next EBR is relative to the extended base (10000): 10000+4096.
+            put_mbr_entry(e, 1, 0x00, 0x05, 4096, 2048);
+        }
+        {
+            let e = ebr_disk.sector_mut(14096);
+            e[510] = 0x55;
+            e[511] = 0xAA;
+            put_mbr_entry(e, 0, 0x80, 0x83, 2048, 1024);
+        }
+        let table = probe(&mut ebr_disk)?;
+        if table.partitions.len() != 2
+            || table.partitions[0].index != 5
+            || table.partitions[0].kind != PartitionKind::Fat32
+            || table.partitions[0].start_lba != 12048
+            || table.partitions[0].num_blocks != 1024
+            || table.partitions[1].index != 6
+            || table.partitions[1].start_lba != 16144
+            || table.partitions[1].num_blocks != 1024
+            || !table.partitions[1].bootable
+        {
+            return Err(Error::corrupt(
+                "partition selftest: EBR logical partitions wrong",
+            ));
+        }
+
+        // EBR chain that points at itself: bounded walk stops with the single
+        // logical partition it saw first instead of looping forever.
+        let mut loop_disk = MemDisk::new(20000);
+        {
+            let s0 = loop_disk.sector_mut(0);
+            s0[510] = 0x55;
+            s0[511] = 0xAA;
+            put_mbr_entry(s0, 0, 0x00, 0x0F, 10000, 8000);
+        }
+        {
+            let e = loop_disk.sector_mut(10000);
+            e[510] = 0x55;
+            e[511] = 0xAA;
+            put_mbr_entry(e, 0, 0x00, MBR_TYPE_FAT32_LBA, 2048, 1024);
+            put_mbr_entry(e, 1, 0x00, 0x05, 0, 2048);
+        }
+        let table = probe(&mut loop_disk)?;
+        if table.partitions.len() != 1 {
+            return Err(Error::corrupt(
+                "partition selftest: looping EBR chain not stopped",
+            ));
         }
 
         // ---- GPT ---------------------------------------------------------

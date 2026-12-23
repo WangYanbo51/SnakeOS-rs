@@ -2,6 +2,7 @@
 name = "snake-loader"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "snake-loader"

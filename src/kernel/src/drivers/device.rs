@@ -12,8 +12,10 @@
 //! without disturbing the remaining devices.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mm::heap;
+use crate::arch::cpu;
 use crate::arch::interrupts;
 use crate::kprintln;
 use crate::drivers::pci::{self, PciAddr, PciDevice};
@@ -404,21 +406,90 @@ pub fn stats() -> DeviceStats {
 // Timeout / polling helpers
 // ---------------------------------------------------------------------------
 
+/// Fixed slots for threads blocked in `wait_until` (single-core kernel; a
+/// handful of concurrent I/O waiters at most). Overflow falls back to 1 ms
+/// timer polling.
+const MAX_IO_WAITERS: usize = 4;
+static IO_WAITERS: [AtomicU64; MAX_IO_WAITERS] = [const { AtomicU64::new(0) }; MAX_IO_WAITERS];
+/// Bumped by `notify_io` on every device interrupt so a waiter that is about
+/// to block can detect an event that arrived between its poll and the block.
+static IO_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Wake every thread currently blocked in [`wait_until`]. Safe from IRQ
+/// context (no allocation, only atomic swaps and `thread::wake`).
+pub fn notify_io() {
+    IO_GENERATION.fetch_add(1, Ordering::Release);
+    for slot in IO_WAITERS.iter() {
+        let tid = slot.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            thread::wake(tid);
+        }
+    }
+}
+
+fn register_io_waiter(tid: u64) -> bool {
+    for slot in IO_WAITERS.iter() {
+        if slot
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unregister_io_waiter(tid: u64) {
+    for slot in IO_WAITERS.iter() {
+        let _ = slot.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 /// Wait until `cond` becomes true or `timeout_us` elapses.
 ///
-/// Polls once per millisecond by sleeping on the scheduler's sleep list, so
-/// other threads run meanwhile. Must be called from a thread context with
-/// interrupts enabled.
+/// Polls `cond` and then blocks on the scheduler until either the deadline
+/// arrives or a driver calls [`notify_io`] from its interrupt handler (the
+/// xHCI ISR does), so interrupt-driven completions wake the waiter without
+/// waiting for the next 1 ms tick. Drivers without an interrupt path still
+/// make progress through the deadline / wakeup path. Must be called from a
+/// thread context with interrupts enabled.
 pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = time::uptime_us().saturating_add(timeout_us);
+    let deadline_us = time::uptime_us().saturating_add(timeout_us);
+    let deadline_tick = time::ticks().saturating_add((timeout_us + 999) / 1000);
+    let tid = thread::current_tid();
     loop {
+        // Snapshot the generation *before* polling `cond`: an interrupt that
+        // fires while cond() runs bumps it, and the check under IF=0 below
+        // then makes us re-poll instead of sleeping through the event.
+        let generation = IO_GENERATION.load(Ordering::Acquire);
         if cond() {
             return true;
         }
-        if time::uptime_us() >= deadline {
+        if time::uptime_us() >= deadline_us {
             return false;
         }
-        thread::sleep_ms(1);
+        let was = cpu::irq_save();
+        if !register_io_waiter(tid) {
+            cpu::irq_restore(was);
+            thread::sleep_ms(1);
+            continue;
+        }
+        let current = IO_GENERATION.load(Ordering::Acquire);
+        if current != generation {
+            // An event arrived before we blocked; re-poll immediately.
+            unregister_io_waiter(tid);
+            cpu::irq_restore(was);
+            continue;
+        }
+        // Block with IF=0 held; `block_until_or_wake` returns with IF=0 and
+        // notify_io() from the ISR wakes us. Cap the block at one tick so
+        // conditions that advance on timer ticks (or are changed by another
+        // thread without notify_io) are still polled every millisecond, as
+        // the original polling loop did.
+        let wake_tick = deadline_tick.min(time::ticks().saturating_add(1));
+        let _signaled = thread::block_until_or_wake(wake_tick);
+        unregister_io_waiter(tid);
+        cpu::irq_restore(was);
     }
 }
 

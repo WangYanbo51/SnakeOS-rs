@@ -54,3 +54,24 @@ pub fn uptime_us() -> u64 {
 pub fn frame_deadline_us(frame: u64) -> u64 {
     frame.saturating_mul(1_000_000) / FRAME_HZ
 }
+
+/// Fallback FAT timestamp: 2024-01-01 09:17:02, used when no usable RTC is
+/// present (keeps directory entries deterministic on such systems).
+const FALLBACK_FAT_DATE: u16 = 0x5821;
+const FALLBACK_FAT_TIME: u16 = 0x4A21;
+
+/// Encode the CMOS RTC wall clock as an MS-DOS FAT `(date, time)` pair.
+/// Falls back to the fixed 2024-01-01 09:17:02 stamp when the RTC cannot be
+/// read, so callers never fail on missing hardware. Years outside the FAT
+/// range (1980..=2107) are clamped.
+pub fn fat_now() -> (u16, u16) {
+    let Some(dt) = crate::arch::rtc::read_datetime() else {
+        return (FALLBACK_FAT_DATE, FALLBACK_FAT_TIME);
+    };
+    let year = (dt.year as u32).clamp(1980, 2107) - 1980;
+    let date = ((year as u16) << 9) | ((dt.month as u16 & 0x0F) << 5) | (dt.day as u16 & 0x1F);
+    let time = ((dt.hour as u16 & 0x1F) << 11)
+        | ((dt.minute as u16 & 0x3F) << 5)
+        | ((dt.second as u16 >> 1) & 0x1F);
+    (date, time)
+}

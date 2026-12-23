@@ -16,7 +16,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::arch::acpi::{self, AcpiInfo};
+use crate::arch::acpi::AcpiInfo;
 use crate::arch::cpu;
 use crate::arch::hpet;
 use crate::error::{Error, Result};
@@ -70,6 +70,7 @@ pub fn lapic_id() -> u8 {
 }
 
 /// True when the local APIC is running in x2APIC mode (MSR access).
+#[cfg(feature = "selftest")]
 pub fn x2apic_enabled() -> bool {
     is_x2()
 }
@@ -245,9 +246,8 @@ pub fn eoi() {
 
 /// Route ISA IRQ `isa` to `vector` through the IOAPIC, honouring MADT ISO
 /// overrides (GSI, polarity, trigger mode). Returns the resolved GSI.
-pub fn route_isa_irq(isa: u8, vector: u8) -> Result<u32> {
-    let info = acpi::info();
-    let (gsi, flags) = info.isa_gsi(isa);
+pub fn route_isa_irq(acpi: &AcpiInfo, isa: u8, vector: u8) -> Result<u32> {
+    let (gsi, flags) = acpi.isa_gsi(isa);
     if gsi >= IOAPIC_ENTRIES.load(Ordering::Relaxed) {
         return Err(Error::invalid("GSI outside IOAPIC redirection table"));
     }
@@ -268,7 +268,7 @@ pub fn route_isa_irq(isa: u8, vector: u8) -> Result<u32> {
 }
 
 /// Calibrate the LAPIC timer and start it in periodic mode at `hz`.
-pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo> {
+pub fn start_periodic_timer(acpi: &AcpiInfo, hz: u64) -> Result<TimerInfo> {
     if hz == 0 {
         return Err(Error::invalid("invalid timer rate"));
     }
@@ -300,10 +300,10 @@ pub fn start_periodic_timer(hz: u64) -> Result<TimerInfo> {
         counts = 0xFFFF_FFFF - cur as u64;
         measured_us = ((elapsed as u128 * hpet::period_fs() as u128) / 1_000_000_000u128) as u64;
         source = "HPET";
-    } else if acpi::info().pm_tmr != 0 {
+    } else if acpi.pm_tmr != 0 {
         // ACPI PM timer fallback: 3.579545 MHz, 24-bit wrapping counter.
         const PM_HZ: u64 = 3_579_545;
-        let port = acpi::info().pm_tmr as u16;
+        let port = acpi.pm_tmr as u16;
         // SAFETY: PM_TMR_BLK is a 32-bit system I/O port from the FADT.
         lapic_write(REG_TIMER_INIT, 0xFFFF_FFFF);
         let start = unsafe { cpu::inl(port) } & 0x00FF_FFFF;

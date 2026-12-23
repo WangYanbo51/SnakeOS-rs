@@ -61,6 +61,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+#[cfg(feature = "selftest")]
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -268,7 +269,9 @@ static IR0_BASE: [AtomicU64; MAX_CONTROLLERS] =
 static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Set when a HID endpoint records a new raw sample, so `dump_new_samples`
-/// can skip the controller lock when there is nothing to print.
+/// can skip the controller lock when there is nothing to print (selftest
+/// builds only: production keeps no raw HID samples).
+#[cfg(feature = "selftest")]
 static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Result of one command TRB: completion code + Slot ID from the event.
@@ -431,25 +434,36 @@ struct UsbDevice {
     /// SET_CONFIGURATION has been sent (once per device).
     configured: bool,
     /// Identity + raw configuration descriptor, kept for the boot-screen
-    /// diagnostics (`xhci::dump_input`): lets the console show every
-    /// interface/endpoint the device exposes, not just the HID ones we use.
+    /// diagnostics (`xhci::dump_input`, selftest builds only): lets the
+    /// console show every interface/endpoint the device exposes, not just the
+    /// HID ones we use.
+    #[cfg(feature = "selftest")]
     vendor: u16,
+    #[cfg(feature = "selftest")]
     product: u16,
+    #[cfg(feature = "selftest")]
     dev_class: u8,
+    #[cfg(feature = "selftest")]
     dev_subclass: u8,
+    #[cfg(feature = "selftest")]
     dev_protocol: u8,
     /// USB string descriptors (iManufacturer / iProduct), ASCII-approximated
     /// for the boot-screen device list (e.g. "MCHOSE 2.4G Wireless").
+    #[cfg(feature = "selftest")]
     manufacturer: String,
+    #[cfg(feature = "selftest")]
     product_name: String,
+    #[cfg(feature = "selftest")]
     cfg_desc: Vec<u8>,
 }
 
 /// A HID interface (or one of its interrupt-IN endpoints) that was found in a
 /// configuration descriptor but not configured (no keyboard/pointer layout in
 /// its report descriptor, or endpoint setup failed). Kept for the boot-screen
-/// diagnostics so a skipped generic HID interface (which may be a mouse on a
-/// composite device) is visible with its raw report descriptor.
+/// diagnostics (selftest builds only) so a skipped generic HID interface
+/// (which may be a mouse on a composite device) is visible with its raw report
+/// descriptor.
+#[cfg(feature = "selftest")]
 struct SkippedHid {
     ctrl: usize,
     slot_id: u8,
@@ -463,8 +477,9 @@ struct SkippedHid {
 }
 
 /// Downstream port state of one enumerated hub, kept for the boot-screen
-/// diagnostics: shows which hub port a device (e.g. a mouse that never
-/// appeared as a root-port device) is attached to.
+/// diagnostics (selftest builds only): shows which hub port a device (e.g. a
+/// mouse that never appeared as a root-port device) is attached to.
+#[cfg(feature = "selftest")]
 struct HubDiag {
     slot_id: u8,
     ports: u8,
@@ -532,32 +547,46 @@ struct HidEndpoint {
     /// Report slots: `HID_EP_TRBS` slots of `HID_REPORT_SLOT` bytes each.
     report_buf: DmaBuffer,
     decoder: HidDecoder,
-    /// Reports decoded from this endpoint.
+    /// Reports decoded from this endpoint (selftest builds only).
+    #[cfg(feature = "selftest")]
     report_count: u32,
     /// Pointer-collection reports seen on this endpoint (whether or not they
     /// produced a movement event).
+    #[cfg(feature = "selftest")]
     ptr_reports: u32,
     /// Report count per report ID (index 0 = reports without an ID byte);
     /// diagnostics only: shows whether e.g. mouse report ID 2 ever arrives.
+    #[cfg(feature = "selftest")]
     id_counts: [u32; 16],
     /// Transfer completions with an error code.
+    #[cfg(feature = "selftest")]
     errors: u32,
     /// A transfer failed; `poll()` resets and re-arms the endpoint.
     needs_reset: bool,
-    /// First few non-empty raw reports (hex samples for the boot console):
-    /// `samples[i]` holds `sample_len[i]` bytes; `sample_printed` tracks how
-    /// many of them have already been shown by `dump_new_samples()`.
+    /// First few non-empty raw reports (hex samples for the boot console,
+    /// selftest builds only): `samples[i]` holds `sample_len[i]` bytes;
+    /// `sample_printed` tracks how many of them have already been shown by
+    /// `dump_new_samples()`.
+    #[cfg(feature = "selftest")]
     samples: [[u8; 16]; 6],
+    #[cfg(feature = "selftest")]
     sample_len: [u8; 6],
     /// Actual transfer length of each sample (may exceed `sample_len`, which
     /// is capped at the 16-byte diagnostic buffer).
+    #[cfg(feature = "selftest")]
     sample_actual: [u8; 6],
+    #[cfg(feature = "selftest")]
     sample_n: u8,
+    #[cfg(feature = "selftest")]
     sample_printed: u8,
     /// Raw report descriptor of this interface (up to 512 bytes) for the
-    /// boot-screen diagnostics, plus the length the HID descriptor declared.
+    /// boot-screen diagnostics (selftest builds only), plus the length the
+    /// HID descriptor declared.
+    #[cfg(feature = "selftest")]
     desc_buf: [u8; 512],
+    #[cfg(feature = "selftest")]
     desc_len: u16,
+    #[cfg(feature = "selftest")]
     desc_declared: u16,
 }
 
@@ -577,6 +606,7 @@ impl HidEndpoint {
     }
 
     /// True when `bytes` matches one of the raw reports already sampled.
+    #[cfg(feature = "selftest")]
     fn already_sampled(&self, bytes: &[u8]) -> bool {
         let n = bytes.len().min(self.samples[0].len());
         for i in 0..self.sample_n as usize {
@@ -624,9 +654,12 @@ struct Controller {
     /// Enumerated devices (stage 5c) and configured HID endpoints (5d).
     devices: Vec<UsbDevice>,
     endpoints: Vec<HidEndpoint>,
-    /// HID interfaces found but skipped during enumeration (diagnostics).
+    /// HID interfaces found but skipped during enumeration (diagnostics,
+    /// selftest builds only).
+    #[cfg(feature = "selftest")]
     skipped_hid: Vec<SkippedHid>,
     /// Hubs found during enumeration and their downstream port state.
+    #[cfg(feature = "selftest")]
     hubs: Vec<HubDiag>,
 }
 
@@ -703,6 +736,9 @@ fn isr() {
     }
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     EVENT_PENDING.store(true, Ordering::Release);
+    // Wake any thread blocked in device::wait_until (command/transfer waits)
+    // so completions are handled on the interrupt instead of a 1 ms poll.
+    device::notify_io();
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,7 +1231,9 @@ fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         cmd_count: 0,
         devices: Vec::new(),
         endpoints: Vec::new(),
+        #[cfg(feature = "selftest")]
         skipped_hid: Vec::new(),
+        #[cfg(feature = "selftest")]
         hubs: Vec::new(),
     };
     CONTROLLERS.lock().push(controller);
@@ -1598,7 +1636,10 @@ impl Controller {
             usize::MAX
         };
         if code != COMPLETION_SUCCESS && code != COMPLETION_SHORT_PACKET {
-            ep.errors += 1;
+            #[cfg(feature = "selftest")]
+            {
+                ep.errors += 1;
+            }
             ep.needs_reset = true;
             kprintln!(
                 "[usb] HID ep slot {} dci {} transfer error (code {}), endpoint reset scheduled",
@@ -1610,8 +1651,12 @@ impl Controller {
         }
         if index >= HID_EP_TRBS {
             // Event does not point at one of our report TRBs; nothing to read
-            // or re-arm (count it so the anomaly is visible in the stats).
-            ep.errors += 1;
+            // or re-arm (count it in selftest builds so the anomaly shows up
+            // in the stats).
+            #[cfg(feature = "selftest")]
+            {
+                ep.errors += 1;
+            }
             return;
         }
         let actual = len.saturating_sub(residual as usize).min(len);
@@ -1622,29 +1667,32 @@ impl Controller {
                 let src = ep.report_buf.virt_ptr().add(index * HID_REPORT_SLOT);
                 core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), actual);
             }
-            // Keep a few raw samples for the boot-screen diagnostics so a
-            // mouse/keyboard collection that produces reports without a
-            // decoded event can be told apart from one that stays silent.
-            // On map endpoints prefer pointer-collection reports (plus the
-            // very first report seen) so keyboard traffic does not fill the
+            // Keep a few raw samples for the boot-screen diagnostics (selftest
+            // builds only) so a mouse/keyboard collection that produces reports
+            // without a decoded event can be told apart from one that stays
+            // silent. On map endpoints prefer pointer-collection reports (plus
+            // the very first report seen) so keyboard traffic does not fill the
             // samples before the mouse is moved.
-            let want_sample = match &ep.decoder {
-                HidDecoder::Keyboard(_) => false,
-                HidDecoder::BootMouse(_) => true,
-                HidDecoder::Map(map) => {
-                    map.is_pointer_report(&buf[..actual])
-                        || ep.sample_n == 0
-                        || !ep.already_sampled(&buf[..actual])
+            #[cfg(feature = "selftest")]
+            {
+                let want_sample = match &ep.decoder {
+                    HidDecoder::Keyboard(_) => false,
+                    HidDecoder::BootMouse(_) => true,
+                    HidDecoder::Map(map) => {
+                        map.is_pointer_report(&buf[..actual])
+                            || ep.sample_n == 0
+                            || !ep.already_sampled(&buf[..actual])
+                    }
+                };
+                if want_sample && (ep.sample_n as usize) < ep.samples.len() {
+                    let slot = ep.sample_n as usize;
+                    let n = actual.min(ep.samples[slot].len());
+                    ep.samples[slot][..n].copy_from_slice(&buf[..n]);
+                    ep.sample_len[slot] = n as u8;
+                    ep.sample_actual[slot] = actual.min(255) as u8;
+                    ep.sample_n += 1;
+                    SAMPLE_PENDING.store(true, Ordering::Relaxed);
                 }
-            };
-            if want_sample && (ep.sample_n as usize) < ep.samples.len() {
-                let slot = ep.sample_n as usize;
-                let n = actual.min(ep.samples[slot].len());
-                ep.samples[slot][..n].copy_from_slice(&buf[..n]);
-                ep.sample_len[slot] = n as u8;
-                ep.sample_actual[slot] = actual.min(255) as u8;
-                ep.sample_n += 1;
-                SAMPLE_PENDING.store(true, Ordering::Relaxed);
             }
             match &mut ep.decoder {
                 HidDecoder::Keyboard(kbd) => {
@@ -1658,14 +1706,20 @@ impl Controller {
                     for ev in &out[..n] {
                         input::push_event(InputEvent::Key(*ev));
                     }
-                    ep.report_count += 1;
+                    #[cfg(feature = "selftest")]
+                    {
+                        ep.report_count += 1;
+                    }
                 }
                 HidDecoder::BootMouse(mouse) => {
                     if let Some(ev) = mouse.feed(&buf[..actual]) {
                         input::push_event(InputEvent::Mouse(ev));
                     }
-                    ep.report_count += 1;
-                    ep.ptr_reports += 1;
+                    #[cfg(feature = "selftest")]
+                    {
+                        ep.report_count += 1;
+                        ep.ptr_reports += 1;
+                    }
                 }
                 HidDecoder::Map(map) => {
                     let blank = KeyEvent {
@@ -1681,14 +1735,17 @@ impl Controller {
                     if let Some(ev) = ptr_ev {
                         input::push_event(ev);
                     }
-                    let id = if map.uses_report_ids() { buf[0] } else { 0 };
-                    if (id as usize) < ep.id_counts.len() {
-                        ep.id_counts[id as usize] += 1;
+                    #[cfg(feature = "selftest")]
+                    {
+                        let id = if map.uses_report_ids() { buf[0] } else { 0 };
+                        if (id as usize) < ep.id_counts.len() {
+                            ep.id_counts[id as usize] += 1;
+                        }
+                        if map.is_pointer_report(&buf[..actual]) {
+                            ep.ptr_reports += 1;
+                        }
+                        ep.report_count += 1;
                     }
-                    if map.is_pointer_report(&buf[..actual]) {
-                        ep.ptr_reports += 1;
-                    }
-                    ep.report_count += 1;
                 }
             }
         }
@@ -2374,9 +2431,15 @@ fn setup_hid_endpoint(
             .map(|c| c.db)
             .ok_or(Error::internal("xhci: controller vanished"))?
     };
-    let mut desc_buf = [0u8; 512];
-    let desc_len = report_desc.len().min(desc_buf.len());
-    desc_buf[..desc_len].copy_from_slice(&report_desc[..desc_len]);
+    #[cfg(feature = "selftest")]
+    let (desc_buf, desc_len) = {
+        let mut desc_buf = [0u8; 512];
+        let desc_len = report_desc.len().min(desc_buf.len());
+        desc_buf[..desc_len].copy_from_slice(&report_desc[..desc_len]);
+        (desc_buf, desc_len as u16)
+    };
+    #[cfg(not(feature = "selftest"))]
+    let _ = report_desc;
     let mut ep = HidEndpoint {
         ctrl: ci,
         slot_id,
@@ -2391,18 +2454,30 @@ fn setup_hid_endpoint(
         ring,
         report_buf,
         decoder,
+        #[cfg(feature = "selftest")]
         report_count: 0,
+        #[cfg(feature = "selftest")]
         ptr_reports: 0,
+        #[cfg(feature = "selftest")]
         id_counts: [0; 16],
+        #[cfg(feature = "selftest")]
         errors: 0,
         needs_reset: false,
+        #[cfg(feature = "selftest")]
         samples: [[0; 16]; 6],
+        #[cfg(feature = "selftest")]
         sample_len: [0; 6],
+        #[cfg(feature = "selftest")]
         sample_actual: [0; 6],
+        #[cfg(feature = "selftest")]
         sample_n: 0,
+        #[cfg(feature = "selftest")]
         sample_printed: 0,
+        #[cfg(feature = "selftest")]
         desc_buf,
-        desc_len: desc_len as u16,
+        #[cfg(feature = "selftest")]
+        desc_len,
+        #[cfg(feature = "selftest")]
         desc_declared: info.report_len,
     };
     arm_hid_ring(&mut ep, db);
@@ -2541,13 +2616,21 @@ fn address_device(ci: usize, path: DevPath, speed: u32) -> Result<UsbDevice> {
         ep0_mps: mps,
         scratch,
         configured: false,
+        #[cfg(feature = "selftest")]
         vendor: 0,
+        #[cfg(feature = "selftest")]
         product: 0,
+        #[cfg(feature = "selftest")]
         dev_class: 0,
+        #[cfg(feature = "selftest")]
         dev_subclass: 0,
+        #[cfg(feature = "selftest")]
         dev_protocol: 0,
+        #[cfg(feature = "selftest")]
         manufacturer: String::new(),
+        #[cfg(feature = "selftest")]
         product_name: String::new(),
+        #[cfg(feature = "selftest")]
         cfg_desc: Vec::new(),
     })
 }
@@ -2733,6 +2816,7 @@ fn parse_config(slot_id: u8, buf: &[u8]) -> Vec<HidInterface> {
 /// addressed (the device itself plus anything behind it if it is a hub), the
 /// slot of the first device, and the usable HID interfaces to bring up.
 struct EnumOutcome {
+    #[cfg(feature = "selftest")]
     slot: u8,
     devices: usize,
     hids: Vec<HidInterface>,
@@ -2810,6 +2894,7 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
     let vendor = u16::from_le_bytes([desc[8], desc[9]]);
     let product = u16::from_le_bytes([desc[10], desc[11]]);
     let bcd_usb = u16::from_le_bytes([desc[2], desc[3]]);
+    #[cfg(feature = "selftest")]
     let manufacturer = read_usb_string(ci, slot_id, desc[14]);
     let product_name = read_usb_string(ci, slot_id, desc[15]);
     kprintln!(
@@ -2853,6 +2938,7 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
     if n < 9 {
         return Err(Error::corrupt("xhci: short configuration descriptor"));
     }
+    #[cfg(feature = "selftest")]
     {
         let mut guard = CONTROLLERS.lock();
         if let Some(c) = guard.get_mut(ci) {
@@ -2885,6 +2971,7 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
         let mut map: Option<HidReportMap> = None;
         let mut rb = [0u8; REPORT_DESC_MAX];
         let mut rb_len = 0usize;
+        #[cfg(feature = "selftest")]
         let mut skip_reason: Option<String> = None;
         if info.report_len != 0 {
             let want = (info.report_len as usize).min(REPORT_DESC_MAX);
@@ -2911,19 +2998,25 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                                 parsed.max_report_len(),
                                 HID_REPORT_SLOT
                             );
-                            let mut s = String::new();
-                            let _ = write!(
-                                s,
-                                "report map too large ({} B > {} B slot)",
-                                parsed.max_report_len(),
-                                HID_REPORT_SLOT
-                            );
-                            skip_reason = Some(s);
+                            #[cfg(feature = "selftest")]
+                            {
+                                let mut s = String::new();
+                                let _ = write!(
+                                    s,
+                                    "report map too large ({} B > {} B slot)",
+                                    parsed.max_report_len(),
+                                    HID_REPORT_SLOT
+                                );
+                                skip_reason = Some(s);
+                            }
                         }
                     } else {
-                        skip_reason = Some(String::from(
-                            "no keyboard/pointer collection in report descriptor",
-                        ));
+                        #[cfg(feature = "selftest")]
+                        {
+                            skip_reason = Some(String::from(
+                                "no keyboard/pointer collection in report descriptor",
+                            ));
+                        }
                     }
                 }
                 Err(e) => {
@@ -2934,22 +3027,25 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                             e
                         );
                     }
-                    let mut s = String::new();
-                    let _ = write!(s, "report descriptor read failed: {}", e);
-                    skip_reason = Some(s);
+                    #[cfg(feature = "selftest")]
+                    {
+                        let mut s = String::new();
+                        let _ = write!(s, "report descriptor read failed: {}", e);
+                        skip_reason = Some(s);
+                    }
                 }
             }
         } else {
-            skip_reason = Some(String::from("no report descriptor"));
+            #[cfg(feature = "selftest")]
+            {
+                skip_reason = Some(String::from("no report descriptor"));
+            }
         }
         let report_desc: &[u8] = &rb[..rb_len];
         if info.generic {
             // Generic HID interface (subclass 0): keyboard, pointer or both,
             // decoded from its report descriptor (with or without report IDs).
             let Some(parsed) = map else {
-                let reason = skip_reason
-                    .clone()
-                    .unwrap_or_else(|| String::from("no keyboard/pointer collection"));
                 if info.report_len == 0 {
                     kprintln!(
                         "[usb] HID generic iface {} skipped (no report descriptor)",
@@ -2962,7 +3058,13 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                         info.ep_addr
                     );
                 }
-                record_skipped(ci, &info, report_desc, reason);
+                #[cfg(feature = "selftest")]
+                {
+                    let reason = skip_reason
+                        .clone()
+                        .unwrap_or_else(|| String::from("no keyboard/pointer collection"));
+                    record_skipped(ci, &info, report_desc, reason);
+                }
                 continue;
             };
             info.kbd = parsed.has_keyboard();
@@ -3054,9 +3156,12 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                         info.interface,
                         e
                     );
-                    let mut s = String::new();
-                    let _ = write!(s, "endpoint setup failed: {}", e);
-                    record_skipped(ci, &info, report_desc, s);
+                    #[cfg(feature = "selftest")]
+                    {
+                        let mut s = String::new();
+                        let _ = write!(s, "endpoint setup failed: {}", e);
+                        record_skipped(ci, &info, report_desc, s);
+                    }
                 }
             }
             continue;
@@ -3109,9 +3214,12 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                                 info.interface,
                                 e
                             );
-                            let mut s = String::new();
-                            let _ = write!(s, "endpoint setup failed: {}", e);
-                            record_skipped(ci, &info, report_desc, s);
+                            #[cfg(feature = "selftest")]
+                            {
+                                let mut s = String::new();
+                                let _ = write!(s, "endpoint setup failed: {}", e);
+                                record_skipped(ci, &info, report_desc, s);
+                            }
                         }
                     }
                     continue;
@@ -3160,13 +3268,17 @@ fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<EnumOutcome>
                     info.interface,
                     e
                 );
-                let mut s = String::new();
-                let _ = write!(s, "endpoint setup failed: {}", e);
-                record_skipped(ci, &info, report_desc, s);
+                #[cfg(feature = "selftest")]
+                {
+                    let mut s = String::new();
+                    let _ = write!(s, "endpoint setup failed: {}", e);
+                    record_skipped(ci, &info, report_desc, s);
+                }
             }
         }
     }
     Ok(EnumOutcome {
+        #[cfg(feature = "selftest")]
         slot: slot_id,
         devices: 1,
         hids: usable,
@@ -3256,11 +3368,21 @@ fn enumerate_hub(
         Ok(n) if n >= 7 && hd[1] == DESC_HUB => n,
         Ok(_) => {
             kprintln!("[usb] hub slot {}: bad hub descriptor", slot_id);
-            return Ok(EnumOutcome { slot: slot_id, devices, hids });
+            return Ok(EnumOutcome {
+                #[cfg(feature = "selftest")]
+                slot: slot_id,
+                devices,
+                hids,
+            });
         }
         Err(e) => {
             kprintln!("[usb] hub slot {}: hub descriptor read failed: {}", slot_id, e);
-            return Ok(EnumOutcome { slot: slot_id, devices, hids });
+            return Ok(EnumOutcome {
+                #[cfg(feature = "selftest")]
+                slot: slot_id,
+                devices,
+                hids,
+            });
         }
     };
     let _ = n;
@@ -3281,7 +3403,12 @@ fn enumerate_hub(
     // Ports) so the controller can use it as a Transaction Translator.
     if let Err(e) = control_no_data(ci, slot_id, set_configuration_setup(cfg_value), 500_000) {
         kprintln!("[usb] hub slot {}: SET_CONFIGURATION failed: {}", slot_id, e);
-        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+        return Ok(EnumOutcome {
+            #[cfg(feature = "selftest")]
+            slot: slot_id,
+            devices,
+            hids,
+        });
     }
     {
         let mut guard = CONTROLLERS.lock();
@@ -3299,7 +3426,12 @@ fn enumerate_hub(
             slot_id,
             e
         );
-        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+        return Ok(EnumOutcome {
+            #[cfg(feature = "selftest")]
+            slot: slot_id,
+            devices,
+            hids,
+        });
     }
 
     // Only USB 2.0 hubs are followed (high-speed hubs with a TT, and
@@ -3313,15 +3445,23 @@ fn enumerate_hub(
             path.level,
             proto_name
         );
-        let mut guard = CONTROLLERS.lock();
-        if let Some(c) = guard.get_mut(ci) {
-            c.hubs.push(HubDiag {
-                slot_id,
-                ports: nports,
-                connected: Vec::new(),
-            });
+        #[cfg(feature = "selftest")]
+        {
+            let mut guard = CONTROLLERS.lock();
+            if let Some(c) = guard.get_mut(ci) {
+                c.hubs.push(HubDiag {
+                    slot_id,
+                    ports: nports,
+                    connected: Vec::new(),
+                });
+            }
         }
-        return Ok(EnumOutcome { slot: slot_id, devices, hids });
+        return Ok(EnumOutcome {
+            #[cfg(feature = "selftest")]
+            slot: slot_id,
+            devices,
+            hids,
+        });
     }
 
     // Power the downstream ports unless the hub has no power switching
@@ -3335,6 +3475,7 @@ fn enumerate_hub(
 
     let multi_tt = dev_protocol == 2;
     let parent_hs = speed == 3;
+    #[cfg(feature = "selftest")]
     let mut connected: Vec<(u8, u16, u8)> = Vec::new();
     for p in 1..=nports {
         // Clear a stale connect change latch before reading the status.
@@ -3390,6 +3531,7 @@ fn enumerate_hub(
             Ok(out) => {
                 devices += out.devices;
                 hids.extend(out.hids);
+                #[cfg(feature = "selftest")]
                 connected.push((p, st, out.slot));
             }
             Err(e) => {
@@ -3399,19 +3541,24 @@ fn enumerate_hub(
                     p,
                     e
                 );
+                #[cfg(feature = "selftest")]
                 connected.push((p, st, 0));
             }
         }
     }
-    let mut guard = CONTROLLERS.lock();
-    if let Some(c) = guard.get_mut(ci) {
-        c.hubs.push(HubDiag {
-            slot_id,
-            ports: nports,
-            connected,
-        });
+    #[cfg(feature = "selftest")]
+    {
+        let mut guard = CONTROLLERS.lock();
+        if let Some(c) = guard.get_mut(ci) {
+            c.hubs.push(HubDiag {
+                slot_id,
+                ports: nports,
+                connected,
+            });
+        }
     }
     Ok(EnumOutcome {
+        #[cfg(feature = "selftest")]
         slot: slot_id,
         devices,
         hids,
@@ -3419,7 +3566,9 @@ fn enumerate_hub(
 }
 
 /// Remember a HID interface/endpoint that was not configured so `dump_input`
-/// can print it (with its raw report descriptor) on the boot screen.
+/// can print it (with its raw report descriptor) on the boot screen (selftest
+/// builds only).
+#[cfg(feature = "selftest")]
 fn record_skipped(ci: usize, info: &HidInterface, desc: &[u8], reason: String) {
     let mut guard = CONTROLLERS.lock();
     if let Some(c) = guard.get_mut(ci) {
@@ -3478,586 +3627,12 @@ pub fn poll() -> usize {
     processed
 }
 
-/// Development self-test for the stage 5d protocol helpers (pure, no
-/// hardware): endpoint interval exponents and the control setup packets.
 #[cfg(feature = "selftest")]
-pub fn selftest() -> Result<()> {
-    // High speed bInterval 7 -> 2^6 = 64 microframes (8 ms); full speed
-    // bInterval 10 -> 80 microframes rounded down to 2^6; low speed 1 -> 8.
-    let cases: [(u32, u8, u8); 6] = [
-        (3, 7, 6),
-        (4, 7, 6),
-        (5, 7, 6),
-        (1, 10, 6),
-        (1, 1, 3),
-        (2, 10, 6),
-    ];
-    for &(speed, b_interval, want) in cases.iter() {
-        if interval_exponent(speed, b_interval) != want {
-            return Err(Error::internal("xhci selftest: endpoint interval exponent mismatch"));
-        }
-    }
-    if set_configuration_setup(1) != [0x00, 0x09, 0x01, 0, 0, 0, 0, 0] {
-        return Err(Error::internal("xhci selftest: SET_CONFIGURATION setup packet mismatch"));
-    }
-    if hid_class_setup(HID_REQ_SET_IDLE, 0) != [0x21, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] {
-        return Err(Error::internal("xhci selftest: HID SET_IDLE setup packet mismatch"));
-    }
-    if hid_class_setup(HID_REQ_SET_PROTOCOL, 2) != [0x21, 0x0B, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00] {
-        return Err(Error::internal("xhci selftest: HID SET_PROTOCOL setup packet mismatch"));
-    }
-    if hid_class_setup_value(HID_REQ_SET_PROTOCOL, 1, 2)
-        != [0x21, 0x0B, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]
-    {
-        return Err(Error::internal(
-            "xhci selftest: HID SET_PROTOCOL(report) setup packet mismatch",
-        ));
-    }
-    // Slot Context packing: root-port device, full-speed device behind a
-    // multi-TT high-speed hub, and a hub slot (Hub bit + Number of Ports).
-    let root = DevPath::root(3);
-    let d = slot_dwords(&root, 3, false, 0, 1);
-    if d[0] != (3 << 20) | (1 << 27) || d[1] != 3 << 16 || d[2] != 0 {
-        return Err(Error::internal("xhci selftest: root slot context mismatch"));
-    }
-    let hub_path = DevPath::root(1);
-    let child = hub_path.child(2, 1, true, true);
-    if child.route != 1
-        || child.root_port != 1
-        || child.level != 2
-        || child.hub_slot != 2
-        || child.hub_port != 1
-    {
-        return Err(Error::internal("xhci selftest: hub route path mismatch"));
-    }
-    let d = slot_dwords(&child, 1, false, 0, 3);
-    if d[0] != (1 | (1 << 20) | (1 << 25) | (3 << 27))
-        || d[1] != (1 << 16)
-        || d[2] != (2 | (1 << 8))
-    {
-        return Err(Error::internal("xhci selftest: TT slot context mismatch"));
-    }
-    // Child of a full-speed hub: route nibble still set, no TT fields.
-    let fs_child = DevPath::root(1).child(2, 1, false, false);
-    let d = slot_dwords(&fs_child, 1, false, 0, 3);
-    if d[0] != (1 | (1 << 20) | (3 << 27)) || d[2] != 0 {
-        return Err(Error::internal("xhci selftest: full-speed hub child slot context mismatch"));
-    }
-    let d = slot_dwords(&hub_path, 3, true, 4, 1);
-    if d[0] != ((3 << 20) | (1 << 26) | (1 << 27)) || d[1] != ((1 << 16) | (4 << 24)) || d[2] != 0
-    {
-        return Err(Error::internal("xhci selftest: hub slot context mismatch"));
-    }
-    let grandchild = child.child(3, 2, true, true);
-    if grandchild.route != 0x21 || grandchild.level != 3 {
-        return Err(Error::internal("xhci selftest: nested hub route mismatch"));
-    }
-    // Hub class request setup packets.
-    if hub_port_status_setup(3) != [0xA3, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00] {
-        return Err(Error::internal("xhci selftest: hub GetPortStatus setup mismatch"));
-    }
-    if hub_port_feature_setup(true, 2, HUB_FEAT_RESET)
-        != [0x23, 0x03, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]
-    {
-        return Err(Error::internal("xhci selftest: hub SetPortFeature setup mismatch"));
-    }
-    if hub_port_feature_setup(false, 1, HUB_FEAT_C_RESET)
-        != [0x23, 0x01, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00]
-    {
-        return Err(Error::internal("xhci selftest: hub ClearPortFeature setup mismatch"));
-    }
-    kprintln!(
-        "[xhci] selftest ok (interval exponents, slot/route/TT packing, hub class packets, SET_CONFIGURATION / HID SET_IDLE / SET_PROTOCOL packets)"
-    );
-    crate::report!("xhci.selftest", "ok");
-    crate::report!("xhci.ep_selftest", "ok");
-    Ok(())
-}
+mod selftest;
+#[cfg(feature = "selftest")]
+pub use selftest::selftest;
 
-/// Aggregate endpoint readiness across controllers for the boot-screen input
-/// summary: (configured endpoints, any keyboard, any mouse/pointer).
-pub(crate) fn ready_summary() -> (usize, bool, bool) {
-    let guard = CONTROLLERS.lock();
-    let mut configured = 0usize;
-    let mut kbd = false;
-    let mut mouse = false;
-    for c in guard.iter() {
-        configured += c.endpoints.len();
-        kbd |= c.endpoints.iter().any(|e| e.has_keyboard());
-        mouse |= c.endpoints.iter().any(|e| e.has_mouse());
-    }
-    (configured, kbd, mouse)
-}
-
-/// One endpoint's diagnostic snapshot (collected under the controller lock,
-/// printed after it is released).
-struct EpDiag {
-    ctrl: usize,
-    slot_id: u8,
-    interface: u8,
-    ep_addr: u8,
-    ep_dci: u8,
-    mps: u16,
-    interval: u8,
-    trb_len: usize,
-    kbd: bool,
-    mouse: bool,
-    kind: &'static str,
-    map: Option<(usize, bool, usize, bool, bool)>,
-    layouts: Vec<String>,
-    desc: Vec<u8>,
-    desc_declared: u16,
-    reports: u32,
-    ptr_reports: u32,
-    id_counts: [u32; 16],
-    errors: u32,
-}
-
-struct DevDiag {
-    ctrl: usize,
-    slot_id: u8,
-    vendor: u16,
-    product: u16,
-    class: u8,
-    subclass: u8,
-    protocol: u8,
-    name: String,
-    /// Parent hub slot/port (0:0 = directly on a root port).
-    hub_slot: u8,
-    hub_port: u8,
-    cfg: String,
-}
-
-struct SkipDiag {
-    ctrl: usize,
-    slot_id: u8,
-    interface: u8,
-    ep_addr: u8,
-    mps: u16,
-    interval: u8,
-    report_len: u16,
-    desc: Vec<u8>,
-    reason: String,
-}
-
-fn layout_text(l: HidReportLayout) -> String {
-    let mut s = String::new();
-    match l {
-        HidReportLayout::Pointer(p) => {
-            let kind = if p.absolute { "abs" } else { "rel" };
-            let _ = write!(
-                s,
-                "ptr id {} body {}b ({} B total) btn@{}x{} X {}b@{} [{}..{}] {} Y {}b@{} [{}..{}] {}",
-                p.report_id,
-                p.report_bits,
-                p.report_len() + if p.report_id != 0 { 1 } else { 0 },
-                p.buttons_bit,
-                p.buttons_count,
-                p.x_bits,
-                p.x_bit,
-                p.x_min,
-                p.x_max,
-                kind,
-                p.y_bits,
-                p.y_bit,
-                p.y_min,
-                p.y_max,
-                kind,
-            );
-        }
-        HidReportLayout::Keyboard(k) => {
-            let _ = write!(
-                s,
-                "kbd id {} body {}b ({} B total) keys@{}x{}x{}b",
-                k.report_id,
-                k.report_bits,
-                k.report_len() + if k.report_id != 0 { 1 } else { 0 },
-                k.keys_bit,
-                k.keys_count,
-                k.keys_bits
-            );
-        }
-    }
-    s
-}
-
-fn hex_text(bytes: &[u8], out: &mut [u8]) -> usize {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut pos = 0usize;
-    for &b in bytes {
-        if pos + 3 > out.len() {
-            break;
-        }
-        out[pos] = DIGITS[(b >> 4) as usize];
-        out[pos + 1] = DIGITS[(b & 0x0F) as usize];
-        out[pos + 2] = b' ';
-        pos += 3;
-    }
-    pos
-}
-
-/// Compact interface/endpoint listing of a raw configuration descriptor:
-/// `| if 0(03:01:01) ep0x81(i1,mps 8) | if 1(ff:00:00) ...`.
-fn cfg_summary(cfg: &[u8]) -> String {
-    let mut s = String::new();
-    let mut off = 0usize;
-    while off + 2 <= cfg.len() {
-        let blen = cfg[off] as usize;
-        let btype = cfg[off + 1];
-        if blen < 2 || off + blen > cfg.len() {
-            break;
-        }
-        match btype {
-            DESC_INTERFACE if blen >= 9 => {
-                let _ = write!(
-                    s,
-                    " | if {}({:02x}:{:02x}:{:02x})",
-                    cfg[off + 2],
-                    cfg[off + 5],
-                    cfg[off + 6],
-                    cfg[off + 7]
-                );
-            }
-            DESC_ENDPOINT if blen >= 7 => {
-                let addr = cfg[off + 2];
-                let attr = cfg[off + 3];
-                let mps = (cfg[off + 4] as u16) | ((cfg[off + 5] as u16) << 8);
-                let _ = write!(
-                    s,
-                    " ep{:#04x}({}{},mps {})",
-                    addr,
-                    if addr & 0x80 != 0 { "i" } else { "o" },
-                    attr & 0x03,
-                    mps & 0x07FF
-                );
-            }
-            _ => {}
-        }
-        off += blen;
-    }
-    s
-}
-
-/// Boot-screen HID endpoint summary: device list with every interface /
-/// endpoint from the configuration descriptor, one `[input] usb ...` line per
-/// configured endpoint, the decoded report-map layouts and the raw report
-/// descriptor hex. Printed near the end of boot so it stays visible instead
-/// of scrolling away with the enumeration logs.
-pub(crate) fn dump_input() {
-    let mut devs: Vec<DevDiag> = Vec::new();
-    let mut list: Vec<EpDiag> = Vec::new();
-    let mut skips: Vec<SkipDiag> = Vec::new();
-    let mut hubs: Vec<(usize, u8, u8, Vec<(u8, u16, u8)>)> = Vec::new();
-    let mut xhci_ports: Vec<(usize, usize, Vec<String>)> = Vec::new();
-    {
-        let guard = CONTROLLERS.lock();
-        for (ci, c) in guard.iter().enumerate() {
-            // Live root-port state of this controller: shows a connected port
-            // that never produced a device (e.g. a device behind a hub or a
-            // port whose reset failed).
-            let mut ports: Vec<String> = Vec::new();
-            for p in 0..c.max_ports {
-                let sc = read32(c.op, OP_PORTSC + (p as u64) * 0x10);
-                let mut s = String::new();
-                if sc & PORTSC_CCS != 0 {
-                    let _ = write!(
-                        s,
-                        "p{}=C{}{}/s{}/l{}",
-                        p + 1,
-                        if sc & PORTSC_PED != 0 { 'E' } else { '-' },
-                        if sc & PORTSC_PP != 0 { 'P' } else { '-' },
-                        (sc >> PORTSC_SPEED_SHIFT) & 0xF,
-                        (sc >> PORTSC_PLS_SHIFT) & 0xF
-                    );
-                } else {
-                    let _ = write!(s, "p{}=---", p + 1);
-                }
-                ports.push(s);
-            }
-            xhci_ports.push((ci, c.max_ports, ports));
-            for h in c.hubs.iter() {
-                hubs.push((ci, h.slot_id, h.ports, h.connected.clone()));
-            }
-            for d in c.devices.iter() {
-                devs.push(DevDiag {
-                    ctrl: ci,
-                    slot_id: d.slot_id,
-                    vendor: d.vendor,
-                    product: d.product,
-                    class: d.dev_class,
-                    subclass: d.dev_subclass,
-                    protocol: d.dev_protocol,
-                    name: d.product_name.clone(),
-                    hub_slot: d.path.hub_slot,
-                    hub_port: d.path.hub_port,
-                    cfg: cfg_summary(&d.cfg_desc),
-                });
-            }
-            for sk in c.skipped_hid.iter() {
-                skips.push(SkipDiag {
-                    ctrl: sk.ctrl,
-                    slot_id: sk.slot_id,
-                    interface: sk.interface,
-                    ep_addr: sk.ep_addr,
-                    mps: sk.mps,
-                    interval: sk.interval,
-                    report_len: sk.report_len,
-                    desc: sk.desc.clone(),
-                    reason: sk.reason.clone(),
-                });
-            }
-            for ep in c.endpoints.iter() {
-                let (kind, map, layouts) = match &ep.decoder {
-                    HidDecoder::Keyboard(_) => ("boot-kbd", None, Vec::new()),
-                    HidDecoder::BootMouse(_) => ("boot-mouse", None, Vec::new()),
-                    HidDecoder::Map(m) => {
-                        let mut ls = Vec::new();
-                        for i in 0..m.map_len() {
-                            if let Some(l) = m.map_get(i) {
-                                ls.push(layout_text(l));
-                            }
-                        }
-                        ("map", Some(m.summary()), ls)
-                    }
-                };
-                list.push(EpDiag {
-                    ctrl: ci,
-                    slot_id: ep.slot_id,
-                    interface: ep.interface,
-                    ep_addr: ep.ep_addr,
-                    ep_dci: ep.ep_dci,
-                    mps: ep.mps,
-                    interval: ep.interval,
-                    trb_len: ep.trb_len(),
-                    kbd: ep.kbd,
-                    mouse: ep.mouse,
-                    kind,
-                    map,
-                    layouts,
-                    desc: ep.desc_buf[..ep.desc_len as usize].to_vec(),
-                    desc_declared: ep.desc_declared,
-                    reports: ep.report_count,
-                    ptr_reports: ep.ptr_reports,
-                    id_counts: ep.id_counts,
-                    errors: ep.errors,
-                });
-            }
-        }
-    }
-    for (ci, n, ports) in xhci_ports.iter() {
-        let mut s = String::new();
-        for p in ports.iter() {
-            s.push(' ');
-            s.push_str(p);
-        }
-        kprintln!("[input] xhci #{} ports {}:{}", ci, n, s);
-    }
-    for d in devs.iter() {
-        let mut via = String::new();
-        if d.hub_slot != 0 {
-            let _ = write!(via, " via hub {}:{}", d.hub_slot, d.hub_port);
-        }
-        kprintln!(
-            "[input] usb dev #{} slot {} {:04x}:{:04x} {:02x}:{:02x}:{:02x} \"{}\"{}{}",
-            d.ctrl,
-            d.slot_id,
-            d.vendor,
-            d.product,
-            d.class,
-            d.subclass,
-            d.protocol,
-            d.name,
-            via,
-            d.cfg
-        );
-    }
-    for (ci, slot, ports, connected) in hubs.iter() {
-        let mut s = String::new();
-        for (p, st, child) in connected.iter() {
-            let spd = if st & HUB_PORT_HIGH_SPEED != 0 {
-                "high"
-            } else if st & HUB_PORT_LOW_SPEED != 0 {
-                "low"
-            } else {
-                "full"
-            };
-            let _ = write!(
-                s,
-                " p{} {}/{}->slot {}",
-                p,
-                if st & HUB_PORT_ENABLE != 0 { "en" } else { "dis" },
-                spd,
-                child
-            );
-        }
-        if s.is_empty() {
-            s.push_str(" none");
-        }
-        kprintln!(
-            "[input] usb hub #{} slot {} {} port(s):{}",
-            ci,
-            slot,
-            ports,
-            s
-        );
-    }
-    for e in list.iter() {
-        match e.map {
-            Some((nrep, ids, max_len, mk, mp)) => kprintln!(
-                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} int {} trb {} desc {}/{} B {} kbd {} mouse {} map {} report(s) ids {} max {} B kbd {} ptr {} reports {} ptr_reports {} errors {}",
-                e.ctrl,
-                e.slot_id,
-                e.interface,
-                e.ep_addr,
-                e.ep_dci,
-                e.mps,
-                e.interval,
-                e.trb_len,
-                e.desc.len(),
-                e.desc_declared,
-                e.kind,
-                u8::from(e.kbd),
-                u8::from(e.mouse),
-                nrep,
-                u8::from(ids),
-                max_len,
-                u8::from(mk),
-                u8::from(mp),
-                e.reports,
-                e.ptr_reports,
-                e.errors
-            ),
-            None => kprintln!(
-                "[input] usb #{} slot {} iface {} ep {:#04x} dci {} mps {} int {} trb {} desc {}/{} B {} kbd {} mouse {} reports {} ptr_reports {} errors {}",
-                e.ctrl,
-                e.slot_id,
-                e.interface,
-                e.ep_addr,
-                e.ep_dci,
-                e.mps,
-                e.interval,
-                e.trb_len,
-                e.desc.len(),
-                e.desc_declared,
-                e.kind,
-                u8::from(e.kbd),
-                u8::from(e.mouse),
-                e.reports,
-                e.ptr_reports,
-                e.errors
-            ),
-        }
-        for (i, l) in e.layouts.iter().enumerate() {
-            kprintln!("[input] usb map iface {} ep {:#04x} report {}: {}", e.interface, e.ep_addr, i, l);
-        }
-        let mut ids_text = String::new();
-        for (id, count) in e.id_counts.iter().enumerate() {
-            if *count != 0 {
-                let _ = write!(ids_text, " {}:{}", id, count);
-            }
-        }
-        if ids_text.is_empty() {
-            ids_text.push_str(" none");
-        }
-        kprintln!(
-            "[input] usb ids iface {} ep {:#04x} (id:reports):{}",
-            e.interface,
-            e.ep_addr,
-            ids_text
-        );
-        let mut off = 0usize;
-        while off < e.desc.len() {
-            let n = (e.desc.len() - off).min(24);
-            let mut hex = [b' '; 72];
-            let pos = hex_text(&e.desc[off..off + n], &mut hex);
-            let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
-            kprintln!(
-                "[input] usb desc iface {} ep {:#04x} @{}: {}",
-                e.interface,
-                e.ep_addr,
-                off,
-                text
-            );
-            off += n;
-        }
-    }
-    for sk in skips.iter() {
-        kprintln!(
-            "[input] usb skip #{} slot {} iface {} ep {:#04x} mps {} int {} desc {}/{} B: {}",
-            sk.ctrl,
-            sk.slot_id,
-            sk.interface,
-            sk.ep_addr,
-            sk.mps,
-            sk.interval,
-            sk.desc.len(),
-            sk.report_len,
-            sk.reason
-        );
-        let mut off = 0usize;
-        while off < sk.desc.len() {
-            let n = (sk.desc.len() - off).min(24);
-            let mut hex = [b' '; 72];
-            let pos = hex_text(&sk.desc[off..off + n], &mut hex);
-            let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
-            kprintln!(
-                "[input] usb skip desc iface {} ep {:#04x} @{}: {}",
-                sk.interface,
-                sk.ep_addr,
-                off,
-                text
-            );
-            off += n;
-        }
-    }
-}
-
-/// Print any raw HID reports sampled since the last call (first reports per
-/// endpoint, pointer-collection reports preferred). Lets the boot console
-/// (also in the demo, via F1) show what a mouse endpoint actually sends.
-/// Cheap when nothing new arrived: one atomic swap, no controller lock.
-pub(crate) fn dump_new_samples() {
-    if !SAMPLE_PENDING.swap(false, Ordering::Relaxed) {
-        return;
-    }
-    let mut rows: Vec<(u8, u8, usize, u8, u8, u8, [u8; 16], u32, u32)> = Vec::new();
-    {
-        let mut guard = CONTROLLERS.lock();
-        for c in guard.iter_mut() {
-            for ep in c.endpoints.iter_mut() {
-                while ep.sample_printed < ep.sample_n {
-                    let i = ep.sample_printed as usize;
-                    rows.push((
-                        ep.slot_id,
-                        ep.ep_dci,
-                        i + 1,
-                        ep.sample_n,
-                        ep.sample_len[i],
-                        ep.sample_actual[i],
-                        ep.samples[i],
-                        ep.report_count,
-                        ep.ptr_reports,
-                    ));
-                    ep.sample_printed += 1;
-                }
-            }
-        }
-    }
-    for (slot_id, ep_dci, nth, total, len, actual, bytes, reports, ptr_reports) in rows {
-        let mut hex = [b' '; 48];
-        let pos = hex_text(&bytes[..len as usize], &mut hex);
-        let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
-        kprintln!(
-            "[usb] ep slot {} dci {} sample #{}/{} (actual {} B, shown {} B, reports {}, ptr {}) : {}",
-            slot_id,
-            ep_dci,
-            nth,
-            total,
-            actual,
-            len,
-            reports,
-            ptr_reports,
-            text
-        );
-    }
-}
+#[cfg(feature = "selftest")]
+mod diag;
+#[cfg(feature = "selftest")]
+pub(crate) use diag::{dump_input, dump_new_samples, ready_summary};

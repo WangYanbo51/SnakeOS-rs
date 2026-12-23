@@ -7,4 +7,5 @@ pub mod cpu;
 pub mod hpet;
 pub mod interrupts;
 pub mod paging;
+pub mod rtc;
 pub mod vmem;

@@ -42,7 +42,9 @@
 //! only USB HID feeds the ring.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicU32;
 
 use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
@@ -63,16 +65,34 @@ const QUEUE_LEN: usize = 64;
 const QUEUE_CAPACITY: usize = QUEUE_LEN - 1;
 const WAIT_SPINS: usize = 100_000;
 
+/// Logical key codes. Covers the full PC keyboard core (letters, digits,
+/// arrows, editing/navigation keys, function keys) so the console and future
+/// user-mode programs are not limited to the demo's six keys. Both the PS/2
+/// set-1 decoder and the USB HID usage table map into this single model.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
     Up,
     Down,
     Left,
     Right,
     /// Enter/Return: starts the demo from the boot console.
     Enter,
+    Esc,
+    Backspace,
+    Tab,
+    Space,
     /// F1: toggles the boot console in the demo.
     F1,
+    F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
 }
 
 /// Which input backend produced an event.
@@ -242,19 +262,77 @@ impl HidMouseDecoder {
     }
 }
 
-/// Map a USB HID keyboard usage ID to a demo key. WASD use the HID usage
-/// table (0x1A W, 0x04 A, 0x16 S, 0x07 D), not PS/2 set-1 scancodes; the
-/// arrow keys are 0x52 up, 0x51 down, 0x50 left, 0x4F right.
+/// Map a USB HID keyboard usage ID (usage page 0x07) to a logical key.
+/// Letters are 0x04..=0x1D (A..Z), digits 0x1E..=0x27 (1..9,0), Enter/Esc/
+/// Backspace/Tab/Space 0x28..=0x2C, F1..F12 0x3A..=0x45, navigation keys
+/// 0x49..=0x52.
 fn map_hid_key(usage: u8) -> Option<Key> {
-    match usage {
-        0x52 | 0x1A => Some(Key::Up),
-        0x51 | 0x16 => Some(Key::Down),
-        0x50 | 0x04 => Some(Key::Left),
-        0x4F | 0x07 => Some(Key::Right),
-        0x28 => Some(Key::Enter), // Return/Enter
-        0x3A => Some(Key::F1),
-        _ => None,
-    }
+    Some(match usage {
+        0x04 => Key::A,
+        0x05 => Key::B,
+        0x06 => Key::C,
+        0x07 => Key::D,
+        0x08 => Key::E,
+        0x09 => Key::F,
+        0x0A => Key::G,
+        0x0B => Key::H,
+        0x0C => Key::I,
+        0x0D => Key::J,
+        0x0E => Key::K,
+        0x0F => Key::L,
+        0x10 => Key::M,
+        0x11 => Key::N,
+        0x12 => Key::O,
+        0x13 => Key::P,
+        0x14 => Key::Q,
+        0x15 => Key::R,
+        0x16 => Key::S,
+        0x17 => Key::T,
+        0x18 => Key::U,
+        0x19 => Key::V,
+        0x1A => Key::W,
+        0x1B => Key::X,
+        0x1C => Key::Y,
+        0x1D => Key::Z,
+        0x1E => Key::Digit1,
+        0x1F => Key::Digit2,
+        0x20 => Key::Digit3,
+        0x21 => Key::Digit4,
+        0x22 => Key::Digit5,
+        0x23 => Key::Digit6,
+        0x24 => Key::Digit7,
+        0x25 => Key::Digit8,
+        0x26 => Key::Digit9,
+        0x27 => Key::Digit0,
+        0x28 => Key::Enter,
+        0x29 => Key::Esc,
+        0x2A => Key::Backspace,
+        0x2B => Key::Tab,
+        0x2C => Key::Space,
+        0x3A => Key::F1,
+        0x3B => Key::F2,
+        0x3C => Key::F3,
+        0x3D => Key::F4,
+        0x3E => Key::F5,
+        0x3F => Key::F6,
+        0x40 => Key::F7,
+        0x41 => Key::F8,
+        0x42 => Key::F9,
+        0x43 => Key::F10,
+        0x44 => Key::F11,
+        0x45 => Key::F12,
+        0x49 => Key::Insert,
+        0x4A => Key::Home,
+        0x4B => Key::PageUp,
+        0x4C => Key::Delete,
+        0x4D => Key::End,
+        0x4E => Key::PageDown,
+        0x4F => Key::Right,
+        0x50 => Key::Left,
+        0x51 => Key::Down,
+        0x52 => Key::Up,
+        _ => return None,
+    })
 }
 
 /// Layout of a pointer input report parsed from a HID report descriptor.
@@ -872,8 +950,10 @@ impl HidMapDecoder {
         }
     }
 
-    /// Boot-screen diagnostics: (decodable reports, report IDs used, largest
-    /// report in bytes, keyboard collection present, pointer present).
+    /// Boot-screen diagnostics (selftest builds only): (decodable reports,
+    /// report IDs used, largest report in bytes, keyboard collection present,
+    /// pointer present).
+    #[cfg(feature = "selftest")]
     pub fn summary(&self) -> (usize, bool, usize, bool, bool) {
         (
             self.map.len(),
@@ -886,6 +966,7 @@ impl HidMapDecoder {
 
     /// True when this raw report (including its report ID byte, if any)
     /// belongs to a pointer collection of the map.
+    #[cfg(feature = "selftest")]
     pub fn is_pointer_report(&self, report: &[u8]) -> bool {
         matches!(
             self.map.match_report(report),
@@ -894,16 +975,19 @@ impl HidMapDecoder {
     }
 
     /// Number of decodable input reports in the map (boot-screen diagnostics).
+    #[cfg(feature = "selftest")]
     pub fn map_len(&self) -> usize {
         self.map.len()
     }
 
     /// True when reports on this endpoint start with a report ID byte.
+    #[cfg(feature = "selftest")]
     pub fn uses_report_ids(&self) -> bool {
         self.map.uses_report_ids()
     }
 
     /// Layout of the `index`-th decodable input report (diagnostics).
+    #[cfg(feature = "selftest")]
     pub fn map_get(&self, index: usize) -> Option<HidReportLayout> {
         self.map.get(index)
     }
@@ -1066,26 +1150,39 @@ static RING: RingCell = RingCell(UnsafeCell::new(Ring {
 /// ring.
 static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// PS/2 bring-up outcome, kept for the boot-screen input summary (the same
-/// values are reported as `input.ps2_*` keys).
+/// PS/2 bring-up outcome for the boot-screen input summary (selftest builds
+/// only; the same values are reported as `input.ps2_*` keys).
+#[cfg(feature = "selftest")]
 static PS2_IRQ_OK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 static PS2_KBD_ACK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 static PS2_MOUSE_OK: AtomicBool = AtomicBool::new(false);
-/// Diagnostic counters: port-1 bytes delivered to IRQ1 and the first raw
-/// byte, so the console can show whether the 8042 is actually interrupting.
+/// Diagnostic counters (selftest builds only): port-1 bytes delivered to IRQ1
+/// and the first raw byte, so the console can show whether the 8042 is
+/// actually interrupting. Kept out of the production hot path.
+#[cfg(feature = "selftest")]
 static PS2_IRQ_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 static PS2_FIRST_BYTE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Polling fallback diagnostics: bytes read from the 8042 output buffer in
 /// thread context because no IRQ1 arrived for them, and the first such byte.
+#[cfg(feature = "selftest")]
 static PS2_POLL_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 static PS2_POLL_FIRST: AtomicU32 = AtomicU32::new(u32::MAX);
 /// 8042 command-byte read/modify/write diagnostics (`u32::MAX` = not read):
-/// value read before, value written (wanted), value read back.
+/// value read before, value written (wanted), value read back. Written once
+/// during init, read once by the boot summary (selftest builds only).
+#[cfg(feature = "selftest")]
 static PS2_CMD_BEFORE: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "selftest")]
 static PS2_CMD_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "selftest")]
 static PS2_CMD_WANT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// (irq routed, keyboard scan-enable acknowledged, PS/2 mouse answered).
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_status() -> (bool, bool, bool) {
     (
         PS2_IRQ_OK.load(Ordering::Relaxed),
@@ -1095,11 +1192,13 @@ pub(crate) fn ps2_status() -> (bool, bool, bool) {
 }
 
 /// Number of port-1 bytes handled by the PS/2 keyboard IRQ handler.
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_irq_hits() -> u32 {
     PS2_IRQ_HITS.load(Ordering::Relaxed)
 }
 
 /// First raw scancode byte received on IRQ1, if any.
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_first_byte() -> Option<u8> {
     let v = PS2_FIRST_BYTE.load(Ordering::Relaxed);
     if v == u32::MAX {
@@ -1110,11 +1209,13 @@ pub(crate) fn ps2_first_byte() -> Option<u8> {
 }
 
 /// Number of port-1 bytes read by `poll_ps2()` (no IRQ1 delivered for them).
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_poll_hits() -> u32 {
     PS2_POLL_HITS.load(Ordering::Relaxed)
 }
 
 /// First raw scancode byte read by polling, if any.
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_poll_first() -> Option<u8> {
     let v = PS2_POLL_FIRST.load(Ordering::Relaxed);
     if v == u32::MAX {
@@ -1124,6 +1225,7 @@ pub(crate) fn ps2_poll_first() -> Option<u8> {
     }
 }
 
+#[cfg(feature = "selftest")]
 fn opt_u8(v: u32) -> Option<u8> {
     if v == u32::MAX {
         None
@@ -1133,6 +1235,7 @@ fn opt_u8(v: u32) -> Option<u8> {
 }
 
 /// 8042 command-byte diagnostics: (read before, wanted, read back).
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
     (
         opt_u8(PS2_CMD_BEFORE.load(Ordering::Relaxed)),
@@ -1142,6 +1245,7 @@ pub(crate) fn ps2_cmd_debug() -> (Option<u8>, Option<u8>, Option<u8>) {
 }
 
 /// Current 8042 status register (port 0x64), for boot-screen diagnostics.
+#[cfg(feature = "selftest")]
 pub(crate) fn ps2_port_status() -> u8 {
     // SAFETY: port I/O in ring 0.
     unsafe { inb(KB_STATUS) }
@@ -1330,16 +1434,19 @@ fn kbd_command(cmd: u8) -> bool {
 /// (`BootConfig::ps2_mode == none`) the controller is left untouched and the
 /// PS/2 IRQ handlers stay inert, simulating a machine without PS/2 devices.
 pub fn init(ps2: bool) {
-    PS2_IRQ_OK.store(false, Ordering::Relaxed);
-    PS2_KBD_ACK.store(false, Ordering::Relaxed);
-    PS2_MOUSE_OK.store(false, Ordering::Relaxed);
-    PS2_IRQ_HITS.store(0, Ordering::Relaxed);
-    PS2_FIRST_BYTE.store(u32::MAX, Ordering::Relaxed);
-    PS2_POLL_HITS.store(0, Ordering::Relaxed);
-    PS2_POLL_FIRST.store(u32::MAX, Ordering::Relaxed);
-    PS2_CMD_BEFORE.store(u32::MAX, Ordering::Relaxed);
-    PS2_CMD_AFTER.store(u32::MAX, Ordering::Relaxed);
-    PS2_CMD_WANT.store(u32::MAX, Ordering::Relaxed);
+    #[cfg(feature = "selftest")]
+    {
+        PS2_IRQ_OK.store(false, Ordering::Relaxed);
+        PS2_KBD_ACK.store(false, Ordering::Relaxed);
+        PS2_MOUSE_OK.store(false, Ordering::Relaxed);
+        PS2_IRQ_HITS.store(0, Ordering::Relaxed);
+        PS2_FIRST_BYTE.store(u32::MAX, Ordering::Relaxed);
+        PS2_POLL_HITS.store(0, Ordering::Relaxed);
+        PS2_POLL_FIRST.store(u32::MAX, Ordering::Relaxed);
+        PS2_CMD_BEFORE.store(u32::MAX, Ordering::Relaxed);
+        PS2_CMD_AFTER.store(u32::MAX, Ordering::Relaxed);
+        PS2_CMD_WANT.store(u32::MAX, Ordering::Relaxed);
+    }
     if !ps2 {
         reset_ring();
         PS2_ACTIVE.store(false, Ordering::Relaxed);
@@ -1377,13 +1484,17 @@ pub fn init(ps2: bool) {
         }
         let cmd = unsafe { inb(KB_DATA) };
         let new = (cmd | 0x43) & !0x30;
-        PS2_CMD_BEFORE.store(cmd as u32, Ordering::Relaxed);
-        PS2_CMD_WANT.store(new as u32, Ordering::Relaxed);
+        #[cfg(feature = "selftest")]
+        {
+            PS2_CMD_BEFORE.store(cmd as u32, Ordering::Relaxed);
+            PS2_CMD_WANT.store(new as u32, Ordering::Relaxed);
+        }
         if !(kbd_write_cmd(0x60) && kbd_write_data(new)) {
             continue;
         }
         if kbd_write_cmd(0x20) && wait_output_full() {
             let back = unsafe { inb(KB_DATA) };
+            #[cfg(feature = "selftest")]
             PS2_CMD_AFTER.store(back as u32, Ordering::Relaxed);
             if back & 0x43 == 0x43 && back & 0x30 == 0 {
                 break;
@@ -1417,9 +1528,12 @@ pub fn init(ps2: bool) {
 
     reset_ring();
     PS2_ACTIVE.store(true, Ordering::Relaxed);
-    PS2_IRQ_OK.store(true, Ordering::Relaxed);
-    PS2_KBD_ACK.store(kbd_ack, Ordering::Relaxed);
-    PS2_MOUSE_OK.store(mouse_ok, Ordering::Relaxed);
+    #[cfg(feature = "selftest")]
+    {
+        PS2_IRQ_OK.store(true, Ordering::Relaxed);
+        PS2_KBD_ACK.store(kbd_ack, Ordering::Relaxed);
+        PS2_MOUSE_OK.store(mouse_ok, Ordering::Relaxed);
+    }
 
     if mouse_ok {
         kprintln!(
@@ -1468,13 +1582,16 @@ pub fn on_irq() {
         // Aux byte: handled by IRQ12 (`on_mouse_irq`); drop it here.
         return;
     }
-    PS2_IRQ_HITS.fetch_add(1, Ordering::Relaxed);
-    let _ = PS2_FIRST_BYTE.compare_exchange(
-        u32::MAX,
-        byte as u32,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
+    #[cfg(feature = "selftest")]
+    {
+        PS2_IRQ_HITS.fetch_add(1, Ordering::Relaxed);
+        let _ = PS2_FIRST_BYTE.compare_exchange(
+            u32::MAX,
+            byte as u32,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
     feed_keyboard_byte(byte);
 }
 
@@ -1506,13 +1623,16 @@ pub fn poll_ps2() -> bool {
                 }
             }
         } else {
-            PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
-            let _ = PS2_POLL_FIRST.compare_exchange(
-                u32::MAX,
-                byte as u32,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            #[cfg(feature = "selftest")]
+            {
+                PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
+                let _ = PS2_POLL_FIRST.compare_exchange(
+                    u32::MAX,
+                    byte as u32,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
             feed_keyboard_byte(byte);
         }
         got = true;
@@ -1547,534 +1667,86 @@ pub fn on_mouse_irq() {
     }
 }
 
-/// Set 1 make codes (after the controller's translation): WASD.
+/// Set 1 make codes (after the controller's translation) mapped to logical
+/// keys: letters, digits, editing keys, space, F1..F12.
 fn map_make(sc: u8) -> Option<Key> {
-    match sc {
-        0x11 => Some(Key::Up),    // W
-        0x1F => Some(Key::Down),  // S
-        0x1E => Some(Key::Left),  // A
-        0x20 => Some(Key::Right), // D
-        0x1C => Some(Key::Enter), // Enter
-        0x3B => Some(Key::F1),    // F1
-        _ => None,
-    }
+    Some(match sc {
+        0x01 => Key::Esc,
+        0x02 => Key::Digit1,
+        0x03 => Key::Digit2,
+        0x04 => Key::Digit3,
+        0x05 => Key::Digit4,
+        0x06 => Key::Digit5,
+        0x07 => Key::Digit6,
+        0x08 => Key::Digit7,
+        0x09 => Key::Digit8,
+        0x0A => Key::Digit9,
+        0x0B => Key::Digit0,
+        0x0E => Key::Backspace,
+        0x0F => Key::Tab,
+        0x10 => Key::Q,
+        0x11 => Key::W,
+        0x12 => Key::E,
+        0x13 => Key::R,
+        0x14 => Key::T,
+        0x15 => Key::Y,
+        0x16 => Key::U,
+        0x17 => Key::I,
+        0x18 => Key::O,
+        0x19 => Key::P,
+        0x1C => Key::Enter,
+        0x1E => Key::A,
+        0x1F => Key::S,
+        0x20 => Key::D,
+        0x21 => Key::F,
+        0x22 => Key::G,
+        0x23 => Key::H,
+        0x24 => Key::J,
+        0x25 => Key::K,
+        0x26 => Key::L,
+        0x2C => Key::Z,
+        0x2D => Key::X,
+        0x2E => Key::C,
+        0x2F => Key::V,
+        0x30 => Key::B,
+        0x31 => Key::N,
+        0x32 => Key::M,
+        0x39 => Key::Space,
+        0x3B => Key::F1,
+        0x3C => Key::F2,
+        0x3D => Key::F3,
+        0x3E => Key::F4,
+        0x3F => Key::F5,
+        0x40 => Key::F6,
+        0x41 => Key::F7,
+        0x42 => Key::F8,
+        0x43 => Key::F9,
+        0x44 => Key::F10,
+        0x57 => Key::F11,
+        0x58 => Key::F12,
+        _ => return None,
+    })
 }
 
-/// Second byte after an `0xE0` prefix (cursor keys), with bit 7 stripped.
+/// Second byte after an `0xE0` prefix (arrows and navigation cluster), with
+/// bit 7 stripped.
 fn map_extended(sc: u8) -> Option<Key> {
-    match sc {
-        0x48 => Some(Key::Up),
-        0x50 => Some(Key::Down),
-        0x4B => Some(Key::Left),
-        0x4D => Some(Key::Right),
-        _ => None,
-    }
-}
-
-/// Self-test for the event ring, the PS/2 decoder and the USB HID boot
-/// report decoders. Interrupts are disabled across the check so the IRQ1
-/// producer cannot interleave; the ring is left empty afterwards. Logs one
-/// line on success.
-#[cfg(feature = "selftest")]
-pub fn selftest() -> Result<()> {
-    let was_enabled = cpu::irq_save();
-    let result = selftest_inner();
-    reset_ring();
-    cpu::irq_restore(was_enabled);
-    result?;
-    kprintln!(
-        "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
-    );
-    kprintln!(
-        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative/absolute pointer layout, composite report-ID keyboard+pointer map)"
-    );
-    kprintln!(
-        "[kernel] input: PS/2 mouse decoder ok (3-byte packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
-    );
-    crate::report!("input.selftest", "ok");
-    crate::report!("input.hid", "ok");
-    crate::report!("input.queue_capacity", "{}", QUEUE_CAPACITY);
-    Ok(())
+    Some(match sc {
+        0x48 => Key::Up,
+        0x50 => Key::Down,
+        0x4B => Key::Left,
+        0x4D => Key::Right,
+        0x52 => Key::Insert,
+        0x53 => Key::Delete,
+        0x47 => Key::Home,
+        0x4F => Key::End,
+        0x49 => Key::PageUp,
+        0x51 => Key::PageDown,
+        _ => return None,
+    })
 }
 
 #[cfg(feature = "selftest")]
-fn selftest_inner() -> Result<()> {
-    reset_ring();
-
-    // 1. FIFO order and full event content (press/release/source/mouse).
-    let seq = [
-        InputEvent::Key(KeyEvent {
-            key: Key::Left,
-            pressed: true,
-            source: Source::Ps2,
-        }),
-        InputEvent::Key(KeyEvent {
-            key: Key::Left,
-            pressed: false,
-            source: Source::Ps2,
-        }),
-        InputEvent::Key(KeyEvent {
-            key: Key::Right,
-            pressed: true,
-            source: Source::Usb,
-        }),
-        InputEvent::Mouse(MouseEvent {
-            dx: 3,
-            dy: -2,
-            buttons: 0x1,
-            source: Source::Usb,
-        }),
-    ];
-    for ev in seq {
-        push_event(ev);
-    }
-    for ev in seq {
-        if pop() != Some(ev) {
-            return Err(Error::corrupt("input selftest: FIFO order/content mismatch"));
-        }
-    }
-    if pop().is_some() {
-        return Err(Error::corrupt("input selftest: queue not empty after draining"));
-    }
-
-    // 2. PS/2 set-1 decoder: make/break for WASD and 0xE0-prefixed arrows.
-    let mut dec = Ps2Decoder::new();
-    let cases: [(u8, Option<(Key, bool)>); 16] = [
-        (0xE0, None),
-        (0x4B, Some((Key::Left, true))),
-        (0xE0, None),
-        (0xCB, Some((Key::Left, false))),
-        (0xE0, None),
-        (0x48, Some((Key::Up, true))),
-        (0xE0, None),
-        (0xC8, Some((Key::Up, false))),
-        (0x1E, Some((Key::Left, true))),  // A
-        (0x9E, Some((Key::Left, false))), // A release
-        (0x11, Some((Key::Up, true))),    // W
-        (0x9F, Some((Key::Down, false))), // S release
-        (0x20, Some((Key::Right, true))), // D
-        (0xE0, None),
-        (0x5E, None), // unmapped extended key
-        (0x1D, None), // unmapped control key
-    ];
-    for &(byte, want) in cases.iter() {
-        if dec.feed(byte) != want {
-            return Err(Error::corrupt("input selftest: PS/2 decode mismatch"));
-        }
-    }
-
-    // 3. Capacity: 63 events fit (no drops), further events are dropped
-    //    (newest), and the oldest 63 stay in FIFO order.
-    for _ in 0..QUEUE_CAPACITY {
-        push_event(InputEvent::Key(KeyEvent {
-            key: Key::Up,
-            pressed: true,
-            source: Source::Ps2,
-        }));
-    }
-    {
-        // SAFETY: self-test holds interrupts disabled.
-        let r = unsafe { &*RING.0.get() };
-        if r.dropped != 0 {
-            return Err(Error::corrupt("input selftest: capacity smaller than QUEUE_LEN - 1"));
-        }
-    }
-    push_event(InputEvent::Key(KeyEvent {
-        key: Key::Down,
-        pressed: true,
-        source: Source::Usb,
-    }));
-    push_event(InputEvent::Key(KeyEvent {
-        key: Key::Down,
-        pressed: true,
-        source: Source::Usb,
-    }));
-    {
-        // SAFETY: self-test holds interrupts disabled.
-        let r = unsafe { &*RING.0.get() };
-        if r.dropped != 2 {
-            return Err(Error::corrupt("input selftest: full ring did not drop newest events"));
-        }
-    }
-    let mut count = 0usize;
-    while let Some(ev) = pop() {
-        match ev {
-            InputEvent::Key(k) if k.key == Key::Up && k.pressed && k.source == Source::Ps2 => {}
-            _ => return Err(Error::corrupt("input selftest: FIFO corrupted while full")),
-        }
-        count += 1;
-    }
-    if count != QUEUE_CAPACITY {
-        return Err(Error::corrupt("input selftest: drained count mismatch"));
-    }
-
-    // 4. USB HID boot report decoders (stage 5d): keyboard make/break diff
-    //    over the six keycode slots and mouse signed deltas / buttons.
-    let usb_key = |key: Key, pressed: bool| KeyEvent {
-        key,
-        pressed,
-        source: Source::Usb,
-    };
-    let mut kbd = HidKeyboardDecoder::new();
-    let mut out = [usb_key(Key::Up, false); HID_MAX_KEY_EVENTS];
-
-    // W + Right arrow pressed together -> two presses in one report.
-    let n = kbd.feed(&[0, 0, 0x1A, 0x4F, 0, 0, 0, 0], &mut out);
-    if n != 2 || out[0] != usb_key(Key::Up, true) || out[1] != usb_key(Key::Right, true) {
-        return Err(Error::corrupt("input selftest: HID keyboard press decode mismatch"));
-    }
-    // Same report again: a held key must not repeat.
-    if kbd.feed(&[0, 0, 0x1A, 0x4F, 0, 0, 0, 0], &mut out) != 0 {
-        return Err(Error::corrupt("input selftest: HID keyboard repeated a held key"));
-    }
-    // W released and Right arrow released, A pressed, unmapped '1' (0x1E)
-    // pressed -> releases come first (in previous-slot order), then the press.
-    let n = kbd.feed(&[0, 0, 0x04, 0x1E, 0, 0, 0, 0], &mut out);
-    if n != 3
-        || out[0] != usb_key(Key::Up, false)
-        || out[1] != usb_key(Key::Right, false)
-        || out[2] != usb_key(Key::Left, true)
-    {
-        return Err(Error::corrupt("input selftest: HID keyboard rollover mismatch"));
-    }
-    // All released: only the mapped A emits a release; the unmapped key is
-    // ignored but still tracked.
-    let n = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
-    if n != 1 || out[0] != usb_key(Key::Left, false) {
-        return Err(Error::corrupt("input selftest: HID keyboard release mismatch"));
-    }
-    // S + D -> Down + Right; Down arrow + Left arrow next -> four events
-    // (releases first, then presses).
-    let n = kbd.feed(&[0, 0, 0x16, 0x07, 0, 0, 0, 0], &mut out);
-    if n != 2 || out[0] != usb_key(Key::Down, true) || out[1] != usb_key(Key::Right, true) {
-        return Err(Error::corrupt("input selftest: HID WASD decode mismatch"));
-    }
-    let n = kbd.feed(&[0, 0, 0x51, 0x50, 0, 0, 0, 0], &mut out);
-    if n != 4
-        || out[0] != usb_key(Key::Down, false)
-        || out[1] != usb_key(Key::Right, false)
-        || out[2] != usb_key(Key::Down, true)
-        || out[3] != usb_key(Key::Left, true)
-    {
-        return Err(Error::corrupt("input selftest: HID arrow decode mismatch"));
-    }
-    // Short report is ignored and leaves the decoder state untouched.
-    if kbd.feed(&[0, 0, 0x51], &mut out) != 0 {
-        return Err(Error::corrupt("input selftest: HID short keyboard report accepted"));
-    }
-
-    let mut mouse = HidMouseDecoder::new();
-    let want = MouseEvent {
-        dx: 5,
-        dy: -5,
-        buttons: 0x1,
-        source: Source::Usb,
-    };
-    if mouse.feed(&[0x01, 0x05, 0xFB]) != Some(want) {
-        return Err(Error::corrupt("input selftest: HID mouse delta/button decode mismatch"));
-    }
-    // No movement and no button change -> no event.
-    if mouse.feed(&[0x01, 0x00, 0x00]).is_some() {
-        return Err(Error::corrupt("input selftest: HID mouse no-op report produced an event"));
-    }
-    // Extremes of the signed 8-bit range and a button release.
-    let want = MouseEvent {
-        dx: -128,
-        dy: 127,
-        buttons: 0x0,
-        source: Source::Usb,
-    };
-    if mouse.feed(&[0x00, 0x80, 0x7F]) != Some(want) {
-        return Err(Error::corrupt("input selftest: HID mouse signed delta mismatch"));
-    }
-    if mouse.feed(&[0x00]).is_some() {
-        return Err(Error::corrupt("input selftest: HID short mouse report accepted"));
-    }
-
-    // 5. Generic HID pointer (report-descriptor layout): the two interfaces
-    //    of VMware's virtual USB mouse (0e0f:0003). Interface 0 is the
-    //    absolute pointer (16 buttons, 16-bit X/Y with logical range
-    //    0..=32767); interface 1 is the relative mouse (16 buttons, 16-bit
-    //    signed X/Y, wheel, pan). Both descriptors must parse.
-    let abs_desc: [u8; 66] = [
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
-        0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
-        0x09, 0x31, 0x15, 0x00, 0x27, 0xff, 0x7f, 0x00, 0x00, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
-        0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c, 0x0a,
-        0x38, 0x02, 0x81, 0x06, 0xc0, 0xc0,
-    ];
-    let rel_desc: [u8; 65] = [
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
-        0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
-        0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09,
-        0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c, 0x0a, 0x38,
-        0x02, 0x81, 0x06, 0xc0, 0xc0,
-    ];
-    let abs_layout = match HidPointerLayout::parse(&abs_desc) {
-        Some(l) => l,
-        None => return Err(Error::corrupt("input selftest: absolute pointer descriptor rejected")),
-    };
-    if abs_layout.report_len() != 8
-        || abs_layout.buttons_bit != 0
-        || abs_layout.buttons_count != 16
-        || abs_layout.x_bit != 16
-        || abs_layout.x_bits != 16
-        || abs_layout.x_min != 0
-        || abs_layout.x_max != 32767
-        || abs_layout.y_bit != 32
-        || abs_layout.y_bits != 16
-        || abs_layout.y_min != 0
-        || abs_layout.y_max != 32767
-        || !abs_layout.absolute
-    {
-        return Err(Error::corrupt("input selftest: absolute pointer layout mismatch"));
-    }
-    let mut abs = HidPointerDecoder::new(abs_layout);
-    // Report captured from VMware's virtual USB mouse: X = 0x46f1 (18161),
-    // Y = 0x3d2f (15663), no buttons.
-    let want = InputEvent::PointerAbs(AbsPointerEvent {
-        x: 0x46f1,
-        y: 0x3d2f,
-        x_max: 32767,
-        y_max: 32767,
-        buttons: 0,
-        source: Source::Usb,
-    });
-    if abs.feed(&[0x00, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]) != Some(want) {
-        return Err(Error::corrupt("input selftest: absolute pointer report decode mismatch"));
-    }
-    // Same position and buttons again -> no event (the device keeps
-    // reporting at its polling rate even when the pointer is idle).
-    if abs.feed(&[0x00, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]).is_some() {
-        return Err(Error::corrupt("input selftest: absolute pointer no-op produced an event"));
-    }
-    // Same position with the left button pressed -> button-only event.
-    let want = InputEvent::PointerAbs(AbsPointerEvent {
-        x: 0x46f1,
-        y: 0x3d2f,
-        x_max: 32767,
-        y_max: 32767,
-        buttons: 0x1,
-        source: Source::Usb,
-    });
-    if abs.feed(&[0x01, 0x00, 0xf1, 0x46, 0x2f, 0x3d, 0x00, 0x00]) != Some(want) {
-        return Err(Error::corrupt("input selftest: absolute pointer button mismatch"));
-    }
-    // Out-of-range coordinates clamp to the logical maximum.
-    let want = InputEvent::PointerAbs(AbsPointerEvent {
-        x: 32767,
-        y: 0,
-        x_max: 32767,
-        y_max: 32767,
-        buttons: 0x1,
-        source: Source::Usb,
-    });
-    if abs.feed(&[0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]) != Some(want) {
-        return Err(Error::corrupt("input selftest: absolute pointer range clamp mismatch"));
-    }
-    let layout = match HidPointerLayout::parse(&rel_desc) {
-        Some(l) => l,
-        None => return Err(Error::corrupt("input selftest: relative pointer descriptor rejected")),
-    };
-    if layout.report_len() != 8
-        || layout.buttons_bit != 0
-        || layout.buttons_count != 16
-        || layout.x_bit != 16
-        || layout.x_bits != 16
-        || layout.x_min != -32767
-        || layout.x_max != 32767
-        || layout.y_bit != 32
-        || layout.y_bits != 16
-        || layout.y_min != -32767
-        || layout.y_max != 32767
-        || layout.absolute
-    {
-        return Err(Error::corrupt("input selftest: pointer layout mismatch"));
-    }
-    let mut ptr = HidPointerDecoder::new(layout);
-    // buttons = 0x0001, dx = +5, dy = -5, wheel = 0, pan = 0
-    let want = InputEvent::Mouse(MouseEvent {
-        dx: 5,
-        dy: -5,
-        buttons: 0x1,
-        source: Source::Usb,
-    });
-    if ptr.feed(&[0x01, 0x00, 0x05, 0x00, 0xfb, 0xff, 0x00, 0x00]) != Some(want) {
-        return Err(Error::corrupt("input selftest: pointer report decode mismatch"));
-    }
-    // No motion and no button change -> no event.
-    if ptr.feed(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).is_some() {
-        return Err(Error::corrupt("input selftest: pointer no-op report produced an event"));
-    }
-    // 16-bit extremes: dx = -32767, dy = +32767, left button released,
-    // right button (bit 1) pressed.
-    let want = InputEvent::Mouse(MouseEvent {
-        dx: -32767,
-        dy: 32767,
-        buttons: 0x2,
-        source: Source::Usb,
-    });
-    if ptr.feed(&[0x02, 0x00, 0x01, 0x80, 0xff, 0x7f, 0x00, 0x00]) != Some(want) {
-        return Err(Error::corrupt("input selftest: pointer 16-bit delta mismatch"));
-    }
-    if ptr.feed(&[0x00, 0x00, 0x01, 0x80, 0xff, 0x7f]).is_some() {
-        return Err(Error::corrupt("input selftest: short pointer report accepted"));
-    }
-
-    // 5b. Composite keyboard + mouse report descriptor with report IDs
-    //     (e.g. a gaming keyboard whose macro keys report as a mouse):
-    //     report ID 1 = keyboard collection, report ID 2 = mouse collection
-    //     on the same interface. The map parser must find both collections
-    //     and the decoder must dispatch by report ID.
-    let combo_desc: [u8; 111] = [
-        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15,
-        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
-        0x95, 0x05, 0x75, 0x01, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75,
-        0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0, 0x05,
-        0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
-        0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75,
-        0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
-        0x95, 0x02, 0x81, 0x06, 0xc0, 0xc0,
-    ];
-    let combo = match HidReportMap::parse(&combo_desc) {
-        Some(m) => m,
-        None => return Err(Error::corrupt("input selftest: composite descriptor rejected")),
-    };
-    if combo.len() != 2
-        || !combo.has_keyboard()
-        || !combo.has_pointer()
-        || !combo.uses_report_ids()
-        || combo.max_report_len() != 9
-    {
-        return Err(Error::corrupt("input selftest: composite report map mismatch"));
-    }
-    let mut combo_dec = HidMapDecoder::new(combo);
-    if combo_dec.summary() != (2, true, 9, true, true)
-        || !combo_dec.is_pointer_report(&[0x02, 0x01, 0x05, 0xfb])
-        || combo_dec.is_pointer_report(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0])
-    {
-        return Err(Error::corrupt("input selftest: composite map diagnostics mismatch"));
-    }
-    let mut kout = [usb_key(Key::Up, false); HID_MAX_KEY_EVENTS];
-    // Report ID 1: modifier 0, reserved 0, W (0x1A) + A (0x04).
-    let (n, ptr) = combo_dec.feed(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0], &mut kout);
-    if n != 2
-        || ptr.is_some()
-        || kout[0] != usb_key(Key::Up, true)
-        || kout[1] != usb_key(Key::Left, true)
-    {
-        return Err(Error::corrupt("input selftest: composite keyboard decode mismatch"));
-    }
-    // Same report again: held keys do not repeat.
-    if combo_dec.feed(&[0x01, 0x00, 0x00, 0x1a, 0x04, 0, 0, 0, 0], &mut kout).0 != 0 {
-        return Err(Error::corrupt("input selftest: composite keyboard repeated a key"));
-    }
-    // Release both keys.
-    let (n, ptr) = combo_dec.feed(&[0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0], &mut kout);
-    if n != 2
-        || ptr.is_some()
-        || kout[0] != usb_key(Key::Up, false)
-        || kout[1] != usb_key(Key::Left, false)
-    {
-        return Err(Error::corrupt("input selftest: composite keyboard release mismatch"));
-    }
-    // Report ID 2: left button, dx = +5, dy = -5.
-    let (n, ptr) = combo_dec.feed(&[0x02, 0x01, 0x05, 0xfb], &mut kout);
-    let want = InputEvent::Mouse(MouseEvent {
-        dx: 5,
-        dy: -5,
-        buttons: 0x1,
-        source: Source::Usb,
-    });
-    if n != 0 || ptr != Some(want) {
-        return Err(Error::corrupt("input selftest: composite pointer decode mismatch"));
-    }
-    // No-op mouse report and an unknown report ID produce nothing.
-    if combo_dec.feed(&[0x02, 0x01, 0x00, 0x00], &mut kout).1.is_some() {
-        return Err(Error::corrupt("input selftest: composite pointer no-op produced an event"));
-    }
-    if combo_dec.feed(&[0x03, 0x01, 0x05, 0xfb], &mut kout) != (0, None) {
-        return Err(Error::corrupt("input selftest: unknown report ID accepted"));
-    }
-    // A single generic keyboard descriptor (no report ID) also parses.
-    let kbd_desc: [u8; 45] = [
-        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25,
-        0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06,
-        0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
-    ];
-    let kbd_map = match HidReportMap::parse(&kbd_desc) {
-        Some(m) => m,
-        None => return Err(Error::corrupt("input selftest: generic keyboard descriptor rejected")),
-    };
-    if kbd_map.len() != 1 || !kbd_map.has_keyboard() || kbd_map.has_pointer()
-        || kbd_map.uses_report_ids() || kbd_map.max_report_len() != 8
-    {
-        return Err(Error::corrupt("input selftest: generic keyboard map mismatch"));
-    }
-    let mut kbd_map_dec = HidMapDecoder::new(kbd_map);
-    let (n, ptr) = kbd_map_dec.feed(&[0x00, 0x00, 0x16, 0x07, 0, 0, 0, 0], &mut kout);
-    if n != 2
-        || ptr.is_some()
-        || kout[0] != usb_key(Key::Down, true)
-        || kout[1] != usb_key(Key::Right, true)
-    {
-        return Err(Error::corrupt("input selftest: generic keyboard decode mismatch"));
-    }
-
-    // 6. PS/2 mouse 3-byte packets: 9-bit signed deltas, Y inverted to
-    //    screen coordinates, buttons, resync on a missing bit-3 marker and
-    //    overflow packets dropped.
-    let mut ps2m = Ps2MouseDecoder::new();
-    if ps2m.feed(0x08).is_some() || ps2m.feed(0x05).is_some() {
-        return Err(Error::corrupt("input selftest: PS/2 mouse packet ended early"));
-    }
-    let want = MouseEvent {
-        dx: 5,
-        dy: -3,
-        buttons: 0,
-        source: Source::Ps2,
-    };
-    if ps2m.feed(0x03) != Some(want) {
-        return Err(Error::corrupt("input selftest: PS/2 mouse delta decode mismatch"));
-    }
-    // Left button + negative dx/dy (sign bits 0x10/0x20): dx = -5, dy = +5.
-    let want = MouseEvent {
-        dx: -5,
-        dy: 5,
-        buttons: 0x1,
-        source: Source::Ps2,
-    };
-    if ps2m.feed(0x39).is_some()
-        || ps2m.feed(0xFB).is_some()
-        || ps2m.feed(0xFB) != Some(want)
-    {
-        return Err(Error::corrupt("input selftest: PS/2 mouse signed/button mismatch"));
-    }
-    // Same position and buttons again -> no event.
-    if ps2m.feed(0x09).is_some() || ps2m.feed(0x00).is_some() || ps2m.feed(0x00).is_some() {
-        return Err(Error::corrupt("input selftest: PS/2 mouse no-op produced an event"));
-    }
-    // Stray byte without the bit-3 marker is dropped; the next packet parses.
-    let mut resync = Ps2MouseDecoder::new();
-    if resync.feed(0x00).is_some()
-        || resync.feed(0x08).is_some()
-        || resync.feed(0x04).is_some()
-    {
-        return Err(Error::corrupt("input selftest: PS/2 mouse resync state wrong"));
-    }
-    let want = MouseEvent {
-        dx: 4,
-        dy: -2,
-        buttons: 0,
-        source: Source::Ps2,
-    };
-    if resync.feed(0x02) != Some(want) {
-        return Err(Error::corrupt("input selftest: PS/2 mouse resync decode mismatch"));
-    }
-    // Overflow packet (flags bit 6) is dropped.
-    let mut ovf = Ps2MouseDecoder::new();
-    if ovf.feed(0x48).is_some() || ovf.feed(0x05).is_some() || ovf.feed(0x05).is_some() {
-        return Err(Error::corrupt("input selftest: PS/2 mouse overflow accepted"));
-    }
-    Ok(())
-}
+mod selftest;
+#[cfg(feature = "selftest")]
+pub use selftest::selftest;

@@ -49,8 +49,12 @@ pub struct CacheStats {
 }
 
 /// LRU block cache wrapping a block device.
-pub struct BlockCache<'a> {
-    device: &'a mut dyn BlockDevice,
+///
+/// Owns the wrapped device by value (`D`), so a cache can be stored in a
+/// long-lived mount without leaking a `&'static mut` borrow. To wrap a
+/// borrowed device, pass `&mut device` (`&mut T: BlockDevice`).
+pub struct BlockCache<D: BlockDevice> {
+    device: D,
     cache_block_size: usize,
     device_block_size: usize,
     /// Device blocks per cache chunk.
@@ -62,15 +66,11 @@ pub struct BlockCache<'a> {
     stats: CacheStats,
 }
 
-impl<'a> BlockCache<'a> {
+impl<D: BlockDevice> BlockCache<D> {
     /// Wrap `device`. `cache_block_size` must be a positive multiple of the
     /// device block size and divide the device size; `capacity` is the
     /// maximum number of chunks held in memory.
-    pub fn new(
-        device: &'a mut dyn BlockDevice,
-        cache_block_size: usize,
-        capacity: usize,
-    ) -> Result<Self> {
+    pub fn new(device: D, cache_block_size: usize, capacity: usize) -> Result<Self> {
         let device_block_size = device.block_size();
         if device_block_size == 0 {
             return Err(Error::invalid("cache: device block size is zero"));
@@ -254,7 +254,7 @@ impl<'a> BlockCache<'a> {
     }
 }
 
-impl BlockDevice for BlockCache<'_> {
+impl<D: BlockDevice> BlockDevice for BlockCache<D> {
     fn name(&self) -> &'static str {
         self.device.name()
     }

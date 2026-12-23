@@ -7,10 +7,10 @@
 //!
 //! Mounting scans the registered block devices (device 0 first, the same rule
 //! as the 6d disk self-test) for the first partition whose boot sector looks
-//! like FAT32, wraps it in a block cache and stores the `Fat32` instance in a
-//! global `Mutex`. The partition device is leaked once at mount time so the
-//! cache and filesystem can hold a `'static` borrow; the volume is never
-//! unmounted.
+//! like FAT32, reusing the partition tables cached by `partition::probe_all`
+//! when present. The volume is mounted in the shared `MountTable` (the same
+//! table the VFS self-test exercises), so path resolution, handles and mount
+//! ids go through one implementation.
 //!
 //! **Write policy:** production (real-hardware) builds are strictly read-only
 //! (`WRITE_ENABLED = false`): mounting, reading and listing work, but every
@@ -21,6 +21,12 @@
 //! disposable QEMU disk images), while turning on `selftest` alone does not
 //! make the volume writable. Callers can query [`writable`] to skip write
 //! attempts altogether.
+//!
+//! **Durability:** the mount owns its block cache and the FAT32 instance by
+//! value (no leaked borrows). Every mutating call (`write_file`, `mkdir`,
+//! `remove`) flushes the whole volume before returning, so a successful return
+//! means the data has reached the device; reads never dirty anything and
+//! never flush.
 //!
 //! All calls run from thread context with interrupts enabled (the block
 //! registry and the mount slot both use blocking mutexes). With no FAT32
@@ -36,7 +42,7 @@ use crate::fs::block::{self, BlockDevice};
 use crate::fs::block_cache::BlockCache;
 use crate::fs::fat32::Fat32;
 use crate::fs::partition;
-use crate::fs::vfs::{DirEntry, FileStat, OpenFlags, Vfs};
+use crate::fs::vfs::{DirEntry, FileStat, MountTable, OpenFlags};
 use crate::task::sync::Mutex;
 
 /// Whether this build may write to the mounted volume.
@@ -65,7 +71,7 @@ pub fn mode_name() -> &'static str {
 /// Unlike `PartitionSlice` this owns the device index instead of borrowing
 /// the registry entry, so the FAT32 instance can live in a global.
 struct KernelPartition {
-    index: usize,
+    device: block::DeviceId,
     name: &'static str,
     start_lba: u64,
     num_blocks: u64,
@@ -87,25 +93,65 @@ impl BlockDevice for KernelPartition {
 
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
         block::validate_range(self.block_size, self.num_blocks, lba, buf.len())?;
-        block::read_blocks(self.index, self.start_lba + lba, buf)
+        block::read_blocks(self.device, self.start_lba + lba, buf)
     }
 
     fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
         block::validate_range(self.block_size, self.num_blocks, lba, buf.len())?;
-        block::write_blocks(self.index, self.start_lba + lba, buf)
+        block::write_blocks(self.device, self.start_lba + lba, buf)
     }
 
     fn flush(&mut self) -> Result<()> {
-        block::flush(self.index)
+        block::flush(self.device)
     }
 }
 
-type MountedFs = Fat32<BlockCache<'static>>;
+/// Fixed-capacity FAT volume label (11 on-disk bytes, trailing blanks trimmed,
+/// non-printable bytes replaced with `?`). Stored by value so neither the
+/// mount nor `FsInfo` needs a leaked `&'static str`.
+#[derive(Clone, Copy)]
+pub struct VolumeLabel {
+    bytes: [u8; 11],
+    len: u8,
+}
+
+impl VolumeLabel {
+    pub const EMPTY: Self = Self {
+        bytes: [0; 11],
+        len: 0,
+    };
+
+    pub fn from_str(s: &str) -> Self {
+        let mut out = Self::EMPTY;
+        for &b in s.as_bytes() {
+            if (out.len as usize) >= out.bytes.len() {
+                break;
+            }
+            let ch = if (0x20..0x7F).contains(&b) { b } else { b'?' };
+            out.bytes[out.len as usize] = ch;
+            out.len += 1;
+        }
+        out
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only printable ASCII is ever stored.
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Display for VolumeLabel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 struct Mounted {
-    fs: MountedFs,
+    /// Mount table holding the FAT32 volume mounted at `/`.
+    table: MountTable,
+    mount_id: u32,
     device: &'static str,
-    label: &'static str,
+    label: VolumeLabel,
     cluster_bytes: u32,
     clusters: u32,
 }
@@ -116,7 +162,7 @@ static MOUNT: Mutex<Option<Mounted>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 pub struct FsInfo {
     pub device: &'static str,
-    pub label: &'static str,
+    pub label: VolumeLabel,
     pub cluster_bytes: u32,
     pub clusters: u32,
     pub free_clusters: u32,
@@ -151,58 +197,66 @@ fn looks_like_fat32(sector: &[u8; block::SECTOR_SIZE]) -> bool {
 fn find_and_mount() -> Result<Option<Mounted>> {
     let devices = block::count();
     for index in 0..devices {
-        let Some((name, block_size, num_blocks)) = block::info(index) else {
+        let Some(id) = block::id_at(index) else {
+            continue;
+        };
+        let Some((name, block_size, num_blocks)) = block::info(id) else {
             continue;
         };
         if block_size != block::SECTOR_SIZE || num_blocks == 0 {
             continue;
         }
-        let table = match block::with_device(index, |dev| partition::probe(dev)) {
-            Some(Ok(t)) => t,
-            // No partition table (or unreadable): normal for non-data disks.
-            _ => continue,
+        let table = match partition::cached_table(index) {
+            Some(t) => t,
+            None => match block::with_device(id, |dev| partition::probe(dev)) {
+                Some(Ok(t)) => t,
+                // No partition table (or unreadable): normal for non-data disks.
+                _ => continue,
+            },
         };
         for part in &table.partitions {
             if part.num_blocks < 16 {
                 continue;
             }
             let mut boot = [0u8; block::SECTOR_SIZE];
-            if block::read_blocks(index, part.start_lba, &mut boot).is_err() {
+            if block::read_blocks(id, part.start_lba, &mut boot).is_err() {
                 continue;
             }
             if !looks_like_fat32(&boot) {
                 continue;
             }
-            let dev = Box::new(KernelPartition {
-                index,
+            let dev = KernelPartition {
+                device: id,
                 name,
                 start_lba: part.start_lba,
                 num_blocks: part.num_blocks,
                 block_size,
-            });
-            // The volume stays mounted forever, so leaking the partition
-            // device to get a `'static` borrow is fine (one small allocation
-            // per successful mount).
-            let dev: &'static mut dyn BlockDevice = Box::leak(dev);
+            };
+            // The cache owns the partition view and the FAT32 instance owns
+            // the cache, so the mount lives in the global slot without any
+            // leaked borrows.
             let cache = match BlockCache::new(dev, 512, 512) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let mut fs = match Fat32::new(cache) {
+            let fs = match Fat32::new(cache) {
                 Ok(f) => f,
                 Err(e) if matches!(e.kind(), Kind::Unsupported | Kind::Corrupt) => continue,
                 Err(e) => return Err(e),
             };
-            let label: &'static str = Box::leak(fs.label().into_boxed_str());
+            let label = VolumeLabel::from_str(&fs.label());
             let cluster_bytes = fs.cluster_bytes();
             let clusters = fs.cluster_count();
+            let mut table = MountTable::new();
+            let mount_id = table.mount("/", Box::new(fs))?;
             // Make sure the volume is coherent before exposing it. A read-only
             // build never issues a flush: nothing was dirtied by mounting.
             if WRITE_ENABLED {
-                fs.flush()?;
+                table.flush(mount_id)?;
             }
             return Ok(Some(Mounted {
-                fs,
+                table,
+                mount_id,
                 device: name,
                 label,
                 cluster_bytes,
@@ -275,7 +329,7 @@ pub fn info() -> Option<FsInfo> {
         label: m.label,
         cluster_bytes: m.cluster_bytes,
         clusters: m.clusters,
-        free_clusters: m.fs.free_clusters(),
+        free_clusters: m.table.free_clusters(m.mount_id).unwrap_or(0),
     })
 }
 
@@ -291,19 +345,19 @@ fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
 /// to `buf.len()`). Returns `Error::missing` when unmounted or absent.
 pub fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
     with_mounted(|m| {
-        let handle = m.fs.open(path, OpenFlags::READ_ONLY)?;
+        let handle = m.table.open(path, OpenFlags::READ_ONLY)?;
         let mut total = 0usize;
         let result = loop {
             if total == buf.len() {
                 break Ok(total);
             }
-            match m.fs.read(handle, total as u64, &mut buf[total..]) {
+            match m.table.read(handle, total as u64, &mut buf[total..]) {
                 Ok(0) => break Ok(total),
                 Ok(n) => total += n,
                 Err(e) => break Err(e),
             }
         };
-        let closed = m.fs.close(handle);
+        let closed = m.table.close(handle);
         let total = result?;
         closed?;
         Ok(total)
@@ -317,59 +371,70 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
         return Err(Error::unsupported("fs: runtime volume is read-only"));
     }
     with_mounted(|m| {
-        let handle = m.fs.open(path, OpenFlags::CREATE_TRUNCATE)?;
+        let handle = m.table.open(path, OpenFlags::CREATE_TRUNCATE)?;
         let mut total = 0usize;
         let result = loop {
             if total == data.len() {
                 break Ok(());
             }
-            match m.fs.write(handle, total as u64, &data[total..]) {
+            match m.table.write(handle, total as u64, &data[total..]) {
                 Ok(0) => break Err(Error::corrupt("fs: write made no progress")),
                 Ok(n) => total += n,
                 Err(e) => break Err(e),
             }
         };
-        let closed = m.fs.close(handle);
+        let closed = m.table.close(handle);
         result?;
         closed?;
-        m.fs.flush()
+        m.table.flush(m.mount_id)
     })
 }
 
 /// Metadata of `path`.
 #[allow(dead_code)]
 pub fn stat(path: &str) -> Result<FileStat> {
-    with_mounted(|m| m.fs.stat(path))
+    with_mounted(|m| m.table.stat(path))
 }
 
 /// List a directory, appending entries to `out`.
 #[allow(dead_code)]
 pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
-    with_mounted(|m| m.fs.readdir(path, out))
+    with_mounted(|m| {
+        let entries = m.table.readdir(path)?;
+        let n = entries.len();
+        out.extend(entries);
+        Ok(n)
+    })
 }
 
-/// Create a directory. Rejected on read-only builds.
+/// Create a directory and flush the volume. Rejected on read-only builds.
 #[allow(dead_code)]
 pub fn mkdir(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
         return Err(Error::unsupported("fs: runtime volume is read-only"));
     }
-    with_mounted(|m| m.fs.mkdir(path))
+    with_mounted(|m| {
+        m.table.mkdir(path)?;
+        m.table.flush(m.mount_id)
+    })
 }
 
-/// Remove a regular file. Rejected on read-only builds.
+/// Remove a regular file and flush the volume. Rejected on read-only builds.
 #[allow(dead_code)]
 pub fn remove(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
         return Err(Error::unsupported("fs: runtime volume is read-only"));
     }
-    with_mounted(|m| m.fs.unlink(path))
+    with_mounted(|m| {
+        m.table.unlink(path)?;
+        m.table.flush(m.mount_id)
+    })
 }
 
 /// Whether `path` exists.
 #[allow(dead_code)]
 pub fn exists(path: &str) -> bool {
-    with_mounted(|m| Ok(m.fs.lookup(path).is_ok())).unwrap_or(false)
+    with_mounted(|m| Ok(m.table.lookup(path).is_ok())).unwrap_or(false)
 }
 
 /// Exercise the runtime API against the mounted volume (selftest builds):

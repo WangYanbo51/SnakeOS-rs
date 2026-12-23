@@ -13,9 +13,11 @@
 //! exercises read/write/flush through the registry before removing it again.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 #[cfg(feature = "selftest")]
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 #[cfg(feature = "selftest")]
@@ -41,6 +43,34 @@ pub trait BlockDevice {
     fn flush(&mut self) -> Result<()>;
 }
 
+/// Forwarding impl so a `&mut D` can be used wherever an owned `D` is expected
+/// (e.g. `BlockCache::new(&mut disk, ...)` in tests and self-tests).
+impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn block_size(&self) -> usize {
+        (**self).block_size()
+    }
+
+    fn num_blocks(&self) -> u64 {
+        (**self).num_blocks()
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_blocks(lba, buf)
+    }
+
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        (**self).write_blocks(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        (**self).flush()
+    }
+}
+
 /// Validate an I/O request against a device geometry; returns the block count.
 pub fn validate_range(block_size: usize, num_blocks: u64, lba: u64, len: usize) -> Result<usize> {
     if block_size == 0 || len == 0 || len % block_size != 0 {
@@ -55,61 +85,151 @@ pub fn validate_range(block_size: usize, num_blocks: u64, lba: u64, len: usize) 
     Ok(blocks as usize)
 }
 
-static DEVICES: Mutex<Vec<Box<dyn BlockDevice>>> = Mutex::new(Vec::new());
-
-/// Register a block device; returns its registry index.
-pub fn register(device: Box<dyn BlockDevice>) -> Result<usize> {
-    let mut list = DEVICES.lock();
-    if list.iter().any(|d| d.name() == device.name()) {
-        return Err(Error::conflict("block: device name already registered"));
-    }
-    list.push(device);
-    Ok(list.len() - 1)
+/// Opaque handle to a registered block device. The slot index alone is not a
+/// handle: `generation` changes whenever a slot is reused, so a handle kept
+/// across a `remove` fails cleanly instead of addressing another device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeviceId {
+    slot: usize,
+    generation: u64,
 }
 
-/// Remove a device by index (used by the self-test).
-#[allow(dead_code)]
-pub fn remove(index: usize) -> Option<Box<dyn BlockDevice>> {
+impl core::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.slot)
+    }
+}
+
+/// Per-device state: the device itself sits behind its own mutex so the
+/// registry lock is only held while looking up / cloning the handle, never
+/// across an I/O wait.
+struct DeviceCell {
+    device: Mutex<Box<dyn BlockDevice>>,
+}
+
+struct Entry {
+    generation: u64,
+    name: &'static str,
+    block_size: usize,
+    num_blocks: u64,
+    cell: Arc<DeviceCell>,
+}
+
+static DEVICES: Mutex<Vec<Option<Entry>>> = Mutex::new(Vec::new());
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Register a block device; returns its handle.
+pub fn register(device: Box<dyn BlockDevice>) -> Result<DeviceId> {
+    let name = device.name();
+    let block_size = device.block_size();
+    let num_blocks = device.num_blocks();
     let mut list = DEVICES.lock();
-    if index < list.len() {
-        Some(list.remove(index))
+    if list
+        .iter()
+        .flatten()
+        .any(|e| e.name == name)
+    {
+        return Err(Error::conflict("block: device name already registered"));
+    }
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let entry = Entry {
+        generation,
+        name,
+        block_size,
+        num_blocks,
+        cell: Arc::new(DeviceCell {
+            device: Mutex::new(device),
+        }),
+    };
+    let slot = if let Some(free) = list.iter().position(|e| e.is_none()) {
+        list[free] = Some(entry);
+        free
     } else {
-        None
+        list.push(Some(entry));
+        list.len() - 1
+    };
+    Ok(DeviceId { slot, generation })
+}
+
+/// Remove a device by handle (used by the self-test). Returns whether the
+/// handle was still valid; stale handles never remove a reused slot.
+#[allow(dead_code)]
+pub fn remove(id: DeviceId) -> bool {
+    let mut list = DEVICES.lock();
+    match list.get_mut(id.slot) {
+        Some(entry) if entry.as_ref().is_some_and(|e| e.generation == id.generation) => {
+            *entry = None;
+            true
+        }
+        _ => false,
     }
 }
 
 /// Number of registered block devices.
 pub fn count() -> usize {
-    DEVICES.lock().len()
+    DEVICES.lock().iter().flatten().count()
 }
 
-/// `(name, block_size, num_blocks)` of device `index`.
-pub fn info(index: usize) -> Option<(&'static str, usize, u64)> {
-    with_device(index, |d| (d.name(), d.block_size(), d.num_blocks()))
+/// Handle of the `index`-th registered device (enumeration order).
+pub fn id_at(index: usize) -> Option<DeviceId> {
+    let list = DEVICES.lock();
+    let mut seen = 0usize;
+    for (slot, entry) in list.iter().enumerate() {
+        if let Some(e) = entry {
+            if seen == index {
+                return Some(DeviceId {
+                    slot,
+                    generation: e.generation,
+                });
+            }
+            seen += 1;
+        }
+    }
+    None
 }
 
-/// Run `f` on device `index` while holding the registry lock.
-pub fn with_device<R>(index: usize, f: impl FnOnce(&mut dyn BlockDevice) -> R) -> Option<R> {
-    let mut list = DEVICES.lock();
-    list.get_mut(index).map(|d| f(d.as_mut()))
+/// `(name, block_size, num_blocks)` of device `id`.
+pub fn info(id: DeviceId) -> Option<(&'static str, usize, u64)> {
+    let list = DEVICES.lock();
+    let e = list.get(id.slot)?.as_ref()?;
+    if e.generation != id.generation {
+        return None;
+    }
+    Some((e.name, e.block_size, e.num_blocks))
 }
 
-/// Read blocks from device `index`.
-pub fn read_blocks(index: usize, lba: u64, buf: &mut [u8]) -> Result<()> {
-    with_device(index, |d| d.read_blocks(lba, buf))
-        .unwrap_or(Err(Error::missing("block: device index out of range")))
+/// Run `f` on device `id`. Only the handle lookup happens under the registry
+/// lock; the device's own lock is held for the duration of `f`, so an I/O
+/// wait never blocks other devices or registry queries.
+pub fn with_device<R>(id: DeviceId, f: impl FnOnce(&mut dyn BlockDevice) -> R) -> Option<R> {
+    let cell = {
+        let list = DEVICES.lock();
+        let e = list.get(id.slot)?.as_ref()?;
+        if e.generation != id.generation {
+            return None;
+        }
+        e.cell.clone()
+    };
+    let mut dev = cell.device.lock();
+    Some(f((&mut *dev).as_mut()))
 }
 
-/// Write blocks to device `index`.
-pub fn write_blocks(index: usize, lba: u64, buf: &[u8]) -> Result<()> {
-    with_device(index, |d| d.write_blocks(lba, buf))
-        .unwrap_or(Err(Error::missing("block: device index out of range")))
+/// Read blocks from device `id`.
+pub fn read_blocks(id: DeviceId, lba: u64, buf: &mut [u8]) -> Result<()> {
+    with_device(id, |d| d.read_blocks(lba, buf))
+        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
 }
 
-/// Flush device `index`.
-pub fn flush(index: usize) -> Result<()> {
-    with_device(index, |d| d.flush())
-        .unwrap_or(Err(Error::missing("block: device index out of range")))
+/// Write blocks to device `id`.
+pub fn write_blocks(id: DeviceId, lba: u64, buf: &[u8]) -> Result<()> {
+    with_device(id, |d| d.write_blocks(lba, buf))
+        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
+}
+
+/// Flush device `id`.
+pub fn flush(id: DeviceId) -> Result<()> {
+    with_device(id, |d| d.flush())
+        .unwrap_or(Err(Error::missing("block: device handle is stale or out of range")))
 }
 
 // ---------------------------------------------------------------------------
@@ -183,7 +303,7 @@ pub fn selftest() -> Result<()> {
     }))
     .is_ok()
     {
-        let _ = remove(count() - 1);
+        let _ = remove(idx);
         return Err(Error::corrupt("block selftest: duplicate device name accepted"));
     }
 
@@ -219,9 +339,14 @@ pub fn selftest() -> Result<()> {
         return Err(Error::corrupt("block selftest: device info mismatch"));
     }
 
-    remove(idx);
+    if !remove(idx) {
+        return Err(Error::corrupt("block selftest: valid handle rejected by remove"));
+    }
     if count() != base {
         return Err(Error::corrupt("block selftest: remove left device behind"));
+    }
+    if info(idx).is_some() || id_at(0).is_some() {
+        return Err(Error::corrupt("block selftest: stale handle still resolves"));
     }
     kprintln!(
         "[kernel] block: abstraction ok (mock disk read/write/flush, bounds, registry)"

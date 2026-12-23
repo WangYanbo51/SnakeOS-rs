@@ -18,6 +18,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
@@ -48,7 +49,6 @@ const MIN_BLOCK: usize = HEADER_SIZE;
 const DEFAULT_GROW_PAGES: usize = 16;
 
 struct Heap {
-    phys: Option<PhysAllocator>,
     free_head: *mut Block,
     total_bytes: usize,
     used_bytes: usize,
@@ -59,7 +59,6 @@ struct Heap {
 impl Heap {
     const fn new() -> Self {
         Self {
-            phys: None,
             free_head: ptr::null_mut(),
             total_bytes: 0,
             used_bytes: 0,
@@ -68,6 +67,25 @@ impl Heap {
         }
     }
 }
+
+/// The physical page allocator, kept separate from the heap free list so
+/// `with_phys` never aliases the heap state `GlobalAlloc` mutates. The `busy`
+/// flag turns a re-entrant `with_phys` (a closure that allocates from the
+/// heap, which would try to grow through the physical allocator) into `None`
+/// instead of a second `&mut PhysAllocator`.
+struct PhysCell {
+    inner: UnsafeCell<Option<PhysAllocator>>,
+    busy: AtomicBool,
+}
+
+// SAFETY: single-core kernel; every access goes through the `irq_save`
+// critical section and the `busy` flag below.
+unsafe impl Sync for PhysCell {}
+
+static PHYS: PhysCell = PhysCell {
+    inner: UnsafeCell::new(None),
+    busy: AtomicBool::new(false),
+};
 
 pub struct KernelHeap {
     inner: UnsafeCell<Heap>,
@@ -207,7 +225,8 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
     let mut pages = DEFAULT_GROW_PAGES.max(need_pages);
 
     loop {
-        if let Some(addr) = heap.phys.as_mut().and_then(|p| p.allocate(pages)) {
+        let addr = with_phys(|p| p.allocate_zeroed(pages)).flatten();
+        if let Some(addr) = addr {
             let size = pages * PAGE_SIZE as usize;
             heap.total_bytes += size;
             heap.segments += 1;
@@ -263,21 +282,31 @@ unsafe impl GlobalAlloc for KernelHeap {
 /// last direct `PhysAllocator` user (paging, ACPI, back buffer) and after the
 /// kernel's own page tables are active.
 pub fn init(phys: PhysAllocator) {
-    // SAFETY: boot-time single-threaded initialisation.
-    let heap = unsafe { &mut *HEAP.inner.get() };
-    heap.phys = Some(phys);
+    let was = cpu::irq_save();
+    // SAFETY: boot-time single-threaded initialisation; IF=0.
+    let slot = unsafe { &mut *PHYS.inner.get() };
+    *slot = Some(phys);
+    cpu::irq_restore(was);
 }
 
 /// Run `f` with exclusive access to the physical allocator, with interrupts
-/// disabled. Returns `None` if the heap was never initialised.
+/// disabled. Returns `None` if the heap was never initialised or when called
+/// re-entrantly (e.g. the closure allocated from the heap).
 ///
 /// The closure must not allocate from the heap (it may only use the physical
 /// allocator and page tables); used by the thread layer to map/unmap stacks.
 pub fn with_phys<R>(f: impl FnOnce(&mut PhysAllocator) -> R) -> Option<R> {
     let was = cpu::irq_save();
-    // SAFETY: IF=0 gives exclusive access; the closure must not touch the heap.
-    let heap = unsafe { &mut *HEAP.inner.get() };
-    let out = heap.phys.as_mut().map(f);
+    if PHYS.busy.swap(true, Ordering::Acquire) {
+        // Re-entrant use: refuse rather than alias the allocator.
+        cpu::irq_restore(was);
+        return None;
+    }
+    // SAFETY: the `busy` flag gives exclusive access on this single-core
+    // kernel; `PhysCell` is a distinct object from the heap free list.
+    let slot = unsafe { &mut *PHYS.inner.get() };
+    let out = slot.as_mut().map(f);
+    PHYS.busy.store(false, Ordering::Release);
     cpu::irq_restore(was);
     out
 }

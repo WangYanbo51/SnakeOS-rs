@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run SnakeOS-rs under QEMU: build the disk/ISO image, boot, probe, capture.
 
-Usage: run-qemu.py [--gui] [--timeout SEC] [--no-capture] [--qemu PATH]
+Usage: run-qemu.py [--gui] [--timeout SEC] [--stall-timeout SEC] [--no-capture] [--qemu PATH]
                    [--iso] [--usb-iso] [--hdd-iso] [--bios] [--keys] [--mouse]
                    [--interactive] [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
@@ -38,7 +38,10 @@ What it does
      ESP entry so it can be attached as a USB stick or hard disk,
   3. launches QEMU with COM1 logged to build/serial.log and a monitor on TCP
      for screendump/sendkey,
-  4. waits until the kernel prints its "entering demo loop" line (or timeout),
+  4. waits until the kernel reports kernel.ready=1 (or fails early on a
+     panic/FATAL, QEMU exit, or when the serial log stops making progress;
+     --timeout 0, the default, means a generous auto ceiling rather than a
+     tight fixed deadline),
   5. takes two screenshots (before/after simulated arrow keys), converts them
      to PNG and checks that the play-field pixels actually changed.
 
@@ -65,7 +68,10 @@ KERNEL_ELF = os.path.join(ROOT, "build", "target", "x86_64-unknown-none", "relea
 OVMF_DIR = os.path.join(ROOT, ".tools", "ovmf", "edk2-stable202611-r1-bin", "x64")
 DEFAULT_QEMU = os.path.join(ROOT, ".tools", "qemu", "mingw64", "bin", "qemu-system-x86_64.exe")
 BUILD = os.path.join(ROOT, "build")
-READY_MARK = b"entering demo loop"
+# Per-run artifacts (serial.log, report.json, screenshots, OVMF vars). The
+# default keeps the historical layout directly under build/; `--run-dir`
+# isolates concurrent runs (see check.ps1 -Parallel).
+RUN_DIR = BUILD
 MON_PORT = 45555
 
 
@@ -102,7 +108,30 @@ class Monitor:
             pass
 
 
+def image_is_fresh(img):
+    """True when `img` exists and is at least as new as loader + kernel."""
+    if not os.path.isfile(img):
+        return False
+    try:
+        img_m = os.path.getmtime(img)
+        return img_m >= max(os.path.getmtime(LOADER_EFI), os.path.getmtime(KERNEL_ELF))
+    except OSError:
+        return False
+
+
 def pack_image(iso=False):
+    """Stage and pack the boot image, reusing a fresh build when the loader
+    and kernel have not changed since it was produced."""
+    if iso:
+        img = os.path.join(BUILD, "SnakeOS.iso")
+        if image_is_fresh(img):
+            print(f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
+            return img
+    else:
+        img = os.path.join(BUILD, "esp.img")
+        if image_is_fresh(img):
+            print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
+            return img
     # Stage the two boot artifacts in place (overwrite); the staging directory
     # only ever holds these files, so no destructive wipe is needed.
     stage = os.path.join(BUILD, "esp")
@@ -110,7 +139,6 @@ def pack_image(iso=False):
     shutil.copyfile(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
     shutil.copyfile(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
     if iso:
-        img = os.path.join(BUILD, "SnakeOS.iso")
         info = mkiso.build_iso(stage, img)
         print(
             f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, "
@@ -119,9 +147,20 @@ def pack_image(iso=False):
             f"{info['esp_lba_512']} x 512 B)"
         )
         return img
-    img = os.path.join(BUILD, "esp.img")
     mkfat.build(stage, img)
+    print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB)")
     return img
+
+
+def prepare_images():
+    """Build both boot image variants once (called by check.ps1 before the
+    parallel chains so they never race on the same output files)."""
+    for path in (LOADER_EFI, KERNEL_ELF):
+        if not os.path.isfile(path):
+            sys.exit(f"missing build artifact: {path}\n(run `cargo build --release` first)")
+    os.makedirs(BUILD, exist_ok=True)
+    pack_image(iso=False)
+    pack_image(iso=True)
 
 
 def parse_reports(text):
@@ -159,7 +198,7 @@ def parse_reports(text):
 
 
 def write_summary(result):
-    path = os.path.join(BUILD, "report.json")
+    path = os.path.join(RUN_DIR, "report.json")
     with open(path, "w", encoding="utf-8") as f:
         import json
         json.dump(result, f, indent=2, sort_keys=True)
@@ -180,9 +219,16 @@ def screen_diff(a, b):
 
 
 def main():
+    global RUN_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--gui", action="store_true", help="show the QEMU window (needs a desktop)")
-    ap.add_argument("--timeout", type=float, default=40.0)
+    # 0 = auto: only a safety ceiling. The wait loop stops as soon as the
+    # kernel is ready, and a stalled serial log fails early, so a tight fixed
+    # deadline is neither needed nor wanted (parallel QEMU runs are slower).
+    ap.add_argument("--timeout", type=float, default=0.0,
+                    help="hard ceiling in seconds; 0 = auto (120s for --action, 300s otherwise)")
+    ap.add_argument("--stall-timeout", type=float, default=30.0,
+                    help="fail early when the serial log shows no progress for this many seconds; 0 disables")
     ap.add_argument("--mem", default="512M", help="guest RAM size passed to QEMU -m (e.g. 512M, 5G)")
     ap.add_argument("--qemu", default=DEFAULT_QEMU)
     ap.add_argument("--no-capture", action="store_true")
@@ -284,7 +330,28 @@ def main():
         help="attach a raw image as a SATA disk on the q35 AHCI controller "
              "(default build/sata.img, created as a 16 MiB MBR disk with a FAT32 data volume if missing/unformatted)",
     )
+    ap.add_argument(
+        "--run-dir",
+        default=None,
+        help="directory for per-run artifacts (serial.log, report.json, screenshots, OVMF vars); default build/",
+    )
+    ap.add_argument(
+        "--monitor-port",
+        type=int,
+        default=MON_PORT,
+        help=f"TCP port for the QEMU monitor (default {MON_PORT})",
+    )
+    ap.add_argument(
+        "--prepare-images",
+        action="store_true",
+        help="only build the boot images (esp.img + SnakeOS.iso, reusing fresh ones) and exit",
+    )
     args = ap.parse_args()
+    if args.prepare_images:
+        prepare_images()
+        return
+    RUN_DIR = os.path.abspath(args.run_dir) if args.run_dir else BUILD
+    os.makedirs(RUN_DIR, exist_ok=True)
     if args.nvme_disk:
         args.nvme = True
     if sum(bool(x) for x in (args.iso, args.usb_iso, args.hdd_iso)) > 1:
@@ -328,16 +395,19 @@ def main():
             sys.exit(f"missing build artifact: {path}\n(run `cargo build --release` first)")
     if not os.path.isfile(args.qemu):
         sys.exit(f"missing QEMU: {args.qemu}")
-    os.makedirs(BUILD, exist_ok=True)
+    os.makedirs(RUN_DIR, exist_ok=True)
 
     hybrid = args.usb_iso or args.hdd_iso
     img = pack_image(iso=args.iso or hybrid)
     if not args.iso and not hybrid:
-        print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB)")
+        pass  # pack_image already printed the image path
 
-    serial_log = os.path.join(BUILD, "serial.log")
-    if os.path.exists(serial_log):
-        os.remove(serial_log)
+    serial_log = os.path.join(RUN_DIR, "serial.log")
+    # Truncate in place instead of removing: the QEMU chardev overwrites the
+    # file anyway, and in-place truncation keeps the runner idempotent without
+    # issuing a filesystem delete for every scenario.
+    with open(serial_log, "wb"):
+        pass
 
     cmd = [
         args.qemu,
@@ -361,7 +431,7 @@ def main():
     else:
         vars_src = os.path.join(OVMF_DIR, "vars.fd")
         code_fd = os.path.join(OVMF_DIR, "code.fd")
-        vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
+        vars_fd = os.path.join(RUN_DIR, "OVMF_VARS.fd")
         shutil.copyfile(vars_src, vars_fd)
         print("[run] firmware: OVMF (UEFI boot)")
         cmd += [
@@ -370,7 +440,7 @@ def main():
         ]
     if args.usb_iso:
         print("[run] boot medium: USB mass storage on xhci.0 (hybrid ISO)")
-        cmd += ["-drive", f"id=usbiso,if=none,format=raw,file={img}"]
+        cmd += ["-drive", f"id=usbiso,if=none,format=raw,file={img},snapshot=on"]
     elif args.hdd_iso:
         # snapshot=on: the kernel's AHCI self-test writes the last sector
         # (the backup GPT header) and restores it; the overlay keeps the
@@ -388,7 +458,7 @@ def main():
         ]
     else:
         cmd += [
-            "-drive", f"id=esp,if=none,format=raw,file={img}",
+            "-drive", f"id=esp,if=none,format=raw,file={img},snapshot=on",
             "-device", "virtio-blk-pci,drive=esp,bootindex=0",
         ]
     cmd += [
@@ -399,7 +469,7 @@ def main():
         "-net", "none",
         "-chardev", f"file,id=com1,path={serial_log}",
         "-serial", "chardev:com1",
-        "-monitor", f"tcp:127.0.0.1:{MON_PORT},server,nowait",
+        "-monitor", f"tcp:127.0.0.1:{args.monitor_port},server,nowait",
     ]
     if not args.no_xhci:
         # xHCI controller; USB HID devices are only attached on request so the
@@ -459,11 +529,13 @@ def main():
     mouse_ok = True
     mon = None
     expected_source = "BIOS" if args.bios else "UEFI"
+    timeout = args.timeout if args.timeout > 0 else (120.0 if args.action else 300.0)
+    stall_timeout = args.stall_timeout
     if args.action:
         # ACPI shutdown/reset test: the kernel powers off or resets right after
         # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
         try:
-            rc = proc.wait(timeout=args.timeout)
+            rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             rc = None
             proc.kill()
@@ -490,50 +562,79 @@ def main():
         print("[run] FAILED: ACPI action test")
         sys.exit(1)
     try:
-        deadline = time.time() + args.timeout
+        started = time.time()
+        deadline = started + timeout
         ready_at = None
         saw_ready = False
-        while time.time() < deadline:
+        rep = {}
+        fatal = False
+        stalled = False
+        timed_out = False
+        last_size = -1
+        last_progress = started
+        while True:
+            now = time.time()
+            if now >= deadline:
+                timed_out = True
+                break
             if proc.poll() is not None:
                 print(f"[run] QEMU exited early with code {proc.returncode}")
                 break
             if os.path.exists(serial_log):
+                size = os.path.getsize(serial_log)
+                if size != last_size:
+                    last_size = size
+                    last_progress = now
                 data = open(serial_log, "rb").read().decode("utf-8", "replace")
                 rep, _, _ = parse_reports(data)
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
-                    ready_at = time.time()
+                    ready_at = now
                     ok = True
-                    print(f"[run] kernel reached demo loop after {args.timeout - (deadline - ready_at):.1f}s")
+                    print(f"[run] kernel reached demo loop after {ready_at - started:.1f}s")
                     break
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") != expected_source:
                     saw_ready = True
-            time.sleep(0.25)
+                # Fast-fail: a panic/fatal marker means the run will never
+                # reach the demo loop; stop waiting for the full timeout.
+                if "[kernel] FATAL:" in data or "!!! PANIC !!!" in data:
+                    fatal = True
+                    print("[run] kernel reported a fatal error; stopping early")
+                    break
+            # Fast-fail: a boot that stopped producing serial output (e.g. a
+            # deadlock) should not sit until the safety ceiling.
+            if stall_timeout > 0 and now - last_progress > stall_timeout:
+                stalled = True
+                print(f"[run] no serial output progress for {stall_timeout:.0f}s; stopping early")
+                break
+            time.sleep(0.05)
         if saw_ready and not ok:
             print(f"[run] kernel reached demo loop but reported boot.source={rep.get('boot.source')!r}, expected {expected_source!r}")
+        if fatal and not ok:
+            pass  # serial tail is printed below
 
         if ok:
             # The kernel stops on the boot-log console (Linux tty style) and
             # waits for Enter before entering the demo; send one through the
             # monitor, exactly like a user pressing Enter on a real machine.
-            mon = Monitor(MON_PORT)
+            mon = Monitor(args.monitor_port)
             if not args.console:
                 mon.cmd("sendkey ret")
-                time.sleep(0.4)
+                time.sleep(0.3)
             else:
                 print("[run] boot console left on screen (--console)")
 
         if ok and not args.no_capture:
-            time.sleep(1.5)
+            time.sleep(0.9)
             if mon is None:
-                mon = Monitor(MON_PORT)
-            ppm1 = os.path.join(BUILD, "screen-1.ppm")
+                mon = Monitor(args.monitor_port)
+            ppm1 = os.path.join(RUN_DIR, "screen-1.ppm")
             mon.cmd(f"screendump {ppm1}")
             for _ in range(40):
                 if os.path.exists(ppm1) and os.path.getsize(ppm1) > 1024:
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
             if os.path.exists(ppm1):
-                w, h = ppm2png.convert(ppm1, os.path.join(BUILD, "screen-1.png"))
+                w, h = ppm2png.convert(ppm1, os.path.join(RUN_DIR, "screen-1.png"))
                 print(f"[run] screen-1.png {w}x{h}")
             if args.keys:
                 # Drive the keyboard through the QEMU monitor (HMP sendkey is
@@ -541,7 +642,7 @@ def main():
                 # the kernel's serial log for the decoded key events.
                 for k in ("left", "up", "down", "right"):
                     mon.cmd(f"sendkey {k}")
-                    time.sleep(0.08)
+                    time.sleep(0.05)
                 wanted = ("Left", "Up", "Down", "Right")
                 key_events = []
                 key_deadline = time.time() + 3.0
@@ -551,7 +652,7 @@ def main():
                     pressed_keys = {e["key"] for e in key_events if e["state"] == "down"}
                     if all(k in pressed_keys for k in wanted):
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 time.sleep(0.2)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
                 _, key_events, _ = parse_reports(log_now)
@@ -569,14 +670,14 @@ def main():
                 if missing:
                     keys_ok = False
                     print(f"[run] keys NOT decoded: {missing}")
-                ppm2 = os.path.join(BUILD, "screen-2.ppm")
+                ppm2 = os.path.join(RUN_DIR, "screen-2.ppm")
                 mon.cmd(f"screendump {ppm2}")
                 for _ in range(40):
                     if os.path.exists(ppm2) and os.path.getsize(ppm2) > 1024:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 if os.path.exists(ppm2):
-                    ppm2png.convert(ppm2, os.path.join(BUILD, "screen-2.png"))
+                    ppm2png.convert(ppm2, os.path.join(RUN_DIR, "screen-2.png"))
                     w2, h2, changed = screen_diff(ppm1, ppm2)
                     result["screen_diff"] = changed
                     print(f"[run] screen-2.png {w2}x{h2}, pixels changed between shots: {changed}")
@@ -586,7 +687,7 @@ def main():
                 # decoded input.mouse reports and that the cursor pixels moved.
                 for dx, dy in ((40, 25), (35, 30), (-15, 20), (25, 20)):
                     mon.cmd(f"mouse_move {dx} {dy}")
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 mon.cmd("mouse_button 1")
                 time.sleep(0.15)
                 mon.cmd("mouse_button 0")
@@ -599,7 +700,7 @@ def main():
                     clicked = any(e["buttons"] != "0x0" for e in mouse_events)
                     if moved and clicked:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 time.sleep(0.2)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
                 _, _, mouse_events = parse_reports(log_now)
@@ -614,15 +715,15 @@ def main():
                 if not (moved and clicked):
                     mouse_ok = False
                     print(f"[run] mouse NOT decoded: moved={moved} clicked={clicked}")
-                ppm3 = os.path.join(BUILD, "screen-3.ppm")
+                ppm3 = os.path.join(RUN_DIR, "screen-3.ppm")
                 mon.cmd(f"screendump {ppm3}")
                 for _ in range(40):
                     if os.path.exists(ppm3) and os.path.getsize(ppm3) > 1024:
                         break
-                    time.sleep(0.1)
-                base_ppm = os.path.join(BUILD, "screen-2.ppm") if args.keys else ppm1
+                    time.sleep(0.05)
+                base_ppm = os.path.join(RUN_DIR, "screen-2.ppm") if args.keys else ppm1
                 if os.path.exists(ppm3) and os.path.exists(base_ppm):
-                    ppm2png.convert(ppm3, os.path.join(BUILD, "screen-3.png"))
+                    ppm2png.convert(ppm3, os.path.join(RUN_DIR, "screen-3.png"))
                     w3, h3, mchanged = screen_diff(base_ppm, ppm3)
                     result["mouse_diff"] = mchanged
                     print(f"[run] screen-3.png {w3}x{h3}, mouse pixels changed: {mchanged}")
@@ -673,7 +774,12 @@ def main():
     result["mouse_ok"] = bool(mouse_ok)
     write_summary(result)
     if not ok:
-        print("[run] FAILED: kernel did not reach the demo loop")
+        if stalled:
+            print(f"[run] FAILED: kernel did not reach the demo loop (no serial output progress for {stall_timeout:.0f}s)")
+        elif timed_out:
+            print(f"[run] FAILED: kernel did not reach the demo loop within the {timeout:.0f}s safety ceiling")
+        else:
+            print("[run] FAILED: kernel did not reach the demo loop")
         sys.exit(1)
     if not keys_ok:
         print("[run] FAILED: keyboard events were not decoded by the kernel")

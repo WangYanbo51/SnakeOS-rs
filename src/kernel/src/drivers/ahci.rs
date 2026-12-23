@@ -685,31 +685,31 @@ pub fn init() -> Result<()> {
 /// Read/write/flush round-trip on the last LBA, restoring the original sector
 /// afterwards so the disk content is unchanged.
 #[cfg(feature = "selftest")]
-fn selftest(index: usize) -> Result<()> {
+fn selftest(id: block::DeviceId) -> Result<()> {
     use alloc::vec;
-    let (name, bs, blocks) = block::info(index)
+    let (name, bs, blocks) = block::info(id)
         .ok_or(Error::missing("ahci selftest: device not registered"))?;
     if bs < block::SECTOR_SIZE || blocks < 4 {
         return Err(Error::corrupt("ahci selftest: disk too small"));
     }
     let last = blocks - 1;
     let mut orig = vec![0u8; bs];
-    block::read_blocks(index, last, &mut orig)?;
+    block::read_blocks(id, last, &mut orig)?;
     let mut pattern = vec![0u8; bs];
     for (i, b) in pattern.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(31) ^ 0x5A;
     }
-    block::write_blocks(index, last, &pattern)?;
+    block::write_blocks(id, last, &pattern)?;
     let mut back = vec![0u8; bs];
-    block::read_blocks(index, last, &mut back)?;
+    block::read_blocks(id, last, &mut back)?;
     if back != pattern {
         return Err(Error::corrupt("ahci selftest: readback mismatch after write"));
     }
-    block::flush(index)?;
-    block::write_blocks(index, last, &orig)?;
-    block::flush(index)?;
+    block::flush(id)?;
+    block::write_blocks(id, last, &orig)?;
+    block::flush(id)?;
     let mut restored = vec![0u8; bs];
-    block::read_blocks(index, last, &mut restored)?;
+    block::read_blocks(id, last, &mut restored)?;
     if restored != orig {
         return Err(Error::corrupt("ahci selftest: restore failed"));
     }

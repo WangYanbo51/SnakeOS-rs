@@ -3,28 +3,26 @@ param(
     [switch]$Keys,
     [switch]$Iso,
     [switch]$Bios,
-    [double]$Timeout = 45
+    # 0 = auto (generous safety ceiling; exits as soon as the kernel is ready)
+    [double]$Timeout = 0
 )
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 # Build loader + kernel and boot them under QEMU (OVMF/UEFI by default, SeaBIOS with -Bios).
-# Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-Timeout 45]
+# Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-Timeout 0]
+#   -Timeout 0 (default) uses a generous auto ceiling and exits as soon as the
+#   kernel is ready; pass a positive number only to force a hard cap.
 $root = Split-Path -Parent $PSScriptRoot
 $env:RUSTUP_HOME = Join-Path $root ".tools\toolchain\rustup"
 $env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
 $cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
 
 # The helper scripts only need the Python standard library; any Python 3 works.
-$pyExe = $null
-$pyArgs = @()
-foreach ($cand in @("py", "python")) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) { $pyExe = $cmd.Source; if ($cand -eq "py") { $pyArgs = @("-3.15") }; break }
-}
-if (-not $pyExe) {
-    $fallback = "C:\Users\WYB51\AppData\Local\Python\pythoncore-3.15-64\python.exe"
-    if (Test-Path $fallback) { $pyExe = $fallback }
-}
-if (-not $pyExe) { Write-Error "Python 3 not found in PATH"; exit 1 }
+. (Join-Path $PSScriptRoot "common.ps1")
+$py = Find-Python
+if (-not $py) { Write-Error "Python 3 not found (set PYTHON or add it to PATH)"; exit 1 }
+$pyExe = $py.Exe
+$pyArgs = $py.Args
+if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
 
 Push-Location $root
 try {

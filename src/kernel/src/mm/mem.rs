@@ -271,6 +271,27 @@ fn scan_single_rotating(region: &Region) -> Option<usize> {
     None
 }
 
+/// Longest run of consecutive free pages in `region` (boot-time diagnostic:
+/// shows whether a large contiguous allocation such as a 4K back buffer can
+/// succeed).
+fn largest_free_run(region: &Region) -> usize {
+    let mut best = 0usize;
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < region.total_pages {
+        if is_used(region, i) {
+            run = 0;
+        } else {
+            run += 1;
+            if run > best {
+                best = run;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
 pub struct PhysAllocator {
     regions: [Region; MAX_REGIONS],
     count: usize,
@@ -284,8 +305,15 @@ pub struct PhysAllocator {
 /// Result of walking the memory map once, for diagnostics.
 pub struct MapSummary {
     pub descriptors: usize,
+    /// Bytes of conventional memory that actually became allocator regions.
     pub conventional_bytes: u64,
     pub loader_bytes: u64,
+    /// Conventional ranges dropped because the region table was full or their
+    /// bitmap metadata could not be placed (never silently ignored).
+    pub dropped_regions: usize,
+    pub dropped_bytes: u64,
+    /// Largest contiguous free run at boot (before any kernel allocation).
+    pub largest_free_bytes: u64,
 }
 
 /// Snapshot of allocator state for logging / the status screen.
@@ -330,9 +358,10 @@ impl PhysAllocator {
     pub fn init(mm: &MemoryMapInfo) -> (Self, MapSummary) {
         let mut ranges = [(0u64, 0u64); MAX_REGIONS];
         let mut count = 0usize;
-        let mut conventional_bytes = 0u64;
         let mut loader_bytes = 0u64;
         let mut descriptors = 0usize;
+        let mut dropped_regions = 0usize;
+        let mut dropped_bytes = 0u64;
 
         // SAFETY: `mm` comes from the loader and points at the live map
         // buffer, which is LoaderData memory that stays mapped.
@@ -349,10 +378,29 @@ impl PhysAllocator {
                     if end <= start {
                         continue;
                     }
-                    conventional_bytes += end - start;
+                    // Merge with any overlapping/adjacent range already
+                    // recorded, so mergeable descriptors never consume two
+                    // slots and the table only fills with truly disjoint runs.
+                    let mut new_start = start;
+                    let mut new_end = end;
+                    let mut i = 0;
+                    while i < count {
+                        let (s, e) = ranges[i];
+                        if new_start <= e && s <= new_end {
+                            new_start = new_start.min(s);
+                            new_end = new_end.max(e);
+                            count -= 1;
+                            ranges[i] = ranges[count];
+                            continue;
+                        }
+                        i += 1;
+                    }
                     if count < MAX_REGIONS {
-                        ranges[count] = (start, end);
+                        ranges[count] = (new_start, new_end);
                         count += 1;
+                    } else {
+                        dropped_regions += 1;
+                        dropped_bytes += new_end - new_start;
                     }
                 }
                 boot_abi::EFI_LOADER_CODE | boot_abi::EFI_LOADER_DATA => {
@@ -372,7 +420,8 @@ impl PhysAllocator {
             }
         }
 
-        // Merge adjacent/overlapping ranges into Region entries.
+        // Merge adjacent/overlapping ranges into Region entries (ranges were
+        // already merged on insert; this also covers equal starts).
         let mut regions = [Region::EMPTY; MAX_REGIONS];
         let mut merged = 0usize;
         for i in 0..count {
@@ -388,10 +437,17 @@ impl PhysAllocator {
             }
         }
 
-        let summary = MapSummary {
+        let conventional_bytes: u64 = (0..merged)
+            .map(|i| regions[i].end - regions[i].start)
+            .sum();
+
+        let mut summary = MapSummary {
             descriptors,
             conventional_bytes,
             loader_bytes,
+            dropped_regions,
+            dropped_bytes,
+            largest_free_bytes: 0,
         };
         if merged == 0 {
             return (
@@ -409,52 +465,68 @@ impl PhysAllocator {
         }
 
         // Place one bitmap per region using a tiny internal bump cursor over
-        // the merged conventional ranges (before any public allocation).
+        // the merged conventional ranges (before any public allocation). A
+        // region whose metadata cannot be placed is dropped and accounted for
+        // instead of failing the whole allocator.
         let mut meta_addrs = [0u64; MAX_REGIONS];
         let mut meta_pages = [0usize; MAX_REGIONS];
         let mut meta_region = 0usize;
         let mut meta_next = regions[0].start;
-        let mut placed_all = true;
+        let mut kept = 0usize;
 
         for i in 0..merged {
-            let total_pages = ((regions[i].end - regions[i].start) / PAGE_SIZE) as usize;
+            let start = regions[i].start;
+            let end = regions[i].end;
+            let total_pages = ((end - start) / PAGE_SIZE) as usize;
             let words = (total_pages + 63) / 64;
             let bytes = words * 8;
             let pages = (bytes + PAGE_SIZE as usize - 1) / PAGE_SIZE as usize;
             let need = pages as u64 * PAGE_SIZE;
 
             let mut placed = None;
-            while meta_region < merged {
-                let rs = regions[meta_region].start;
-                let re = regions[meta_region].end;
-                let cur = meta_next.max(rs);
-                if let Some(end) = cur.checked_add(need) {
-                    if end <= re {
-                        placed = Some(cur);
-                        meta_next = end;
+            let mut scan_region = meta_region;
+            let mut scan_next = meta_next;
+            while scan_region < merged {
+                let rs = regions[scan_region].start;
+                let re = regions[scan_region].end;
+                let cur = scan_next.max(rs);
+                if let Some(e) = cur.checked_add(need) {
+                    if e <= re {
+                        placed = Some((cur, e));
                         break;
                     }
                 }
-                meta_region += 1;
-                if meta_region < merged {
-                    meta_next = regions[meta_region].start;
+                scan_region += 1;
+                if scan_region < merged {
+                    scan_next = regions[scan_region].start;
                 }
             }
 
-            let Some(addr) = placed else {
-                placed_all = false;
-                break;
+            let Some((addr, meta_end)) = placed else {
+                dropped_regions += 1;
+                dropped_bytes += end - start;
+                continue;
             };
-            meta_addrs[i] = addr;
-            meta_pages[i] = pages;
-            regions[i].bitmap = phys_to_virt(addr) as *mut u64;
-            regions[i].words = words;
-            regions[i].total_pages = total_pages;
-            regions[i].free_pages = total_pages;
+            meta_region = scan_region;
+            meta_next = meta_end;
+            let r = &mut regions[kept];
+            r.start = start;
+            r.end = end;
+            r.bitmap = phys_to_virt(addr) as *mut u64;
+            r.words = words;
+            r.total_pages = total_pages;
+            r.free_pages = total_pages;
+            meta_addrs[kept] = addr;
+            meta_pages[kept] = pages;
+            kept += 1;
         }
-
-        if !placed_all {
-            // Metadata itself did not fit: fail safe with zero usable regions.
+        let merged = kept;
+        summary.dropped_regions = dropped_regions;
+        summary.dropped_bytes = dropped_bytes;
+        summary.conventional_bytes = (0..merged)
+            .map(|i| regions[i].end - regions[i].start)
+            .sum();
+        if merged == 0 {
             return (
                 Self {
                     regions: [Region::EMPTY; MAX_REGIONS],
@@ -508,6 +580,7 @@ impl PhysAllocator {
         let mut low_pages = 0usize;
         let mut high_pages = 0usize;
         let mut max_phys_end = 0u64;
+        let mut largest_free = 0usize;
         for i in 0..merged {
             let r = &regions[i];
             total_pages += r.total_pages;
@@ -523,7 +596,12 @@ impl PhysAllocator {
                 let hs = r.start.max(HIGH_MEM_BASE);
                 high_pages += ((r.end - hs) / PAGE_SIZE) as usize;
             }
+            let run = largest_free_run(r);
+            if run > largest_free {
+                largest_free = run;
+            }
         }
+        summary.largest_free_bytes = largest_free as u64 * PAGE_SIZE;
 
         let alloc = Self {
             regions,
@@ -537,8 +615,10 @@ impl PhysAllocator {
         (alloc, summary)
     }
 
-    /// Allocate `pages` contiguous pages (not zeroed). Prefers low regions
-    /// and uses a rotating hint for single-page requests.
+    /// Allocate `pages` contiguous pages (not zeroed: the caller must not
+    /// assume any initial contents; use [`allocate_zeroed`](Self::allocate_zeroed)
+    /// when deterministic zeroed memory is required). Prefers low regions and
+    /// uses a rotating hint for single-page requests.
     pub fn allocate(&mut self, pages: usize) -> Option<u64> {
         if pages == 0 {
             return None;
@@ -563,6 +643,23 @@ impl PhysAllocator {
             }
         }
         None
+    }
+
+    /// Allocate `pages` contiguous pages and zero them. Used where the
+    /// contents must be deterministic without a separate caller-side clear
+    /// (heap segments, framebuffer back buffer).
+    pub fn allocate_zeroed(&mut self, pages: usize) -> Option<u64> {
+        let addr = self.allocate(pages)?;
+        // SAFETY: freshly allocated pages are mapped through the direct map
+        // and owned by the caller until returned.
+        unsafe {
+            core::ptr::write_bytes(
+                phys_to_virt(addr) as *mut u8,
+                0,
+                pages * PAGE_SIZE as usize,
+            );
+        }
+        Some(addr)
     }
 
     /// Allocate `pages` contiguous pages whose end stays below `max_end`.

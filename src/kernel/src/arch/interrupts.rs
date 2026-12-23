@@ -492,14 +492,14 @@ fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
     // ISA IRQ12 (PS/2 mouse) -> GSI12 -> vector 34. With PS/2 disabled neither
     // line is routed, so the IOAPIC entries stay masked.
     let (gsi, gsi_mouse) = if ps2 {
-        let gsi = match apic::route_isa_irq(1, VECTOR_KEYBOARD as u8) {
+        let gsi = match apic::route_isa_irq(acpi, 1, VECTOR_KEYBOARD as u8) {
             Ok(gsi) => gsi,
             Err(e) => {
                 apic::shutdown();
                 return Err(e);
             }
         };
-        let gsi_mouse = match apic::route_isa_irq(12, VECTOR_MOUSE as u8) {
+        let gsi_mouse = match apic::route_isa_irq(acpi, 12, VECTOR_MOUSE as u8) {
             Ok(gsi) => gsi,
             Err(e) => {
                 apic::shutdown();
@@ -510,7 +510,7 @@ fn try_init_apic(acpi: &AcpiInfo, ps2: bool) -> Result<()> {
     } else {
         (None, None)
     };
-    let timer = match apic::start_periodic_timer(TICK_HZ) {
+    let timer = match apic::start_periodic_timer(acpi, TICK_HZ) {
         Ok(t) => t,
         Err(e) => {
             apic::shutdown();

@@ -5,6 +5,8 @@ members = ["src/boot-abi", "src/loader", "src/kernel", "src/demo"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# Minimum compiler enforced by cargo; rust-toolchain.toml pins the exact build.
+rust-version = "1.100"
 
 [profile.release]
 opt-level = 2

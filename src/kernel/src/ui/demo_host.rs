@@ -9,10 +9,13 @@
 
 use boot_abi::{BootConfig, PixelFormat};
 
-use snake_demo::{AbsPointerInfo, Canvas, Event, Host, KeyInfo, MouseInfo, Snapshot};
+use snake_demo::{
+    AbsPointerInfo, BootInfo, Canvas, Event, HeapInfo, Host, KeyInfo, MemInfo, MouseInfo,
+    PlatformInfo, Snapshot, StorageHost, StorageInfo, SyncInfo, ThreadInfo, VideoInfo,
+};
 
 use crate::ui::console;
-use crate::ui::gfx::Gfx;
+use crate::ui::gfx;
 use crate::input;
 use crate::arch::interrupts;
 use crate::drivers::device;
@@ -28,33 +31,38 @@ pub struct Info {
     pub back_buffer_addr: u64,
 }
 
-impl Canvas for Gfx {
+/// Canvas proxy forwarding to the single installed `Gfx` surface through
+/// `ui::gfx::with_gfx`. It holds no pointer, so the demo host and the console
+/// never alias one `&mut Gfx`.
+struct GfxProxy;
+
+impl Canvas for GfxProxy {
     fn width(&self) -> usize {
-        Gfx::width(self)
+        gfx::with_gfx(|g| g.width()).unwrap_or(0)
     }
 
     fn height(&self) -> usize {
-        Gfx::height(self)
+        gfx::with_gfx(|g| g.height()).unwrap_or(0)
     }
 
     fn clear(&mut self, rgb: u32) {
-        Gfx::clear(self, rgb);
+        gfx::with_gfx(|g| g.clear(rgb));
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
-        Gfx::fill_rect(self, x, y, w, h, rgb);
+        gfx::with_gfx(|g| g.fill_rect(x, y, w, h, rgb));
     }
 
     fn frame_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, rgb: u32) {
-        Gfx::frame_rect(self, x, y, w, h, t, rgb);
+        gfx::with_gfx(|g| g.frame_rect(x, y, w, h, t, rgb));
     }
 
     fn draw_text(&mut self, x: usize, y: usize, scale: usize, rgb: u32, text: &str) {
-        Gfx::draw_text(self, x, y, scale, rgb, text);
+        gfx::with_gfx(|g| g.draw_text(x, y, scale, rgb, text));
     }
 
     fn present(&mut self) {
-        Gfx::present(self);
+        gfx::with_gfx(|g| g.present());
     }
 }
 
@@ -80,7 +88,8 @@ impl Canvas for NullCanvas {
 }
 
 pub struct KernelHost<'a> {
-    gfx: &'a mut Gfx,
+    /// Forwarding canvas over the installed `Gfx` surface.
+    gfx: GfxProxy,
     cfg: &'a BootConfig,
     info: &'a Info,
     /// True while the boot log console is shown on top of the demo (F1).
@@ -98,13 +107,11 @@ pub struct KernelHost<'a> {
 }
 
 impl<'a> KernelHost<'a> {
-    pub fn new(gfx: &'a mut Gfx, cfg: &'a BootConfig, info: &'a Info) -> Self {
-        let null = NullCanvas {
-            w: gfx.width(),
-            h: gfx.height(),
-        };
+    pub fn new(cfg: &'a BootConfig, info: &'a Info) -> Self {
+        let (w, h) = gfx::with_gfx(|g| (g.width(), g.height())).unwrap_or((0, 0));
+        let null = NullCanvas { w, h };
         Self {
-            gfx,
+            gfx: GfxProxy,
             cfg,
             info,
             console_on: false,
@@ -132,7 +139,7 @@ impl Host for KernelHost<'_> {
         if self.console_on {
             &mut self.null
         } else {
-            self.gfx
+            &mut self.gfx
         }
     }
 
@@ -150,10 +157,12 @@ impl Host for KernelHost<'_> {
         let blk_devices = block::count();
         let (mut blk_name, mut blk_blocks, mut blk_block_size) = ("-", 0u64, 0usize);
         if blk_devices > 0 {
-            if let Some((name, block_size, num_blocks)) = block::info(0) {
-                blk_name = name;
-                blk_blocks = num_blocks;
-                blk_block_size = block_size;
+            if let Some(id) = block::id_at(0) {
+                if let Some((name, block_size, num_blocks)) = block::info(id) {
+                    blk_name = name;
+                    blk_blocks = num_blocks;
+                    blk_block_size = block_size;
+                }
             }
         }
         let (fs_mounted, fs_device, fs_label, fs_cluster_bytes, fs_clusters, fs_free_clusters) =
@@ -161,62 +170,78 @@ impl Host for KernelHost<'_> {
                 Some(i) => (
                     true,
                     i.device,
-                    i.label,
+                    snake_demo::FsLabel::from_bytes(i.label.as_str().as_bytes()),
                     i.cluster_bytes,
                     i.clusters,
                     i.free_clusters,
                 ),
-                None => (false, "-", "-", 0, 0, 0),
+                None => (false, "-", snake_demo::FsLabel::EMPTY, 0, 0, 0),
             };
         Snapshot {
-            boot_subtitle: match self.cfg.boot_source {
-                boot_abi::BOOT_SOURCE_BIOS => "BIOS boot / Rust kernel",
-                _ => "UEFI boot / Rust kernel",
+            boot: BootInfo {
+                subtitle: match self.cfg.boot_source {
+                    boot_abi::BOOT_SOURCE_BIOS => "BIOS boot / Rust kernel",
+                    _ => "UEFI boot / Rust kernel",
+                },
+                kernel_base: self.cfg.kernel_base,
+                kernel_entry: self.cfg.kernel_entry,
+                abi_version: self.cfg.version,
             },
-            kernel_base: self.cfg.kernel_base,
-            kernel_entry: self.cfg.kernel_entry,
-            abi_version: self.cfg.version,
-            video_width: video.width,
-            video_height: video.height,
-            video_stride: video.stride,
-            video_format: fmt,
-            video_fb: video.framebuffer,
-            descriptors: self.info.descriptors,
-            conventional_bytes: self.info.conventional_bytes,
-            back_buffer_kib: self.info.back_buffer_kib,
-            back_buffer_addr: self.info.back_buffer_addr,
-            heap_used_kib: (hs.used_bytes >> 10) as u64,
-            heap_total_kib: (hs.total_bytes >> 10) as u64,
-            heap_allocs: hs.alloc_count,
-            heap_segments: hs.segments,
-            threads_live: ts.live,
-            threads_spawned: ts.spawned,
-            threads_exited: ts.exited,
-            switches: ts.switches,
-            stack_kib: (ts.stack_bytes_live >> 10) as u64,
-            sync_spin_locks: ss.spin_locks,
-            sync_mutex_locks: ss.mutex_locks,
-            sync_sem_acquires: ss.sem_acquires,
-            sync_comp_waits: ss.comp_waits,
-            acpi_rsdp: self.cfg.acpi_rsdp,
-            irq_desc,
-            dev_total: ds.total,
-            dev_mmio: ds.mmio_regions,
-            dev_io: ds.io_regions,
-            dev_bound: ds.bound,
-            vectors_in_use: ds.vectors_in_use,
-            dma_buffers: dma::live_buffers(),
-            ticks: time::ticks(),
-            blk_devices,
-            blk_name,
-            blk_blocks,
-            blk_block_size,
-            fs_mounted,
-            fs_device,
-            fs_label,
-            fs_cluster_bytes,
-            fs_clusters,
-            fs_free_clusters,
+            video: VideoInfo {
+                width: video.width,
+                height: video.height,
+                stride: video.stride,
+                format: fmt,
+                fb: video.framebuffer,
+            },
+            mem: MemInfo {
+                descriptors: self.info.descriptors,
+                conventional_bytes: self.info.conventional_bytes,
+                back_buffer_kib: self.info.back_buffer_kib,
+                back_buffer_addr: self.info.back_buffer_addr,
+            },
+            heap: HeapInfo {
+                used_kib: (hs.used_bytes >> 10) as u64,
+                total_kib: (hs.total_bytes >> 10) as u64,
+                allocs: hs.alloc_count,
+                segments: hs.segments,
+            },
+            threads: ThreadInfo {
+                live: ts.live,
+                spawned: ts.spawned,
+                exited: ts.exited,
+                switches: ts.switches,
+                stack_kib: (ts.stack_bytes_live >> 10) as u64,
+            },
+            sync: SyncInfo {
+                spin_locks: ss.spin_locks,
+                mutex_locks: ss.mutex_locks,
+                sem_acquires: ss.sem_acquires,
+                comp_waits: ss.comp_waits,
+            },
+            platform: PlatformInfo {
+                acpi_rsdp: self.cfg.acpi_rsdp,
+                irq_desc,
+                dev_total: ds.total,
+                dev_mmio: ds.mmio_regions,
+                dev_io: ds.io_regions,
+                dev_bound: ds.bound,
+                vectors_in_use: ds.vectors_in_use,
+                dma_buffers: dma::live_buffers(),
+                ticks: time::ticks(),
+            },
+            storage: StorageInfo {
+                blk_devices,
+                blk_name,
+                blk_blocks,
+                blk_block_size,
+                fs_mounted,
+                fs_device,
+                fs_label,
+                fs_cluster_bytes,
+                fs_clusters,
+                fs_free_clusters,
+            },
         }
     }
 
@@ -235,6 +260,7 @@ impl Host for KernelHost<'_> {
                     // delivered) plus one xHCI event-ring drain.
                     input::poll_ps2();
                     crate::drivers::poll();
+                    #[cfg(feature = "selftest")]
                     crate::diag::poll();
                     match input::pop() {
                         Some(ev) => ev,
@@ -256,12 +282,14 @@ impl Host for KernelHost<'_> {
         Some(match ev {
             input::InputEvent::Key(k) => Event::Key(KeyInfo {
                 key: match k.key {
-                    input::Key::Up => snake_demo::Key::Up,
-                    input::Key::Down => snake_demo::Key::Down,
-                    input::Key::Left => snake_demo::Key::Left,
-                    input::Key::Right => snake_demo::Key::Right,
-                    // Enter/F1 are consumed above; they never reach the demo.
-                    input::Key::Enter | input::Key::F1 => return None,
+                    // Arrows and the classic WASD aliases both drive the demo.
+                    input::Key::Up | input::Key::W => snake_demo::Key::Up,
+                    input::Key::Down | input::Key::S => snake_demo::Key::Down,
+                    input::Key::Left | input::Key::A => snake_demo::Key::Left,
+                    input::Key::Right | input::Key::D => snake_demo::Key::Right,
+                    // Enter/F1 are consumed above; all other keys are not
+                    // part of the demo's input model yet.
+                    _ => return None,
                 },
                 pressed: k.pressed,
                 source: k.source.as_str(),
@@ -362,6 +390,9 @@ impl Host for KernelHost<'_> {
         crate::report!("timer.alive", "{}", ticks);
     }
 
+}
+
+impl StorageHost for KernelHost<'_> {
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Option<usize> {
         runtime::read_file(path, buf).ok()
     }

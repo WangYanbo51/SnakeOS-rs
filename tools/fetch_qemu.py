@@ -11,6 +11,7 @@ from the TUNA mirror into a cache directory, and unpacks into
 
 Usage: fetch_qemu.py <cache_dir> <mingw64.db> <seed_qemu_pkg.tar.zst>
 """
+import hashlib
 import io
 import os
 import re
@@ -58,10 +59,19 @@ def load_db(path):
         name = (info.get("NAME") or [m.name.split("/")[0]])[0]
         pkgs[name] = {
             "filename": (info.get("FILENAME") or [""])[0],
+            "sha256": (info.get("SHA256SUM") or [""])[0].strip().lower(),
             "depends": info.get("DEPENDS", []),
             "provides": info.get("PROVIDES", []),
         }
     return pkgs
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def norm(dep):
@@ -86,21 +96,29 @@ def resolve(dep):
     return by_short.get(short) or provides.get(short)
 
 
-def download(fname):
+def download(fname, expected_sha256=""):
     path = os.path.join(cache_dir, fname)
     if os.path.exists(path) and os.path.getsize(path) > 1000:
-        return path
+        if not expected_sha256 or sha256_file(path) == expected_sha256:
+            return path
+        print(f"  cached {fname} failed SHA-256 check, re-downloading", flush=True)
     url = MIRROR + fname
     tmp = path + ".part"
     for _ in range(3):
         try:
             urllib.request.urlretrieve(url, tmp)
-            if os.path.getsize(tmp) > 1000:
-                os.replace(tmp, path)
-                return path
+            if os.path.getsize(tmp) <= 1000:
+                continue
+            if expected_sha256:
+                got = sha256_file(tmp)
+                if got != expected_sha256:
+                    print(f"  {fname}: SHA-256 mismatch (got {got}, want {expected_sha256})", flush=True)
+                    continue
+            os.replace(tmp, path)
+            return path
         except Exception as e:  # noqa: BLE001
             print("  retry", fname, e, flush=True)
-    raise RuntimeError("cannot download " + fname)
+    raise RuntimeError("cannot download or verify " + fname)
 
 
 def open_pkg(path):
@@ -123,6 +141,7 @@ seed_tf = open_pkg(seed_path)
 seed_pk = parse_key_values(seed_tf.extractfile(".PKGINFO").read().decode("utf-8", "replace"))
 seed_deps = seed_pk.get("depend", [])
 
+print(f"[qemu] seed sha256: {sha256_file(seed_path)}  ({os.path.basename(seed_path)})", flush=True)
 if os.path.isdir(DEST):
     shutil.rmtree(DEST)
 extract(seed_path, only_dlls=False)
@@ -147,7 +166,9 @@ while queue:
     if not fname:
         failed.append(dep)
         continue
-    path = download(fname)
+    path = download(fname, info.get("sha256", ""))
+    if not info.get("sha256"):
+        print(f"  warning: {name} has no SHA256SUM in the repository index", flush=True)
     extract(path, only_dlls=True)
     count += 1
     total += os.path.getsize(path)

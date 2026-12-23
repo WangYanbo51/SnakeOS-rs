@@ -64,35 +64,95 @@ pub enum Event {
     PointerAbs(AbsPointerInfo),
 }
 
-/// Read-only facts the host provides each frame (kernel stats today, a
-/// syscall-provided diagnostics snapshot later).
-pub struct Snapshot {
-    pub boot_subtitle: &'static str,
+/// Fixed-capacity volume label carried in a [`Snapshot`] by value, so the
+/// host never has to leak a `&'static str` for a disk-provided label.
+#[derive(Clone, Copy)]
+pub struct FsLabel {
+    bytes: [u8; 11],
+    len: u8,
+}
+
+impl FsLabel {
+    pub const EMPTY: Self = Self {
+        bytes: [0; 11],
+        len: 0,
+    };
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut out = Self::EMPTY;
+        for &b in bytes {
+            if (out.len as usize) >= out.bytes.len() {
+                break;
+            }
+            out.bytes[out.len as usize] = if (0x20..0x7F).contains(&b) { b } else { b'?' };
+            out.len += 1;
+        }
+        out
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl fmt::Display for FsLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Boot handoff facts.
+pub struct BootInfo {
+    pub subtitle: &'static str,
     pub kernel_base: u64,
     pub kernel_entry: u64,
     pub abi_version: u32,
-    pub video_width: u32,
-    pub video_height: u32,
-    pub video_stride: u32,
-    pub video_format: &'static str,
-    pub video_fb: u64,
+}
+
+/// Video mode and framebuffer address.
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: &'static str,
+    pub fb: u64,
+}
+
+/// Physical memory and back-buffer allocation facts.
+pub struct MemInfo {
     pub descriptors: usize,
     pub conventional_bytes: u64,
     pub back_buffer_kib: u64,
     pub back_buffer_addr: u64,
-    pub heap_used_kib: u64,
-    pub heap_total_kib: u64,
-    pub heap_allocs: usize,
-    pub heap_segments: usize,
-    pub threads_live: usize,
-    pub threads_spawned: u64,
-    pub threads_exited: u64,
+}
+
+/// Kernel heap statistics.
+pub struct HeapInfo {
+    pub used_kib: u64,
+    pub total_kib: u64,
+    pub allocs: usize,
+    pub segments: usize,
+}
+
+/// Scheduler statistics.
+pub struct ThreadInfo {
+    pub live: usize,
+    pub spawned: u64,
+    pub exited: u64,
     pub switches: u64,
     pub stack_kib: u64,
-    pub sync_spin_locks: u64,
-    pub sync_mutex_locks: u64,
-    pub sync_sem_acquires: u64,
-    pub sync_comp_waits: u64,
+}
+
+/// Synchronization primitive statistics.
+pub struct SyncInfo {
+    pub spin_locks: u64,
+    pub mutex_locks: u64,
+    pub sem_acquires: u64,
+    pub comp_waits: u64,
+}
+
+/// Platform / device model facts.
+pub struct PlatformInfo {
     pub acpi_rsdp: u64,
     pub irq_desc: &'static str,
     pub dev_total: usize,
@@ -102,16 +162,33 @@ pub struct Snapshot {
     pub vectors_in_use: u32,
     pub dma_buffers: usize,
     pub ticks: u64,
+}
+
+/// Block device and mounted filesystem facts.
+pub struct StorageInfo {
     pub blk_devices: usize,
     pub blk_name: &'static str,
     pub blk_blocks: u64,
     pub blk_block_size: usize,
     pub fs_mounted: bool,
     pub fs_device: &'static str,
-    pub fs_label: &'static str,
+    pub fs_label: FsLabel,
     pub fs_cluster_bytes: u32,
     pub fs_clusters: u32,
     pub fs_free_clusters: u32,
+}
+
+/// Read-only facts the host provides each frame (kernel stats today, a
+/// syscall-provided diagnostics snapshot later), grouped by subsystem.
+pub struct Snapshot {
+    pub boot: BootInfo,
+    pub video: VideoInfo,
+    pub mem: MemInfo,
+    pub heap: HeapInfo,
+    pub threads: ThreadInfo,
+    pub sync: SyncInfo,
+    pub platform: PlatformInfo,
+    pub storage: StorageInfo,
 }
 
 /// Drawing surface. Mirrors the kernel's `Gfx` primitive set; a future user
@@ -126,27 +203,15 @@ pub trait Canvas {
     fn present(&mut self);
 }
 
-/// Services the program needs from its environment.
-pub trait Host {
-    fn canvas(&mut self) -> &mut dyn Canvas;
-    fn snapshot(&mut self) -> Snapshot;
-    fn pop_event(&mut self) -> Option<Event>;
-    /// Sleep until the fixed 60 Hz frame `frame` (1-based) deadline, measured
-    /// from the start of `run()`.
-    fn wait_frame(&mut self, frame: u64);
-    fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32);
-    fn on_mouse(&mut self, ev: MouseInfo);
-    fn on_pointer_abs(&mut self, ev: AbsPointerInfo);
-    fn on_timer_alive(&mut self, ticks: u64);
-
-    /// Optional file services: read a whole file into `buf`, returning the
-    /// number of bytes read. Hosts without a filesystem keep the default and
-    /// return `None`.
+/// Storage and reporting hooks, split from the core [`Host`] trait so a
+/// minimal host only has to implement the drawing/event surface.
+pub trait StorageHost {
+    /// Read a whole file into `buf`, returning the number of bytes read.
+    /// Hosts without a filesystem keep the default and return `None`.
     fn read_file(&mut self, _path: &str, _buf: &mut [u8]) -> Option<usize> {
         None
     }
-    /// Optional file services: create/truncate `path` and write `data`.
-    /// Returns `true` on success.
+    /// Create/truncate `path` and write `data`. Returns `true` on success.
     fn write_file(&mut self, _path: &str, _data: &[u8]) -> bool {
         false
     }
@@ -164,6 +229,20 @@ pub trait Host {
     /// back to `/SNAKE.LOG` when the host allows writes, otherwise the value
     /// read from disk) and whether the write succeeded.
     fn on_boot_log(&mut self, _boots: u32, _saved: bool) {}
+}
+
+/// Services the program needs from its environment.
+pub trait Host: StorageHost {
+    fn canvas(&mut self) -> &mut dyn Canvas;
+    fn snapshot(&mut self) -> Snapshot;
+    fn pop_event(&mut self) -> Option<Event>;
+    /// Sleep until the fixed 60 Hz frame `frame` (1-based) deadline, measured
+    /// from the start of `run()`.
+    fn wait_frame(&mut self, frame: u64);
+    fn on_key(&mut self, ev: KeyInfo, box_x: i32, box_y: i32);
+    fn on_mouse(&mut self, ev: MouseInfo);
+    fn on_pointer_abs(&mut self, ev: AbsPointerInfo);
+    fn on_timer_alive(&mut self, ticks: u64);
 }
 
 /// Parse the first run of ASCII digits in `bytes` (0 when none). Used for the
@@ -481,8 +560,8 @@ pub fn run(host: &mut dyn Host) -> ! {
         }
 
         frames = frames.wrapping_add(1);
-        if !ticks_logged && snap.ticks >= 60 {
-            host.on_timer_alive(snap.ticks);
+        if !ticks_logged && snap.platform.ticks >= 60 {
+            host.on_timer_alive(snap.platform.ticks);
             ticks_logged = true;
         }
         host.wait_frame(frames);
@@ -499,15 +578,22 @@ fn draw_scene(
     cursor: &Cursor,
     last_source: &str,
 ) {
-    let w = l.w;
-    let h = l.h;
     canvas.clear(BG);
+    draw_top_bar(canvas, s, l);
+    draw_info_panel(canvas, s, l);
+    draw_play_field(canvas, l, bx, by);
+    draw_footer(canvas, l, frames, bx, by, cursor, last_source);
+    draw_cursor(canvas, cursor);
+}
 
+/// Top bar: product title, boot subtitle and palette swatches.
+fn draw_top_bar(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout) {
+    let w = l.w;
     // ---- top bar ----------------------------------------------------------
     canvas.fill_rect(0, 0, w, 40, PANEL);
     canvas.fill_rect(0, 40, w, 2, ACCENT);
     canvas.draw_text(20, 6, 2, TEXT, "SnakeOS-rs");
-    canvas.draw_text(20 + 10 * 16 + 14, 15, 1, MUTED, s.boot_subtitle);
+    canvas.draw_text(20 + 10 * 16 + 14, 15, 1, MUTED, s.boot.subtitle);
 
     let swatches: [u32; 8] = [
         0xFF3B30, 0x34C759, 0x0A84FF, 0x00E5FF, 0xFF2D95, 0xFFD60A, 0xFFFFFF, 0x7A869A,
@@ -518,7 +604,10 @@ fn draw_scene(
     for (i, color) in swatches.iter().enumerate() {
         canvas.fill_rect(sw_x0 + i as i32 * 18, 14, 12, 12, *color);
     }
+}
 
+/// Boot-handoff and subsystem statistics panel.
+fn draw_info_panel(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout) {
     // ---- info panel -------------------------------------------------------
     let px = l.panel_x;
     let py = l.panel_y;
@@ -544,9 +633,9 @@ fn draw_scene(
         1,
         TEXT,
         "base {:#010x}   entry {:#010x}   abi v{}",
-        s.kernel_base,
-        s.kernel_entry,
-        s.abi_version
+        s.boot.kernel_base,
+        s.boot.kernel_entry,
+        s.boot.abi_version
     );
     y += row_step;
 
@@ -558,11 +647,11 @@ fn draw_scene(
         1,
         TEXT,
         "{}x{}   stride {}   {}   fb {:#010x}",
-        s.video_width,
-        s.video_height,
-        s.video_stride,
-        s.video_format,
-        s.video_fb
+        s.video.width,
+        s.video.height,
+        s.video.stride,
+        s.video.format,
+        s.video.fb
     );
     y += row_step;
 
@@ -574,8 +663,8 @@ fn draw_scene(
         1,
         TEXT,
         "{} descriptors   {} MiB conventional",
-        s.descriptors,
-        s.conventional_bytes >> 20
+        s.mem.descriptors,
+        s.mem.conventional_bytes >> 20
     );
     y += row_step;
 
@@ -587,8 +676,8 @@ fn draw_scene(
         1,
         TEXT,
         "{} KiB at {:#010x} (from memory map)",
-        s.back_buffer_kib,
-        s.back_buffer_addr
+        s.mem.back_buffer_kib,
+        s.mem.back_buffer_addr
     );
     y += row_step;
 
@@ -600,10 +689,10 @@ fn draw_scene(
         1,
         TEXT,
         "{} KiB used / {} KiB reserved, {} live alloc(s), {} segment(s)",
-        s.heap_used_kib,
-        s.heap_total_kib,
-        s.heap_allocs,
-        s.heap_segments
+        s.heap.used_kib,
+        s.heap.total_kib,
+        s.heap.allocs,
+        s.heap.segments
     );
     y += row_step;
 
@@ -615,11 +704,11 @@ fn draw_scene(
         1,
         TEXT,
         "{} live ({} spawned, {} exited)   {} switches   {} KiB stacks",
-        s.threads_live,
-        s.threads_spawned,
-        s.threads_exited,
-        s.switches,
-        s.stack_kib
+        s.threads.live,
+        s.threads.spawned,
+        s.threads.exited,
+        s.threads.switches,
+        s.threads.stack_kib
     );
     y += row_step;
 
@@ -631,23 +720,23 @@ fn draw_scene(
         1,
         TEXT,
         "{} spin locks, {} mutex locks, {} sem acquires, {} completion waits",
-        s.sync_spin_locks,
-        s.sync_mutex_locks,
-        s.sync_sem_acquires,
-        s.sync_comp_waits
+        s.sync.spin_locks,
+        s.sync.mutex_locks,
+        s.sync.sem_acquires,
+        s.sync.comp_waits
     );
     y += row_step;
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "acpi");
-    if s.acpi_rsdp != 0 {
-        text!(canvas, value_x, y as usize, 1, TEXT, "rsdp {:#012x}", s.acpi_rsdp);
+    if s.platform.acpi_rsdp != 0 {
+        text!(canvas, value_x, y as usize, 1, TEXT, "rsdp {:#012x}", s.platform.acpi_rsdp);
     } else {
         canvas.draw_text(value_x, y as usize, 1, TEXT, "not published by firmware");
     }
     y += row_step;
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "irq");
-    canvas.draw_text(value_x, y as usize, 1, TEXT, s.irq_desc);
+    canvas.draw_text(value_x, y as usize, 1, TEXT, s.platform.irq_desc);
     y += row_step;
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "pci");
@@ -658,17 +747,17 @@ fn draw_scene(
         1,
         TEXT,
         "{} device(s)   {} MMIO / {} IO region(s)   {} bound   {} irq vectors   {} dma buf(s)",
-        s.dev_total,
-        s.dev_mmio,
-        s.dev_io,
-        s.dev_bound,
-        s.vectors_in_use,
-        s.dma_buffers
+        s.platform.dev_total,
+        s.platform.dev_mmio,
+        s.platform.dev_io,
+        s.platform.dev_bound,
+        s.platform.vectors_in_use,
+        s.platform.dma_buffers
     );
     y += row_step;
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "blk");
-    if s.blk_devices > 0 {
+    if s.storage.blk_devices > 0 {
         text!(
             canvas,
             value_x,
@@ -676,10 +765,10 @@ fn draw_scene(
             1,
             TEXT,
             "{} device(s)   {}   {} blocks x {} B",
-            s.blk_devices,
-            s.blk_name,
-            s.blk_blocks,
-            s.blk_block_size
+            s.storage.blk_devices,
+            s.storage.blk_name,
+            s.storage.blk_blocks,
+            s.storage.blk_block_size
         );
     } else {
         canvas.draw_text(value_x, y as usize, 1, TEXT, "no block device");
@@ -687,7 +776,7 @@ fn draw_scene(
     y += row_step;
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "fs");
-    if s.fs_mounted {
+    if s.storage.fs_mounted {
         text!(
             canvas,
             value_x,
@@ -695,16 +784,19 @@ fn draw_scene(
             1,
             TEXT,
             "FAT32 \"{}\" on {}   {} clusters x {} B   {} free",
-            s.fs_label,
-            s.fs_device,
-            s.fs_clusters,
-            s.fs_cluster_bytes,
-            s.fs_free_clusters
+            s.storage.fs_label,
+            s.storage.fs_device,
+            s.storage.fs_clusters,
+            s.storage.fs_cluster_bytes,
+            s.storage.fs_free_clusters
         );
     } else {
         canvas.draw_text(value_x, y as usize, 1, TEXT, "not mounted");
     }
+}
 
+/// Play field frame, corner brackets and the box sprite.
+fn draw_play_field(canvas: &mut dyn Canvas, l: &Layout, bx: i32, by: i32) {
     // ---- play field -------------------------------------------------------
     canvas.fill_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, FIELD);
     canvas.frame_rect(l.pf_x, l.pf_y, l.pf_w, l.pf_h, 1, BORDER);
@@ -729,7 +821,12 @@ fn draw_scene(
     canvas.fill_rect(ax + 5, ay + 5, b - 10, b - 10, FIELD);
     let core = (b / 3).max(8);
     canvas.fill_rect(ax + (b - core) / 2, ay + (b - core) / 2, core, core, ACCENT);
+}
 
+/// Footer status line (controls, pointer, frame/box counters).
+fn draw_footer(canvas: &mut dyn Canvas, l: &Layout, frames: u64, bx: i32, by: i32, cursor: &Cursor, last_source: &str) {
+    let w = l.w;
+    let h = l.h;
     // ---- footer -----------------------------------------------------------
     let fy = h - l.footer_h;
     canvas.fill_rect(0, fy, w, l.footer_h, PANEL);
@@ -757,9 +854,6 @@ fn draw_scene(
         bx,
         by
     );
-
-    // ---- pointer (topmost, drawn over panel/field/footer) ------------------
-    draw_cursor(canvas, cursor);
 }
 
 /// Draw the pointer the way Windows does: a white arrow with a 1px black

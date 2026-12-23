@@ -12,7 +12,6 @@
 //! - `acpi::poweroff` / `acpi::reboot` (FADT PM1a_CNT + reset register, with
 //!   `SLP_TYP` taken from the DSDT `_S5_` package).
 
-use core::cell::UnsafeCell;
 use core::ptr;
 
 use boot_abi::PAGE_SIZE;
@@ -97,7 +96,7 @@ pub struct AcpiInfo {
 }
 
 impl AcpiInfo {
-    const EMPTY: Self = Self {
+    pub const EMPTY: Self = Self {
         present: false,
         rsdp: 0,
         revision: 0,
@@ -153,19 +152,6 @@ impl AcpiInfo {
         }
         (isa as u32, 0)
     }
-}
-
-struct InfoCell(UnsafeCell<AcpiInfo>);
-// SAFETY: written once during single-threaded init with IF=0, read-only after.
-unsafe impl Sync for InfoCell {}
-
-static INFO: InfoCell = InfoCell(UnsafeCell::new(AcpiInfo::EMPTY));
-
-/// Parsed ACPI facts. Valid after `acpi::init` returns.
-pub fn info() -> &'static AcpiInfo {
-    // SAFETY: `init` has completed before any caller reads this, and the
-    // structure is never mutated afterwards.
-    unsafe { &*INFO.0.get() }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,27 +327,97 @@ unsafe fn parse_hpet_table(info: &mut AcpiInfo, addr: u64, len: u64) {
 }
 
 /// Minimal AML scanner for `Name (_S5, Package (2) { SLP_TYPa, SLP_TYPb })`.
+///
 /// Only integer encodings (Zero/One/Byte/Word/DWord/QWord prefixes) are
-/// understood; anything else leaves the default `(0, 0)`.
+/// understood. Every `_S5_` byte match is validated as an AML context:
+/// - the preceding byte must be the NameOp (`0x08`), so the name is a real
+///   `Name` declaration rather than a substring of a longer name or data;
+/// - the byte after the name must not continue a NameSeg (no `_S5_X`);
+/// - the value must be a `Package` (`0x12`) whose PkgLength stays inside the
+///   table and whose element count is exactly 2;
+/// - both SLP_TYP values must fit the 3-bit field used in PM1_CNT.
+///
+/// Anything else is ignored, leaving the default `(0, 0)`.
 fn parse_s5(info: &mut AcpiInfo, dsdt_addr: u64, len: u64) {
     let bytes = unsafe { core::slice::from_raw_parts(dsdt_addr as *const u8, len as usize) };
-    let Some(pos) = bytes.windows(4).position(|w| w == b"_S5_") else {
-        return;
-    };
-    let mut i = pos + 4;
-    if bytes.get(i) != Some(&0x12) {
-        return;
+    if let Some((a, b)) = parse_s5_bytes(bytes) {
+        info.s5_typa = a;
+        info.s5_typb = b;
     }
-    i += 1;
-    let Some(&lead) = bytes.get(i) else { return };
-    let pkg_len_bytes = ((lead >> 6) & 0x3) as usize + 1;
-    i += pkg_len_bytes;
-    let Some(_num_elements) = bytes.get(i) else { return };
-    i += 1;
-    let Some(a) = parse_aml_int(bytes, &mut i) else { return };
-    let Some(b) = parse_aml_int(bytes, &mut i) else { return };
-    info.s5_typa = a;
-    info.s5_typb = b;
+}
+
+fn is_name_char(b: u8) -> bool {
+    b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit()
+}
+
+fn parse_s5_bytes(bytes: &[u8]) -> Option<(u8, u8)> {
+    const NAME_OP: u8 = 0x08;
+    const PACKAGE_OP: u8 = 0x12;
+    let mut from = 0usize;
+    while from + 4 <= bytes.len() {
+        let rel = bytes[from..].windows(4).position(|w| w == b"_S5_")?;
+        let pos = from + rel;
+        from = pos + 4;
+        // NameOp must directly precede the 4-char NameSeg, and the segment
+        // must not continue into a longer name.
+        if pos == 0 || bytes[pos - 1] != NAME_OP {
+            continue;
+        }
+        if bytes.get(pos + 4).copied().is_some_and(is_name_char) {
+            continue;
+        }
+        let mut i = pos + 4;
+        if bytes.get(i) != Some(&PACKAGE_OP) {
+            continue;
+        }
+        i += 1;
+        let lead = *bytes.get(i)?;
+        let extra = ((lead >> 6) & 0x3) as usize;
+        if extra == 0 {
+            // PkgLength counts from its own lead byte, so a 1-byte package
+            // ends at `i + body` (body includes the element-count byte).
+            let body = (lead & 0x3F) as usize;
+            if body < 3 || i + body > bytes.len() {
+                continue;
+            }
+            let end = i + body;
+            let num_elements = *bytes.get(i + 1)?;
+            if num_elements != 2 {
+                continue;
+            }
+            let mut j = i + 2;
+            let Some(a) = parse_aml_int(bytes, &mut j) else { continue };
+            let Some(b) = parse_aml_int(bytes, &mut j) else { continue };
+            if j > end || a > 7 || b > 7 {
+                continue;
+            }
+            return Some((a, b));
+        }
+        let mut pkg_len = (lead & 0x0F) as usize;
+        for k in 0..extra {
+            let byte = *bytes.get(i + 1 + k)? as usize;
+            pkg_len |= byte << (4 + 8 * k);
+        }
+        let body_start = i + 1 + extra;
+        // PkgLength counts from the first PkgLength byte, so the package ends
+        // at `i + pkg_len`.
+        let end = i.checked_add(pkg_len)?;
+        if pkg_len < extra + 2 || end > bytes.len() {
+            continue;
+        }
+        let num_elements = *bytes.get(body_start)?;
+        if num_elements != 2 {
+            continue;
+        }
+        let mut j = body_start + 1;
+        let Some(a) = parse_aml_int(bytes, &mut j) else { continue };
+        let Some(b) = parse_aml_int(bytes, &mut j) else { continue };
+        if j > end || a > 7 || b > 7 {
+            continue;
+        }
+        return Some((a, b));
+    }
+    None
 }
 
 fn parse_aml_int(bytes: &[u8], i: &mut usize) -> Option<u8> {
@@ -410,32 +466,30 @@ fn parse_aml_int(bytes: &[u8], i: &mut usize) -> Option<u8> {
 // Initialisation
 // ---------------------------------------------------------------------------
 
-/// Discover and parse ACPI tables. Never fails the boot: a missing or corrupt
-/// RSDP simply leaves `info().present == false` (and the legacy PIC/PIT path
-/// remains available). With `IF=0` during the whole call.
-pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static AcpiInfo {
-    // SAFETY: single-threaded init with interrupts disabled.
-    let info = unsafe { &mut *INFO.0.get() };
+/// Discover and parse ACPI tables into `info`. Never fails the boot: a missing
+/// or corrupt RSDP simply leaves `info.present == false` (and the legacy
+/// PIC/PIT path remains available). With `IF=0` during the whole call.
+pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64, info: &mut AcpiInfo) {
     *info = AcpiInfo::EMPTY;
     info.bsp_lapic_id = (cpu::cpuid(1, 0).1 >> 24) as u8;
 
     if rsdp_addr == 0 {
         kprintln!("[kernel] acpi: no RSDP published by firmware");
-        return info;
+        return;
     }
     if map_range(phys, root, rsdp_addr, 20).is_err() {
         kprintln!("[kernel] acpi: cannot map RSDP at {:#x}", rsdp_addr);
-        return info;
+        return;
     }
     // SAFETY: RSDP page(s) are mapped and firmware tables are stable.
     let (revision, xsdt_addr, rsdt_addr) = unsafe {
         if !sig_eq(rsdp_addr, b"RSD PTR ") {
             kprintln!("[kernel] acpi: bad RSDP signature at {:#x}", rsdp_addr);
-            return info;
+            return;
         }
         if !checksum_ok(rsdp_addr, 20) {
             kprintln!("[kernel] acpi: bad RSDP checksum at {:#x}", rsdp_addr);
-            return info;
+            return;
         }
         // RSDP layout: signature[8], checksum(8), OEMID[6](9..15),
         // revision(15), RSDT address(16), length(20), XSDT address(24).
@@ -446,16 +500,16 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static Acp
             if (36..=4096).contains(&len) {
                 if map_range(phys, root, rsdp_addr, len).is_err() {
                     kprintln!("[kernel] acpi: cannot map extended RSDP at {:#x}", rsdp_addr);
-                    return info;
+                    return;
                 }
                 if !checksum_ok(rsdp_addr, len as usize) {
                     kprintln!("[kernel] acpi: bad RSDP extended checksum at {:#x}", rsdp_addr);
-                    return info;
+                    return;
                 }
                 xsdt_addr = rd64(rsdp_addr, 24);
             } else {
                 kprintln!("[kernel] acpi: RSDP v{} has invalid length {}", revision, len);
-                return info;
+                return;
             }
         }
         let rsdt_addr = rd32(rsdp_addr, 16) as u64;
@@ -469,32 +523,32 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static Acp
     };
     if sdt_addr == 0 {
         kprintln!("[kernel] acpi: RSDP has no RSDT/XSDT pointer");
-        return info;
+        return;
     }
     let want_sig: &[u8] = if use_xsdt { b"XSDT" } else { b"RSDT" };
     if map_range(phys, root, sdt_addr, 36).is_err() {
         kprintln!("[kernel] acpi: cannot map {} at {:#x}", if use_xsdt { "XSDT" } else { "RSDT" }, sdt_addr);
-        return info;
+        return;
     }
     let sdt_len = unsafe {
         if !sig_eq(sdt_addr, want_sig) {
             kprintln!("[kernel] acpi: bad RSDT/XSDT signature at {:#x}", sdt_addr);
-            return info;
+            return;
         }
         rd32(sdt_addr, 4) as u64
     };
     if !(36..=MAX_TABLE_LEN).contains(&sdt_len) {
         kprintln!("[kernel] acpi: bad RSDT/XSDT length {}", sdt_len);
-        return info;
+        return;
     }
     if map_range(phys, root, sdt_addr, sdt_len).is_err() {
         kprintln!("[kernel] acpi: cannot map RSDT/XSDT body at {:#x}", sdt_addr);
-        return info;
+        return;
     }
     let sdt_ok = unsafe { checksum_ok(sdt_addr, sdt_len as usize) };
     if !sdt_ok {
         kprintln!("[kernel] acpi: bad RSDT/XSDT checksum at {:#x}", sdt_addr);
-        return info;
+        return;
     }
 
     let entry_size: u64 = if use_xsdt { 8 } else { 4 };
@@ -726,14 +780,12 @@ pub fn init(phys: &mut dyn PageAlloc, rsdp_addr: u64, root: u64) -> &'static Acp
             crate::report!("acpi.hpet_base", "{:#x}", info.hpet_base);
         }
     }
-
-    info
 }
 
 /// Development-only invariants of the parsed ACPI state.
 #[cfg(feature = "selftest")]
-pub fn selftest() -> Result<()> {
-    let i = info();
+pub fn selftest(info: &AcpiInfo) -> Result<()> {
+    let i = info;
     if !i.present {
         return Ok(());
     }
@@ -760,6 +812,32 @@ pub fn selftest() -> Result<()> {
     if i.has_hpet && (!hpet::available() || hpet::period_fs() == 0) {
         return Err(Error::missing("acpi selftest: HPET table present but counter not initialized"));
     }
+    // _S5_ parser: valid Name package decodes; decoys are rejected.
+    // 08 5F 53 35 5F 12 06 02 0A 05 0A 00 -> Name(_S5_, Package(2){5, 0})
+    let good = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    if parse_s5_bytes(&good) != Some((5, 0)) {
+        return Err(Error::corrupt("acpi selftest: _S5_ parser rejected a valid package"));
+    }
+    // Not preceded by NameOp (e.g. inside a string/buffer): rejected.
+    let no_op = [0x00, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    if parse_s5_bytes(&no_op).is_some() {
+        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a non-Name match"));
+    }
+    // Longer name segment (_S5_X): rejected.
+    let longer = [0x08, b'_', b'S', b'5', b'_', b'X', 0x12, 0x06, 0x02, 0x0A, 0x05, 0x0A, 0x00];
+    if parse_s5_bytes(&longer).is_some() {
+        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a longer name"));
+    }
+    // Package length overruns the table: rejected.
+    let truncated = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x3F, 0x02, 0x0A, 0x05];
+    if parse_s5_bytes(&truncated).is_some() {
+        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a truncated package"));
+    }
+    // Element count != 2: rejected.
+    let wrong_count = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x03, 0x0A, 0x05, 0x0A, 0x00];
+    if parse_s5_bytes(&wrong_count).is_some() {
+        return Err(Error::corrupt("acpi selftest: _S5_ parser accepted a wrong element count"));
+    }
     crate::report!("acpi.selftest", "ok");
     Ok(())
 }
@@ -770,8 +848,8 @@ pub fn selftest() -> Result<()> {
 
 /// Power the machine off through the FADT PM1a control register (SLP_TYP from
 /// DSDT `_S5_`, SLP_EN set). Falls back to halting when no FADT is present.
-pub fn poweroff() -> ! {
-    let i = info();
+pub fn poweroff(info: &AcpiInfo) -> ! {
+    let i = info;
     if i.has_fadt && i.pm1a_cnt != 0 {
         let val = ((i.s5_typa as u16) << 10) | (1 << 13);
         // SAFETY: PM1a_CNT_BLK is a 16-bit system I/O port from the FADT.
@@ -782,8 +860,8 @@ pub fn poweroff() -> ! {
 
 /// Reset the machine through the FADT reset register when advertised,
 /// otherwise fall back to the 8042 keyboard-controller pulse reset.
-pub fn reboot() -> ! {
-    let i = info();
+pub fn reboot(info: &AcpiInfo) -> ! {
+    let i = info;
     if i.reset_supported && i.reset_reg.space == 0 && i.reset_reg.address != 0 {
         // SAFETY: system I/O reset port from the FADT.
         unsafe { cpu::outb(i.reset_reg.address as u16, i.reset_value) };

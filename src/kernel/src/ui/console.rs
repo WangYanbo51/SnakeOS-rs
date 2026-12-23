@@ -3,12 +3,17 @@
 //!
 //! The console keeps its own static character grid, so log lines produced
 //! before the framebuffer is mapped (early boot) are buffered as raw bytes and
-//! replayed as soon as `attach()` hands it the kernel `Gfx` surface. After
-//! that each line is drawn incrementally into the back buffer and presented
-//! once per line; scrolling moves the back buffer up and clears the bottom
-//! text row. Rendering only happens while the console is visible: during the
-//! demo the grid keeps accumulating lines and `show()` replays the whole
-//! screen on demand (F1 in the demo toggles it).
+//! replayed as soon as `attach()` binds the grid to the installed `Gfx`
+//! surface. After that each line is drawn incrementally into the back buffer
+//! and presented once per line; scrolling moves the back buffer up and clears
+//! the bottom text row. Rendering only happens while the console is visible:
+//! during the demo the grid keeps accumulating lines and `show()` replays the
+//! whole screen on demand (F1 in the demo toggles it).
+//!
+//! The console never stores a pointer to the framebuffer: all drawing goes
+//! through `ui::gfx::with_gfx`, which owns the single `Gfx` instance inside an
+//! `irq_save` critical section. That keeps the console and the demo host from
+//! aliasing one `&mut Gfx`.
 //!
 //! All entry points are safe to call with interrupts enabled or disabled; the
 //! state is protected by the single-core `irq_save` critical section. The log
@@ -18,8 +23,8 @@
 use core::cell::UnsafeCell;
 
 use crate::arch::cpu;
-use crate::ui::gfx::Gfx;
 use crate::ui::font_data::{GLYPH_H, GLYPH_W};
+use crate::ui::gfx::{self, Gfx};
 
 /// Largest supported text grid (covers 1920x1200 at scale 1 or 4K at scale 2).
 const MAX_COLS: usize = 240;
@@ -41,8 +46,8 @@ const PTR_ROWS: [u16; PTR_H] = [
 const PTR_COLOR: u32 = 0x00FFFFFF;
 
 struct Console {
-    /// Kernel `Gfx` surface; null until `attach()`.
-    gfx: *mut Gfx,
+    /// True once `attach()` bound the grid to the installed `Gfx` surface.
+    gfx_ready: bool,
     cols: usize,
     rows: usize,
     scale: usize,
@@ -52,6 +57,11 @@ struct Console {
     pre: [u8; PRE_BUF],
     pre_len: usize,
     visible: bool,
+    /// Dirty scanline range (pixel rows, `top == usize::MAX` means empty)
+    /// accumulated since the last present, so each log line only copies the
+    /// scanlines it actually touched to the framebuffer.
+    dirty_top: usize,
+    dirty_bottom: usize,
     /// Software pointer state (pixels in the framebuffer).
     ptr_on: bool,
     ptr_x: i32,
@@ -65,7 +75,7 @@ struct ConsoleCell(UnsafeCell<Console>);
 unsafe impl Sync for ConsoleCell {}
 
 static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
-    gfx: core::ptr::null_mut(),
+    gfx_ready: false,
     cols: 0,
     rows: 0,
     scale: 1,
@@ -75,6 +85,8 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     pre: [0u8; PRE_BUF],
     pre_len: 0,
     visible: false,
+    dirty_top: usize::MAX,
+    dirty_bottom: 0,
     ptr_on: false,
     ptr_x: 0,
     ptr_y: 0,
@@ -96,14 +108,35 @@ impl Console {
         cell_w() * self.scale
     }
 
-    fn draw_cell(&mut self, x: usize, y: usize, ch: u8) {
-        if !self.visible || self.gfx.is_null() {
+    #[inline]
+    fn mark_dirty(&mut self, y0: usize, y1: usize) {
+        if y0 >= y1 {
             return;
         }
-        // SAFETY: `gfx` is the live kernel `Gfx` installed by `attach()`; the
-        // console is only ever touched from the single boot/demo thread or
-        // with interrupts disabled.
-        let g = unsafe { &mut *self.gfx };
+        if y0 < self.dirty_top {
+            self.dirty_top = y0;
+        }
+        if y1 > self.dirty_bottom {
+            self.dirty_bottom = y1;
+        }
+    }
+
+    /// Present the accumulated dirty scanlines and reset the range.
+    fn present_dirty(&mut self, g: &mut Gfx) {
+        if self.dirty_top < self.dirty_bottom {
+            g.present_rows(self.dirty_top, self.dirty_bottom);
+            self.dirty_top = usize::MAX;
+            self.dirty_bottom = 0;
+        }
+    }
+
+    fn draw_cell(&mut self, x: usize, y: usize, ch: u8, g: Option<&mut Gfx>) {
+        if !self.visible {
+            return;
+        }
+        let Some(g) = g else {
+            return;
+        };
         g.draw_char(
             (x * self.char_w()) as i32,
             (y * self.line_h()) as i32,
@@ -111,13 +144,17 @@ impl Console {
             self.scale,
             FG,
         );
+        let y0 = y * self.line_h();
+        self.mark_dirty(y0, y0 + self.line_h());
     }
 
-    fn clear_row(&mut self, y: usize) {
-        if !self.visible || self.gfx.is_null() {
+    fn clear_row(&mut self, y: usize, g: Option<&mut Gfx>) {
+        if !self.visible {
             return;
         }
-        let g = unsafe { &mut *self.gfx };
+        let Some(g) = g else {
+            return;
+        };
         g.fill_rect(
             0,
             (y * self.line_h()) as i32,
@@ -125,14 +162,16 @@ impl Console {
             self.line_h() as i32,
             BG,
         );
+        let y0 = y * self.line_h();
+        self.mark_dirty(y0, y0 + self.line_h());
     }
 
-    fn newline(&mut self) {
+    fn newline(&mut self, mut g: Option<&mut Gfx>) {
         self.cx = 0;
         if self.cy + 1 < self.rows {
             self.cy += 1;
             self.cells[self.cy] = [0u8; MAX_COLS];
-            self.clear_row(self.cy);
+            self.clear_row(self.cy, g);
         } else {
             // Scroll one text row up.
             let rows = self.rows;
@@ -140,23 +179,26 @@ impl Console {
                 self.cells[r - 1] = self.cells[r];
             }
             self.cells[rows - 1] = [0u8; MAX_COLS];
-            if self.visible && !self.gfx.is_null() {
-                let g = unsafe { &mut *self.gfx };
-                g.scroll_up(self.line_h(), BG);
+            if self.visible {
+                if let Some(g) = g.as_deref_mut() {
+                    g.scroll_up(self.line_h(), BG);
+                    let full = rows * self.line_h();
+                    self.mark_dirty(0, full);
+                }
             }
             self.cy = rows - 1;
         }
     }
 
-    fn put(&mut self, byte: u8) {
+    fn put(&mut self, byte: u8, mut g: Option<&mut Gfx>) {
         match byte {
-            b'\n' => self.newline(),
+            b'\n' => self.newline(g),
             b'\r' => self.cx = 0,
             b'\t' => {
                 let target = (self.cx + 8) & !7;
                 while self.cx < target && self.cx < self.cols {
                     self.cells[self.cy][self.cx] = b' ';
-                    self.draw_cell(self.cx, self.cy, b' ');
+                    self.draw_cell(self.cx, self.cy, b' ', g.as_deref_mut());
                     self.cx += 1;
                 }
             }
@@ -167,48 +209,45 @@ impl Console {
                     b'?'
                 };
                 if self.cx >= self.cols {
-                    self.newline();
+                    self.newline(g.as_deref_mut());
                 }
                 self.cells[self.cy][self.cx] = ch;
-                self.draw_cell(self.cx, self.cy, ch);
+                self.draw_cell(self.cx, self.cy, ch, g);
                 self.cx += 1;
             }
         }
     }
 
     /// Repaint the entire grid from scratch (attach, or F1 toggling back).
-    fn render_full(&mut self) {
-        if self.gfx.is_null() || self.cols == 0 || self.rows == 0 {
+    fn render_full(&mut self, g: &mut Gfx) {
+        if self.cols == 0 || self.rows == 0 {
             return;
         }
-        {
-            let g = unsafe { &mut *self.gfx };
-            g.clear(BG);
-            for y in 0..self.rows {
-                for x in 0..self.cols {
-                    let ch = self.cells[y][x];
-                    if ch != 0 {
-                        g.draw_char(
-                            (x * self.char_w()) as i32,
-                            (y * self.line_h()) as i32,
-                            ch,
-                            self.scale,
-                            FG,
-                        );
-                    }
+        g.clear(BG);
+        for y in 0..self.rows {
+            for x in 0..self.cols {
+                let ch = self.cells[y][x];
+                if ch != 0 {
+                    g.draw_char(
+                        (x * self.char_w()) as i32,
+                        (y * self.line_h()) as i32,
+                        ch,
+                        self.scale,
+                        FG,
+                    );
                 }
             }
         }
-        self.draw_pointer();
-        let g = unsafe { &mut *self.gfx };
+        self.draw_pointer(g);
         g.present();
+        self.dirty_top = usize::MAX;
+        self.dirty_bottom = 0;
     }
 
     /// Repaint the character cells under the software pointer (erases it from
     /// the back buffer without presenting).
-    fn erase_pointer(&mut self) {
-        if !self.ptr_on || self.gfx.is_null() || !self.visible || self.cols == 0 || self.rows == 0
-        {
+    fn erase_pointer(&mut self, g: &mut Gfx) {
+        if !self.ptr_on || !self.visible || self.cols == 0 || self.rows == 0 {
             return;
         }
         let s = self.scale as i32;
@@ -222,7 +261,6 @@ impl Console {
         let cx1 = ((x1 + cw - 1) / cw).min(self.cols);
         let cy0 = (y0 / lh).min(self.rows - 1);
         let cy1 = ((y1 + lh - 1) / lh).min(self.rows);
-        let g = unsafe { &mut *self.gfx };
         for cy in cy0..cy1 {
             for cx in cx0..cx1 {
                 let px = (cx * cw) as i32;
@@ -234,15 +272,15 @@ impl Console {
                 }
             }
         }
+        self.mark_dirty(cy0 * lh, cy1 * lh);
     }
 
     /// Draw the software pointer into the back buffer (caller presents).
-    fn draw_pointer(&mut self) {
-        if !self.ptr_on || self.gfx.is_null() || !self.visible {
+    fn draw_pointer(&mut self, g: &mut Gfx) {
+        if !self.ptr_on || !self.visible {
             return;
         }
         let s = self.scale as i32;
-        let g = unsafe { &mut *self.gfx };
         for row in 0..PTR_H {
             let bits = PTR_ROWS[row];
             let mut col = 0usize;
@@ -264,16 +302,16 @@ impl Console {
                 }
             }
         }
+        let s = self.scale;
+        let y0 = self.ptr_y.max(0) as usize;
+        let y1 = (self.ptr_y + (PTR_H * s) as i32).max(0) as usize;
+        self.mark_dirty(y0, y1);
     }
 
-    fn clamp_pointer(&mut self) {
-        if self.gfx.is_null() {
-            return;
-        }
-        let g = unsafe { &*self.gfx };
+    fn clamp_pointer(&mut self, w: i32, h: i32) {
         let s = self.scale as i32;
-        let max_x = (g.width() as i32 - PTR_W as i32 * s).max(0);
-        let max_y = (g.height() as i32 - PTR_H as i32 * s).max(0);
+        let max_x = (w - PTR_W as i32 * s).max(0);
+        let max_y = (h - PTR_H as i32 * s).max(0);
         self.ptr_x = self.ptr_x.clamp(0, max_x);
         self.ptr_y = self.ptr_y.clamp(0, max_y);
     }
@@ -291,14 +329,16 @@ impl Console {
     }
 }
 
-/// Bind the console to the kernel framebuffer and replay early logs.
-/// Call once after `Gfx::new`.
-pub fn attach(gfx: &mut Gfx) {
+/// Bind the console to the installed framebuffer surface and replay early
+/// logs. Call once after `ui::gfx::install`.
+pub fn attach() {
     let was = cpu::irq_save();
     // SAFETY: single-core critical section.
     let c = unsafe { &mut *CONSOLE.0.get() };
-    let w = gfx.width();
-    let h = gfx.height();
+    let Some((w, h)) = gfx::with_gfx(|g| (g.width(), g.height())) else {
+        cpu::irq_restore(was);
+        return;
+    };
     // Use double-size glyphs on high-resolution panels so 4K/1440p remains
     // readable (240 cols max, 67 rows at 4K).
     let scale = if w > 1920 || h > 1200 { 2 } else { 1 };
@@ -310,7 +350,7 @@ pub fn attach(gfx: &mut Gfx) {
     c.cx = 0;
     c.cy = 0;
     c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
-    c.gfx = gfx as *mut Gfx;
+    c.gfx_ready = true;
     c.visible = true;
     c.ptr_on = false;
     c.ptr_x = 0;
@@ -321,11 +361,11 @@ pub fn attach(gfx: &mut Gfx) {
     c.visible = false;
     for i in 0..len {
         let b = c.pre[i];
-        c.put(b);
+        c.put(b, None);
     }
     c.pre_len = 0;
     c.visible = true;
-    c.render_full();
+    gfx::with_gfx(|g| c.render_full(g));
     cpu::irq_restore(was);
 }
 
@@ -334,26 +374,29 @@ pub fn write_str(s: &str) {
     let was = cpu::irq_save();
     // SAFETY: single-core critical section.
     let c = unsafe { &mut *CONSOLE.0.get() };
-    if c.gfx.is_null() {
+    if !c.gfx_ready {
         c.pre_push(s.as_bytes());
         cpu::irq_restore(was);
         return;
     }
     // Lift the software pointer off the back buffer before new text lands on
-    // top of it, then put it back after the characters were drawn.
-    c.erase_pointer();
-    let mut newline = false;
-    for &b in s.as_bytes() {
-        if b == b'\n' {
-            newline = true;
+    // top of it, then put it back after the characters were drawn. If the
+    // surface is busy (re-entrant call) only the grid is updated; the next
+    // full render repaints it.
+    let drew = gfx::with_gfx(|g| {
+        c.erase_pointer(g);
+        for &b in s.as_bytes() {
+            c.put(b, Some(&mut *g));
         }
-        c.put(b);
-    }
-    if c.visible && !c.gfx.is_null() {
-        c.draw_pointer();
-        if newline {
-            let g = unsafe { &mut *c.gfx };
-            g.present();
+        if c.visible {
+            c.draw_pointer(g);
+            c.present_dirty(g);
+        }
+    })
+    .is_some();
+    if !drew {
+        for &b in s.as_bytes() {
+            c.put(b, None);
         }
     }
     cpu::irq_restore(was);
@@ -366,21 +409,22 @@ pub fn pointer_move(dx: i32, dy: i32) {
     let was = cpu::irq_save();
     // SAFETY: single-core critical section.
     let c = unsafe { &mut *CONSOLE.0.get() };
-    if c.visible && !c.gfx.is_null() && c.cols > 0 && c.rows > 0 {
-        if !c.ptr_on {
-            let g = unsafe { &*c.gfx };
-            c.ptr_x = g.width() as i32 / 2;
-            c.ptr_y = g.height() as i32 / 2;
-            c.ptr_on = true;
-        } else {
-            c.erase_pointer();
-        }
-        c.ptr_x += dx;
-        c.ptr_y += dy;
-        c.clamp_pointer();
-        c.draw_pointer();
-        let g = unsafe { &*c.gfx };
-        g.present();
+    if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
+        gfx::with_gfx(|g| {
+            let (w, h) = (g.width() as i32, g.height() as i32);
+            if !c.ptr_on {
+                c.ptr_x = w / 2;
+                c.ptr_y = h / 2;
+                c.ptr_on = true;
+            } else {
+                c.erase_pointer(g);
+            }
+            c.ptr_x += dx;
+            c.ptr_y += dy;
+            c.clamp_pointer(w, h);
+            c.draw_pointer(g);
+            c.present_dirty(g);
+        });
     }
     cpu::irq_restore(was);
 }
@@ -391,26 +435,24 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
     let was = cpu::irq_save();
     // SAFETY: single-core critical section.
     let c = unsafe { &mut *CONSOLE.0.get() };
-    if c.visible && !c.gfx.is_null() && c.cols > 0 && c.rows > 0 {
-        if c.ptr_on {
-            c.erase_pointer();
-        }
-        let s = c.scale as i32;
-        let (w, h) = {
-            let g = unsafe { &*c.gfx };
-            (g.width() as i32, g.height() as i32)
-        };
-        let sw = (w - PTR_W as i32 * s).max(0) as i64;
-        let sh = (h - PTR_H as i32 * s).max(0) as i64;
-        let xm = x_max.max(1) as i64;
-        let ym = y_max.max(1) as i64;
-        c.ptr_x = ((x.clamp(0, x_max.max(1)) as i64 * sw) / xm) as i32;
-        c.ptr_y = ((y.clamp(0, y_max.max(1)) as i64 * sh) / ym) as i32;
-        c.ptr_on = true;
-        c.clamp_pointer();
-        c.draw_pointer();
-        let g = unsafe { &*c.gfx };
-        g.present();
+    if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
+        gfx::with_gfx(|g| {
+            if c.ptr_on {
+                c.erase_pointer(g);
+            }
+            let s = c.scale as i32;
+            let (w, h) = (g.width() as i32, g.height() as i32);
+            let sw = (w - PTR_W as i32 * s).max(0) as i64;
+            let sh = (h - PTR_H as i32 * s).max(0) as i64;
+            let xm = x_max.max(1) as i64;
+            let ym = y_max.max(1) as i64;
+            c.ptr_x = ((x.clamp(0, x_max.max(1)) as i64 * sw) / xm) as i32;
+            c.ptr_y = ((y.clamp(0, y_max.max(1)) as i64 * sh) / ym) as i32;
+            c.ptr_on = true;
+            c.clamp_pointer(w, h);
+            c.draw_pointer(g);
+            c.present_dirty(g);
+        });
     }
     cpu::irq_restore(was);
 }
@@ -418,10 +460,11 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
 /// Show the console (redraws the whole grid and presents it).
 pub fn show() {
     let was = cpu::irq_save();
-    unsafe {
-        let c = &mut *CONSOLE.0.get();
-        c.visible = true;
-        c.render_full();
+    // SAFETY: single-core critical section.
+    let c = unsafe { &mut *CONSOLE.0.get() };
+    c.visible = true;
+    if c.gfx_ready {
+        gfx::with_gfx(|g| c.render_full(g));
     }
     cpu::irq_restore(was);
 }

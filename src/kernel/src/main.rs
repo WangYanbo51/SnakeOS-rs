@@ -25,6 +25,7 @@
 extern crate alloc;
 
 mod arch;
+#[cfg(feature = "selftest")]
 mod diag;
 mod drivers;
 mod entry;
@@ -173,11 +174,17 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     report!("mem.descriptors", "{}", summary.descriptors);
     report!("mem.conventional_bytes", "{}", summary.conventional_bytes);
     report!("mem.loader_bytes", "{}", summary.loader_bytes);
+    report!("mem.dropped_regions", "{}", summary.dropped_regions);
+    report!("mem.dropped_bytes", "{}", summary.dropped_bytes);
+    report!("mem.largest_contiguous_bytes", "{}", summary.largest_free_bytes);
     kprintln!(
-        "[kernel] memory map: {} descriptors, {} MiB conventional, {} KiB loader-owned",
+        "[kernel] memory map: {} descriptors, {} MiB conventional ({} KiB in {} dropped range(s)), {} KiB loader-owned, largest contiguous block {} KiB",
         summary.descriptors,
         summary.conventional_bytes >> 20,
-        summary.loader_bytes >> 10
+        summary.dropped_bytes >> 10,
+        summary.dropped_regions,
+        summary.loader_bytes >> 10,
+        summary.largest_free_bytes >> 10
     );
 
     let paging = match paging::init(&mut phys, cfg, boot as usize as u64) {
@@ -242,8 +249,10 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     // ACPI tables (RSDP -> RSDT/XSDT -> MADT/FADT/MCFG/HPET + DSDT _S5_).
     // Maps table pages and the LAPIC/IOAPIC/HPET MMIO windows UC on demand.
-    let acpi = acpi::init(&mut phys, cfg.acpi_rsdp, paging.root);
-    selftest!(acpi::selftest());
+    let mut acpi_info = arch::acpi::AcpiInfo::EMPTY;
+    acpi::init(&mut phys, cfg.acpi_rsdp, paging.root, &mut acpi_info);
+    let acpi = &acpi_info;
+    selftest!(acpi::selftest(acpi));
 
     let video = cfg.video;
     let fmt_name = PixelFormat::from_u32(video.format).map_or("?", |f| f.name());
@@ -300,20 +309,26 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         fb_mem.name()
     );
 
-    let mut gfx = match Gfx::new(&video, fb_va, &mut phys) {
+    let gfx = match Gfx::new(&video, fb_va, &mut phys) {
         Ok(g) => g,
         Err(e) => fatal(e),
     };
-    // Mirror kernel logs on the screen from here on (early logs were buffered
-    // in the console's static grid and are replayed now).
-    ui::console::attach(&mut gfx);
-    report!("gfx.back_buffer_kib", "{}", gfx.back_buffer_pages() * 4);
-    report!("gfx.back_buffer_addr", "{:#x}", gfx.back_buffer_addr());
+    let back_buffer_pages = gfx.back_buffer_pages();
+    let back_buffer_addr = gfx.back_buffer_addr();
+    let back_buffer_segments = gfx.back_buffer_segments();
+    // Install the single render target, then bind the console to it (early
+    // logs were buffered in the console's static grid and are replayed now).
+    ui::gfx::install(gfx);
+    ui::console::attach();
+    report!("gfx.back_buffer_kib", "{}", back_buffer_pages * 4);
+    report!("gfx.back_buffer_addr", "{:#x}", back_buffer_addr);
+    report!("gfx.back_buffer_segments", "{}", back_buffer_segments);
     kprintln!(
-        "[kernel] back buffer: {} KiB ({} pages) allocated from memory map at {:#x}",
-        (gfx.back_buffer_pages() * 4) as u64,
-        gfx.back_buffer_pages(),
-        gfx.back_buffer_addr()
+        "[kernel] back buffer: {} KiB ({} pages, {} segment(s)) allocated from memory map at {:#x}",
+        (back_buffer_pages * 4) as u64,
+        back_buffer_pages,
+        back_buffer_segments,
+        back_buffer_addr
     );
 
     // Hand the physical allocator over to the kernel heap.
@@ -371,12 +386,12 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
         boot_abi::POST_ACTION_POWEROFF => {
             report!("acpi.action", "poweroff");
             kprintln!("[kernel] acpi: poweroff requested (boot config)");
-            acpi::poweroff();
+            acpi::poweroff(acpi);
         }
         boot_abi::POST_ACTION_REBOOT => {
             report!("acpi.action", "reboot");
             kprintln!("[kernel] acpi: reboot requested (boot config)");
-            acpi::reboot();
+            acpi::reboot(acpi);
         }
         _ => {}
     }
@@ -397,8 +412,8 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     let info = Info {
         descriptors: summary.descriptors,
         conventional_bytes: summary.conventional_bytes,
-        back_buffer_kib: (gfx.back_buffer_pages() * 4) as u64,
-        back_buffer_addr: gfx.back_buffer_addr(),
+        back_buffer_kib: (back_buffer_pages * 4) as u64,
+        back_buffer_addr,
     };
 
     cpu::sti();
@@ -448,6 +463,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
 
     report!("kernel.ready", "1");
     kprintln!("[kernel] entering demo loop ({})", loop_note);
+    #[cfg(feature = "selftest")]
     diag::boot_summary(acpi);
     kprintln!();
     kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
@@ -455,7 +471,7 @@ pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
     // The demo owns the framebuffer now; the console keeps buffering logs and
     // F1 in the demo brings this screen back.
     ui::console::hide();
-    let mut host = KernelHost::new(&mut gfx, cfg, &info);
+    let mut host = KernelHost::new(cfg, &info);
     snake_demo::run(&mut host)
 }
 
@@ -480,11 +496,13 @@ fn wait_for_demo() {
     loop {
         // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
         crate::input::poll_ps2();
-        // One-shot boot-console diagnostics: show PS/2 bytes arriving on
-        // IRQ1 or only via polling, so a machine whose built-in keyboard
-        // fails can be diagnosed from the boot screen alone.
+        // One-shot boot-console diagnostics (selftest builds): show PS/2
+        // bytes arriving on IRQ1 or only via polling, so a machine whose
+        // built-in keyboard fails can be diagnosed from the boot screen alone.
+        #[cfg(feature = "selftest")]
         crate::diag::watch_ps2();
         crate::drivers::poll();
+        #[cfg(feature = "selftest")]
         crate::diag::poll();
         while let Some(ev) = crate::input::pop() {
             match ev {

@@ -1,6 +1,10 @@
-param(
-    [double]$Timeout = 45,
-    [switch]$SkipBuild
+﻿param(
+    # 0 = auto: generous safety ceiling; each chain stops as soon as
+    # kernel.ready=1 (or fails early on panic/FATAL or a stalled serial log).
+    [double]$Timeout = 0,
+    [switch]$SkipBuild,
+    # 0 = auto (min(8, CPU count)); 1 = run chains one at a time.
+    [int]$Parallel = 0
 )
 # One-command baseline regression for SnakeOS-rs.
 #
@@ -62,7 +66,16 @@ param(
 # El Torito CD-ROM path.
 #
 # Logs, screenshots and report.json copies are kept in build\baseline\.
-# Usage: scripts\check.ps1 [-Timeout 45] [-SkipBuild]
+# Boot images are built once per run (reused when loader/kernel are unchanged)
+# and the 15 QEMU chains run in parallel (`-Parallel N`; default 0 = auto,
+# min(8, CPU count); 1 = one at a time). Each chain writes to its own
+# build\baseline\work\<mode>\ dir.
+# Timeout is not a tight fixed deadline: `-Timeout 0` (default) lets each
+# chain run to completion under a generous safety ceiling, stop as soon as
+# the kernel reports ready, and fail early on panic/FATAL, QEMU exit, or when
+# the serial log stops making progress. Pass `-Timeout N` only to force a hard
+# ceiling in seconds.
+# Usage: scripts\check.ps1 [-Timeout 0] [-SkipBuild] [-Parallel 0]
 $ErrorActionPreference = "Continue"  # cargo writes progress to stderr
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -71,29 +84,20 @@ $env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
 $cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
 
 # The helper scripts only need the Python standard library; any Python 3 works.
-$pyExe = $null
-$pyArgs = @()
-foreach ($cand in @("py", "python")) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $pyExe = $cmd.Source
-        if ($cand -eq "py") { $pyArgs = @("-3.15") }
-        break
-    }
-}
-if (-not $pyExe) {
-    $fallback = "C:\Users\WYB51\AppData\Local\Python\pythoncore-3.15-64\python.exe"
-    if (Test-Path $fallback) { $pyExe = $fallback }
-}
-if (-not $pyExe) {
-    Write-Host "[baseline] FAIL: Python 3 not found in PATH"
+. (Join-Path $PSScriptRoot "common.ps1")
+$py = Find-Python
+if (-not $py) {
+    Write-Host "[baseline] FAIL: Python 3 not found (set PYTHON or add it to PATH)"
     exit 1
 }
+$pyExe = $py.Exe
+$pyArgs = $py.Args
 
 if (-not $SkipBuild -and -not (Test-Path $cargo)) {
     Write-Host "[baseline] FAIL: cargo not found: $cargo"
     exit 1
 }
+if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
 
 $runner = Join-Path $root "scripts\run-qemu.py"
 $buildDir = Join-Path $root "build"
@@ -168,6 +172,15 @@ function Add-Check {
 $failed = $false
 $summary = New-Object System.Collections.ArrayList
 $timeoutText = $Timeout.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+if ($Parallel -le 0) {
+    $Parallel = [Math]::Min(8, [Math]::Max(2, [Environment]::ProcessorCount))
+}
+if ($Timeout -le 0) {
+    Write-Host "[baseline] timeout: auto (per-chain safety ceiling, early exit on ready/stall)"
+} else {
+    Write-Host "[baseline] timeout: $Timeout s hard ceiling per chain"
+}
+Write-Host "[baseline] parallel: $Parallel chain(s) at a time"
 
 Push-Location $root
 try {
@@ -182,6 +195,17 @@ try {
     $layerOut | ForEach-Object { Write-Host $_ }
     if ($layerCode -ne 0) {
         Write-Host "[baseline] FAIL: source layering violations (see above)"
+        exit 1
+    }
+
+    # Fixture guard: shared test-volume constants must match between the
+    # host tooling (tools/mkfat.py) and the kernel self-tests.
+    $fixScript = Join-Path $root "scripts\check_fixtures.py"
+    $fixOut = & $pyExe @($fixScript) 2>&1 | ForEach-Object { "$_" }
+    $fixCode = $LASTEXITCODE
+    $fixOut | ForEach-Object { Write-Host $_ }
+    if ($fixCode -ne 0) {
+        Write-Host "[baseline] FAIL: fixture constant mismatch (see above)"
         exit 1
     }
 
@@ -407,29 +431,135 @@ try {
         }
     )
 
+    # Build both boot images once per check (reused when loader/kernel are
+    # unchanged) so parallel chains never race on the same output file.
+    $prepLog = Join-Path $baseline "prepare-images.log"
+    $prep = Invoke-Capture -Exe $pyExe -LogPath $prepLog -Arguments @($runner, "--prepare-images")
+    if ($prep.ExitCode -ne 0) {
+        Write-Host "[baseline] FAIL: boot image preparation failed"
+        ($prep.Text -split "`n" | Select-Object -Last 15) | ForEach-Object { Write-Host ("  " + $_) }
+        exit 1
+    }
+    ($prep.Text -split "`n") | Where-Object { $_ -match '^\[run\]' } | ForEach-Object { Write-Host $_ }
+
+    # Optional parallel pre-run: launch up to $Parallel runner processes, each
+    # isolated by --run-dir and a distinct monitor port. The sequential loop
+    # below then only reads their logs/artifacts and runs the assertions.
+    $preRun = @{}
+    if ($Parallel -gt 1) {
+        Write-Host "[baseline] launching $($modes.Count) QEMU chains, up to $Parallel in parallel"
+        $workRoot = Join-Path $baseline "work"
+        New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
+        $queue = New-Object System.Collections.Queue
+        $idx = 0
+        foreach ($m in $modes) {
+            $queue.Enqueue(@{ Mode = $m; Index = $idx })
+            $idx++
+        }
+        $active = New-Object System.Collections.ArrayList
+        while ($queue.Count -gt 0 -or $active.Count -gt 0) {
+            while ($active.Count -lt $Parallel -and $queue.Count -gt 0) {
+                $item = $queue.Dequeue()
+                $m = $item.Mode
+                $mName = $m.Name
+                $work = Join-Path $workRoot $mName
+                New-Item -ItemType Directory -Force -Path $work | Out-Null
+                $outLog = Join-Path $baseline "$mName.log"
+                $errLog = Join-Path $baseline "$mName.stderr.log"
+                $port = 45600 + $item.Index * 2
+                $argParts = @()
+                if ($pyArgs) { $argParts += @($pyArgs) }
+                $argParts += "`"$runner`""
+                foreach ($a in $m.RunArgs) { $argParts += "`"$a`"" }
+                $argParts += @("--run-dir", "`"$work`"", "--monitor-port", "$port")
+                # Use System.Diagnostics.Process directly: Windows PowerShell
+                # 5.1's Start-Process chokes when the environment contains both
+                # HTTPS_PROXY and https_proxy (Git Bash sets both).
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $pyExe
+                $psi.Arguments = ($argParts -join " ")
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $proc = New-Object System.Diagnostics.Process
+                $proc.StartInfo = $psi
+                [void]$proc.Start()
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                [void]$active.Add(@{
+                    Name = $mName
+                    Proc = $proc
+                    OutTask = $outTask
+                    ErrTask = $errTask
+                    Out = $outLog
+                    Err = $errLog
+                })
+            }
+            Start-Sleep -Milliseconds 100
+            for ($i = $active.Count - 1; $i -ge 0; $i--) {
+                $entry = $active[$i]
+                if ($entry.Proc.HasExited) {
+                    $entry.Proc.WaitForExit()
+                    $outText = [string]$entry.OutTask.Result
+                    $errText = [string]$entry.ErrTask.Result
+                    Set-Content -Path $entry.Out -Value $outText -Encoding UTF8
+                    if ($errText) { Set-Content -Path $entry.Err -Value $errText -Encoding UTF8 }
+                    $preRun[$entry.Name] = @{
+                        ExitCode = $entry.Proc.ExitCode
+                        Out = $entry.Out
+                        Err = $entry.Err
+                    }
+                    $active.RemoveAt($i)
+                }
+            }
+        }
+    }
+
     foreach ($mode in $modes) {
         $name = $mode.Name
         Write-Host ""
         Write-Host "[baseline] running $name : $($mode.Label)"
 
-        if (Test-Path $reportPath) { Remove-Item -Force $reportPath }
         $logPath = Join-Path $baseline "$name.log"
-        $runArgs = @($runner) + $mode.RunArgs
-        $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
+        $workDir = Join-Path (Join-Path $baseline "work") $name
+        if ($preRun.ContainsKey($name)) {
+            $outText = ""
+            if (Test-Path $preRun[$name].Out) {
+                $outText = [string](Get-Content -Raw -Path $preRun[$name].Out -ErrorAction SilentlyContinue)
+            }
+            if (Test-Path $preRun[$name].Err) {
+                $errText = [string](Get-Content -Raw -Path $preRun[$name].Err -ErrorAction SilentlyContinue)
+                if ($errText) { $outText = $outText + "`n" + $errText }
+            }
+            $r = @{ ExitCode = $preRun[$name].ExitCode; Text = $outText }
+            $runReportPath = Join-Path $workDir "report.json"
+            $runSerial = Join-Path $workDir "serial.log"
+            $runShotDir = $workDir
+        } else {
+            # Overwrite with an empty summary instead of deleting: a stale report
+            # must never be mistaken for this run's output, and avoiding the delete
+            # keeps repeated regressions free of filesystem-delete confirmations.
+            Set-Content -Path $reportPath -Value '{}' -Encoding UTF8
+            $runArgs = @($runner) + $mode.RunArgs
+            $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
+            $runReportPath = $reportPath
+            $runSerial = Join-Path $buildDir "serial.log"
+            $runShotDir = $buildDir
+        }
         $text = $r.Text
-        $sum = Read-Json $reportPath
+        $sum = Read-Json $runReportPath
         $rep = $null
         if ($null -ne $sum) { $rep = $sum.report }
-        if (Test-Path $reportPath) {
-            Copy-Item $reportPath (Join-Path $baseline "$name.report.json") -Force
+        if (Test-Path $runReportPath) {
+            Copy-Item $runReportPath (Join-Path $baseline "$name.report.json") -Force
         }
 
-        $serial = Join-Path $buildDir "serial.log"
-        if (Test-Path $serial) {
-            Copy-Item $serial (Join-Path $baseline "$name.serial.log") -Force
+        if (Test-Path $runSerial) {
+            Copy-Item $runSerial (Join-Path $baseline "$name.serial.log") -Force
         }
         foreach ($shot in @("screen-1", "screen-2", "screen-3")) {
-            $src = Join-Path $buildDir "$shot.png"
+            $src = Join-Path $runShotDir "$shot.png"
             if (Test-Path $src) {
                 Copy-Item $src (Join-Path $baseline "$name-$shot.png") -Force
             }
@@ -767,7 +897,10 @@ try {
         $action = $am.Action
         Write-Host ""
         Write-Host "[baseline] running $name (ACPI $action on APIC-only backend, UEFI disk)"
-        if (Test-Path $reportPath) { Remove-Item -Force $reportPath }
+        # Overwrite with an empty summary instead of deleting: a stale report
+        # must never be mistaken for this run's output, and avoiding the delete
+        # keeps repeated regressions free of filesystem-delete confirmations.
+        Set-Content -Path $reportPath -Value '{}' -Encoding UTF8
         $logPath = Join-Path $baseline "$name.log"
         $runArgs = @($runner, "--irq", "apic", "--action", $action, "--timeout", $timeoutText)
         $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath

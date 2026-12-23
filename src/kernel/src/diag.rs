@@ -1,12 +1,14 @@
 //! Boot and runtime diagnostics (the single consumer of driver/input internals).
 //!
-//! `main` and `ui::demo_host` used to reach into `drivers::xhci` and `input`
-//! diagnostic accessors directly, and the demo loop locked the xHCI
-//! controller every frame to look for new HID samples. Diagnostics now live
-//! behind this module: the boot summary is printed once from `main`, and the
-//! main loop calls [`poll`] (a single atomic check when nothing new arrived)
-//! plus [`watch_ps2`] during the boot console hold. Drivers and input keep
-//! their accessors crate-private.
+//! Compiled only with `--features selftest`: production builds carry no
+//! diagnostic summary, no per-frame polling and no sample buffers. `main` and
+//! `ui::demo_host` used to reach into `drivers::xhci` and `input` diagnostic
+//! accessors directly, and the demo loop locked the xHCI controller every
+//! frame to look for new HID samples. Diagnostics now live behind this module:
+//! the boot summary is printed once from `main`, and the main loop calls
+//! [`poll`] (a single atomic check when nothing new arrived) plus [`watch_ps2`]
+//! during the boot console hold. Drivers and input keep their accessors
+//! crate-private.
 //!
 //! This module only depends on `arch`, `drivers` and `input`; it never draws
 //! or manipulates UI state.

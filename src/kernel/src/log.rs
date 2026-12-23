@@ -15,11 +15,13 @@
 //! truncated by a fixed buffer.
 //!
 //! Failure semantics: with no sink registered (before `log` is wired up, or
-//! if registration failed) lines are dropped and counted in [`dropped`]; the
-//! write path never panics.
+//! if registration failed) lines are dropped; selftest builds count them in
+//! [`dropped`] for the boot summary. The write path never panics.
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Maximum number of registered output sinks (serial, framebuffer console).
 pub const MAX_SINKS: usize = 4;
@@ -34,6 +36,7 @@ static SINK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SAVE_IRQ: AtomicUsize = AtomicUsize::new(0);
 static RESTORE_IRQ: AtomicUsize = AtomicUsize::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Register an output sink. Returns false when the sink table is full.
@@ -57,7 +60,9 @@ pub fn set_irq_guard(save: fn() -> bool, restore: fn(bool)) {
     RESTORE_IRQ.store(restore as usize, Ordering::Release);
 }
 
-/// Number of log lines dropped because no sink was registered.
+/// Number of log lines dropped because no sink was registered (selftest
+/// builds only: production has no consumer for the counter).
+#[cfg(feature = "selftest")]
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
@@ -122,6 +127,7 @@ impl Write for Fanout {
 
 fn emit(args: fmt::Arguments, prefix: &str, suffix: &str) {
     if SINK_COUNT.load(Ordering::Acquire) == 0 {
+        #[cfg(feature = "selftest")]
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
