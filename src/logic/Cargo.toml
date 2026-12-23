@@ -10,3 +10,4 @@ path = "src/lib.rs"
 
 [dependencies]
 boot-abi = { path = "../boot-abi" }
+snake-user-abi = { path = "../user-abi" }

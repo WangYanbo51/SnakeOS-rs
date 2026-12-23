@@ -4,6 +4,13 @@
 //! easy to look up), but the set is intentionally small: only errors the
 //! kernel can actually produce are defined. A syscall returns `-(errno)` as a
 //! negative `i64` in `rax`; non-negative results are successes.
+//!
+//! Path arguments (see [`crate::syscall`]) map `snake-logic::path` rejections
+//! to: empty / relative / embedded NUL / component longer than 255 bytes ->
+//! `EINVAL`; total length above [`crate::layout::MAX_PATH`] ->
+//! `ENAMETOOLONG`; missing path -> `ENOENT`. Writing to a read-only mount
+//! returns `EROFS`; ramfs capacity limits return `ENOSPC` / `EFBIG` /
+//! `ENFILE`.
 
 /// Error number carried negated in a syscall result.
 pub type Errno = i32;
@@ -12,8 +19,14 @@ pub type Errno = i32;
 pub const EPERM: Errno = 1;
 /// No such file or directory.
 pub const ENOENT: Errno = 2;
+/// No such process.
+pub const ESRCH: Errno = 3;
 /// I/O error.
 pub const EIO: Errno = 5;
+/// Argument list too long (`exec` argv exceeds `MAX_ARGS` / `MAX_ARG_BYTES`).
+pub const E2BIG: Errno = 7;
+/// Exec format error (bad or unsupported ELF image).
+pub const ENOEXEC: Errno = 8;
 /// Bad file descriptor.
 pub const EBADF: Errno = 9;
 /// No child processes.
@@ -40,8 +53,16 @@ pub const EINVAL: Errno = 22;
 pub const ENFILE: Errno = 23;
 /// Too many open files in this process.
 pub const EMFILE: Errno = 24;
+/// Inappropriate ioctl for device / unknown ioctl request.
+pub const ENOTTY: Errno = 25;
+/// File too large (exceeds `RAMFS_MAX_FILE_BYTES` or filesystem limit).
+pub const EFBIG: Errno = 27;
 /// No space left on device.
 pub const ENOSPC: Errno = 28;
+/// Illegal seek (fd is a pipe, console or other non-seekable object).
+pub const ESPIPE: Errno = 29;
+/// Read-only filesystem.
+pub const EROFS: Errno = 30;
 /// Broken pipe (no readers).
 pub const EPIPE: Errno = 32;
 /// Result out of range.
@@ -54,6 +75,8 @@ pub const ENOSYS: Errno = 38;
 pub const ENOTEMPTY: Errno = 39;
 /// Value too large for the data type.
 pub const EOVERFLOW: Errno = 75;
+/// Operation not supported.
+pub const ENOTSUP: Errno = 95;
 /// Operation timed out.
 pub const ETIMEDOUT: Errno = 110;
 
@@ -94,7 +117,10 @@ pub const fn errno_name(e: Errno) -> &'static str {
     match e {
         EPERM => "EPERM",
         ENOENT => "ENOENT",
+        ESRCH => "ESRCH",
         EIO => "EIO",
+        E2BIG => "E2BIG",
+        ENOEXEC => "ENOEXEC",
         EBADF => "EBADF",
         ECHILD => "ECHILD",
         EAGAIN => "EAGAIN",
@@ -108,17 +134,58 @@ pub const fn errno_name(e: Errno) -> &'static str {
         EINVAL => "EINVAL",
         ENFILE => "ENFILE",
         EMFILE => "EMFILE",
+        ENOTTY => "ENOTTY",
+        EFBIG => "EFBIG",
         ENOSPC => "ENOSPC",
+        ESPIPE => "ESPIPE",
+        EROFS => "EROFS",
         EPIPE => "EPIPE",
         ERANGE => "ERANGE",
         ENAMETOOLONG => "ENAMETOOLONG",
         ENOSYS => "ENOSYS",
         ENOTEMPTY => "ENOTEMPTY",
         EOVERFLOW => "EOVERFLOW",
+        ENOTSUP => "ENOTSUP",
         ETIMEDOUT => "ETIMEDOUT",
         _ => "EUNKNOWN",
     }
 }
+
+/// Every defined errno (used by the self-tests below).
+pub const ALL: [Errno; 32] = [
+    EPERM,
+    ENOENT,
+    ESRCH,
+    EIO,
+    E2BIG,
+    ENOEXEC,
+    EBADF,
+    ECHILD,
+    EAGAIN,
+    ENOMEM,
+    EACCES,
+    EFAULT,
+    EBUSY,
+    EEXIST,
+    ENOTDIR,
+    EISDIR,
+    EINVAL,
+    ENFILE,
+    EMFILE,
+    ENOTTY,
+    EFBIG,
+    ENOSPC,
+    ESPIPE,
+    EROFS,
+    EPIPE,
+    ERANGE,
+    ENAMETOOLONG,
+    ENOSYS,
+    ENOTEMPTY,
+    EOVERFLOW,
+    ENOTSUP,
+    ETIMEDOUT,
+];
 
 #[cfg(test)]
 mod tests {
@@ -126,32 +193,7 @@ mod tests {
 
     #[test]
     fn round_trip_error_values() {
-        for &e in &[
-            EPERM,
-            ENOENT,
-            EIO,
-            EBADF,
-            ECHILD,
-            EAGAIN,
-            ENOMEM,
-            EACCES,
-            EFAULT,
-            EBUSY,
-            EEXIST,
-            ENOTDIR,
-            EISDIR,
-            EINVAL,
-            ENFILE,
-            EMFILE,
-            ENOSPC,
-            EPIPE,
-            ERANGE,
-            ENAMETOOLONG,
-            ENOSYS,
-            ENOTEMPTY,
-            EOVERFLOW,
-            ETIMEDOUT,
-        ] {
+        for &e in &ALL {
             let raw = neg(e);
             assert!(raw < 0);
             assert!(is_error(raw));
@@ -172,37 +214,43 @@ mod tests {
 
     #[test]
     fn error_numbers_are_distinct() {
-        let all = [
-            EPERM,
-            ENOENT,
-            EIO,
-            EBADF,
-            ECHILD,
-            EAGAIN,
-            ENOMEM,
-            EACCES,
-            EFAULT,
-            EBUSY,
-            EEXIST,
-            ENOTDIR,
-            EISDIR,
-            EINVAL,
-            ENFILE,
-            EMFILE,
-            ENOSPC,
-            EPIPE,
-            ERANGE,
-            ENAMETOOLONG,
-            ENOSYS,
-            ENOTEMPTY,
-            EOVERFLOW,
-            ETIMEDOUT,
-        ];
-        for i in 0..all.len() {
-            assert!(all[i] > 0);
-            for j in (i + 1)..all.len() {
-                assert_ne!(all[i], all[j]);
+        for i in 0..ALL.len() {
+            assert!(ALL[i] > 0);
+            for j in (i + 1)..ALL.len() {
+                assert_ne!(ALL[i], ALL[j]);
             }
         }
+    }
+
+    /// Frozen ABI values: changing any number is an ABI break (bump
+    /// `USER_ABI_VERSION` and rebuild every user binary).
+    #[test]
+    fn error_numbers_are_frozen() {
+        assert_eq!(
+            (
+                EPERM, ENOENT, ESRCH, EIO, E2BIG, ENOEXEC, EBADF, ECHILD, EAGAIN, ENOMEM, EACCES,
+                EFAULT,
+            ),
+            (1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14),
+        );
+        assert_eq!(
+            (EBUSY, EEXIST, ENOTDIR, EISDIR, EINVAL, ENFILE, EMFILE, ENOTTY, EFBIG, ENOSPC),
+            (16, 17, 20, 21, 22, 23, 24, 25, 27, 28),
+        );
+        assert_eq!(
+            (
+                ESPIPE,
+                EROFS,
+                EPIPE,
+                ERANGE,
+                ENAMETOOLONG,
+                ENOSYS,
+                ENOTEMPTY,
+                EOVERFLOW,
+                ENOTSUP,
+                ETIMEDOUT,
+            ),
+            (29, 30, 32, 34, 36, 38, 39, 75, 95, 110),
+        );
     }
 }

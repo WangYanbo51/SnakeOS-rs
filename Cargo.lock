@@ -100,6 +100,7 @@ name = "snake-logic"
 version = "0.1.0"
 dependencies = [
  "boot-abi",
+ "snake-user-abi",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! User address-space layout and hard resource limits.
+//! User address-space layout, initial stack layout and hard resource limits.
 //!
 //! The user address space lives in the lower half, entirely inside PML4 entry
 //! 0 (the first 512 GiB). The kernel keeps its higher-half mapping in PML4
@@ -14,9 +14,8 @@
 //!   ...                  mmap window         [USER_MMAP_BASE, USER_MMAP_TOP)
 //! 0x0000_0000_4000_0000  USER_MMAP_TOP
 //!   ...                  (unmapped guard gap)
-//! 0x0000_0000_7FFE_F000  USER_STACK_GUARD_PAGE  (one non-present page)
-//! 0x0000_0000_7FFF_0000  USER_STACK_BASE
-//!   ...                  64 KiB stack (grows down)
+//! 0x0000_0000_7FFE_E000  USER_STACK_GUARD_BASE  (one non-present page)
+//! 0x0000_0000_7FFE_F000  USER_STACK_BASE        64 KiB stack (grows down)
 //! 0x0000_0000_7FFF_F000  USER_STACK_TOP
 //!   ...                  (unmapped)
 //! 0x0000_0000_8000_0000  USER_LIMIT         end of user space (2 GiB)
@@ -24,9 +23,31 @@
 //!
 //! Nothing here is a mapping by itself: `7a` builds `AddressSpace` on top of
 //! these constants, and the ELF loader (`7d`) rejects images that would leave
-//! the `[USER_BASE, USER_BRK_LIMIT)` window.
+//! the `[USER_BASE, USER_BRK_LIMIT)` window (after merging segment
+//! permissions page by page, no user page may be writable and executable at
+//! the same time).
+//!
+//! ## Initial user stack
+//!
+//! At process entry `rsp` is 16-byte aligned and points at (all entries are
+//! 64-bit words):
+//!
+//! ```text
+//! [rsp + 0]                    argc
+//! [rsp + 8 .. +8*argc]         argv[0..argc]   (user pointers, NUL-terminated strings)
+//! [rsp + 8 + 8*argc]           NULL            (argv terminator, written by the kernel)
+//! [rsp + 16 + 8*argc]          NULL            (envp[0]: the environment is empty in stage 7)
+//! [rsp + 24 + 8*argc]          auxv pairs: (AT_PAGESZ, PAGE_SIZE),
+//!                              (AT_ENTRY, entry), (AT_ABI_VERSION, USER_ABI_VERSION),
+//!                              (AT_NULL, 0)
+//! ```
+//!
+//! The argument strings and the argv array live higher on the same stack
+//! (the kernel copies them there before entering the image); `argc <= MAX_ARGS`
+//! and the total string bytes including NUL terminators must not exceed
+//! `MAX_ARG_BYTES` (otherwise `SYS_EXEC` returns `E2BIG`).
 
-/// Architectural page size (4 KiB, global prerequisite G2).
+/// Architectural page size (global prerequisite G2).
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Lowest user virtual address (base of the ELF image for non-PIE `ET_EXEC`).
@@ -52,10 +73,12 @@ pub const USER_STACK_SIZE: u64 = 64 * 1024;
 pub const USER_STACK_GUARD: u64 = PAGE_SIZE;
 
 /// Lowest mapped address of the user stack (`USER_STACK_TOP - USER_STACK_SIZE`).
-pub const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_SIZE;
+/// Written as a literal so host fixture checks can parse it; the compile-time
+/// assertions below tie it to `USER_STACK_TOP`/`USER_STACK_SIZE`.
+pub const USER_STACK_BASE: u64 = 0x0000_0000_7FFE_F000;
 
 /// Lowest address of the stack guard page (`USER_STACK_BASE - USER_STACK_GUARD`).
-pub const USER_STACK_GUARD_BASE: u64 = USER_STACK_BASE - USER_STACK_GUARD;
+pub const USER_STACK_GUARD_BASE: u64 = 0x0000_0000_7FFE_E000;
 
 /// End of the user address space (exclusive). Everything below this lies in
 /// PML4 entry 0; the kernel never maps user-accessible pages at or above it.
@@ -65,11 +88,33 @@ pub const USER_LIMIT: u64 = 0x0000_0000_8000_0000;
 /// `rsp % 16 == 0` right before the entry point executes).
 pub const USER_STACK_ALIGN: u64 = 16;
 
-/// Maximum path length in bytes, excluding the NUL terminator.
-pub const MAX_PATH: usize = 256;
+// ---------------------------------------------------------------------------
+// Auxiliary vector (auxv) types for the initial stack
+// ---------------------------------------------------------------------------
+
+/// End of the auxiliary vector.
+pub const AT_NULL: u64 = 0;
+/// Page size (`PAGE_SIZE`).
+pub const AT_PAGESZ: u64 = 6;
+/// Entry point of the program.
+pub const AT_ENTRY: u64 = 9;
+/// SnakeOS-specific: `USER_ABI_VERSION` of the kernel
+/// (`0x534E_0001`, "SN" + version tag space).
+pub const AT_ABI_VERSION: u64 = 0x534E_0001;
+
+// ---------------------------------------------------------------------------
+// Hard resource limits
+// ---------------------------------------------------------------------------
+
+/// Maximum path length in bytes (the `path_len` argument of path syscalls
+/// excludes any trailing NUL). Shared with `snake-logic::path::MAX_PATH_LEN`.
+pub const MAX_PATH: usize = 1024;
 
 /// Maximum `argv` entries (including the trailing NULL slot the kernel adds).
 pub const MAX_ARGS: usize = 16;
+
+/// Maximum total bytes of `argv` strings including NUL terminators.
+pub const MAX_ARG_BYTES: usize = 4096;
 
 /// Maximum open file descriptors per process (0, 1, 2 are console/pipe ends).
 pub const MAX_FDS: usize = 32;
@@ -83,6 +128,17 @@ pub const PIPE_CAPACITY: usize = 4096;
 /// Largest user image (sum of `PT_LOAD` file sizes) the loader accepts.
 pub const MAX_USER_IMAGE: u64 = 16 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------
+// ramfs (/tmp) limits — enforced by the kernel ramfs backend (stage 7e)
+// ---------------------------------------------------------------------------
+
+/// Total data bytes all ramfs files may hold (2 MiB).
+pub const RAMFS_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size of one ramfs file (512 KiB).
+pub const RAMFS_MAX_FILE_BYTES: usize = 512 * 1024;
+/// Maximum number of ramfs entries (files + directories).
+pub const RAMFS_MAX_FILES: usize = 64;
+
 const _: () = {
     assert!(PAGE_SIZE == 4096);
     assert!(USER_BASE.is_multiple_of(PAGE_SIZE));
@@ -91,6 +147,8 @@ const _: () = {
     assert!(USER_MMAP_BASE < USER_MMAP_TOP);
     assert!(USER_MMAP_TOP < USER_STACK_GUARD_BASE);
     assert!(USER_STACK_GUARD_BASE.is_multiple_of(PAGE_SIZE));
+    assert!(USER_STACK_BASE == USER_STACK_TOP - USER_STACK_SIZE);
+    assert!(USER_STACK_GUARD_BASE == USER_STACK_BASE - USER_STACK_GUARD);
     assert!(USER_STACK_BASE == USER_STACK_GUARD_BASE + USER_STACK_GUARD);
     assert!(USER_STACK_SIZE.is_multiple_of(PAGE_SIZE));
     assert!(USER_STACK_TOP.is_multiple_of(PAGE_SIZE));
@@ -100,10 +158,16 @@ const _: () = {
     // Limits must be usable and bounded.
     assert!(MAX_PATH >= 64 && MAX_PATH <= 4096);
     assert!(MAX_ARGS >= 4);
+    assert!(MAX_ARG_BYTES >= 256 && MAX_ARG_BYTES <= 64 * 1024);
     assert!(MAX_FDS >= 8);
     assert!(MAX_PROCS >= 8);
     assert!(PIPE_CAPACITY >= PAGE_SIZE as usize);
     assert!(MAX_USER_IMAGE >= 64 * 1024);
+    // ramfs limits: positive, self-consistent and small enough that a full
+    // /tmp cannot exhaust the kernel heap.
+    assert!(RAMFS_TOTAL_BYTES >= 64 * 1024 && RAMFS_TOTAL_BYTES <= 16 * 1024 * 1024);
+    assert!(RAMFS_MAX_FILE_BYTES > 0 && RAMFS_MAX_FILE_BYTES <= RAMFS_TOTAL_BYTES);
+    assert!(RAMFS_MAX_FILES >= 8 && RAMFS_MAX_FILES <= 1024);
 };
 
 #[cfg(test)]
@@ -133,5 +197,40 @@ mod tests {
     fn user_space_fits_in_pml4_entry_zero() {
         assert!(USER_LIMIT <= 0x0000_0080_0000_0000);
         assert_eq!(USER_BASE, 0x40_0000);
+    }
+
+    /// Frozen ABI values: changing any constant is an ABI break. Locks the
+    /// exact stack/guard addresses so the module diagram cannot drift again.
+    #[test]
+    fn layout_values_are_frozen() {
+        assert_eq!(
+            (PAGE_SIZE, USER_BASE, USER_BRK_LIMIT),
+            (4096, 0x40_0000, 0x1000_0000)
+        );
+        assert_eq!(
+            (USER_MMAP_BASE, USER_MMAP_TOP, USER_LIMIT),
+            (0x1000_0000, 0x4000_0000, 0x8000_0000)
+        );
+        assert_eq!(
+            (USER_STACK_TOP, USER_STACK_SIZE, USER_STACK_GUARD),
+            (0x7FFF_F000, 64 * 1024, 4096)
+        );
+        assert_eq!(
+            (USER_STACK_BASE, USER_STACK_GUARD_BASE, USER_STACK_ALIGN),
+            (0x7FFE_F000, 0x7FFE_E000, 16)
+        );
+        assert_eq!(
+            (AT_NULL, AT_PAGESZ, AT_ENTRY, AT_ABI_VERSION),
+            (0, 6, 9, 0x534E_0001)
+        );
+        assert_eq!(
+            (MAX_PATH, MAX_ARGS, MAX_ARG_BYTES, MAX_FDS, MAX_PROCS),
+            (1024, 16, 4096, 32, 32)
+        );
+        assert_eq!((PIPE_CAPACITY, MAX_USER_IMAGE), (4096, 16 * 1024 * 1024));
+        assert_eq!(
+            (RAMFS_TOTAL_BYTES, RAMFS_MAX_FILE_BYTES, RAMFS_MAX_FILES),
+            (2 * 1024 * 1024, 512 * 1024, 64)
+        );
     }
 }

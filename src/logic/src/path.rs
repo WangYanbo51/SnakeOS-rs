@@ -6,8 +6,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Maximum accepted input path length (bytes).
-pub const MAX_PATH_LEN: usize = 1024;
+/// Maximum accepted input path length (bytes). The single source of truth is
+/// the user ABI (`snake-user-abi::layout::MAX_PATH`), so user-visible
+/// `path_len` limits and VFS normalization cannot drift apart.
+pub const MAX_PATH_LEN: usize = snake_user_abi::layout::MAX_PATH;
 /// Maximum length of one path component (bytes).
 pub const MAX_COMPONENT_LEN: usize = 255;
 
@@ -109,6 +111,12 @@ pub fn is_under_mount(norm: &str, point: &str) -> bool {
 mod tests {
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn max_path_matches_user_abi() {
+        assert_eq!(MAX_PATH_LEN, snake_user_abi::layout::MAX_PATH);
+        assert_eq!(MAX_PATH_LEN, 1024);
+    }
 
     #[test]
     fn normalizes_common_paths() {
