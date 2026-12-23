@@ -275,5 +275,5 @@
 - 背景：真机复测新诊断 ISO 后鼠标已能正常移动/按键（`fcb0a2e` 生效），但在 demo 中移动鼠标时整个屏幕卡住，直到鼠标静止才跳到最终位置。
 - 根因：`KernelHost::on_mouse` 对每个相对鼠标事件都 `kprintln!` + `report!` 写一行日志；`log` 在关中断临界区内扇出到 COM1（38400 波特，每行约 85 字节 ≈ 22 ms 阻塞）与帧缓冲控制台。G3 V2 在高回报率下每秒产生大量报告，demo 循环的 `while let Some(ev) = host.pop_event()` 全部耗在串口阻塞输出上，帧无法刷新、积压事件也无法及时消费；鼠标停止后队列一次性排空，光标跳到最终位置。QEMU 回归因注入事件少且虚拟串口不阻塞而未暴露（`on_pointer_abs` 早已对绝对指针限流并注释了同样原因，相对鼠标漏掉）。
 - 改动（`src/kernel/src/ui/demo_host.rs`）：`KernelHost` 新增 `mouse_events`/`mouse_buttons`/`last_mouse_log_us`；`on_mouse` 只在事件序号 ≤2、按钮掩码变化、或距上次日志 ≥1 s 时输出 `[kernel] mouse event` 与 `[report] input.mouse`（与绝对指针路径一致的限流思路）。
-- 验证：四种特性组合内核 `cargo check` 0 警告；`check.ps1 -Parallel 8`（2026-12-23 22:15）17/17 PASS（`usb-apic/usb-legacy/usb-hub` 鼠标像素差 8431/8266/8390，`input.mouse` 仍解码出移动与按键事件）；重新生成 `build/SnakeOS-hid-diag.iso`（SHA-256 前缀 `97dd46b3`）与生产 `build/SnakeOS.iso`（生产内核 623,152 B，SHA-256 前缀 `ae5c5f62`）。
+- 验证：四种特性组合内核 `cargo check` 0 警告；`check.ps1 -Parallel 8`（2026-12-23 22:15）17/17 PASS（`usb-apic/usb-legacy/usb-hub` 鼠标像素差 8431/8266/8390，`input.mouse` 仍解码出移动与按键事件）；重新生成 `build/SnakeOS-hid-diag.iso`（SHA-256 前缀 `468b9236044b6d98`）与生产 `build/SnakeOS.iso`（生产内核 623,152 B，SHA-256 前缀 `838f4398f5ba7261`）。
 - 待真机确认：新 ISO 下 demo 中移动鼠标应流畅无卡屏、光标实时跟随；`[kernel] mouse event` 日志仅在最初两条、按键变化和每秒采样时出现。
