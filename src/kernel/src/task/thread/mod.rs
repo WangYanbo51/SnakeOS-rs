@@ -40,7 +40,6 @@
 //!   `join` on a detached thread is rejected.
 
 use core::arch::global_asm;
-use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -50,6 +49,7 @@ use alloc::vec::Vec;
 use boot_abi::PAGE_SIZE;
 
 use crate::arch::cpu;
+use crate::arch::sync::IrqLock;
 use crate::mm::heap;
 use crate::kprintln;
 use crate::arch::paging;
@@ -186,12 +186,19 @@ impl Scheduler {
     }
 }
 
-struct SchedCell(UnsafeCell<Scheduler>);
-// SAFETY: single-core kernel; every access happens with interrupts disabled
-// (or during single-threaded init with IF=0).
-unsafe impl Sync for SchedCell {}
+/// Scheduler state, guarded by the shared IRQ-safe cell. Non-switching paths
+/// hold a guard (`with_sched`); paths that call `schedule_locked` use
+/// `lock_irq_off`/`release_irq_off` so the flag is cleared while the CPU is
+/// switched away and interrupts stay disabled throughout.
+static SCHED: IrqLock<Scheduler> = IrqLock::new(Scheduler::new());
 
-static SCHED: SchedCell = SchedCell(UnsafeCell::new(Scheduler::new()));
+/// Run `f` with the scheduler cell locked and IF=0. The closure must not
+/// switch threads.
+fn with_sched<R>(f: impl FnOnce(*mut Scheduler) -> R) -> R {
+    let mut guard = SCHED.lock();
+    let s: *mut Scheduler = &mut *guard;
+    f(s)
+}
 
 /// Pointer to the FPU/SSE save area of the currently running thread. Read by
 /// the IRQ stubs in `cpu.rs` (`fxsave` on entry, `fxrstor` on exit) and
@@ -258,10 +265,14 @@ unsafe fn init_fx(area: *mut u8) {
 /// First code a new thread runs. Entered with IF=0 (the switch runs with
 /// interrupts disabled) and a standard SysV stack alignment (rsp % 16 == 8).
 extern "C" fn thread_trampoline() -> ! {
-    // SAFETY: `current` was set to this thread before the switch.
+    // SAFETY: `current` was set to this thread before the switch; the
+    // scheduler lock flag is free because the switching-out thread released it
+    // before `snake_context_switch`.
     let entry = unsafe {
-        let s = SCHED.0.get();
-        (*(*s).current).entry.expect("thread entry missing")
+        let s = SCHED.lock_irq_off();
+        let entry = (*(*s).current).entry.expect("thread entry missing");
+        SCHED.release_irq_off();
+        entry
     };
     // Kernel threads run with interrupts enabled, like the boot thread.
     cpu::sti();
@@ -441,17 +452,12 @@ pub fn init(root: u64) -> Result<()> {
     unsafe {
         init_fx(fx_ptr(main_tcb));
     }
-    let s = SCHED.0.get();
-    // SAFETY: single-threaded boot with IF=0.
-    unsafe {
+    // SAFETY: single-threaded boot with IF=0; the closure never switches.
+    with_sched(|s| unsafe {
         (*s).root = root;
-    }
-    let (stack, slot, stack_phys) =
-        unsafe { alloc_stack(s) }.ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
-    // SAFETY: fresh stack + TCB, interrupts are off during boot.
-    let idle_tcb = unsafe { make_tcb(2, stack, slot, stack_phys, idle_entry, true) };
-    // SAFETY: single-threaded boot with IF=0.
-    unsafe {
+        let (stack, slot, stack_phys) = alloc_stack(s)
+            .ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
+        let idle_tcb = make_tcb(2, stack, slot, stack_phys, idle_entry, true);
         (*idle_tcb).state = State::Ready;
         (*s).current = main_tcb;
         (*s).idle = idle_tcb;
@@ -460,7 +466,8 @@ pub fn init(root: u64) -> Result<()> {
         (*s).next_tid = 3;
         (*s).live = 2;
         (*s).stack_bytes_live = STACK_SIZE;
-    }
+        Ok::<(), Error>(())
+    })?;
     CURRENT_FX_PTR.store(fx_ptr(main_tcb), Ordering::Relaxed);
     kprintln!(
         "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks, guard pages)",
@@ -535,18 +542,25 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
     // The IRQ stubs restore XMM state from this pointer on their exit path,
     // so a resumed thread finds its own state regardless of who switched in.
     CURRENT_FX_PTR.store(fx_ptr(next), Ordering::Relaxed);
+    // The next thread (or the resumed one) must find the scheduler cell free,
+    // while IF stays 0 so no IRQ can observe the half-switched state.
+    unsafe {
+        SCHED.release_irq_off();
+    }
     snake_context_switch(&mut (*cur).rsp, (*next).rsp);
+    // Resumed: reclaim the lock flag (IF is still 0; the thread that switched
+    // to us released it right before its own `snake_context_switch`).
+    unsafe {
+        let _ = SCHED.lock_irq_off();
+    }
 }
 
 /// Create a new runnable thread. The entry function runs with interrupts
 /// enabled on its own stack; returning from it exits the thread.
 #[cfg(feature = "selftest")]
 pub fn spawn(entry: fn()) -> Result<u64> {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is protected by IF=0; the new TCB is not linked
-    // until fully built.
-    let res = unsafe {
-        let s = SCHED.0.get();
+    // The new TCB is not linked until fully built; the guard keeps IF=0.
+    with_sched(|s| unsafe {
         match alloc_stack(s) {
             None => Err(Error::exhausted("thread: out of memory for stack")),
             Some((stack, slot, stack_phys)) => {
@@ -561,9 +575,7 @@ pub fn spawn(entry: fn()) -> Result<u64> {
                 Ok(tid)
             }
         }
-    };
-    cpu::irq_restore(was);
-    res
+    })
 }
 
 /// Cooperatively give up the CPU: move the current thread to the back of the
@@ -571,13 +583,14 @@ pub fn spawn(entry: fn()) -> Result<u64> {
 /// none is ready) and return when this thread is scheduled again.
 pub fn yield_now() {
     let was = cpu::irq_save();
-    // SAFETY: raw pointer access keeps no `&mut` alive across the switch;
-    // scheduler fields are only touched with IF=0.
+    // Raw pointer access keeps no `&mut` alive across the switch; the lock
+    // flag is released around the switch and reclaimed on resume.
     unsafe {
-        let s = SCHED.0.get();
+        let s = SCHED.lock_irq_off();
         if !(*s).current.is_null() {
             schedule_locked(s);
         }
+        SCHED.release_irq_off();
     }
     cpu::irq_restore(was);
 }
@@ -587,13 +600,14 @@ pub fn yield_now() {
 /// (`on_tick`).
 pub fn block_until_tick(wake_tick: u64) {
     let was = cpu::irq_save();
-    // SAFETY: scheduler state is touched with IF=0; the thread is not linked
-    // anywhere else while running.
+    // SAFETY: the thread is not linked anywhere else while running; the lock
+    // flag is released around the switch and reclaimed on resume.
     unsafe {
-        let s = SCHED.0.get();
+        let s = SCHED.lock_irq_off();
         if !(*s).current.is_null() {
             let _ = block_locked(s, Some(wake_tick));
         }
+        SCHED.release_irq_off();
     }
     cpu::irq_restore(was);
 }
@@ -629,12 +643,14 @@ pub fn sleep_ms(ms: u64) {
 /// by sleepable synchronization primitives (mutex, semaphore, completion).
 pub fn block_current() {
     let was = cpu::irq_save();
-    // SAFETY: scheduler state is touched with IF=0.
+    // SAFETY: the lock flag is released around the switch and reclaimed on
+    // resume.
     unsafe {
-        let s = SCHED.0.get();
+        let s = SCHED.lock_irq_off();
         if !(*s).current.is_null() {
             let _ = block_locked(s, None);
         }
+        SCHED.release_irq_off();
     }
     cpu::irq_restore(was);
 }
@@ -648,10 +664,13 @@ pub fn block_until_or_wake(wake_tick: u64) -> bool {
     if cpu::interrupts_enabled() {
         panic!("thread: block_until_or_wake requires interrupts disabled");
     }
-    // SAFETY: called with IF=0; the current thread is running.
+    // SAFETY: called with IF=0; the current thread is running. IF stays 0
+    // across the switch and on return.
     unsafe {
-        let s = SCHED.0.get();
-        block_locked(s, Some(wake_tick))
+        let s = SCHED.lock_irq_off();
+        let woken = block_locked(s, Some(wake_tick));
+        SCHED.release_irq_off();
+        woken
     }
 }
 
@@ -685,94 +704,82 @@ unsafe fn block_locked(s: *mut Scheduler, deadline: Option<u64>) -> bool {
 /// it was waiting with a deadline. Returns true when the thread was blocked.
 /// Performs no allocation and is safe from IRQ context.
 pub fn wake(tid: u64) -> bool {
-    let was = cpu::irq_save();
-    let woke = unsafe {
-        let s = SCHED.0.get();
-        let pos = {
-            let threads = &(*s).threads;
-            threads.iter().position(|&t| (*t).tid == tid)
-        };
-        match pos {
-            None => false,
-            Some(pos) => {
-                let t = (&(*s).threads)[pos];
-                if (*t).state != State::Blocked {
-                    false
-                } else {
-                    if (*t).in_sleep_list {
-                        let mut prev: *mut Thread = ptr::null_mut();
-                        let mut p = (*s).sleep_head;
-                        while !p.is_null() {
-                            if p == t {
-                                if prev.is_null() {
-                                    (*s).sleep_head = (*t).sleep_next;
-                                } else {
-                                    (*prev).sleep_next = (*t).sleep_next;
-                                }
-                                break;
+    with_sched(|s| unsafe { wake_locked(s, tid) })
+}
+
+/// `wake` body; caller holds the scheduler cell and IF=0.
+///
+/// SAFETY: `s` is the scheduler and the scheduler cell is held.
+unsafe fn wake_locked(s: *mut Scheduler, tid: u64) -> bool {
+    let pos = {
+        let threads = &(*s).threads;
+        threads.iter().position(|&t| (*t).tid == tid)
+    };
+    match pos {
+        None => false,
+        Some(pos) => {
+            let t = (&(*s).threads)[pos];
+            if (*t).state != State::Blocked {
+                false
+            } else {
+                if (*t).in_sleep_list {
+                    let mut prev: *mut Thread = ptr::null_mut();
+                    let mut p = (*s).sleep_head;
+                    while !p.is_null() {
+                        if p == t {
+                            if prev.is_null() {
+                                (*s).sleep_head = (*t).sleep_next;
+                            } else {
+                                (*prev).sleep_next = (*t).sleep_next;
                             }
-                            prev = p;
-                            p = (*p).sleep_next;
+                            break;
                         }
-                        (*t).sleep_next = ptr::null_mut();
-                        (*t).in_sleep_list = false;
+                        prev = p;
+                        p = (*p).sleep_next;
                     }
-                    (*t).state = State::Ready;
-                    (*t).woken_externally = true;
-                    ready_push_back(s, t);
-                    true
+                    (*t).sleep_next = ptr::null_mut();
+                    (*t).in_sleep_list = false;
                 }
+                (*t).state = State::Ready;
+                (*t).woken_externally = true;
+                ready_push_back(s, t);
+                true
             }
         }
-    };
-    cpu::irq_restore(was);
-    woke
+    }
 }
 
 /// Increment the calling thread's held-spinlock count (used by `sync`).
 pub fn lock_depth_enter() {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    unsafe {
-        let s = SCHED.0.get();
+    with_sched(|s| unsafe {
         if !(*s).current.is_null() {
             (*(*s).current).lock_depth += 1;
         }
-    }
-    cpu::irq_restore(was);
+    });
 }
 
 /// Decrement the calling thread's held-spinlock count (used by `sync`).
 pub fn lock_depth_leave() {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    unsafe {
-        let s = SCHED.0.get();
+    with_sched(|s| unsafe {
         if !(*s).current.is_null() {
             let cur = (*s).current;
             if (*cur).lock_depth > 0 {
                 (*cur).lock_depth -= 1;
             }
         }
-    }
-    cpu::irq_restore(was);
+    });
 }
 
 /// Number of IRQ-safe spinlocks currently held by the calling thread.
 #[cfg(feature = "selftest")]
 pub fn lock_depth() -> u32 {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    let d = unsafe {
-        let s = SCHED.0.get();
+    with_sched(|s| unsafe {
         if (*s).current.is_null() {
             0
         } else {
             (*(*s).current).lock_depth
         }
-    };
-    cpu::irq_restore(was);
-    d
+    })
 }
 
 /// True when the calling thread holds no spinlock and may therefore block
@@ -788,8 +795,7 @@ pub fn can_block() -> bool {
 pub fn on_tick(now: u64) {
     // SAFETY: called from the timer IRQ handler with IF=0; all list
     // operations are intrusive (no allocation).
-    unsafe {
-        let s = SCHED.0.get();
+    with_sched(|s| unsafe {
         if (*s).current.is_null() {
             return;
         }
@@ -829,20 +835,20 @@ pub fn on_tick(now: u64) {
                 (*s).need_resched = true;
             }
         }
-    }
+    });
 }
 
 /// Preemption point on the IRQ return path (after the EOI was sent, still
 /// with IF=0). Switches threads when `on_tick` asked for a reschedule; the
 /// interrupted thread's IRQ frame stays on its own stack.
 pub fn preempt_point() {
-    // SAFETY: called from `irq_dispatch` with IF=0.
+    // SAFETY: called from `irq_dispatch` with IF=0; IF stays 0.
     unsafe {
-        let s = SCHED.0.get();
-        if (*s).current.is_null() || !(*s).need_resched {
-            return;
+        let s = SCHED.lock_irq_off();
+        if !(*s).current.is_null() && (*s).need_resched {
+            schedule_locked(s);
         }
-        schedule_locked(s);
+        SCHED.release_irq_off();
     }
 }
 
@@ -853,7 +859,7 @@ pub fn exit() -> ! {
     let _was = cpu::irq_save();
     // SAFETY: as in `yield_now`; this thread is never scheduled again.
     unsafe {
-        let s = SCHED.0.get();
+        let s = SCHED.lock_irq_off();
         let cur = (*s).current;
         (*cur).state = State::Exited;
         (*s).exited += 1;
@@ -861,13 +867,15 @@ pub fn exit() -> ! {
             (*s).has_detached_exited = true;
         }
         // Wake the thread blocked in join(), if any. It re-runs try_reap and
-        // reclaims this TCB/stack once we have switched away.
+        // reclaims this TCB/stack once we have switched away. The scheduler
+        // cell is already held, so use the locked helper directly.
         let joiner = (*cur).joiner;
         (*cur).joiner = 0;
         if joiner != 0 {
-            wake(joiner);
+            wake_locked(s, joiner);
         }
         schedule_locked(s);
+        SCHED.release_irq_off();
     }
     cpu::halt_loop();
 }
@@ -878,8 +886,13 @@ pub fn join(tid: u64) -> Result<()> {
     let me = current_tid();
     loop {
         let was = cpu::irq_save();
-        // SAFETY: scheduler state read/written with IF=0.
-        let res = unsafe { try_reap(tid) };
+        // SAFETY: scheduler cell held with IF=0 for the whole check.
+        let res = unsafe {
+            let s = SCHED.lock_irq_off();
+            let r = try_reap_locked(s, tid);
+            SCHED.release_irq_off();
+            r
+        };
         match res {
             Ok(true) => {
                 cpu::irq_restore(was);
@@ -892,10 +905,12 @@ pub fn join(tid: u64) -> Result<()> {
             Ok(false) => {
                 // Still running: register as its (single) joiner and block on
                 // the TCB instead of spinning in the ready queue. `exit()`
-                // wakes us; the loop then reaps the exited thread.
+                // wakes us; the loop then reaps the exited thread. IF stays 0
+                // from here through block_current() so the target cannot exit
+                // between registering the joiner and going to sleep.
                 let registered = unsafe {
-                    let s = SCHED.0.get();
-                    match find_pos(s, tid) {
+                    let s = SCHED.lock_irq_off();
+                    let r = match find_pos(s, tid) {
                         Some(pos) => {
                             let t = (&(*s).threads)[pos];
                             if (*t).joiner == 0 || (*t).joiner == me {
@@ -906,7 +921,9 @@ pub fn join(tid: u64) -> Result<()> {
                             }
                         }
                         None => false,
-                    }
+                    };
+                    SCHED.release_irq_off();
+                    r
                 };
                 if !registered {
                     cpu::irq_restore(was);
@@ -925,10 +942,8 @@ pub fn join(tid: u64) -> Result<()> {
 /// it is reclaimed immediately. Joining a detached thread is rejected.
 #[cfg(feature = "selftest")]
 pub fn detach(tid: u64) -> Result<()> {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is touched with IF=0.
-    let res = unsafe {
-        let s = SCHED.0.get();
+    // SAFETY: scheduler cell held with IF=0; no switch in this path.
+    with_sched(|s| unsafe {
         if (*(*s).current).tid == tid {
             Err(Error::invalid("thread: detach on self"))
         } else {
@@ -953,9 +968,7 @@ pub fn detach(tid: u64) -> Result<()> {
                 }
             }
         }
-    };
-    cpu::irq_restore(was);
-    res
+    })
 }
 
 /// SAFETY: caller must have interrupts disabled.
@@ -1008,10 +1021,9 @@ unsafe fn reap_detached(s: *mut Scheduler) {
     (*s).has_detached_exited = remaining;
 }
 
-/// SAFETY: caller must have interrupts disabled.
+/// SAFETY: caller must hold the scheduler cell and IF=0.
 #[cfg(feature = "selftest")]
-unsafe fn try_reap(tid: u64) -> Result<bool> {
-    let s = SCHED.0.get();
+unsafe fn try_reap_locked(s: *mut Scheduler, tid: u64) -> Result<bool> {
     if (*(*s).current).tid == tid {
         return Err(Error::invalid("thread: join on self"));
     }
@@ -1034,30 +1046,22 @@ unsafe fn try_reap(tid: u64) -> Result<bool> {
 
 /// Identifier of the calling thread.
 pub fn current_tid() -> u64 {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    let tid = unsafe { (*(*SCHED.0.get()).current).tid };
-    cpu::irq_restore(was);
-    tid
+    with_sched(|s| unsafe { (*(*s).current).tid })
 }
 
 /// `[base, base + STACK_SIZE)` of the calling thread's stack, or `None` for
 /// the boot thread (which uses the static kernel stack).
 #[cfg(feature = "selftest")]
 pub fn current_stack_range() -> Option<(u64, u64)> {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    let range = unsafe {
-        let t = &*(*SCHED.0.get()).current;
+    with_sched(|s| unsafe {
+        let t = &*(*s).current;
         if t.stack.is_null() {
             None
         } else {
             let lo = t.stack as u64;
             Some((lo, lo + STACK_SIZE as u64))
         }
-    };
-    cpu::irq_restore(was);
-    range
+    })
 }
 
 /// How many times the idle thread has woken from `hlt`.
@@ -1076,18 +1080,16 @@ pub struct ThreadStats {
 }
 
 pub fn stats() -> ThreadStats {
-    let was = cpu::irq_save();
-    // SAFETY: scheduler state is stable with IF=0.
-    let s = unsafe { &*SCHED.0.get() };
-    let out = ThreadStats {
-        live: s.live,
-        spawned: s.spawned,
-        exited: s.exited,
-        switches: s.switches,
-        stack_bytes_live: s.stack_bytes_live,
-    };
-    cpu::irq_restore(was);
-    out
+    with_sched(|s| unsafe {
+        let s = &*s;
+        ThreadStats {
+            live: s.live,
+            spawned: s.spawned,
+            exited: s.exited,
+            switches: s.switches,
+            stack_bytes_live: s.stack_bytes_live,
+        }
+    })
 }
 
 #[cfg(feature = "selftest")]

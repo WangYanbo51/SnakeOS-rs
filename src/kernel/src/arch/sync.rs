@@ -69,6 +69,29 @@ impl<T> IrqLock<T> {
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)
     }
+
+    /// Acquire the lock flag with interrupts already disabled and return a raw
+    /// pointer to the value. Intended for single-core critical sections that
+    /// span a context switch (`task::thread` scheduler): no guard can stay on
+    /// the stack across the switch, so the caller releases the flag with
+    /// `release_irq_off` before switching and reclaims it on resume.
+    ///
+    /// SAFETY: the caller must hold IF=0 and must pair every call with
+    /// `release_irq_off`; no `&mut` to the value may be alive across a switch.
+    pub unsafe fn lock_irq_off(&self) -> *mut T {
+        while self.locked.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        self.value.get()
+    }
+
+    /// Release a lock acquired with `lock_irq_off`, leaving interrupts
+    /// disabled.
+    ///
+    /// SAFETY: the caller must own the lock flag and hold IF=0.
+    pub unsafe fn release_irq_off(&self) {
+        self.locked.store(false, Ordering::Release);
+    }
 }
 
 pub struct IrqLockGuard<'a, T> {

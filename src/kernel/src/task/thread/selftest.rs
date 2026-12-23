@@ -392,7 +392,7 @@ fn guard_worker() {
     GUARD_STACK_HI.store(hi, Ordering::Relaxed);
     GUARD_ADDR.store(guard, Ordering::Relaxed);
     // Page-table metadata: guard page absent, stack mapped WB RW NX kernel.
-    let root = unsafe { (*SCHED.0.get()).root };
+    let root = with_sched(|s| unsafe { (*s).root });
     let guard_absent = vmem::query(root, guard).is_none();
     let stack_ok = match vmem::query(root, lo) {
         Some(m) => m.mem == Some(vmem::MemType::Wb) && m.write && !m.exec && !m.user && !m.huge,
@@ -440,7 +440,7 @@ pub fn selftest_stack_and_detach() -> Result<()> {
     if base.live != 2 {
         return Err(Error::corrupt("thread extras selftest: expected 2 threads before test"));
     }
-    let root = unsafe { (*SCHED.0.get()).root };
+    let root = with_sched(|s| unsafe { (*s).root });
 
     // ---- 1. stack guard page ---------------------------------------------
     GUARD_STACK_LO.store(0, Ordering::Relaxed);
@@ -734,7 +734,7 @@ pub fn selftest_churn_and_stress() -> Result<()> {
         }
         if batch == 0 {
             steady_heap = Some(heap::stats());
-            steady_va = unsafe { (*SCHED.0.get()).next_stack_va };
+            steady_va = with_sched(|s| unsafe { (*s).next_stack_va });
         }
     }
     if CHURN_RAN.load(Ordering::Relaxed) != total {
@@ -756,7 +756,7 @@ pub fn selftest_churn_and_stress() -> Result<()> {
     {
         return Err(Error::corrupt("thread churn selftest: heap grew during spawn/join churn"));
     }
-    if unsafe { (*SCHED.0.get()).next_stack_va } != steady_va {
+    if with_sched(|s| unsafe { (*s).next_stack_va }) != steady_va {
         return Err(Error::corrupt("thread churn selftest: stack slots were not reused"));
     }
     kprintln!(

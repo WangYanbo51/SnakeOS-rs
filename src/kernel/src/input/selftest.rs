@@ -1,7 +1,11 @@
 //! Input self-test: event ring, PS/2 decoders and USB HID report decoders.
 
+use super::ps2::{Ps2Decoder, Ps2MouseDecoder};
+use super::ring::{reset_ring, QUEUE_CAPACITY, RING};
 use super::*;
 use crate::arch::cpu;
+use crate::error::{Error, Result};
+use crate::kprintln;
 
 /// Self-test for the event ring, the PS/2 decoder and the USB HID boot
 /// report decoders. Interrupts are disabled across the check so the IRQ1
