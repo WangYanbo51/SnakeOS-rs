@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::sync::IrqLock;
 
 use super::ps2::{Ps2Decoder, Ps2MouseDecoder};
-use super::{InputEvent, Key, KeyEvent, MouseEvent, Source};
+use super::{InputEvent, Key, KeyEvent, LedState, MouseEvent, Source};
 
 /// Ring slots; one slot stays empty to distinguish full from empty, so the
 /// queue holds up to `QUEUE_LEN - 1` events.
@@ -19,6 +19,9 @@ pub(super) struct Ring {
     pub(super) tail: usize,
     pub(super) ps2: Ps2Decoder,
     pub(super) ps2_mouse: Ps2MouseDecoder,
+    /// Lock LED state (Caps/Num/Scroll) toggled by lock-key presses from any
+    /// backend; mirrored onto the PS/2 keyboard by the driver.
+    pub(super) leds: LedState,
     /// Events dropped because the ring was full (newest dropped).
     pub(super) dropped: u32,
 }
@@ -34,6 +37,7 @@ pub(super) static RING: IrqLock<Ring> = IrqLock::new(Ring {
     tail: 0,
     ps2: Ps2Decoder::new(),
     ps2_mouse: Ps2MouseDecoder::new(),
+    leds: LedState::new(),
     dropped: 0,
 });
 
@@ -63,6 +67,13 @@ pub fn push_event(ev: InputEvent) {
 
 /// Push one event while the caller already holds the ring cell.
 pub(super) fn push_event_locked(r: &mut Ring, ev: InputEvent) {
+    // Track lock-key presses from every backend (PS/2 and USB HID) so
+    // `input::leds()` reflects the live Caps/Num/Scroll state.
+    if let InputEvent::Key(k) = ev {
+        if k.pressed {
+            r.leds.apply_key(k.key, true);
+        }
+    }
     // Coalesce consecutive absolute pointer reports: only the newest position
     // matters, so overwrite the pending one instead of filling the ring while
     // the pointer moves at the device's polling rate.
@@ -107,6 +118,11 @@ pub fn pop() -> Option<InputEvent> {
     }
 }
 
+/// Current keyboard lock LED state (Caps/Num/Scroll).
+pub fn leds() -> LedState {
+    RING.lock().leds
+}
+
 /// Clear queued events, decoder state and the drop counter.
 pub(super) fn reset_ring() {
     let mut r = RING.lock();
@@ -115,6 +131,7 @@ pub(super) fn reset_ring() {
     r.tail = 0;
     r.ps2 = Ps2Decoder::new();
     r.ps2_mouse = Ps2MouseDecoder::new();
+    r.leds = LedState::new();
     r.dropped = 0;
     USB_POINTER_ACTIVE.store(false, Ordering::Relaxed);
 }

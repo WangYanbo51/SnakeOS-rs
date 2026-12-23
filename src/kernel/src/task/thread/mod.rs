@@ -17,11 +17,15 @@
 //!   `preempt_point` runs inside the IRQ exit path and switches threads if
 //!   requested. The interrupted thread's IRQ frame stays on its own stack and
 //!   is resumed later through `context_switch` -> `irq_dispatch` -> `iretq`.
-//! - The ready queue and the sleep list are intrusive singly linked lists
-//!   threaded through the TCB (`ready_next` / `sleep_next`), so the IRQ path
-//!   never allocates. Threads that are not runnable (`Blocked`, `Exited`) are
-//!   never on the ready list; the idle thread is never queued either and is
-//!   picked only when the ready list is empty.
+//! - The ready queue is an intrusive singly linked list threaded through the
+//!   TCB (`ready_next`); the sleep list is doubly linked (`sleep_next` /
+//!   `sleep_prev`) so `wake_ref` unlinks a sleeper in O(1); blocking
+//!   primitives embed a `WaitQueue` whose intrusive FIFO links live in the
+//!   TCB (`wait_next`). None of these paths allocate, so the IRQ path and
+//!   IF=0 critical sections never touch the heap. Threads that are not
+//!   runnable (`Blocked`, `Exited`) are never on the ready list; the idle
+//!   thread is never queued either and is picked only when the ready list is
+//!   empty.
 //! - FPU/SSE state: the IRQ stubs save into / restore from the area pointed to
 //!   by `CURRENT_FX_PTR` (kept in sync with `current` on every switch). A
 //!   thread that is preempted inside its IRQ frame therefore gets its own XMM
@@ -105,23 +109,26 @@ pub struct Thread {
     /// Set by `detach`: reclaim automatically on exit instead of waiting for
     /// `join`.
     detached: bool,
-    /// Thread id of a thread blocked in `join` on this TCB (0 = none). `exit`
-    /// wakes it after the state becomes `Exited`, so joining never spins.
-    joiner: u64,
+    /// Thread blocked in `join` on this TCB (null = none). `exit` wakes it
+    /// directly after the state becomes `Exited`, so joining never spins.
+    joiner: *mut Thread,
     /// Number of IRQ-safe spinlocks currently held by this thread. Must be 0
     /// whenever the thread blocks or switches away (a spinlock keeps IF=0,
     /// which is CPU-wide state and would leak into the next thread).
     lock_depth: u32,
     /// True while this thread is linked into `Scheduler.sleep_head` (timed
-    /// waits); cleared by the timer expiry path and by `wake`.
+    /// waits); cleared by the timer expiry path and by `wake_ref`.
     in_sleep_list: bool,
-    /// Set by `wake` when a blocked thread is made runnable externally; a
+    /// Set by `wake_ref` when a blocked thread is made runnable externally; a
     /// timed wait uses this to distinguish a signal from a timeout.
     woken_externally: bool,
     /// Intrusive ready-queue link.
     ready_next: *mut Thread,
-    /// Intrusive sleep-list link.
+    /// Intrusive sleep-list links (doubly linked for O(1) unlink).
+    sleep_prev: *mut Thread,
     sleep_next: *mut Thread,
+    /// Intrusive FIFO wait-queue link (Mutex / Semaphore / Completion).
+    wait_next: *mut Thread,
     /// Tick count at which a `Blocked` thread becomes runnable again.
     wake_tick: u64,
     /// Per-thread FPU/SSE state saved by the IRQ stubs.
@@ -412,12 +419,14 @@ unsafe fn make_tcb(
         entry: Some(entry),
         is_idle,
         detached: false,
-        joiner: 0,
+        joiner: ptr::null_mut(),
         lock_depth: 0,
         in_sleep_list: false,
         woken_externally: false,
         ready_next: ptr::null_mut(),
+        sleep_prev: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
+        wait_next: ptr::null_mut(),
         wake_tick: 0,
         fx: FxArea([0; 512]),
     }));
@@ -439,12 +448,14 @@ pub fn init(root: u64) -> Result<()> {
         entry: None,
         is_idle: false,
         detached: false,
-        joiner: 0,
+        joiner: ptr::null_mut(),
         lock_depth: 0,
         in_sleep_list: false,
         woken_externally: false,
         ready_next: ptr::null_mut(),
+        sleep_prev: ptr::null_mut(),
         sleep_next: ptr::null_mut(),
+        wait_next: ptr::null_mut(),
         wake_tick: 0,
         fx: FxArea([0; 512]),
     }));
@@ -692,7 +703,12 @@ unsafe fn block_locked(s: *mut Scheduler, deadline: Option<u64>) -> bool {
     (*cur).woken_externally = false;
     (*cur).in_sleep_list = false;
     if deadline.is_some() {
+        // Push at the head of the doubly linked sleep list.
+        (*cur).sleep_prev = ptr::null_mut();
         (*cur).sleep_next = (*s).sleep_head;
+        if !(*s).sleep_head.is_null() {
+            (*(*s).sleep_head).sleep_prev = cur;
+        }
         (*s).sleep_head = cur;
         (*cur).in_sleep_list = true;
     }
@@ -700,53 +716,191 @@ unsafe fn block_locked(s: *mut Scheduler, deadline: Option<u64>) -> bool {
     (*cur).woken_externally
 }
 
+/// Remove `t` from the scheduler sleep list in O(1).
+///
+/// SAFETY: caller holds the scheduler cell and IF=0; `t` is a live TCB.
+unsafe fn sleep_unlink(s: *mut Scheduler, t: *mut Thread) {
+    let prev = (*t).sleep_prev;
+    let next = (*t).sleep_next;
+    if prev.is_null() {
+        (*s).sleep_head = next;
+    } else {
+        (*prev).sleep_next = next;
+    }
+    if !next.is_null() {
+        (*next).sleep_prev = prev;
+    }
+    (*t).sleep_prev = ptr::null_mut();
+    (*t).sleep_next = ptr::null_mut();
+    (*t).in_sleep_list = false;
+}
+
+/// Make the specific thread `t` runnable again, unlinking it from the sleep
+/// list in O(1) if it had a deadline. Returns true when `t` was blocked.
+/// Performs no allocation and is safe from IRQ context.
+///
+/// SAFETY: `s` is the scheduler, the scheduler cell is held with IF=0, and `t`
+/// points at a live TCB.
+unsafe fn wake_ref(s: *mut Scheduler, t: *mut Thread) -> bool {
+    if (*t).state != State::Blocked {
+        return false;
+    }
+    if (*t).in_sleep_list {
+        sleep_unlink(s, t);
+    }
+    (*t).state = State::Ready;
+    (*t).woken_externally = true;
+    ready_push_back(s, t);
+    true
+}
+
 /// Make a `Blocked` thread runnable again, removing it from the sleep list if
 /// it was waiting with a deadline. Returns true when the thread was blocked.
 /// Performs no allocation and is safe from IRQ context.
 pub fn wake(tid: u64) -> bool {
-    with_sched(|s| unsafe { wake_locked(s, tid) })
-}
-
-/// `wake` body; caller holds the scheduler cell and IF=0.
-///
-/// SAFETY: `s` is the scheduler and the scheduler cell is held.
-unsafe fn wake_locked(s: *mut Scheduler, tid: u64) -> bool {
-    let pos = {
-        let threads = &(*s).threads;
-        threads.iter().position(|&t| (*t).tid == tid)
-    };
-    match pos {
-        None => false,
-        Some(pos) => {
-            let t = (&(*s).threads)[pos];
-            if (*t).state != State::Blocked {
-                false
-            } else {
-                if (*t).in_sleep_list {
-                    let mut prev: *mut Thread = ptr::null_mut();
-                    let mut p = (*s).sleep_head;
-                    while !p.is_null() {
-                        if p == t {
-                            if prev.is_null() {
-                                (*s).sleep_head = (*t).sleep_next;
-                            } else {
-                                (*prev).sleep_next = (*t).sleep_next;
-                            }
-                            break;
-                        }
-                        prev = p;
-                        p = (*p).sleep_next;
-                    }
-                    (*t).sleep_next = ptr::null_mut();
-                    (*t).in_sleep_list = false;
-                }
-                (*t).state = State::Ready;
-                (*t).woken_externally = true;
-                ready_push_back(s, t);
-                true
+    with_sched(|s| unsafe {
+        let pos = {
+            let threads = &(*s).threads;
+            threads.iter().position(|&t| (*t).tid == tid)
+        };
+        match pos {
+            None => false,
+            Some(pos) => {
+                let t = (&(*s).threads)[pos];
+                wake_ref(s, t)
             }
         }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Intrusive FIFO wait queues (used by Mutex / Semaphore / Completion)
+// ---------------------------------------------------------------------------
+
+/// FIFO wait queue embedded in a blocking primitive. The queue links live in
+/// the TCB (`wait_next`), so enqueue, dequeue and wake never allocate and are
+/// safe with IF=0 or in IRQ context. Every operation must be performed in an
+/// IF=0 critical section on the single core.
+pub struct WaitQueue {
+    head: *mut Thread,
+    tail: *mut Thread,
+    count: usize,
+}
+
+impl WaitQueue {
+    pub const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+            count: 0,
+        }
     }
+
+    #[cfg(feature = "selftest")]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Append `t` to the tail of the queue.
+    ///
+    /// SAFETY: caller holds IF=0 and `t` is not currently queued anywhere.
+    unsafe fn push(&mut self, t: *mut Thread) {
+        (*t).wait_next = ptr::null_mut();
+        if self.tail.is_null() {
+            self.head = t;
+        } else {
+            (*self.tail).wait_next = t;
+        }
+        self.tail = t;
+        self.count += 1;
+    }
+
+    /// Append the calling thread to the queue. Must be called with IF=0.
+    pub fn push_current(&mut self) {
+        let t = current_ptr();
+        // SAFETY: current TCB is live, running and not on any wait queue
+        // (callers remove themselves before re-enqueueing).
+        unsafe { self.push(t) };
+    }
+
+    /// Unlink `t` if it is queued (O(n), used by timeout / spurious-wake
+    /// paths only). Returns true when it was removed.
+    ///
+    /// SAFETY: caller holds IF=0 and `t` points at a live TCB.
+    unsafe fn remove(&mut self, t: *mut Thread) -> bool {
+        let mut prev: *mut Thread = ptr::null_mut();
+        let mut p = self.head;
+        while !p.is_null() {
+            if p == t {
+                let next = (*p).wait_next;
+                if prev.is_null() {
+                    self.head = next;
+                } else {
+                    (*prev).wait_next = next;
+                }
+                if self.tail == p {
+                    self.tail = prev;
+                }
+                (*p).wait_next = ptr::null_mut();
+                self.count -= 1;
+                return true;
+            }
+            prev = p;
+            p = (*p).wait_next;
+        }
+        false
+    }
+
+    /// Unlink the calling thread if it is still queued. Must be called with
+    /// IF=0.
+    pub fn remove_current(&mut self) -> bool {
+        let t = current_ptr();
+        // SAFETY: current TCB is live and IF=0 is held.
+        unsafe { self.remove(t) }
+    }
+
+    /// Thread id of the front waiter, without dequeuing it (used by the mutex
+    /// to hand ownership to the waiter before waking it).
+    pub fn front_tid(&self) -> Option<u64> {
+        if self.head.is_null() {
+            None
+        } else {
+            // SAFETY: head points at a live queued TCB.
+            Some(unsafe { (*self.head).tid })
+        }
+    }
+
+    /// Pop the front waiter (if any) and make it runnable. Returns true when a
+    /// waiter was popped. Allocation-free and safe in IRQ context.
+    pub fn wake_front(&mut self) -> bool {
+        let t = self.head;
+        if t.is_null() {
+            return false;
+        }
+        let next = unsafe { (*t).wait_next };
+        self.head = next;
+        if next.is_null() {
+            self.tail = ptr::null_mut();
+        }
+        unsafe {
+            (*t).wait_next = ptr::null_mut();
+        }
+        self.count -= 1;
+        with_sched(|s| unsafe { wake_ref(s, t) });
+        true
+    }
+
+    /// Pop and wake every waiter in FIFO order. Allocation-free and safe in
+    /// IRQ context.
+    #[cfg(feature = "selftest")]
+    pub fn wake_all(&mut self) {
+        while self.wake_front() {}
+    }
+}
+
+/// Raw pointer to the calling thread's TCB.
+fn current_ptr() -> *mut Thread {
+    with_sched(|s| unsafe { (*s).current })
 }
 
 /// Increment the calling thread's held-spinlock count (used by `sync`).
@@ -800,23 +954,14 @@ pub fn on_tick(now: u64) {
             return;
         }
         // Move every sleeper whose deadline arrived to the ready queue.
-        let mut prev: *mut Thread = ptr::null_mut();
         let mut t = (*s).sleep_head;
         while !t.is_null() {
             let next = (*t).sleep_next;
             if (*t).wake_tick <= now {
-                if prev.is_null() {
-                    (*s).sleep_head = next;
-                } else {
-                    (*prev).sleep_next = next;
-                }
-                (*t).sleep_next = ptr::null_mut();
-                (*t).in_sleep_list = false;
+                sleep_unlink(s, t);
                 (*t).woken_externally = false;
                 (*t).state = State::Ready;
                 ready_push_back(s, t);
-            } else {
-                prev = t;
             }
             t = next;
         }
@@ -868,11 +1013,11 @@ pub fn exit() -> ! {
         }
         // Wake the thread blocked in join(), if any. It re-runs try_reap and
         // reclaims this TCB/stack once we have switched away. The scheduler
-        // cell is already held, so use the locked helper directly.
+        // cell is already held, so wake the joiner TCB directly.
         let joiner = (*cur).joiner;
-        (*cur).joiner = 0;
-        if joiner != 0 {
-            wake_locked(s, joiner);
+        (*cur).joiner = ptr::null_mut();
+        if !joiner.is_null() {
+            wake_ref(s, joiner);
         }
         schedule_locked(s);
         SCHED.release_irq_off();
@@ -883,7 +1028,7 @@ pub fn exit() -> ! {
 /// Wait until thread `tid` exits, then reclaim its stack and TCB.
 #[cfg(feature = "selftest")]
 pub fn join(tid: u64) -> Result<()> {
-    let me = current_tid();
+    let me = current_ptr();
     loop {
         let was = cpu::irq_save();
         // SAFETY: scheduler cell held with IF=0 for the whole check.
@@ -913,7 +1058,7 @@ pub fn join(tid: u64) -> Result<()> {
                     let r = match find_pos(s, tid) {
                         Some(pos) => {
                             let t = (&(*s).threads)[pos];
-                            if (*t).joiner == 0 || (*t).joiner == me {
+                            if (*t).joiner.is_null() || (*t).joiner == me {
                                 (*t).joiner = me;
                                 true
                             } else {
@@ -955,7 +1100,7 @@ pub fn detach(tid: u64) -> Result<()> {
                         Err(Error::invalid("thread: cannot detach the idle thread"))
                     } else if (*target).detached {
                         Err(Error::conflict("thread: already detached"))
-                    } else if (*target).joiner != 0 {
+                    } else if !(*target).joiner.is_null() {
                         Err(Error::conflict("thread: thread is being joined"))
                     } else {
                         (*target).detached = true;

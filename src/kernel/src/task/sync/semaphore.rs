@@ -8,7 +8,7 @@ use super::*;
 
 struct SemState {
     count: usize,
-    waiters: VecDeque<u64>,
+    waiters: WaitQueue,
 }
 
 pub struct Semaphore {
@@ -23,7 +23,7 @@ impl Semaphore {
         Self {
             state: UnsafeCell::new(SemState {
                 count,
-                waiters: VecDeque::new(),
+                waiters: WaitQueue::new(),
             }),
         }
     }
@@ -34,7 +34,6 @@ impl Semaphore {
         if !blocking_allowed() {
             panic!("sync: semaphore acquire in interrupt context (interrupts disabled)");
         }
-        let tid = thread::current_tid();
         loop {
             let was = cpu::irq_save();
             // SAFETY: single-core; IF=0 gives exclusive access to the state.
@@ -44,7 +43,7 @@ impl Semaphore {
                     st.count -= 1;
                     true
                 } else {
-                    st.waiters.push_back(tid);
+                    st.waiters.push_current();
                     false
                 }
             };
@@ -54,6 +53,11 @@ impl Semaphore {
                 return;
             }
             thread::block_current();
+            // Spurious wake: unlink before retrying (no-op if `release`
+            // already popped us).
+            unsafe {
+                (*self.state.get()).waiters.remove_current();
+            }
             cpu::irq_restore(was);
         }
     }
@@ -81,13 +85,11 @@ impl Semaphore {
     /// IRQ context (no allocation).
     pub fn release(&self) {
         let was = cpu::irq_save();
-        let next = unsafe {
+        // SAFETY: single-core; IF=0 gives exclusive access to the state.
+        unsafe {
             let st = &mut *self.state.get();
             st.count += 1;
-            st.waiters.pop_front()
-        };
-        if let Some(waiting) = next {
-            thread::wake(waiting);
+            st.waiters.wake_front();
         }
         cpu::irq_restore(was);
     }

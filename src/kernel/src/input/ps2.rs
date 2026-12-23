@@ -1,14 +1,14 @@
 //! PS/2 8042 driver, PS/2 decoders and IRQ/poll paths.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
 
-use crate::arch::cpu::{inb, outb};
+use crate::arch::cpu::{self, inb, outb};
 use crate::kprintln;
 
 use super::ring::{push_event_locked, push_key_locked, reset_ring, Ring, RING, USB_POINTER_ACTIVE};
-use super::{InputEvent, Key, MouseEvent, Source};
+use super::{InputEvent, Key, LedState, MouseEvent, Source};
 
 const KB_DATA: u16 = 0x60;
 const KB_STATUS: u16 = 0x64;
@@ -75,16 +75,27 @@ impl Ps2MouseDecoder {
 /// PS/2 set-1 scancode decoder (one instance per 8042 port).
 ///
 /// Keeps the `0xE0` prefix state across calls because the prefix and the
-/// following code can arrive in separate IRQs. Pure state machine, so the
-/// self-test can feed synthetic byte sequences through it.
+/// following code can arrive in separate IRQs, and tracks the lock LED state
+/// toggled by CapsLock/NumLock/ScrollLock presses. Pure state machine, so
+/// the self-test can feed synthetic byte sequences through it.
 #[derive(Clone, Copy)]
 pub(super) struct Ps2Decoder {
     extended: bool,
+    leds: LedState,
 }
 
 impl Ps2Decoder {
     pub(super) const fn new() -> Self {
-        Self { extended: false }
+        Self {
+            extended: false,
+            leds: LedState::new(),
+        }
+    }
+
+    /// Lock LED state tracked from lock-key presses.
+    #[cfg(feature = "selftest")]
+    pub(super) fn leds(&self) -> LedState {
+        self.leds
     }
 
     /// Feed one data byte from port 0x60. Returns the decoded key and whether
@@ -97,12 +108,16 @@ impl Ps2Decoder {
         }
         let pressed = byte & 0x80 == 0;
         let code = byte & 0x7F;
-        if self.extended {
+        let decoded = if self.extended {
             self.extended = false;
             map_extended(code).map(|k| (k, pressed))
         } else {
             map_make(code).map(|k| (k, pressed))
+        };
+        if let Some((key, down)) = decoded {
+            self.leds.apply_key(key, down);
         }
+        decoded
     }
 }
 
@@ -110,6 +125,10 @@ impl Ps2Decoder {
 /// none`), the IRQ handlers ignore any PS/2 traffic so only USB HID feeds the
 /// ring.
 static PS2_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Last LED bitmap written to the PS/2 keyboard (`0xED`), so `sync_leds`
+/// only sends the command when the lock state actually changes.
+static PS2_LED_SENT: AtomicU8 = AtomicU8::new(0);
 
 /// PS/2 bring-up outcome for the boot-screen input summary (selftest builds
 /// only; the same values are reported as `input.ps2_*` keys).
@@ -407,6 +426,7 @@ pub fn init(ps2: bool) {
 
     reset_ring();
     PS2_ACTIVE.store(true, Ordering::Relaxed);
+    PS2_LED_SENT.store(0, Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     {
         PS2_IRQ_OK.store(true, Ordering::Relaxed);
@@ -469,43 +489,85 @@ pub fn on_irq() {
     feed_keyboard_byte(&mut r, byte);
 }
 
+/// Mirror the input layer's lock LED state onto the PS/2 keyboard using the
+/// set-LEDs command (`0xED`, then the LED bitmap: bit 0 Scroll Lock, bit 1
+/// Num Lock, bit 2 Caps Lock). Runs in thread context with interrupts masked
+/// and only when the state changed; every controller wait is bounded, so a
+/// wedged 8042 cannot hang the main loop.
+fn sync_leds() {
+    let want = crate::input::leds();
+    let bits = want.bits();
+    if bits == PS2_LED_SENT.load(Ordering::Relaxed) {
+        return;
+    }
+    // Translate the logical bit layout (NUM=1, CAPS=2, SCROLL=4) into the
+    // PS/2 LED bitmap (SCROLL=1, NUM=2, CAPS=4).
+    let mut mask = 0u8;
+    if want.scroll_lock() {
+        mask |= 1;
+    }
+    if want.num_lock() {
+        mask |= 2;
+    }
+    if want.caps_lock() {
+        mask |= 4;
+    }
+    let was = cpu::irq_save();
+    drain_output();
+    let ok = kbd_write_data(0xED)
+        && wait_output_full()
+        && unsafe { inb(KB_DATA) } == 0xFA
+        && kbd_write_data(mask)
+        && wait_output_full()
+        && unsafe { inb(KB_DATA) } == 0xFA;
+    cpu::irq_restore(was);
+    if ok {
+        PS2_LED_SENT.store(bits, Ordering::Relaxed);
+    }
+}
+
 /// Poll the 8042 output buffer from thread context. This is a fallback for
 /// machines whose 8042 raises OBF but whose IRQ1 never reaches the LAPIC /
 /// IOAPIC: the byte is still decoded and delivered (and counted separately
 /// so the boot console can tell "no IRQ" from "no keyboard data at all").
-/// Returns true when a byte was consumed.
+/// Also pushes lock-LED changes to the keyboard. Returns true when a byte
+/// was consumed.
 pub fn poll_ps2() -> bool {
     if !PS2_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
-    let mut r = RING.lock();
-    let status = unsafe { inb(KB_STATUS) };
-    let mut got = false;
-    if status & ST_OBF != 0 {
-        let byte = unsafe { inb(KB_DATA) };
-        if status & ST_AUX != 0 {
-            // Aux (mouse) byte: decode it like IRQ12 would, unless a USB
-            // pointer already owns the cursor.
-            if let Some(ev) = r.ps2_mouse.feed(byte) {
-                if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
-                    push_event_locked(&mut r, InputEvent::Mouse(ev));
+    let got = {
+        let mut r = RING.lock();
+        let status = unsafe { inb(KB_STATUS) };
+        let mut got = false;
+        if status & ST_OBF != 0 {
+            let byte = unsafe { inb(KB_DATA) };
+            if status & ST_AUX != 0 {
+                // Aux (mouse) byte: decode it like IRQ12 would, unless a USB
+                // pointer already owns the cursor.
+                if let Some(ev) = r.ps2_mouse.feed(byte) {
+                    if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
+                        push_event_locked(&mut r, InputEvent::Mouse(ev));
+                    }
                 }
+            } else {
+                #[cfg(feature = "selftest")]
+                {
+                    PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
+                    let _ = PS2_POLL_FIRST.compare_exchange(
+                        u32::MAX,
+                        byte as u32,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+                feed_keyboard_byte(&mut r, byte);
             }
-        } else {
-            #[cfg(feature = "selftest")]
-            {
-                PS2_POLL_HITS.fetch_add(1, Ordering::Relaxed);
-                let _ = PS2_POLL_FIRST.compare_exchange(
-                    u32::MAX,
-                    byte as u32,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
-            feed_keyboard_byte(&mut r, byte);
+            got = true;
         }
-        got = true;
-    }
+        got
+    };
+    sync_leds();
     got
 }
 
@@ -532,7 +594,10 @@ pub fn on_mouse_irq() {
 }
 
 /// Set 1 make codes (after the controller's translation) mapped to logical
-/// keys: letters, digits, editing keys, space, F1..F12.
+/// keys: the main typing block (letters, digits, punctuation, Enter, Esc,
+/// Backspace, Tab, Space), modifiers (Ctrl/Shift/Alt), lock keys, F1..F12,
+/// and the keypad cluster (non-extended codes). `E0`-prefixed codes are
+/// handled by `map_extended`.
 fn map_make(sc: u8) -> Option<Key> {
     Some(match sc {
         0x01 => Key::Esc,
@@ -546,6 +611,8 @@ fn map_make(sc: u8) -> Option<Key> {
         0x09 => Key::Digit8,
         0x0A => Key::Digit9,
         0x0B => Key::Digit0,
+        0x0C => Key::Minus,
+        0x0D => Key::Equal,
         0x0E => Key::Backspace,
         0x0F => Key::Tab,
         0x10 => Key::Q,
@@ -558,7 +625,10 @@ fn map_make(sc: u8) -> Option<Key> {
         0x17 => Key::I,
         0x18 => Key::O,
         0x19 => Key::P,
+        0x1A => Key::LeftBracket,
+        0x1B => Key::RightBracket,
         0x1C => Key::Enter,
+        0x1D => Key::LeftCtrl,
         0x1E => Key::A,
         0x1F => Key::S,
         0x20 => Key::D,
@@ -568,6 +638,11 @@ fn map_make(sc: u8) -> Option<Key> {
         0x24 => Key::J,
         0x25 => Key::K,
         0x26 => Key::L,
+        0x27 => Key::Semicolon,
+        0x28 => Key::Apostrophe,
+        0x29 => Key::Grave,
+        0x2A => Key::LeftShift,
+        0x2B => Key::Backslash,
         0x2C => Key::Z,
         0x2D => Key::X,
         0x2E => Key::C,
@@ -575,7 +650,14 @@ fn map_make(sc: u8) -> Option<Key> {
         0x30 => Key::B,
         0x31 => Key::N,
         0x32 => Key::M,
+        0x33 => Key::Comma,
+        0x34 => Key::Period,
+        0x35 => Key::Slash,
+        0x36 => Key::RightShift,
+        0x37 => Key::NumPadMultiply,
+        0x38 => Key::LeftAlt,
         0x39 => Key::Space,
+        0x3A => Key::CapsLock,
         0x3B => Key::F1,
         0x3C => Key::F2,
         0x3D => Key::F3,
@@ -586,26 +668,52 @@ fn map_make(sc: u8) -> Option<Key> {
         0x42 => Key::F8,
         0x43 => Key::F9,
         0x44 => Key::F10,
+        0x45 => Key::NumLock,
+        0x46 => Key::ScrollLock,
+        0x47 => Key::NumPad7,
+        0x48 => Key::NumPad8,
+        0x49 => Key::NumPad9,
+        0x4A => Key::NumPadMinus,
+        0x4B => Key::NumPad4,
+        0x4C => Key::NumPad5,
+        0x4D => Key::NumPad6,
+        0x4E => Key::NumPadPlus,
+        0x4F => Key::NumPad1,
+        0x50 => Key::NumPad2,
+        0x51 => Key::NumPad3,
+        0x52 => Key::NumPad0,
+        0x53 => Key::NumPadDecimal,
+        0x56 => Key::IntlBackslash,
         0x57 => Key::F11,
         0x58 => Key::F12,
         _ => return None,
     })
 }
 
-/// Second byte after an `0xE0` prefix (arrows and navigation cluster), with
-/// bit 7 stripped.
+/// Second byte after an `0xE0` prefix: navigation cluster, right-side
+/// modifiers, the Meta/Menu keys, and the extended editing/keypad keys
+/// (keypad `/`, keypad Enter, PrintScreen). `Pause` (the `0xE1` sequence) is
+/// not decoded.
 fn map_extended(sc: u8) -> Option<Key> {
     Some(match sc {
+        0x1C => Key::NumPadEnter,
+        0x1D => Key::RightCtrl,
+        0x35 => Key::NumPadDivide,
+        0x37 => Key::PrintScreen,
+        0x38 => Key::RightAlt,
+        0x47 => Key::Home,
         0x48 => Key::Up,
-        0x50 => Key::Down,
+        0x49 => Key::PageUp,
         0x4B => Key::Left,
         0x4D => Key::Right,
+        0x4F => Key::End,
+        0x50 => Key::Down,
+        0x51 => Key::PageDown,
         0x52 => Key::Insert,
         0x53 => Key::Delete,
-        0x47 => Key::Home,
-        0x4F => Key::End,
-        0x49 => Key::PageUp,
-        0x51 => Key::PageDown,
+        0x5B => Key::LeftMeta,
+        0x5C => Key::RightMeta,
+        0x5D => Key::Menu,
         _ => return None,
     })
 }

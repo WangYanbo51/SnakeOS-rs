@@ -203,32 +203,33 @@ pub trait Canvas {
     fn present(&mut self);
 }
 
-/// Storage and reporting hooks, split from the core [`Host`] trait so a
-/// minimal host only has to implement the drawing/event surface.
+/// Persisted session facts handed to the demo at startup. The host owns the
+/// storage location, text format and report hooks; the demo only sees the
+/// numbers it displays/uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Session {
+    /// Best score persisted by the host (0 when none).
+    pub high_score: u32,
+    /// Effective boot counter for this boot (0 when the host keeps none).
+    pub boot_count: u32,
+}
+
+/// Persistence hooks, split from the core [`Host`] trait so a minimal host
+/// only has to implement the drawing/event surface. The demo never knows
+/// file paths or on-disk formats: it asks for the session numbers and hands
+/// back a new high score when it beats the record.
 pub trait StorageHost {
-    /// Read a whole file into `buf`, returning the number of bytes read.
-    /// Hosts without a filesystem keep the default and return `None`.
-    fn read_file(&mut self, _path: &str, _buf: &mut [u8]) -> Option<usize> {
-        None
+    /// Load persisted session state and perform host-side boot bookkeeping
+    /// (incrementing/persisting the boot counter and emitting host reports).
+    fn session(&mut self) -> Session {
+        Session::default()
     }
-    /// Create/truncate `path` and write `data`. Returns `true` on success.
-    fn write_file(&mut self, _path: &str, _data: &[u8]) -> bool {
+    /// Persist a new high score. Returns `true` when the host stored it;
+    /// read-only or filesystem-less hosts return `false` and keep the score
+    /// in memory only.
+    fn save_high_score(&mut self, _score: u32) -> bool {
         false
     }
-    /// Whether `write_file` may be used. Read-only hosts (the real-hardware
-    /// kernel build never writes disks) keep the default; the demo then only
-    /// reads persisted state and never attempts a write.
-    fn fs_writable(&mut self) -> bool {
-        false
-    }
-    /// High-score facts for the host log / report contract: the value loaded
-    /// at start, the best score so far, and the value just persisted (when a
-    /// new record was written this frame).
-    fn on_high_score(&mut self, _loaded: u32, _best: u32, _saved: Option<u32>) {}
-    /// Boot-log facts: the boot counter in effect (incremented and written
-    /// back to `/SNAKE.LOG` when the host allows writes, otherwise the value
-    /// read from disk) and whether the write succeeded.
-    fn on_boot_log(&mut self, _boots: u32, _saved: bool) {}
 }
 
 /// Services the program needs from its environment.
@@ -243,28 +244,6 @@ pub trait Host: StorageHost {
     fn on_mouse(&mut self, ev: MouseInfo);
     fn on_pointer_abs(&mut self, ev: AbsPointerInfo);
     fn on_timer_alive(&mut self, ticks: u64);
-}
-
-/// Parse the first run of ASCII digits in `bytes` (0 when none). Used for the
-/// tiny text files the demo persists (`/SNAKE.HI`, `/SNAKE.LOG`).
-fn parse_first_u32(bytes: &[u8]) -> Option<u32> {
-    let mut i = 0;
-    while i < bytes.len() && !bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    let start = i;
-    let mut value: u32 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        value = value
-            .saturating_mul(10)
-            .saturating_add((bytes[i] - b'0') as u32);
-        i += 1;
-    }
-    if i == start {
-        None
-    } else {
-        Some(value)
-    }
 }
 
 // Palette (0x00RRGGBB)
@@ -406,12 +385,6 @@ const CURSOR_ART: [&str; 23] = [
 const CURSOR_W: i32 = 17;
 const CURSOR_H: i32 = CURSOR_ART.len() as i32;
 
-/// Files the demo persists on the host filesystem (when the host provides
-/// one): `/SNAKE.HI` holds the best score as decimal text, `/SNAKE.LOG` the
-/// boot counter.
-const HISCORE_PATH: &str = "/SNAKE.HI";
-const BOOTLOG_PATH: &str = "/SNAKE.LOG";
-
 /// Run the interactive demo forever.
 pub fn run(host: &mut dyn Host) -> ! {
     let (w, h) = {
@@ -422,39 +395,14 @@ pub fn run(host: &mut dyn Host) -> ! {
     let inner_w = l.pf_w - 4;
     let inner_h = l.pf_h - 4;
 
-    // Load the persisted high score and boot counter. Both are optional: a
-    // host without file services returns None/false and the demo simply
-    // starts from zero. A read-only host (real-hardware build) is never asked
-    // to write: persisted state is only read, and the session score stays in
-    // memory.
-    let writable = host.fs_writable();
-    let mut hi_buf = [0u8; 32];
-    let loaded_best = match host.read_file(HISCORE_PATH, &mut hi_buf) {
-        Some(n) => parse_first_u32(&hi_buf[..n]).unwrap_or(0),
-        None => 0,
-    };
+    // Load the persisted session state from the host. A host without file
+    // services returns zeros; a read-only host still reports its persisted
+    // high score but declines writes, so the session score stays in memory.
+    let session = host.session();
+    let loaded_best = session.high_score;
     let mut best = loaded_best;
     let mut score: u32 = 0;
-    host.on_high_score(loaded_best, best, None);
-
-    let mut log_buf = [0u8; 32];
-    let loaded_boots = match host.read_file(BOOTLOG_PATH, &mut log_buf) {
-        Some(n) => parse_first_u32(&log_buf[..n]).unwrap_or(0),
-        None => 0,
-    };
-    let boots = if writable {
-        loaded_boots.saturating_add(1)
-    } else {
-        loaded_boots
-    };
-    let log_saved = if writable {
-        let mut log_line = Line::new();
-        let _ = write!(log_line, "{}\n", boots);
-        host.write_file(BOOTLOG_PATH, log_line.as_str().as_bytes())
-    } else {
-        false
-    };
-    host.on_boot_log(boots, log_saved);
+    let _boot_count = session.boot_count;
 
     let mut bx = (inner_w - l.box_size) / 2;
     let mut by = (inner_h - l.box_size) / 2;
@@ -488,23 +436,12 @@ pub fn run(host: &mut dyn Host) -> ! {
                             Key::Down => by = (by + step).min(inner_h - l.box_size),
                         }
                         // Every key press is one point; a new record is
-                        // written straight through to `/SNAKE.HI` when the
-                        // host allows writes (read-only hosts keep it in
-                        // memory only).
+                        // handed to the host to persist when it allows writes
+                        // (read-only hosts keep it in memory only).
                         score = score.saturating_add(1);
                         if score > best {
                             best = score;
-                            if writable {
-                                let mut hi_line = Line::new();
-                                let _ = write!(hi_line, "{}\n", best);
-                                let saved =
-                                    host.write_file(HISCORE_PATH, hi_line.as_str().as_bytes());
-                                host.on_high_score(
-                                    loaded_best,
-                                    best,
-                                    if saved { Some(best) } else { None },
-                                );
-                            }
+                            let _ = host.save_high_score(best);
                         }
                     }
                     last_source = k.source;

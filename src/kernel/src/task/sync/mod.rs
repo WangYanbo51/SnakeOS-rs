@@ -26,13 +26,11 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use alloc::collections::VecDeque;
-
 use crate::arch::cpu;
 use crate::arch::sync::{IrqLock, IrqLockGuard};
 #[cfg(feature = "selftest")]
 use crate::kprintln;
-use crate::task::thread;
+use crate::task::thread::{self, WaitQueue};
 #[cfg(feature = "selftest")]
 use crate::task::time;
 #[cfg(feature = "selftest")]
@@ -150,9 +148,10 @@ impl<T> Drop for SpinLockGuard<'_, T> {
 
 struct MutexState {
     owner: u64,
-    /// FIFO wait queue. Threads are woken by ownership handoff in `unlock`,
-    /// so a waiter that resumes already owns the mutex (no barging).
-    waiters: VecDeque<u64>,
+    /// Intrusive FIFO wait queue (links live in the TCB, no allocation).
+    /// Threads are woken by ownership handoff in `unlock`, so a waiter that
+    /// resumes already owns the mutex (no barging).
+    waiters: WaitQueue,
 }
 
 pub struct Mutex<T> {
@@ -169,7 +168,7 @@ impl<T> Mutex<T> {
         Self {
             state: UnsafeCell::new(MutexState {
                 owner: 0,
-                waiters: VecDeque::new(),
+                waiters: WaitQueue::new(),
             }),
             value: UnsafeCell::new(value),
         }
@@ -201,13 +200,10 @@ impl<T> Mutex<T> {
                     st.owner = tid;
                     2
                 } else {
-                    if !queued {
-                        st.waiters.push_back(tid);
-                        queued = true;
-                    } else {
-                        // Spurious wake: keep our FIFO position at the tail.
-                        st.waiters.push_back(tid);
-                    }
+                    // Enqueue ourselves (intrusive link in our TCB). After a
+                    // spurious wake we re-enqueue at the tail below.
+                    st.waiters.push_current();
+                    queued = true;
                     0
                 }
             };
@@ -221,6 +217,12 @@ impl<T> Mutex<T> {
                 return MutexGuard { mutex: self };
             }
             thread::block_current();
+            // Spurious wake: detach from the queue before retrying. On a
+            // normal ownership handoff `unlock` already popped us, so this is
+            // a no-op. Still IF=0 here.
+            unsafe {
+                (*self.state.get()).waiters.remove_current();
+            }
             cpu::irq_restore(was);
         }
     }
@@ -280,27 +282,24 @@ impl<T> Mutex<T> {
     fn unlock(&self) {
         let tid = thread::current_tid();
         let was = cpu::irq_save();
-        let next = unsafe {
+        // SAFETY: single-core; IF=0 gives exclusive access to the state.
+        unsafe {
             let st = &mut *self.state.get();
             if st.owner != tid {
                 cpu::irq_restore(was);
                 panic!("sync: mutex unlocked by non-owner");
             }
             // Direct ownership handoff: the woken waiter resumes already
-            // owning the mutex, so a newcomer cannot barge in.
-            match st.waiters.pop_front() {
+            // owning the mutex, so a newcomer cannot barge in. `wake_front`
+            // pops the intrusive queue entry and wakes that exact TCB without
+            // allocating or scanning.
+            match st.waiters.front_tid() {
                 Some(next_tid) => {
                     st.owner = next_tid;
-                    Some(next_tid)
+                    st.waiters.wake_front();
                 }
-                None => {
-                    st.owner = 0;
-                    None
-                }
+                None => st.owner = 0,
             }
-        };
-        if let Some(waiting) = next {
-            thread::wake(waiting);
         }
         cpu::irq_restore(was);
     }

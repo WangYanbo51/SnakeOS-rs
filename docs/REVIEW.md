@@ -9,6 +9,7 @@
 > 修复同步（2026-12-23）：P0-3 第一步已做——新增共享 `arch::sync::IrqLock`（`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部迁移到 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`（自造 `XxxCell` 仅余 `thread::SchedCell`）；剩余全局单例（`thread::SCHED`、`device`/`block`/`runtime` 注册表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态）与统一 `Kernel` 上下文对象留待后续。P0-2 已修复（`diag` 模块、`xhci` 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均只在 `selftest` 构建编译；生产构建无诊断汇总/每帧轮询/诊断计数，四种特性组合 0 警告）；同步 2026-12-23 评审批量修复的状态变化（P0-3/P0-4 部分修复；P1-1、P1-2、P1-6、P1-7、P2-2、P2-6、P2-7、P3-1、P3-3、P3-4、P3-5、P3-7、P3-8 已修复；P1-3、P1-8、P2-5 部分修复）。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 > 修复同步（2026-12-23，P0-3 第二步 / P0-4 收口）：P0-4 已修复——`input/mod.rs` 拆为 `input/{mod,hid,ps2,ring,selftest}.rs`，`arch/cpu.rs` 拆为 `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`（公开 API 经 `arch::cpu::*` 重导出不变），既有 `xhci`/`fat32`/`vfs`/`sync`/`thread` 目录模块保持。P0-3 大部分修复——最后一个自造 `XxxCell`（`thread::SchedCell`）改为 `IrqLock<Scheduler>`，新增 `lock_irq_off`/`release_irq_off` 支持跨上下文切换释放/重取锁标志（`with_sched` 用于不切换路径，`wake_locked`/`try_reap_locked` 避免嵌套加锁）；`device`/`block`/`runtime`/`xhci`/`pci`/`apic`/`hpet`/`vmem` 等剩余全局状态均为 `SpinLock`/`Mutex`/`IrqLock`/原子量，自造 `XxxCell` 清零（仅 `entry.rs` 启动栈 `static mut` 由汇编专用，`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态）；未做：统一 `Kernel` 上下文对象与手工初始化顺序下沉。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 > 修复同步（2026-12-23，P0-3 收口）：新增 `src/kernel/src/kernel.rs`（`Kernel` 上下文对象与 `Kernel::boot`），承接原 `main.rs` 的全部初始化序列与 `fatal`/`on_timer_tick`/`wait_for_demo`：`Kernel` 持有 `boot`/`mem`/`paging`/`acpi`/`pci_devices`/帧缓冲事实/`ps2`/`loop_note`，`boot` 校验 `BootConfig` 并依次调用 `init_devices_and_interrupts`（驱动注册/设备模型/输入/中断 hook 与后端/post_action）→ `run_selftests`（`cpu::sti` 后全部自测）→ `start_storage`（`drivers::init`/分区探测/FAT32 数据盘/`runtime::mount`）→ `enter_demo`（`kernel.ready`、`diag::boot_summary`、`wait_for_demo`、`snake_demo::run`）；`main.rs` 收缩为模块声明、日志宏（`selftest!` 改为 `#[macro_export]`）、`panic_handler` 与 `kmain -> Kernel::boot`；`scripts/check_layers.py` 新增 `kernel` 模块（组装点，允许全部）；同步 DESIGN v0.2.8（C-LAYER-1/2/3/4、C-MEM-4、C-DEV-1、§6）。P0-3 至此已修复（全局单例仍由各模块标准原语持有，中断上下文/热路径经模块级静态访问）。> 修复同步（2026-12-23，P1-3 收口）：`drivers/device.rs` 新增 `try_enable_msi`/`try_enable_msix`（APIC 后端 + 能力检查 + 向量分配与编程，失败记录并释放向量；PIC 后端或无能力返回 `None`，调用方保留轮询兜底）；`drivers/ahci.rs` 接入 MSI（`PxIE`/`GHC.IE` 使能，ISR 回写 `PxIS` 完成位、错误位留给 `issue()` 检查并调用 `notify_io()`，bring-up 失败清中断并释放向量）；`drivers/nvme.rs` 接入 MSI-X（表项 0 优先）/MSI（`INTMC` 解除屏蔽、I/O CQ `IEN=1`，ISR `notify_io()`，失败路径 `INTMS` 屏蔽并释放向量）；新增 `ahci.irq`/`nvme.irq` 报告键，`check.ps1` 在 `storage-apic`/`storage-sata`/`uefi-hdd` 断言 `msi`、`bios-hdd` 断言 `poll`。以下“问题”小节保留评审基线（`f4e41cf`）记录。
+> 修复同步（2026-12-23，P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 收口）：P1-4 已修复——`task::thread` 的 ready 队列、sleep 链表（双向）与等待队列全部改为侵入式 TCB 内嵌链，新增 `WaitQueue`（`push_current`/`remove_current`/`front_tid`/`wake_front`/`wake_all`，IF=0/IRQ 下不分配）；`Mutex`/`Semaphore`/`Completion` 去掉 `VecDeque` 与堆分配；`Mutex::unlock` 经 `wake_front` 直接移交所有权；`wake_ref` 直接操作目标 TCB，`sleep_unlink` O(1)；`join` 以 `joiner: *mut Thread` 阻塞在退出事件上，`exit` 直接 `wake_ref(joiner)`。P1-5 已修复——`runtime::write_file`/`mkdir`/`remove` 返回前均 flush，`fs/runtime.rs` 模块文档明确 Durability。P1-8 已修复——`PhysAllocator::init` 先合并再判断上限、丢弃区间计入 `mem.dropped_regions`/`mem.dropped_bytes`、summary 只统计实际入账并报告 `largest_contiguous_bytes`；`heap::grow` 连续分配失败按 `pages/2` 降级到 `need_pages`；`Gfx` 后缓冲改为最多 16 段分块 + `present_rows`。P2-3 已修复——`allocate_zeroed` 用于堆新段与帧缓冲后缓冲，接口注释写明清零契约，栈在 `alloc_stack` 显式清零。P2-5 已修复——`StorageHost` 只暴露 `session()`/`save_high_score()`，`/SNAKE.HI`、`/SNAKE.LOG` 路径、文本格式与 `[report]` 回调全部移入 `ui::demo_host::KernelHost`；`Snapshot` 按 8 个子结构分组，`draw_scene` 拆为 `draw_top_bar`/`draw_info_panel`/`draw_play_field`/`draw_footer`/`draw_cursor`。P3-2 已修复——`console` 维护 `dirty_top`/`dirty_bottom` 并经 `present_dirty`→`Gfx::present_rows` 局部刷新。P3-6 已修复——`Key` 扩展为完整 HID usage page 0x07（0x04..=0x73 + 0xE0..=0xE7 修饰键），HID boot/generic 解码器解析修饰位图与 `mods_bit`/`mods_count`，PS/2 补齐主键区/修饰键/小键盘/扩展键；新增 `LedState`（Caps/Num/Scroll）与 `input::leds()`，PS/2 在 `poll_ps2` 用 `0xED` 同步键盘 LED（USB HID LED 输出报告与 PS/2 Pause 键未实现，已在 DESIGN 声明）。四种特性组合 0 警告；完整回归 17/17 PASS。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 
 ## 总评
 
@@ -204,6 +205,8 @@
 
 ### P1-4 同步原语等待队列设计 + `join` 忙等
 
+**状态（2026-12-23）**：已修复。`task::thread` 的就绪队列（`ready_next`）、睡眠链表（`sleep_next`/`sleep_prev` 双向）与阻塞原语等待队列（`wait_next`）全部为 TCB 内嵌侵入式链，新增 `WaitQueue`（`push_current`/`remove_current`/`front_tid`/`wake_front`/`wake_all`），入队/出队/唤醒不分配、可在 IF=0 与 IRQ 上下文调用；`Mutex`/`Semaphore`/`Completion` 去掉 `VecDeque`；`Mutex::unlock` 经 `front_tid`+`wake_front` 直接移交所有权，等待者按 FIFO 无插队；`wake_ref` 直接操作目标 TCB，`sleep_unlink` O(1) 摘链（`wake(tid)` 仅按 tid 查 TCB）；`join` 用 `joiner: *mut Thread` 注册到目标 TCB 并阻塞在 `block_current()`，`exit` 直接 `wake_ref(joiner)`，不再在 ready 队列空转。以下为基线记录。
+
 **问题**
 - `Mutex`/`Semaphore`/`Completion` 的 `waiters` 都是 `Vec<u64>`：`lock`/`acquire`/`wait` 在 `irq_save()` 临界区里 `push(tid)`，可能触发堆分配；`unlock`/`release` 用 `remove(0)` 搬移整个队列；`thread::wake(tid)` 线性扫描全部线程和睡眠链表（`task/sync.rs:167-291,325-470`，`task/thread.rs:681-727`）。
 - `unlock` 先把 `owner` 清 0 再唤醒一个等待者，允许其他线程插队（barging），不保证 FIFO/公平。
@@ -216,6 +219,8 @@
 等待队列改为侵入式链表（TCB 内置 wait link），`wake` 直接操作目标线程；`unlock` 直接移交所有权；`join` 挂到线程退出事件（`Completion` 或 exit wait list）上阻塞等待。
 
 ### P1-5 文件系统持久化语义不一致
+
+**状态（2026-12-23）**：已修复。`fs/runtime.rs` 的 `write_file`/`mkdir`/`remove` 在返回前均调用 `m.table.flush(m.mount_id)`，模块文档明确 Durability 语义（修改操作成功返回即已落盘，只读构建统一返回 `Unsupported`）。以下为基线记录。
 
 **问题**
 `runtime::write_file` 结尾调用 `m.fs.flush()`（`fs/runtime.rs:331`），但 `runtime::mkdir`/`remove` 只调用 `Fat32::mkdir/unlink`（`fs/runtime.rs:348-361`），而 FAT32 的目录项/FAT 修改只进入 write-back 的 `BlockCache`；`Fat32::flush()`（`fs/fat32.rs:819-822`）是唯一写回入口，只在 `write_file` 和测试中被调用。`Fat32` 自身没有在 `mkdir`/`unlink`/`close` 里 flush。
@@ -259,7 +264,7 @@ IRQ 路径只置标志/计数，打印交给主循环；异常路径使用不经
 
 ### P1-8 物理页分配器静默丢弃区域；连续物理页依赖无降级
 
-**状态（2026-12-23）**：部分修复。`PhysAllocator` 报告丢弃区间（`mem.dropped_regions`/`mem.dropped_bytes`）与最大连续块（`mem.largest_contiguous_bytes`），新增 `allocate_zeroed`；连续物理页分配失败降级仍未实现。
+**状态（2026-12-23）**：已修复。`PhysAllocator::init` 在插入时先合并相邻/重叠区间再判断 `MAX_REGIONS` 上限，超限区间计入 `dropped_regions`/`dropped_bytes`，summary 只统计实际入账区间并报告 `largest_contiguous_bytes`；`heap::grow` 连续页分配失败时按 `pages/2` 降级到 `need_pages`；`Gfx` 后缓冲改为最多 `MAX_BACK_SEGMENTS`（16）段分块分配并通过 `present_rows` 分段呈现；堆新段/后缓冲改用 `allocate_zeroed`。以下为基线记录。
 
 **问题**
 - `PhysAllocator::init` 中 `if count < MAX_REGIONS { ranges[count] = ...; count += 1; }`（`mm/mem.rs:134,310-345`），超过 64 个 conventional 区域的描述符被静默丢弃，但 `conventional_bytes` 仍然累加它们，summary 与实际可分配不一致；截断发生在排序合并之前，本可合并的相邻碎片段也会丢。`placed_all == false` 时直接返回 0 可用区（`mm/mem.rs:434-449`），无诊断信息。
@@ -330,6 +335,8 @@ API 已暴露“可移除注册表 + 长期下标引用”的危险组合（以�
 
 ### P2-3 页清零责任无统一契约
 
+**状态（2026-12-23）**：已修复。`PhysAllocator::allocate` 注释明确返回内容未定义、需要确定性清零时用 `allocate_zeroed`；堆新段（`heap::grow`）与帧缓冲后缓冲（`Gfx` 各段）改用 `allocate_zeroed`，线程栈在 `alloc_stack` 分配后显式清零，DMA 缓冲在自测/使用前清零；清零责任按调用方逐项写入接口注释与 DESIGN C-MEM-3。以下为基线记录。
+
 **问题**
 `PhysAllocator::allocate` 明确返回未清零页（`mm/mem.rs:521` 注释），清零靠调用方自觉：`alloc_stack` 清零（`task/thread.rs:306-310`），堆新段不清，`Gfx` 后缓冲不清。
 
@@ -356,7 +363,7 @@ API 已暴露“可移除注册表 + 长期下标引用”的危险组合（以�
 
 ### P2-5 `snake-demo` 的 `Host`/`Snapshot` 过宽且承担持久化/报告职责
 
-**状态（2026-12-23）**：部分修复。`Host` 拆出 `StorageHost`（`read_file`/`write_file`/`fs_writable`/`on_high_score`/`on_boot_log`），`Snapshot` 拆为 `BootInfo`/`VideoInfo`/`MemInfo`/`HeapInfo`/`ThreadInfo`/`SyncInfo`/`PlatformInfo`/`StorageInfo` 子结构，卷标用 `FsLabel`；demo 绘制函数未拆。
+**状态（2026-12-23）**：已修复。`Host` 拆出 `StorageHost`，且只暴露 `session()`（返回 `Session { high_score, boot_count }`）与 `save_high_score(score)`；`/SNAKE.HI`、`/SNAKE.LOG` 路径、十进制文本格式、读写与 `fs.hiscore.*`/`fs.bootlog*` 报告回调全部移入 `ui::demo_host::KernelHost`，demo 核心不再接触文件系统或报告契约；`Snapshot` 拆为 `BootInfo`/`VideoInfo`/`MemInfo`/`HeapInfo`/`ThreadInfo`/`SyncInfo`/`PlatformInfo`/`StorageInfo` 8 个子结构；`draw_scene` 拆为 `draw_top_bar`/`draw_info_panel`/`draw_play_field`/`draw_footer`/`draw_cursor`。以下为基线记录。
 
 **问题**
 - `Snapshot` 平铺 45 个字段（`src/demo/src/lib.rs:69-116`），`demo_host.rs:119-220` 用约 80 行逐字段映射所有子系统内部统计；每加一项统计要同时改 demo crate、`demo_host` 和绘制代码。
@@ -407,6 +414,8 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ### P3-2 控制台每行日志 `present()` 整帧
 
+**状态（2026-12-23）**：已修复。`ui/console.rs` 维护 `dirty_top`/`dirty_bottom` 脏行范围，换行与重绘路径调用 `present_dirty` → `Gfx::present_rows(y0, y1)` 只拷贝脏行；整帧 `present()` 仅用于初始清屏/模式切换。以下为基线记录。
+
 `ui/console.rs:333-360` 的 `write_str` 在每个换行且可见时调用 `g.present()`，为全屏后缓冲拷贝；4K 下每次约 32 MB，启动日志数百行时开销明显。建议按脏行局部刷新或限频 present。
 
 ### P3-3 测试夹具与格式定义双份维护
@@ -428,6 +437,8 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 `docs/ROADMAP.md` 共 380 行、约 146 KB，前半是阶段路线图与能力对照，305-380 行却按提交追加了“真机输入排查/启动屏幕控制台/xHCI Hub 枚举”等逐条排查日记（含背景、根因、改动、验证）。两类内容生命周期不同（计划会更新，日记只增不改），混在一起既难检索也难维护。建议拆为 `docs/ROADMAP.md`（计划与状态）与 `docs/journal/`（按日期/提交的记录）或 `CHANGELOG.md`。
 
 ### P3-6 输入键码模型只有 6 个键，不足以支撑控制台/用户态
+
+**状态（2026-12-23）**：已修复。`Key` 扩展为完整 USB HID usage page 0x07（0x04..=0x73：字母/数字/标点/锁键/F1..F24/PrintScreen/Pause/Menu/Power/导航/小键盘/国际反斜杠，加 0xE0..=0xE7 修饰键）；`map_hid_key` 提供完整 usage→`Key` 表；`HidKeyboardDecoder` 与 `HidMapDecoder` 解析修饰位图（描述符新增 `mods_bit`/`mods_count`）并对修饰键做 make/break diff；PS/2 `map_make`/`map_extended` 补齐主键区、左右修饰键、锁键、小键盘与扩展键；新增 `LedState`（Caps/Num/Scroll）由锁键按下切换、`input::leds()` 暴露实时状态，PS/2 在 `poll_ps2` 通过 `0xED` 命令同步键盘 LED；`input::selftest` 覆盖修饰键、完整 usage 表样本、锁键 LED 与 PS/2 扩展键。剩余限制（已在 DESIGN §7 声明）：USB HID 输出报告（SET_REPORT 写键盘 LED）尚未发送，PS/2 `Pause`（`0xE1` 序列）未解码。以下为基线记录。
 
 `input/mod.rs:65-78` 的 `Key` 只有 `Up/Down/Left/Right/Enter/F1` 六个值；`map_hid_key`（`input/mod.rs:246-256`）和 PS/2 的 `map_make`/`map_extended`（`input/mod.rs:1546-1572`）只映射这几个键（WASD、方向键、Enter、F1），其余键在解码阶段被直接丢弃；也没有修饰键、LED 状态和完整 USB HID usage 表。当前只服务 demo，够用；但既然 `input/` 定位为“统一输入核心”，在接控制台或用户态之前需要先补全键码模型（至少字母/数字/修饰键 + usage→Key 表），否则 input 层无法被复用。
 

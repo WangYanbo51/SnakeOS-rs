@@ -53,7 +53,7 @@ mod ring;
 mod selftest;
 
 pub use hid::*;
-pub use ring::{pop, push_event};
+pub use ring::{leds, pop, push_event};
 
 pub use ps2::{init, on_irq, on_mouse_irq, poll_ps2};
 #[cfg(feature = "selftest")]
@@ -64,34 +64,136 @@ pub(crate) use ps2::{
 #[cfg(feature = "selftest")]
 pub use selftest::selftest;
 
-/// Logical key codes. Covers the full PC keyboard core (letters, digits,
-/// arrows, editing/navigation keys, function keys) so the console and future
-/// user-mode programs are not limited to the demo's six keys. Both the PS/2
-/// set-1 decoder and the USB HID usage table map into this single model.
+/// Logical key codes: the complete USB HID keyboard/keypad usage page 0x07
+/// (usages 0x04..=0x73 plus the eight modifier usages 0xE0..=0xE7) mapped
+/// into one hardware-independent model. Both the PS/2 set-1 decoder and the
+/// USB HID usage table map into this enum, so the console and future
+/// user-mode programs get letters, digits, punctuation, modifiers, lock
+/// keys, function keys, navigation cluster, keypad and modifier keys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)]
 pub enum Key {
+    // Letters (HID 0x04..=0x1D).
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    // Top-row digits (HID 0x1E..=0x27: 1..9, 0).
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
-    Up,
-    Down,
-    Left,
-    Right,
+    // Main-block punctuation and symbols (HID 0x2D..=0x38).
+    Minus,
+    Equal,
+    LeftBracket,
+    RightBracket,
+    Backslash,
+    NonUsHash,
+    Semicolon,
+    Apostrophe,
+    Grave,
+    Comma,
+    Period,
+    Slash,
+    // Editing / whitespace (HID 0x28..=0x2C).
     /// Enter/Return: starts the demo from the boot console.
     Enter,
     Esc,
     Backspace,
     Tab,
     Space,
+    // Lock keys (HID 0x39, 0x47, 0x53): toggle the LED state in `LedState`.
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    // Function keys (HID 0x3A..=0x45, 0x68..=0x73).
     /// F1: toggles the boot console in the demo.
     F1,
     F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24,
+    // System keys (HID 0x46, 0x48, 0x65, 0x66).
+    PrintScreen,
+    Pause,
+    Menu,
+    Power,
+    // Navigation cluster (HID 0x49..=0x52).
+    Up,
+    Down,
+    Left,
+    Right,
     Insert,
     Delete,
     Home,
     End,
     PageUp,
     PageDown,
+    // Keypad (HID 0x54..=0x63, 0x67, 0x64).
+    NumPadDivide,
+    NumPadMultiply,
+    NumPadMinus,
+    NumPadPlus,
+    NumPadEnter,
+    NumPadEqual,
+    NumPadDecimal,
+    NumPad0, NumPad1, NumPad2, NumPad3, NumPad4,
+    NumPad5, NumPad6, NumPad7, NumPad8, NumPad9,
+    IntlBackslash,
+    // Modifier keys (HID 0xE0..=0xE7).
+    LeftCtrl,
+    LeftShift,
+    LeftAlt,
+    LeftMeta,
+    RightCtrl,
+    RightShift,
+    RightAlt,
+    RightMeta,
+}
+
+/// LED / lock state bits tracked by the input layer.
+pub const LED_NUM_LOCK: u8 = 1 << 0;
+pub const LED_CAPS_LOCK: u8 = 1 << 1;
+pub const LED_SCROLL_LOCK: u8 = 1 << 2;
+
+/// Keyboard LED / lock state (Caps Lock, Num Lock, Scroll Lock). The input
+/// layer toggles these from lock-key presses (both PS/2 and USB HID) and
+/// exposes the live state through `input::leds()`; the PS/2 driver mirrors it
+/// onto the keyboard LEDs via the `0xED` set-LEDs command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct LedState(u8);
+
+impl LedState {
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & (LED_NUM_LOCK | LED_CAPS_LOCK | LED_SCROLL_LOCK))
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn caps_lock(self) -> bool {
+        self.0 & LED_CAPS_LOCK != 0
+    }
+
+    pub const fn num_lock(self) -> bool {
+        self.0 & LED_NUM_LOCK != 0
+    }
+
+    pub const fn scroll_lock(self) -> bool {
+        self.0 & LED_SCROLL_LOCK != 0
+    }
+
+    /// Toggle the lock state for a lock-key press. Returns the new state.
+    pub fn apply_key(&mut self, key: Key, pressed: bool) -> Self {
+        if pressed {
+            match key {
+                Key::CapsLock => self.0 ^= LED_CAPS_LOCK,
+                Key::NumLock => self.0 ^= LED_NUM_LOCK,
+                Key::ScrollLock => self.0 ^= LED_SCROLL_LOCK,
+                _ => {}
+            }
+        }
+        *self
+    }
 }
 
 /// Which input backend produced an event.
@@ -151,7 +253,8 @@ pub enum InputEvent {
 pub const HID_KBD_REPORT_LEN: usize = 8;
 /// Minimum USB HID boot mouse report length (buttons, dx, dy).
 pub const HID_MOUSE_REPORT_LEN: usize = 3;
-/// Most key events one keyboard report can produce: six releases (keys that
-/// were held and vanished) plus six presses (new keys).
-pub const HID_MAX_KEY_EVENTS: usize = 12;
+/// Most key events one keyboard report can produce: up to eight modifier
+/// changes, six releases (keys that were held and vanished) and six presses
+/// (new keys).
+pub const HID_MAX_KEY_EVENTS: usize = 20;
 

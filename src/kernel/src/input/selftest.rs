@@ -22,10 +22,10 @@ pub fn selftest() -> Result<()> {
         "[kernel] input: event queue ok (63 entries, full drops newest, FIFO, press/release, ps2/usb sources)"
     );
     kprintln!(
-        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff, WASD/arrows, mouse signed dx/dy + buttons, generic relative/absolute pointer layout, composite report-ID keyboard+pointer map)"
+        "[kernel] input: HID boot report decoders ok (keyboard 6-key diff + modifier bitmap, full HID usage page 0x07, lock LED state, mouse signed dx/dy + buttons, generic relative/absolute pointer layout, composite report-ID keyboard+pointer map)"
     );
     kprintln!(
-        "[kernel] input: PS/2 mouse decoder ok (3-byte packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
+        "[kernel] input: PS/2 decoder ok (main block + modifiers + keypad, lock LED state, 3-byte mouse packets, 9-bit signed deltas, Y inverted, resync, overflow drop)"
     );
     crate::report!("input.selftest", "ok");
     crate::report!("input.hid", "ok");
@@ -73,9 +73,10 @@ fn selftest_inner() -> Result<()> {
         return Err(Error::corrupt("input selftest: queue not empty after draining"));
     }
 
-    // 2. PS/2 set-1 decoder: make/break for WASD and 0xE0-prefixed arrows.
+    // 2. PS/2 set-1 decoder: make/break for the main block, modifiers,
+    //    0xE0-prefixed arrows/navigation/right modifiers/keypad keys.
     let mut dec = Ps2Decoder::new();
-    let cases: [(u8, Option<(Key, bool)>); 18] = [
+    let cases: [(u8, Option<(Key, bool)>); 26] = [
         (0xE0, None),
         (0x4B, Some((Key::Left, true))),
         (0xE0, None),
@@ -91,14 +92,38 @@ fn selftest_inner() -> Result<()> {
         (0x20, Some((Key::D, true))),   // D
         (0x02, Some((Key::Digit1, true))), // 1
         (0x1C, Some((Key::Enter, true))),  // Enter
+        (0x2A, Some((Key::LeftShift, true))), // Left Shift
+        (0xAA, Some((Key::LeftShift, false))), // Left Shift release
+        (0x1D, Some((Key::LeftCtrl, true))),  // Left Ctrl
+        (0x0C, Some((Key::Minus, true))),     // -
+        (0x35, Some((Key::Slash, true))),     // /
+        (0x37, Some((Key::NumPadMultiply, true))), // keypad *
         (0xE0, None),
-        (0x5E, None), // unmapped extended key
-        (0x1D, None), // unmapped control key
+        (0x1D, Some((Key::RightCtrl, true))), // Right Ctrl
+        (0xE0, None),
+        (0x5D, Some((Key::Menu, true))),      // Menu
+        (0x66, None), // unmapped set-1 code
     ];
     for &(byte, want) in cases.iter() {
         if dec.feed(byte) != want {
             return Err(Error::corrupt("input selftest: PS/2 decode mismatch"));
         }
+    }
+    // Lock keys toggle the decoder's LED state on press (not on release).
+    let mut lock = Ps2Decoder::new();
+    if lock.leds() != LedState::new()
+        || lock.feed(0x3A) != Some((Key::CapsLock, true))
+        || !lock.leds().caps_lock()
+        || lock.feed(0xBA) != Some((Key::CapsLock, false))
+        || !lock.leds().caps_lock()
+        || lock.feed(0x3A) != Some((Key::CapsLock, true))
+        || lock.leds().caps_lock()
+        || lock.feed(0x45) != Some((Key::NumLock, true))
+        || !lock.leds().num_lock()
+        || lock.feed(0x46) != Some((Key::ScrollLock, true))
+        || !lock.leds().scroll_lock()
+    {
+        return Err(Error::corrupt("input selftest: PS/2 lock LED state mismatch"));
     }
 
     // 3. Capacity: 63 events fit (no drops), further events are dropped
@@ -163,10 +188,10 @@ fn selftest_inner() -> Result<()> {
     if kbd.feed(&[0, 0, 0x1A, 0x4F, 0, 0, 0, 0], &mut out) != 0 {
         return Err(Error::corrupt("input selftest: HID keyboard repeated a held key"));
     }
-    // W released and Right arrow released, A pressed, unmapped Print Screen
-    // (0x46) pressed -> releases come first (in previous-slot order), then the
+    // W released and Right arrow released, A pressed, unmapped usage 0x99
+    // pressed -> releases come first (in previous-slot order), then the
     // press.
-    let n = kbd.feed(&[0, 0, 0x04, 0x46, 0, 0, 0, 0], &mut out);
+    let n = kbd.feed(&[0, 0, 0x04, 0x99, 0, 0, 0, 0], &mut out);
     if n != 3
         || out[0] != usb_key(Key::W, false)
         || out[1] != usb_key(Key::Right, false)
@@ -199,6 +224,65 @@ fn selftest_inner() -> Result<()> {
     if kbd.feed(&[0, 0, 0x51], &mut out) != 0 {
         return Err(Error::corrupt("input selftest: HID short keyboard report accepted"));
     }
+    // Release the arrow keys before testing the modifier bitmap.
+    let n = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    if n != 2
+        || out[0] != usb_key(Key::Down, false)
+        || out[1] != usb_key(Key::Left, false)
+    {
+        return Err(Error::corrupt("input selftest: HID arrow release mismatch"));
+    }
+    // Modifier bitmap: LeftShift press, then LeftCtrl added, then both
+    // released (releases before presses, modifier events first).
+    let n = kbd.feed(&[0x02, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    if n != 1 || out[0] != usb_key(Key::LeftShift, true) {
+        return Err(Error::corrupt("input selftest: HID modifier press decode mismatch"));
+    }
+    let n = kbd.feed(&[0x03, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    if n != 1 || out[0] != usb_key(Key::LeftCtrl, true) {
+        return Err(Error::corrupt("input selftest: HID second modifier decode mismatch"));
+    }
+    let n = kbd.feed(&[0x00, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    if n != 2
+        || out[0] != usb_key(Key::LeftCtrl, false)
+        || out[1] != usb_key(Key::LeftShift, false)
+    {
+        return Err(Error::corrupt("input selftest: HID modifier release mismatch"));
+    }
+    // Full usage table: PrintScreen (0x46) and keypad 1 (0x59) map.
+    let n = kbd.feed(&[0, 0, 0x46, 0x59, 0, 0, 0, 0], &mut out);
+    if n != 2
+        || out[0] != usb_key(Key::PrintScreen, true)
+        || out[1] != usb_key(Key::NumPad1, true)
+    {
+        return Err(Error::corrupt("input selftest: HID extended usage decode mismatch"));
+    }
+    // Lock keys toggle the decoder's LED state on press.
+    let _ = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    let n = kbd.feed(&[0, 0, 0x39, 0, 0, 0, 0, 0], &mut out);
+    if n != 1 || out[0] != usb_key(Key::CapsLock, true) || !kbd.leds().caps_lock() {
+        return Err(Error::corrupt("input selftest: HID CapsLock LED state mismatch"));
+    }
+    let _ = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    if !kbd.leds().caps_lock() {
+        return Err(Error::corrupt("input selftest: HID LED state changed on release"));
+    }
+    let n = kbd.feed(&[0, 0, 0x39, 0x53, 0x47, 0, 0, 0], &mut out);
+    if n != 3
+        || kbd.leds().caps_lock()
+        || !kbd.leds().num_lock()
+        || !kbd.leds().scroll_lock()
+    {
+        return Err(Error::corrupt("input selftest: HID lock key toggles mismatch"));
+    }
+    let _ = kbd.feed(&[0, 0, 0, 0, 0, 0, 0, 0], &mut out);
+    // The ring-level LED state follows key events from any backend.
+    reset_ring();
+    push_event(InputEvent::Key(usb_key(Key::NumLock, true)));
+    if !leds().num_lock() {
+        return Err(Error::corrupt("input selftest: ring LED state did not follow key event"));
+    }
+    let _ = pop();
 
     let mut mouse = HidMouseDecoder::new();
     let want = MouseEvent {
@@ -448,6 +532,12 @@ fn selftest_inner() -> Result<()> {
     {
         return Err(Error::corrupt("input selftest: generic keyboard map mismatch"));
     }
+    // Generic keyboard layout parses the modifier bitmap at bit 0 (8 bits).
+    match kbd_map.get(0) {
+        Some(HidReportLayout::Keyboard(k))
+            if k.mods_bit == 0 && k.mods_count == 8 && k.keys_bit == 16 && k.keys_count == 6 => {}
+        _ => return Err(Error::corrupt("input selftest: generic keyboard layout modifiers mismatch")),
+    }
     let mut kbd_map_dec = HidMapDecoder::new(kbd_map);
     let (n, ptr) = kbd_map_dec.feed(&[0x00, 0x00, 0x16, 0x07, 0, 0, 0, 0], &mut kout);
     if n != 2
@@ -456,6 +546,20 @@ fn selftest_inner() -> Result<()> {
         || kout[1] != usb_key(Key::D, true)
     {
         return Err(Error::corrupt("input selftest: generic keyboard decode mismatch"));
+    }
+    let (n, ptr) = kbd_map_dec.feed(&[0x00, 0x00, 0, 0, 0, 0, 0, 0], &mut kout);
+    if n != 2 || ptr.is_some() {
+        return Err(Error::corrupt("input selftest: generic keyboard release mismatch"));
+    }
+    // Modifier bitmap (LeftCtrl) + CapsLock: three events and LED state.
+    let (n, ptr) = kbd_map_dec.feed(&[0x01, 0x00, 0x39, 0, 0, 0, 0, 0], &mut kout);
+    if n != 2
+        || ptr.is_some()
+        || kout[0] != usb_key(Key::LeftCtrl, true)
+        || kout[1] != usb_key(Key::CapsLock, true)
+        || !kbd_map_dec.leds().caps_lock()
+    {
+        return Err(Error::corrupt("input selftest: generic keyboard modifier/LED mismatch"));
     }
 
     // 6. PS/2 mouse 3-byte packets: 9-bit signed deltas, Y inverted to

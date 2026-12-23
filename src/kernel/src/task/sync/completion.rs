@@ -8,7 +8,7 @@ use super::*;
 
 struct CompletionState {
     done: bool,
-    waiters: VecDeque<u64>,
+    waiters: WaitQueue,
 }
 
 pub struct Completion {
@@ -23,7 +23,7 @@ impl Completion {
         Self {
             state: UnsafeCell::new(CompletionState {
                 done: false,
-                waiters: VecDeque::new(),
+                waiters: WaitQueue::new(),
             }),
         }
     }
@@ -36,9 +36,7 @@ impl Completion {
         unsafe {
             let st = &mut *self.state.get();
             st.done = true;
-            while let Some(tid) = st.waiters.pop_back() {
-                thread::wake(tid);
-            }
+            st.waiters.wake_all();
         }
         cpu::irq_restore(was);
     }
@@ -63,7 +61,6 @@ impl Completion {
             panic!("sync: completion wait in interrupt context (interrupts disabled)");
         }
         COMP_WAITS.fetch_add(1, Ordering::Relaxed);
-        let tid = thread::current_tid();
         loop {
             let was = cpu::irq_save();
             // SAFETY: single-core; IF=0 gives exclusive access to the state.
@@ -72,7 +69,7 @@ impl Completion {
                 if st.done {
                     true
                 } else {
-                    st.waiters.push_back(tid);
+                    st.waiters.push_current();
                     false
                 }
             };
@@ -81,6 +78,11 @@ impl Completion {
                 return;
             }
             thread::block_current();
+            // Spurious wake: unlink before retrying (no-op if `complete`
+            // already popped us).
+            unsafe {
+                (*self.state.get()).waiters.remove_current();
+            }
             cpu::irq_restore(was);
         }
     }
@@ -92,7 +94,6 @@ impl Completion {
             panic!("sync: completion wait in interrupt context (interrupts disabled)");
         }
         COMP_WAITS.fetch_add(1, Ordering::Relaxed);
-        let tid = thread::current_tid();
         let ms_per_tick = (1000 / time::TICK_HZ).max(1);
         let ticks = if timeout_ms == 0 {
             0
@@ -109,7 +110,7 @@ impl Completion {
                 if st.done {
                     true
                 } else {
-                    st.waiters.push_back(tid);
+                    st.waiters.push_current();
                     false
                 }
             };
@@ -125,9 +126,8 @@ impl Completion {
                 if signaled {
                     (st.done, false)
                 } else {
-                    if let Some(pos) = st.waiters.iter().position(|&x| x == tid) {
-                        st.waiters.remove(pos);
-                    }
+                    // Timeout: unlink ourselves if still queued.
+                    st.waiters.remove_current();
                     (st.done, true)
                 }
             };

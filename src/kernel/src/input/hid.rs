@@ -1,42 +1,124 @@
 //! USB HID boot/generic report decoders and report-map parser.
 
 use super::{
-    AbsPointerEvent, InputEvent, Key, KeyEvent, MouseEvent, Source, HID_KBD_REPORT_LEN,
+    AbsPointerEvent, InputEvent, Key, KeyEvent, LedState, MouseEvent, Source, HID_KBD_REPORT_LEN,
     HID_MAX_KEY_EVENTS, HID_MOUSE_REPORT_LEN,
 };
 
 /// USB HID boot keyboard report decoder.
 ///
-/// Boot reports are eight bytes: modifier bitmap, reserved byte, then six
-/// keycodes (HID keyboard usage IDs, 0 = empty slot). The decoder keeps the
-/// previous six keycodes and emits make/break events for the difference, so
-/// a held key never repeats and releasing one of several keys is reported
-/// even though the report does not say which slot changed. Unmapped keys are
-/// tracked (they still take part in the diff) but emit nothing.
+/// Boot reports are eight bytes: modifier bitmap (byte 0: bits 0..7 are
+/// LeftCtrl, LeftShift, LeftAlt, LeftMeta, RightCtrl, RightShift, RightAlt,
+/// RightMeta), reserved byte, then six keycodes (HID keyboard usage IDs, 0 =
+/// empty slot). The decoder keeps the previous modifier bitmap and six
+/// keycodes and emits make/break events for the difference, so a held key
+/// never repeats and releasing one of several keys is reported even though
+/// the report does not say which slot changed. Unmapped keys are tracked
+/// (they still take part in the diff) but emit nothing. Lock-key presses
+/// update the decoder's `LedState`.
 #[derive(Clone, Copy)]
 pub struct HidKeyboardDecoder {
     prev: [u8; 6],
+    prev_mods: u8,
+    leds: LedState,
 }
 
 impl HidKeyboardDecoder {
     pub const fn new() -> Self {
-        Self { prev: [0; 6] }
+        Self {
+            prev: [0; 6],
+            prev_mods: 0,
+            leds: LedState::new(),
+        }
     }
 
-    /// Feed one boot report. Releases come before presses; returns how many
-    /// events were written to `out` (at most `HID_MAX_KEY_EVENTS`). Reports
-    /// shorter than eight bytes are ignored.
+    /// Current lock LED state (Caps/Num/Scroll) tracked from key presses.
+    #[cfg(feature = "selftest")]
+    pub fn leds(&self) -> LedState {
+        self.leds
+    }
+
+    /// Feed one boot report. Releases come before presses; modifier changes
+    /// come first, then the six-slot key diff. Returns how many events were
+    /// written to `out` (at most `HID_MAX_KEY_EVENTS`). Reports shorter than
+    /// eight bytes are ignored.
     pub fn feed(&mut self, report: &[u8], out: &mut [KeyEvent; HID_MAX_KEY_EVENTS]) -> usize {
         if report.len() < HID_KBD_REPORT_LEN {
             return 0;
         }
+        let mods = report[0];
         let keys = [
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
-        let n = diff_key_codes(&self.prev, &keys, out);
+        let mut n = diff_modifiers(self.prev_mods, mods, out);
+        n += diff_key_codes(&self.prev, &keys, &mut out[n..]);
+        self.prev_mods = mods;
         self.prev = keys;
+        for ev in out[..n].iter() {
+            if ev.pressed {
+                self.leds.apply_key(ev.key, true);
+            }
+        }
         n
     }
+}
+
+/// Emit make/break events for the modifier bitmap difference (`prev` ->
+/// `now`): releases first, then presses. Returns the number of events.
+fn diff_modifiers(
+    prev: u8,
+    now: u8,
+    out: &mut [KeyEvent],
+) -> usize {
+    let mut n = 0usize;
+    let changed = prev ^ now;
+    if changed == 0 {
+        return 0;
+    }
+    for bit in 0..8u8 {
+        if changed & (1 << bit) != 0 && prev & (1 << bit) != 0 {
+            if let Some(key) = map_hid_modifier(bit) {
+                if n < out.len() {
+                    out[n] = KeyEvent {
+                        key,
+                        pressed: false,
+                        source: Source::Usb,
+                    };
+                    n += 1;
+                }
+            }
+        }
+    }
+    for bit in 0..8u8 {
+        if changed & (1 << bit) != 0 && now & (1 << bit) != 0 {
+            if let Some(key) = map_hid_modifier(bit) {
+                if n < out.len() {
+                    out[n] = KeyEvent {
+                        key,
+                        pressed: true,
+                        source: Source::Usb,
+                    };
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Map one bit of the HID boot modifier bitmap (0..7) to its modifier key.
+fn map_hid_modifier(bit: u8) -> Option<Key> {
+    Some(match bit {
+        0 => Key::LeftCtrl,
+        1 => Key::LeftShift,
+        2 => Key::LeftAlt,
+        3 => Key::LeftMeta,
+        4 => Key::RightCtrl,
+        5 => Key::RightShift,
+        6 => Key::RightAlt,
+        7 => Key::RightMeta,
+        _ => return None,
+    })
 }
 
 /// Diff two six-slot key-code arrays and emit make/break events for the
@@ -47,7 +129,7 @@ impl HidKeyboardDecoder {
 fn diff_key_codes(
     prev: &[u8; 6],
     keys: &[u8; 6],
-    out: &mut [KeyEvent; HID_MAX_KEY_EVENTS],
+    out: &mut [KeyEvent],
 ) -> usize {
     let mut n = 0usize;
     for &k in prev.iter() {
@@ -112,10 +194,11 @@ impl HidMouseDecoder {
 }
 
 /// Map a USB HID keyboard usage ID (usage page 0x07) to a logical key.
-/// Letters are 0x04..=0x1D (A..Z), digits 0x1E..=0x27 (1..9,0), Enter/Esc/
-/// Backspace/Tab/Space 0x28..=0x2C, F1..F12 0x3A..=0x45, navigation keys
-/// 0x49..=0x52.
-fn map_hid_key(usage: u8) -> Option<Key> {
+/// Covers the complete keyboard/keypad usage range 0x04..=0x73 (letters,
+/// digits, punctuation, Enter/Esc/Backspace/Tab/Space, lock keys, F1..F24,
+/// print/pause/menu/power, navigation cluster, keypad, international
+/// backslash) plus the modifier usages 0xE0..=0xE7.
+pub fn map_hid_key(usage: u8) -> Option<Key> {
     Some(match usage {
         0x04 => Key::A,
         0x05 => Key::B,
@@ -158,6 +241,19 @@ fn map_hid_key(usage: u8) -> Option<Key> {
         0x2A => Key::Backspace,
         0x2B => Key::Tab,
         0x2C => Key::Space,
+        0x2D => Key::Minus,
+        0x2E => Key::Equal,
+        0x2F => Key::LeftBracket,
+        0x30 => Key::RightBracket,
+        0x31 => Key::Backslash,
+        0x32 => Key::NonUsHash,
+        0x33 => Key::Semicolon,
+        0x34 => Key::Apostrophe,
+        0x35 => Key::Grave,
+        0x36 => Key::Comma,
+        0x37 => Key::Period,
+        0x38 => Key::Slash,
+        0x39 => Key::CapsLock,
         0x3A => Key::F1,
         0x3B => Key::F2,
         0x3C => Key::F3,
@@ -170,6 +266,9 @@ fn map_hid_key(usage: u8) -> Option<Key> {
         0x43 => Key::F10,
         0x44 => Key::F11,
         0x45 => Key::F12,
+        0x46 => Key::PrintScreen,
+        0x47 => Key::ScrollLock,
+        0x48 => Key::Pause,
         0x49 => Key::Insert,
         0x4A => Key::Home,
         0x4B => Key::PageUp,
@@ -180,6 +279,47 @@ fn map_hid_key(usage: u8) -> Option<Key> {
         0x50 => Key::Left,
         0x51 => Key::Down,
         0x52 => Key::Up,
+        0x53 => Key::NumLock,
+        0x54 => Key::NumPadDivide,
+        0x55 => Key::NumPadMultiply,
+        0x56 => Key::NumPadMinus,
+        0x57 => Key::NumPadPlus,
+        0x58 => Key::NumPadEnter,
+        0x59 => Key::NumPad1,
+        0x5A => Key::NumPad2,
+        0x5B => Key::NumPad3,
+        0x5C => Key::NumPad4,
+        0x5D => Key::NumPad5,
+        0x5E => Key::NumPad6,
+        0x5F => Key::NumPad7,
+        0x60 => Key::NumPad8,
+        0x61 => Key::NumPad9,
+        0x62 => Key::NumPad0,
+        0x63 => Key::NumPadDecimal,
+        0x64 => Key::IntlBackslash,
+        0x65 => Key::Menu,
+        0x66 => Key::Power,
+        0x67 => Key::NumPadEqual,
+        0x68 => Key::F13,
+        0x69 => Key::F14,
+        0x6A => Key::F15,
+        0x6B => Key::F16,
+        0x6C => Key::F17,
+        0x6D => Key::F18,
+        0x6E => Key::F19,
+        0x6F => Key::F20,
+        0x70 => Key::F21,
+        0x71 => Key::F22,
+        0x72 => Key::F23,
+        0x73 => Key::F24,
+        0xE0 => Key::LeftCtrl,
+        0xE1 => Key::LeftShift,
+        0xE2 => Key::LeftAlt,
+        0xE3 => Key::LeftMeta,
+        0xE4 => Key::RightCtrl,
+        0xE5 => Key::RightShift,
+        0xE6 => Key::RightAlt,
+        0xE7 => Key::RightMeta,
         _ => return None,
     })
 }
@@ -225,6 +365,11 @@ pub struct HidKeyboardLayout {
     pub report_id: u8,
     /// Total size of one input report body in bits.
     pub report_bits: u16,
+    /// Bit offset of the modifier bitmap inside the report body (0 when the
+    /// descriptor declares no modifier usages).
+    pub mods_bit: u8,
+    /// Number of modifier bits (0 = no modifier collection, usually 8).
+    pub mods_count: u8,
     /// Bit offset of the first key code inside the report body.
     pub keys_bit: u8,
     /// Number of key-code slots (usually 6).
@@ -269,6 +414,9 @@ struct ReportBuild {
     keys_count: u8,
     keys_bits: u8,
     have_keys: bool,
+    mods_bit: u8,
+    mods_count: u8,
+    have_mods: bool,
 }
 
 impl ReportBuild {
@@ -284,6 +432,9 @@ impl ReportBuild {
         keys_count: 0,
         keys_bits: 0,
         have_keys: false,
+        mods_bit: 0,
+        mods_count: 0,
+        have_mods: false,
     };
 }
 
@@ -385,6 +536,19 @@ impl HidReportMap {
                                     }
                                     r.buttons_count =
                                         r.buttons_count.saturating_add(bits as u8).min(16);
+                                } else if page == 0x07
+                                    && (0xE0..=0xE7).contains(&usage)
+                                    && bits <= 8
+                                    && bit_pos <= 255
+                                {
+                                    // Modifier bitmap (Usage Page 0x07,
+                                    // usages 0xE0..=0xE7, 1-bit variables).
+                                    if !r.have_mods {
+                                        r.mods_bit = bit_pos as u8;
+                                        r.have_mods = true;
+                                    }
+                                    r.mods_count =
+                                        r.mods_count.saturating_add(bits as u8).min(8);
                                 } else if page == 0x01
                                     && usage == 0x30
                                     && r.x.is_none()
@@ -536,6 +700,8 @@ impl HidReportMap {
                 Some(HidReportLayout::Keyboard(HidKeyboardLayout {
                     report_id: r.id,
                     report_bits: r.bits,
+                    mods_bit: r.mods_bit,
+                    mods_count: r.mods_count,
                     keys_bit: r.keys_bit,
                     keys_count: r.keys_count,
                     keys_bits: r.keys_bits,
@@ -787,6 +953,8 @@ impl HidPointerDecoder {
 pub struct HidMapDecoder {
     map: HidReportMap,
     kbd_prev: [[u8; 6]; HID_MAX_REPORTS],
+    kbd_prev_mods: [u8; HID_MAX_REPORTS],
+    kbd_leds: [LedState; HID_MAX_REPORTS],
     ptr_state: [PointerState; HID_MAX_REPORTS],
 }
 
@@ -795,8 +963,20 @@ impl HidMapDecoder {
         Self {
             map,
             kbd_prev: [[0; 6]; HID_MAX_REPORTS],
+            kbd_prev_mods: [0; HID_MAX_REPORTS],
+            kbd_leds: [LedState::new(); HID_MAX_REPORTS],
             ptr_state: [PointerState::new(); HID_MAX_REPORTS],
         }
+    }
+
+    /// Aggregate lock LED state tracked across the keyboard collections.
+    #[cfg(feature = "selftest")]
+    pub fn leds(&self) -> LedState {
+        let mut bits = 0u8;
+        for s in self.kbd_leds.iter() {
+            bits |= s.bits();
+        }
+        LedState::from_bits(bits)
     }
 
     /// Boot-screen diagnostics (selftest builds only): (decodable reports,
@@ -858,6 +1038,15 @@ impl HidMapDecoder {
                 if body.len() < layout.report_len() || layout.keys_count == 0 {
                     return (0, None);
                 }
+                let mods = if layout.mods_count > 0 {
+                    read_report_bits(
+                        body,
+                        layout.mods_bit as usize,
+                        layout.mods_count as usize,
+                    ) as u8
+                } else {
+                    0
+                };
                 let mut keys = [0u8; 6];
                 let slots = layout.keys_count.min(6) as usize;
                 for i in 0..slots {
@@ -867,8 +1056,15 @@ impl HidMapDecoder {
                         layout.keys_bits as usize,
                     ) as u8;
                 }
-                let n = diff_key_codes(&self.kbd_prev[idx], &keys, out);
+                let mut n = diff_modifiers(self.kbd_prev_mods[idx], mods, out);
+                n += diff_key_codes(&self.kbd_prev[idx], &keys, &mut out[n..]);
+                self.kbd_prev_mods[idx] = mods;
                 self.kbd_prev[idx] = keys;
+                for ev in out[..n].iter() {
+                    if ev.pressed {
+                        self.kbd_leds[idx].apply_key(ev.key, true);
+                    }
+                }
                 (n, None)
             }
             Some(HidReportLayout::Pointer(layout)) => {

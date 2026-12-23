@@ -212,3 +212,18 @@
   - 单链路：`storage-sata` `ahci.irq=msi`、`ahci.selftest=ok`、`irq.unhandled=0`；`storage-apic` `nvme.irq=msi`（MSI-X）、`nvme.selftest=ok`；`uefi-hdd` `ahci.irq=msi`；`bios-hdd`（legacy PIC）`ahci.irq=poll`。
   - `check.ps1`（`-SkipBuild`，58s，2026-12-23 12:10）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7821/7823/7730/7742/7896/7783/7712/7406/7760/7773/7858/7957/7770/7865/7832；usb-apic/usb-legacy/usb-hub 鼠标差 8356/8011/8398）；新增断言“nvme/ahci completions interrupt-driven”与“ahci completion path follows the interrupt backend”全部 PASS。
 - 剩余：P1-4、P1-5、P1-8（核实收尾）、P1-9、P2-1、P2-4 等。
+
+### P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 收口：侵入式等待队列、持久化 flush、分块/降级分配、demo 接口收敛、控制台局部刷新、完整键码模型（2026-12-23）
+- 背景：按 `docs/REVIEW.md` 收口代码已完成但状态滞后或仍有缺口的条目，并补齐 P1-4 的侵入式等待队列与 P3-6 的修饰键/LED/完整 usage 表。
+- 代码：
+  1. `task/thread/mod.rs`：`Thread` 增加 `sleep_prev`/`wait_next`，`joiner` 改为 `*mut Thread`；ready 队列保持 `ready_next` 单链，sleep 链表改双向（`sleep_unlink` O(1)）；新增 `wake_ref(s, t)` 直接操作目标 TCB（仅 `Blocked` 唤醒、摘睡眠链、置 Ready、入 ready 队列）与 `WaitQueue`（`push_current`/`remove_current`/`front_tid`/`wake_front`/`wake_all`，链在 TCB 的 `wait_next`，不分配、IF=0/IRQ 安全）；`block_locked` 双链插入，`on_tick` 用 `sleep_unlink`，`exit` 直接 `wake_ref(joiner)`，`join` 注册 `joiner` 后 `block_current()`。
+  2. `task/sync/{mod,semaphore,completion}.rs`：`MutexState`/`SemState`/`CompletionState` 的 `VecDeque<u64>` 全部换成 `WaitQueue`；`Mutex::lock` 入队/唤醒后 `remove_current` 处理伪唤醒，`unlock` 用 `front_tid` 设 owner 再 `wake_front` 直接移交所有权；`Semaphore::release` `wake_front`，`Completion::complete` `wake_all`，`wait_timeout` 超时 `remove_current`。
+  3. `input/{mod,hid,ps2,ring,selftest}.rs`：`Key` 扩展为完整 HID usage page 0x07（0x04..=0x73 + 0xE0..=0xE7 修饰键，含标点/锁键/F1..F24/系统键/导航/小键盘/国际反斜杠）；`map_hid_key` 完整表；`HidKeyboardDecoder` 解析 `report[0]` 修饰位图并做 make/break diff，`HidKeyboardLayout` 新增 `mods_bit`/`mods_count` 供 `HidReportMap` 解析描述符修饰位图，`HidMapDecoder` 同步解析修饰与锁键；新增 `LedState`（`LED_NUM_LOCK`/`LED_CAPS_LOCK`/`LED_SCROLL_LOCK`）由锁键按下切换，`Ring.leds` 在 `push_event_locked` 跟踪任意后端键事件并经 `input::leds()` 暴露；PS/2 `map_make`/`map_extended` 补齐主键区/左右修饰键/锁键/小键盘/扩展键，`poll_ps2` 末尾 `sync_leds` 用 `0xED` 命令把状态写入键盘 LED（线程上下文、IF=0、仅变化时发送）；`HID_MAX_KEY_EVENTS` 12→20；selftest 增加修饰键、完整 usage 样本、锁键 LED、PS/2 扩展键与通用键盘描述符修饰位图断言。
+  4. `fs/runtime.rs`：核实 `write_file`/`mkdir`/`remove` 均 flush 且模块文档写明 Durability（代码已具备，仅补状态）。
+  5. `ui/console.rs`（P3-2）与 `ui/gfx.rs`（P1-8）：核实脏行 `present_dirty`→`present_rows` 与后缓冲 16 段分块已实现；`mm/mem.rs` 核实合并后判断上限、丢弃报告、`largest_contiguous_bytes` 与 `allocate_zeroed`；`mm/heap.rs` 核实 `grow` 折半降级。
+  6. `demo/src/lib.rs` + `ui/demo_host.rs`（P2-5）：`StorageHost` 收敛为 `session() -> Session { high_score, boot_count }` 与 `save_high_score(score)`，`/SNAKE.HI`、`/SNAKE.LOG` 路径、十进制格式、读写与 `fs.hiscore.*`/`fs.bootlog*` 报告回调全部移入 `KernelHost`（`read_counter`/`write_counter`/`report_high_score`/`report_boot_log`），demo 核心不再接触文件系统或报告契约；`draw_scene` 拆分为 `draw_top_bar`/`draw_info_panel`/`draw_play_field`/`draw_footer`/`draw_cursor`（`Snapshot` 8 子结构与 `StorageHost` 拆分此前已提交）。
+- 文档：`docs/DESIGN.md` 升 v0.2.10（C-MEM-1/3、C-CONC-1/2、C-FS-2、C-IN-1、§4、§6、§7、§9）；`docs/REVIEW.md` 新增顶部同步行，P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 状态改“已修复”；`docs/ROADMAP.md` 最近更新与下一步。
+- 验证：
+  - 四种特性组合 0 警告（生产、`disk-write`、`selftest`、`selftest,disk-write`）；`snake-demo` 宿主 `cargo check` 0 警告；`check_layers.py` 63 文件/14 模块/42 边无环。
+  - 完整回归（`check.ps1 -SkipBuild`，后台任务）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（P1-4/P3-6 版本 52s；P2-5 收口版本见本次提交验证记录）。
+- 剩余：P1-9（bios 入 workspace、宿主可测 crate、clippy/fmt）、P2-1（设备实例状态）、P2-4（`Error` 动态上下文、`let _`/`unwrap_or` 审计）；P3-6 遗留限制（USB HID LED 输出报告、PS/2 Pause）已在 DESIGN §7 声明。

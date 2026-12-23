@@ -11,7 +11,7 @@ use boot_abi::{BootConfig, PixelFormat};
 
 use snake_demo::{
     AbsPointerInfo, BootInfo, Canvas, Event, HeapInfo, Host, KeyInfo, MemInfo, MouseInfo,
-    PlatformInfo, Snapshot, StorageHost, StorageInfo, SyncInfo, ThreadInfo, VideoInfo,
+    PlatformInfo, Session, Snapshot, StorageHost, StorageInfo, SyncInfo, ThreadInfo, VideoInfo,
 };
 
 use crate::ui::console;
@@ -104,6 +104,9 @@ pub struct KernelHost<'a> {
     abs_events: u32,
     /// Last absolute pointer button mask (log every change).
     abs_buttons: u8,
+    /// High score loaded from disk at session start (reported alongside the
+    /// best/saved values on new records).
+    loaded_high_score: u32,
 }
 
 impl<'a> KernelHost<'a> {
@@ -119,6 +122,7 @@ impl<'a> KernelHost<'a> {
             frame_origin_us: time::uptime_us(),
             abs_events: 0,
             abs_buttons: 0,
+            loaded_high_score: 0,
         }
     }
 }
@@ -392,13 +396,66 @@ impl Host for KernelHost<'_> {
 
 }
 
-impl StorageHost for KernelHost<'_> {
-    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Option<usize> {
-        runtime::read_file(path, buf).ok()
+/// Files the host persists on the kernel filesystem: `/SNAKE.HI` holds the
+/// best score as decimal text, `/SNAKE.LOG` the boot counter. Keeping the
+/// paths and formats here (not in `snake-demo`) keeps the demo independent of
+/// kernel persistence and report contracts.
+const HISCORE_PATH: &str = "/SNAKE.HI";
+const BOOTLOG_PATH: &str = "/SNAKE.LOG";
+
+/// Parse the first run of ASCII digits in `bytes` (None when none).
+fn parse_first_u32(bytes: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as u32);
+        i += 1;
+    }
+    if i == start {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+impl KernelHost<'_> {
+    /// Read a persisted decimal counter (0 when missing or unreadable).
+    fn read_counter(&mut self, path: &str) -> u32 {
+        let mut buf = [0u8; 32];
+        match runtime::read_file(path, &mut buf) {
+            Ok(n) => parse_first_u32(&buf[..n]).unwrap_or(0),
+            Err(_) => 0,
+        }
     }
 
-    fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
-        match runtime::write_file(path, data) {
+    /// Write `value` as decimal text plus newline, flushing the volume.
+    fn write_counter(&mut self, path: &str, value: u32) -> bool {
+        let mut buf = [0u8; 16];
+        let mut digits = [0u8; 10];
+        let mut d = 0usize;
+        let mut v = value;
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            d += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut n = 0usize;
+        for i in (0..d).rev() {
+            buf[n] = digits[i];
+            n += 1;
+        }
+        buf[n] = b'\n';
+        n += 1;
+        match runtime::write_file(path, &buf[..n]) {
             Ok(()) => true,
             Err(e) => {
                 crate::kprintln!("[kernel] fs: write {} failed: {}", path, e);
@@ -407,11 +464,7 @@ impl StorageHost for KernelHost<'_> {
         }
     }
 
-    fn fs_writable(&mut self) -> bool {
-        runtime::is_mounted() && runtime::writable()
-    }
-
-    fn on_high_score(&mut self, loaded: u32, best: u32, saved: Option<u32>) {
+    fn report_high_score(&mut self, loaded: u32, best: u32, saved: Option<u32>) {
         match saved {
             Some(v) => {
                 crate::kprintln!(
@@ -435,7 +488,7 @@ impl StorageHost for KernelHost<'_> {
         crate::report!("fs.hiscore.best", "{}", best);
     }
 
-    fn on_boot_log(&mut self, boots: u32, saved: bool) {
+    fn report_boot_log(&mut self, boots: u32, saved: bool) {
         crate::kprintln!(
             "[kernel] fs: boot log count={} saved={}",
             boots,
@@ -443,5 +496,44 @@ impl StorageHost for KernelHost<'_> {
         );
         crate::report!("fs.bootlog", "{}", boots);
         crate::report!("fs.bootlog.saved", "{}", if saved { "ok" } else { "failed" });
+    }
+}
+
+impl StorageHost for KernelHost<'_> {
+    fn session(&mut self) -> Session {
+        let loaded = self.read_counter(HISCORE_PATH);
+        self.loaded_high_score = loaded;
+        self.report_high_score(loaded, loaded, None);
+        let loaded_boots = self.read_counter(BOOTLOG_PATH);
+        let writable = runtime::is_mounted() && runtime::writable();
+        let boots = if writable {
+            loaded_boots.saturating_add(1)
+        } else {
+            loaded_boots
+        };
+        let saved = if writable {
+            self.write_counter(BOOTLOG_PATH, boots)
+        } else {
+            false
+        };
+        self.report_boot_log(boots, saved);
+        Session {
+            high_score: loaded,
+            boot_count: boots,
+        }
+    }
+
+    fn save_high_score(&mut self, score: u32) -> bool {
+        if !(runtime::is_mounted() && runtime::writable()) {
+            return false;
+        }
+        let saved = self.write_counter(HISCORE_PATH, score);
+        let loaded = self.loaded_high_score;
+        self.report_high_score(
+            loaded,
+            score,
+            if saved { Some(score) } else { None },
+        );
+        saved
     }
 }

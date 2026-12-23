@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分、P1-3 中断驱动 I/O 完成、P1-4 侵入式等待队列、P1-5 持久化 flush、P1-8 分块/降级分配、P2-3 清零契约、P2-5 demo 接口收敛、P3-2 局部刷新、P3-6 完整键码模型，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -66,7 +66,7 @@
 | 不在 `ExitBootServices` 后调用固件服务，不借固件栈/页表 | 评审约定（可补“内核源码不得出现 0x510/0x511”grep） | 符合，未自动检查 |
 | 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 符合：`edu`、自测入口、`diag` 模块、xHCI 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均 `cfg(feature = "selftest")`；生产构建无 selftest 报告键、无诊断输出，0 警告 |
 | 不静默降级、不吞错 | `error::Kind` 分支评审；ACPI 失败逐条记录 | 部分：`let _ =`/`unwrap_or` 未审计（P2-4） |
-| 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | **违反**：`Host` 含文件服务与 `[report]` 回调（P2-5） |
+| 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | 符合：`StorageHost` 只暴露 `session()`/`save_high_score()`；文件路径、文本格式与 `[report]` 回调全部归 `ui::demo_host::KernelHost`；`Host` 仅画布/事件/快照/帧同步 |
 | 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测、`edu` 与 `diag` 不编译不运行，生产构建 0 警告） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
@@ -161,7 +161,7 @@
 - **承诺**：每个可用内存区域要么进入分配器，要么在启动日志/`[report]` 中明确报告被丢弃；summary 只统计实际入账；无法放置或超限返回错误，不静默返回零可用区。
 - **失败语义**：初始化失败返回 `Error` 并由 `main` `fatal`；截断必须可见。
 - **强制**：`mem::selftest`（2 MiB 拆分/合并、账目与重复释放检测）；不覆盖区域数超限截断。
-- **状态**：部分强制（已报告丢弃区间/字节与最大连续块：`mem.dropped_regions`/`mem.dropped_bytes`/`mem.largest_contiguous_bytes`；连续物理页分配仍依赖成功路径 → REVIEW P1-8）。
+- **状态**：已强制（`PhysAllocator::init` 插入时先合并相邻/重叠区间再判断上限，超限区间计入 `mem.dropped_regions`/`mem.dropped_bytes`，summary 只统计实际入账区间并报告 `mem.largest_contiguous_bytes`；连续物理页分配失败时 `heap::grow` 按 `pages/2` 降级到 `need_pages`，`Gfx` 后缓冲按 `MAX_BACK_SEGMENTS` 分段分配并以 `present_rows` 分段呈现）。
 
 #### C-MEM-2 堆与物理分配器不共享可变借用
 
@@ -176,8 +176,8 @@
 - **边界**：`PhysAllocator::allocate` → 调用方
 - **承诺**：分配器返回的页内容未定义；每个调用方在使用前清零或证明无需清零（栈/DMA 必须清零；堆新段与帧缓冲后缓冲按用途显式声明）。提供 `allocate_zeroed` 或等价接口统一该责任。
 - **失败语义**：未清零即使用视为信息泄漏面；接口层不替调用方兜底。
-- **强制**：接口注释 + `alloc_stack` 清零 + `PhysAllocator::allocate_zeroed` 接口；调用方逐项评审。
-- **状态**：部分强制（接口已提供，调用方审计未全覆盖 → REVIEW P2-3）。
+- **强制**：接口注释明确 `allocate` 返回内容未定义；`PhysAllocator::allocate_zeroed` 供需要确定性清零的调用方使用，堆新段（`heap::grow`）与帧缓冲后缓冲（`Gfx` 各段）走该接口；线程栈在 `alloc_stack` 分配后显式清零；DMA 缓冲自测前清零。
+- **状态**：已强制（调用方已按用途逐项审计）。
 
 #### C-MEM-4 地址空间保护与 MMIO 隔离
 
@@ -234,16 +234,16 @@
 - **边界**：`task::sync::{SpinLock, Mutex, Semaphore, Completion}` ↔ 所有调用方
 - **承诺**：等待/唤醒路径不在关中断临界区内做堆分配；等待队列 FIFO 或有明确公平策略；`unlock` 直接移交所有权，不先清空再唤醒；`wake(tid)` 不线性扫描全部线程。
 - **失败语义**：资源不足返回 `Error` 而非 panic；误用（重复释放、未持有释放）由 selftest 检出。
-- **强制**：`sync::selftest`（原语与误用检测）；`SpinLock` 复用 `arch::sync::IrqLock`，仅叠加 lock-depth 与误用检测；不覆盖分配与公平性。
-- **状态**：部分强制 → REVIEW P1-4（`IrqLock` 本身不可重入，递归获取会自旋；需要误用检测的路径用 `SpinLock`/`Mutex`）。
+- **强制**：`task::thread::WaitQueue`（TCB 内嵌 `wait_next` 侵入式 FIFO 链）承载 `Mutex`/`Semaphore`/`Completion` 等待队列，入队/出队/唤醒不分配、可在 IF=0/IRQ 调用；睡眠链表双向（`sleep_prev`/`sleep_next`）由 `wake_ref` O(1) 摘除；`Mutex::unlock` 经 `front_tid`+`wake_front` 直接移交所有权；`sync::selftest` 覆盖原语与误用检测（`IrqLock` 非重入，递归获取由 `SpinLock`/`Mutex` 误用检测拦截）。
+- **状态**：已强制。
 
 #### C-CONC-2 `join` 阻塞等待
 
 - **边界**：`task::thread::join` ↔ 调用线程
 - **承诺**：`join` 挂在线程退出事件上阻塞等待，不在 ready 队列空转；被等线程已退出时立即回收。
 - **失败语义**：无效 tid 返回 `Error`。
-- **强制**：`thread::selftest_stack_and_detach` 覆盖 detach 与回收；不覆盖空转。
-- **状态**：部分强制 → REVIEW P1-4。
+- **强制**：`join` 把 `joiner: *mut Thread` 注册到目标 TCB 后 `block_current()` 阻塞；`exit` 置 `Exited` 后直接 `wake_ref(joiner)`，被等线程已退出时立即回收；`thread::selftest*` 覆盖 join/嵌套 join/回收与 detach。
+- **状态**：已强制。
 
 ### 5.5 设备、输入与存储
 
@@ -276,8 +276,8 @@
 - **边界**：`input/` ↔ `arch/`（PS/2 端口）/ `drivers/xhci`（USB HID 投递）/ `ui/`（取事件）
 - **承诺**：`input/` 只依赖 `arch/` 与 `error`；统一 `InputEvent`/`MouseEvent`/`AbsPointerEvent` 与 `Source::{Ps2, Usb}`；PS/2 与 USB HID 进入同一有界事件环，来源可区分；绝对指针合并为最新位置。
 - **失败语义**：环满或解码失败策略必须明确（丢最旧/丢新并计数），不得 panic。
-- **强制**：`input::selftest`（队列、PS/2 解码、HID boot 报表、`HidPointerLayout`、PS/2 鼠标 3 字节包）；`check.ps1` 的 `--no-ps2` 与 USB 键鼠链路；`[report] input.ps2_irq/input.hid`。
-- **状态**：部分强制（`input/` 对 `drivers` 的守卫已存在；VMware 绝对指针仅 selftest 与人工确认）。
+- **强制**：`input::selftest`（队列、PS/2 解码、HID boot 报表、完整 HID usage page 0x07 + 修饰位图 + `LedState`、`HidPointerLayout`、PS/2 鼠标 3 字节包）；`check.ps1` 的 `--no-ps2` 与 USB 键鼠链路；`[report] input.ps2_irq/input.hid`。
+- **状态**：部分强制（`input/` 对 `drivers` 的守卫已存在；VMware 绝对指针仅 selftest 与人工确认；USB HID 键盘 LED 输出报告（SET_REPORT）未发送、PS/2 `Pause`（`0xE1` 序列）未解码，见 §7）。
 
 #### C-FS-1 写盘策略与测试特性正交
 
@@ -292,8 +292,8 @@
 - **边界**：`fs::runtime`（`write_file`/`mkdir`/`remove`）↔ `Fat32` / `BlockCache` / `BlockDevice`
 - **承诺**：返回 `Ok` 的修改操作要么已落盘（flush 到设备），要么在接口文档中明确为 write-back 并给出唯一 flush 点；同一层 API 不得混用两种语义。
 - **失败语义**：flush 失败返回 `Error` 并向上传播。
-- **强制**：无（`write_file` flush，`mkdir`/`remove` 不 flush）。
-- **状态**：未强制 → REVIEW P1-5。
+- **强制**：`fs::runtime` 的 `write_file`/`mkdir`/`remove` 在返回前均调用 `m.table.flush(m.mount_id)`，模块文档写明 Durability 语义；只读构建统一返回 `Error::Unsupported`。
+- **状态**：已强制。
 
 #### C-FS-3 挂载与分区唯一事实来源
 
@@ -380,23 +380,23 @@
 | C-LAYER-2 | 日志/报告底座独立于 `ui` | `log` 底座 + layering guard | 已强制 | — |
 | C-LAYER-3 | 中断分发只有注册机制 | 注册 hook + layering guard | 已强制 | — |
 | C-LAYER-4 | 组装点集中 | 评审约定 + 依赖表 | 部分强制 | — |
-| C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` | 部分强制 | P1-8 |
+| C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` + 丢弃区间/最大连续块报告 + `heap::grow`/`Gfx` 降级 | 已强制 | — |
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | `IrqLock<Option<PhysAllocator>>` + `try_lock` + `heap::selftest` | 已强制 | — |
-| C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed` | 部分强制 | P2-3 |
+| C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed`（堆/后缓冲）+ `alloc_stack` 清零 | 已强制 | — |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install`/`with_gfx` + `GfxProxy` | 已强制 | — |
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
 | C-IRQ-2 | 中断向量与 handler 所有权单一 | `interrupts`/`edu` selftest | 已强制 | — |
 | C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci/ahci/nvme ISR）+ `ahci.irq`/`nvme.irq` | 已强制 | — |
-| C-CONC-1 | 同步原语等待路径可预测 | `sync::selftest` | 部分强制 | P1-4 |
-| C-CONC-2 | `join` 阻塞等待 | `thread` selftest | 部分强制 | P1-4 |
+| C-CONC-1 | 同步原语等待路径可预测 | 侵入式 `WaitQueue` + 双向 sleep 链 + `wake_ref` + `sync::selftest` | 已强制 | — |
+| C-CONC-2 | `join` 阻塞等待 | `joiner: *mut Thread` + `block_current`/`wake_ref` + `thread` selftest | 已强制 | — |
 | C-DEV-1 | 设备匹配与资源分发 | `device`/`pci` selftest | 已强制 | P2-1 |
 | C-DEV-2 | 设备实例状态归属驱动实例 | 无 | 未强制 | P2-1 |
 | C-DEV-3 | 不破坏设备原有状态 | `pci`/`edu` selftest | 已强制 | — |
-| C-IN-1 | 输入核心独立且双后端统一 | `input::selftest` + `check.ps1` | 部分强制 | — |
+| C-IN-1 | 输入核心独立且双后端统一 | `input::selftest`（含完整 usage 表/修饰键/LED）+ `check.ps1` | 部分强制 | — |
 | C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write` feature + `check.ps1` | 部分强制 | — |
-| C-FS-2 | 修改卷持久化语义一致 | 无 | 未强制 | P1-5 |
+| C-FS-2 | 修改卷持久化语义一致 | `runtime` 写操作统一 flush + 模块 Durability 文档 | 已强制 | — |
 | C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest（共享 `MountTable`） | 已强制 | — |
 | C-FS-4 | 块设备句柄稳定且锁不跨 I/O | `DeviceId{slot,generation}` + 每设备锁 | 已强制 | — |
 | C-FS-5 | 存储格式支持范围明确 | `partition`/`fat32` selftest + 数据盘链路 | 已强制 | — |
@@ -407,7 +407,7 @@
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）。
 
 ## 7. 范围与限制
 
@@ -418,7 +418,7 @@
 | 只挂载首个 FAT32 卷、不卸载 | C-FS-5、`fs/runtime.rs` | 声明 |
 | MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85）最多 32 个逻辑分区，超出停止扫描 | `fs/partition.rs` 注释、C-FS-5 | 声明 |
 | BIOS stage2 仅处理前 4 GiB E820；VBE 仅 32bpp direct-color 线性帧缓冲 | `src/bios/stage2.rs` 注释 | 声明 |
-| 输入键码仅 Up/Down/Left/Right/Enter/F1（demo 另接受 WASD 别名），无修饰键与 LED | `input/mod.rs` 的 `Key` 枚举、`ui/demo_host.rs` | 范围（P3-6） |
+| `Key` 覆盖完整 USB HID usage page 0x07（含修饰键）与 `LedState`；USB HID 键盘 LED 输出报告（SET_REPORT）未发送，PS/2 `Pause`（`0xE1` 序列）未解码 | `input/mod.rs`、`input/ps2.rs` 注释 | 声明 |
 | ACPI `_S5_` 为带 AML 上下文校验的最小扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 声明 |
 | FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
 | `snake-demo` 与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
@@ -433,6 +433,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.10（2026-12-23）**：随 REVIEW P1-4/P1-5/P1-8/P2-3/P2-5/P3-2/P3-6 收口更新：`task::thread` 的 ready/sleep/wait 队列全部改为 TCB 内嵌侵入式链（`WaitQueue`、双向 sleep 链、`wake_ref` O(1) 摘链），`Mutex`/`Semaphore`/`Completion` 去掉 `VecDeque`，`Mutex::unlock` 直接移交所有权，`join` 挂 `joiner: *mut Thread` 阻塞等待、`exit` 直接 `wake_ref(joiner)`；`fs::runtime` 写操作统一 flush 并在模块文档写明 Durability；`PhysAllocator::init` 先合并再判断上限并报告丢弃区间/最大连续块，`heap::grow` 折半降级，`Gfx` 后缓冲 16 段分块 + `present_rows`；`allocate_zeroed` 覆盖堆新段与后缓冲，栈显式清零；`snake-demo` 的 `StorageHost` 收敛为 `session()`/`save_high_score()`，文件路径/格式/报告回调移入 `ui::demo_host`，`draw_scene` 拆分为五个绘制函数；`ui/console` 按脏行 `present_dirty`→`present_rows` 局部刷新；`input` 的 `Key` 扩展为完整 HID usage page 0x07（含修饰键），HID 解码器解析修饰位图、PS/2 补齐主键区/修饰键/小键盘/扩展键，新增 `LedState`/`input::leds()` 与 PS/2 `0xED` LED 同步；同步 C-MEM-1/3、C-CONC-1/2、C-FS-2、C-IN-1、§4、§6、§7。
 - **v0.2.9（2026-12-23）**：随 REVIEW P1-3 收口更新：`drivers/device.rs` 新增 `try_enable_msi`/`try_enable_msix`（APIC 后端 + 能力检查 + 向量分配与编程，失败记录并释放向量；PIC 后端或无能力返回 `None`）；`drivers/ahci.rs` 接入 MSI（`PxIE` 使能 D2H/PIO/DMA/SDB/错误位、`GHC.IE`，ISR 回写 `PxIS` 完成位并 `notify_io()`，失败路径清 `PxIE`/`GHC.IE` 并释放向量）；`drivers/nvme.rs` 接入 MSI-X（表项 0）/MSI（`INTMC` 解除屏蔽、I/O CQ `IEN=1`，ISR `notify_io()`，失败路径 `INTMS` 屏蔽并释放向量）；新增报告键 `ahci.irq`/`nvme.irq`（`msi`/`poll`/`skipped`/`none`）与 `check.ps1` 对应断言；同步 C-IRQ-3 与 §6 状态表。
 - **v0.2.8（2026-12-23）**：随 REVIEW P0-3 收口更新：新增 `kernel.rs`（`Kernel` 上下文对象与 `Kernel::boot`，承接原 `main.rs` 的全部初始化序列与 `fatal`/`on_timer_tick`/`wait_for_demo`），`main.rs` 收缩为模块声明、日志宏（`selftest!` 改为 `#[macro_export]` 供 `kernel.rs` 导入）、`panic_handler` 与 `kmain -> Kernel::boot`；`Kernel` 持有 `boot`/`mem`/`paging`/`acpi`/`pci_devices`/帧缓冲事实/`ps2`/`loop_note`，初始化拆为 `init_devices_and_interrupts`/`run_selftests`/`start_storage`/`enter_demo` 四步固定顺序；`scripts/check_layers.py` 的 `MODULES`/`ALLOWED` 新增 `kernel`（组装点，允许全部）；同步 C-LAYER-1 依赖表、C-LAYER-2/3/4 状态、C-MEM-4、C-DEV-1 与 §6 结构债说明。`check_layers.py` 文件数 62→63，模块 13→14，依赖边 38→42。
 - **v0.2.7（2026-12-23）**：随 REVIEW P0-3 第二步与 P0-4 收口更新：`task::thread::SCHED` 由 `SchedCell` 迁移到 `IrqLock<Scheduler>`（`IrqLock` 新增 `lock_irq_off`/`release_irq_off` 供跨上下文切换路径释放/重取锁标志；`with_sched`、`wake_locked`、`try_reap_locked` 消除嵌套加锁），自造 `XxxCell` 清零；`input/mod.rs` 拆为 `input/{mod,hid,ps2,ring,selftest}.rs`，`arch/cpu.rs` 拆为 `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`（`arch::cpu::*` 公开路径不变）；同步 C-LAYER-3、§6 结构债说明。`check_layers.py` 文件数 53→62，模块 13 与依赖边 38 不变。
