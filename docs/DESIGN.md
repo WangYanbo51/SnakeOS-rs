@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复与 P0-3 第一步共享 `IrqLock`，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复、2026-12-23 评审批量修复、P0-3 共享 `IrqLock` 与调度器迁移、P0-4 `input/` 与 `arch/cpu/` 拆分，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -70,7 +70,7 @@
 | 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测、`edu` 与 `diag` 不编译不运行，生产构建 0 警告） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
-| 不在中断里打印、绘制或分配 | 评审约定 | 符合：中断分发只计数不打印（C-LAYER-3）；`arch/cpu.rs` 异常路径改用 COM1 `crash_*` 直写，不经 `log`/控制台 |
+| 不在中断里打印、绘制或分配 | 评审约定 | 符合：中断分发只计数不打印（C-LAYER-3）；`arch/cpu/crash.rs` 异常路径改用 COM1 `crash_*` 直写，不经 `log`/控制台 |
 | 现阶段不引入 SMP、用户态、POSIX 兼容层 | 全局前提 G1 | 符合（声明） |
 
 ## 5. 契约清单
@@ -406,7 +406,7 @@
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已收敛为 `arch::sync::IrqLock`，仅余调度器 `SchedCell` 与 `entry.rs` 静态内核栈；剩余全局单例：`thread::SCHED`、`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态；尚无统一 `Kernel` 上下文对象）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu.rs` 尚未拆分）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；尚无统一 `Kernel` 上下文对象，初始化顺序仍在 `main.rs`）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu/` 已拆分，其余中型文件未再拆）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
 
 ## 7. 范围与限制
 
@@ -432,6 +432,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.7（2026-12-23）**：随 REVIEW P0-3 第二步与 P0-4 收口更新：`task::thread::SCHED` 由 `SchedCell` 迁移到 `IrqLock<Scheduler>`（`IrqLock` 新增 `lock_irq_off`/`release_irq_off` 供跨上下文切换路径释放/重取锁标志；`with_sched`、`wake_locked`、`try_reap_locked` 消除嵌套加锁），自造 `XxxCell` 清零；`input/mod.rs` 拆为 `input/{mod,hid,ps2,ring,selftest}.rs`，`arch/cpu.rs` 拆为 `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`（`arch::cpu::*` 公开路径不变）；同步 C-LAYER-3、§6 结构债说明。`check_layers.py` 文件数 53→62，模块 13 与依赖边 38 不变。
 - **v0.2.6（2026-12-23）**：随 REVIEW P0-3 第一步更新：新增 `arch::sync::IrqLock`（共享 IRQ 临界区原语，`lock`/`try_lock`），`task::sync::SpinLock` 改为其薄封装；`ui::console::CONSOLE`、`input::RING`、`ui::gfx::GFX`、`mm::heap`（`PHYS`/`HEAP`）、`arch::cpu` 的 GDT/TSS/IST/PROBE/IDT 全部改用 `IrqLock`，删除 `ConsoleCell`/`RingCell`/`GfxCell`/`PhysCell`/`KernelHeap`/五个 cpu `XxxCell`；同步 C-LAYER-3、C-OWN-1、C-MEM-2、C-CONC-1、§6 表与结构债说明。`check_layers.py` 文件数 52→53（`arch/sync.rs`），模块与依赖边不变。
 - **v0.2.5（2026-12-23）**：随评审批量修复与 REVIEW P0-2 收尾更新：P0-2 已修复——`diag` 模块、`xhci` 诊断记录/样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法只在 `selftest` 构建编译，生产构建无诊断汇总/每帧轮询/诊断计数；同步 C-LAYER-1/2/3、C-MEM-1/2/3、C-OWN-1/2、C-IRQ-1/3、C-FS-3/4/5、C-TEST-2、§4、§6 与 §7（EBR 链、RTC 时间戳、`_S5_` 上下文校验、WASD 别名）。
 - **v0.2.4（2026-12-22）**：随 REVIEW P0-2 收尾更新：移除 `main.rs` 的 crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]`，把仅自测使用的模块/函数/字段/常量逐项 `cfg(feature = "selftest")` 门控（`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}`），删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现；生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；C-TEST-2 与 §4 两行同步。四种特性组合 0 警告，模块依赖图不变。

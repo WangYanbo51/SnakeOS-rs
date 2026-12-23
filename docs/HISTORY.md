@@ -166,3 +166,21 @@
   - `check_layers.py`：`[layers] ok: 53 files, 13 modules, 38 edges, dependency table respected, graph is acyclic`；`check_fixtures.py` ok。
   - `check.ps1`（完整构建，2026-12-23 11:18）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7798/7819/7785/7760/7782/7826/7895/7801/7798/7832/7765/7922/7725/7801/7877；usb-apic/usb-legacy/usb-hub 鼠标差 8428/8167/8466）。
   - 生产构建冒烟（`make-iso.ps1` → `run-qemu.py --iso --run-dir build/prod-smoke`）：`kernel.ready=1`、退出码 0、串口无 `PANIC`/`FATAL`/`[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行；报告 156 键且无 `selftest` 键；`build/SnakeOS.iso` 5,971,968 B（KERNEL.ELF 563,744 B）。
+
+### P0-3 第二步 + P0-4 收口：调度器迁入 `IrqLock`，拆分 `input/` 与 `arch/cpu/`（2026-12-23）
+
+- 背景：按 `docs/REVIEW.md` 继续收口 P0-3（自造 Cell 与剩余全局状态）与 P0-4（巨型文件与职责混杂）。
+- P0-3（调度器迁移，自造 `XxxCell` 清零）：
+  1. `arch/sync.rs`：`IrqLock<T>` 新增 `unsafe fn lock_irq_off(&self) -> *mut T` 与 `unsafe fn release_irq_off(&self)`，供单核跨上下文切换的临界区在 IF=0 下取裸指针、切换前释放锁标志、恢复后重取（不能把 guard 留在被切走的栈上）。
+  2. `task/thread/mod.rs`：删除 `SchedCell(UnsafeCell<Scheduler>)` 与 `unsafe impl Sync`，`SCHED` 改为 `IrqLock<Scheduler>`；新增 `with_sched` 供不切换路径持 guard 取裸指针（`init`/`spawn`/`wake`/`detach`/`lock_depth_*`/`on_tick`/`current_tid`/`current_stack_range`/`stats`）；切换路径（`yield_now`/`block_until_tick`/`block_current`/`block_until_or_wake`/`preempt_point`/`exit`）用 `lock_irq_off`/`release_irq_off`，`schedule_locked` 在 `snake_context_switch` 前释放标志、返回后重取，`thread_trampoline` 读入口后释放；提取 `wake_locked`（`exit` 直接调用，避免嵌套加锁）与 `try_reap_locked`（`join` 持有锁调用），`join` 在注册 joiner 到 `block_current` 之间保持 IF=0；`task/thread/selftest.rs` 读取调度器字段改用 `with_sched`。
+  3. 其余全局单例核对：`device`（`DEVICES`/`DRIVERS`/`ROOT` 为 `SpinLock`，`IO_WAITERS`/`IO_GENERATION`/`PROBE_CALLS` 为原子量）、`block`（`Mutex` + 原子量）、`runtime`（`Mutex`）、`xhci`（`SpinLock<Vec<Controller>>` + 热路径原子量）、`pci`/`apic`/`hpet`/`vmem`（原子量）；`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；`entry.rs` 启动栈 `static mut` 仅由汇编引用。未做：统一 `Kernel` 上下文对象与初始化顺序下沉。
+- P0-4（拆分，公开 API 不变）：
+  1. `input/mod.rs` → `input/{mod,hid,ps2,ring,selftest}.rs`：`mod.rs` 保留模块文档、`Key`/`Source`/`KeyEvent`/`MouseEvent`/`AbsPointerEvent`/`InputEvent` 与重导出（`pub use hid::*`、`ring::{pop,push_event}`、`ps2::{init,on_irq,on_mouse_irq,poll_ps2}`，selftest 下重导出诊断访问器与 `selftest`）；`hid.rs` 为 HID 键盘/鼠标/指针/report map 解码器；`ps2.rs` 为 `Ps2Decoder`/`Ps2MouseDecoder`、8042 驱动、IRQ/poll 与诊断静态量；`ring.rs` 为 `Ring`/`RING`/`USB_POINTER_ACTIVE`/`push_event_locked`/`push_key_locked`/`reset_ring`/`push_event`/`pop`；`selftest.rs` 显式导入 `crate::kprintln`、`crate::error::{Error, Result}`、`Ps2Decoder`/`Ps2MouseDecoder`/`Ring` 相关项。
+  2. `arch/cpu.rs` → `arch/cpu/{mod,io,features,gdt,idt,probe,crash}.rs`：`mod.rs` 保留模块文档、`mod` 声明、全部公开项重导出（`#[allow(unused_imports)]` 兼容二进制 crate 未用重导出）与 `init()`；`io.rs` 端口 I/O、CR/MSR/CPUID、TLB、中断开关、FPU 初始化与 `halt_loop`；`features.rs` PAT/PCID/SMEP/SMAP 与 `FeatureSet`；`gdt.rs` GDT/TSS/IST1 与 `DescriptorTablePointer`；`idt.rs` 异常/IRQ `global_asm!`、extern stub 声明、`IRQ_STUBS`/`ISR_STUBS`、`ExceptionFrame`、`IdtEntry`/`Idt`/`IDT`/`init_idt`；`probe.rs` 故障探测 stub/状态与 `ProbeOutcome`；`crash.rs` COM1 `crash_*` 与 `#[no_mangle] exception_handler`。
+- 文档：`docs/DESIGN.md` 升 v0.2.7（C-LAYER-3、§6 结构债、§9）；`docs/REVIEW.md` 顶部同步行、P0-3/P0-4 状态与修复顺序；`docs/ROADMAP.md` 最近更新与下一步。
+- 验证：
+  - 四种特性组合编译 0 警告：生产（无特性）、`disk-write`、`selftest`（只读）、`selftest,disk-write`。
+  - `check_layers.py`：`[layers] ok: 62 files, 13 modules, 38 edges, dependency table respected, graph is acyclic`；`check_fixtures.py` ok。
+  - `check.ps1`（完整构建，2026-12-23 11:43）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（像素差 7798/7924/7799/7790/7748/7858/7843/7682/7826/7849/7867/7821/7778/7809/7809；usb-apic/usb-legacy/usb-hub 鼠标差 8410/8300/8421）。
+  - 生产构建冒烟（`make-iso.ps1` → `run-qemu.py --iso --run-dir build/prod-smoke`）：`kernel.ready=1`、`qemu_exit=0`、报告 156 键且无 `selftest` 键、串口无 `PANIC`/`FATAL`/`[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行；`build/SnakeOS.iso` 5,971,968 B（KERNEL.ELF 558,784 B，SHA-256 前缀 `0dc84cec01dd8b16`）；`build/target/.../snake-kernel` 已恢复为 `selftest,disk-write` 构建（952,224 B）。
+- 剩余：P0-3 的统一 `Kernel` 上下文对象与初始化顺序下沉；P1-3 其余驱动接 `notify_io`；P1-4、P1-5、P1-8、P1-9、P2-1、P2-3、P2-4、P2-5、P3-2、P3-6 等。
