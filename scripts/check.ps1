@@ -161,13 +161,21 @@ try {
         exit 1
     }
 
-    Write-Host "[baseline] running host unit tests (snake-logic)..."
+    Write-Host "[baseline] running host unit tests (snake-logic, snake-user-abi)..."
     $hostTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-logic.log") `
         -Arguments @("test", "-p", "snake-logic")
     ($hostTest.Text -split "`n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] $_" }
     if ($hostTest.ExitCode -ne 0) {
         Write-Host "[baseline] FAIL: snake-logic host tests failed (exit $($hostTest.ExitCode))"
         ($hostTest.Text -split "`n" | Select-Object -Last 25) | ForEach-Object { Write-Host ("  " + $_) }
+        exit 1
+    }
+    $abiTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-user-abi.log") `
+        -Arguments @("test", "-p", "snake-user-abi")
+    ($abiTest.Text -split "`n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] $_" }
+    if ($abiTest.ExitCode -ne 0) {
+        Write-Host "[baseline] FAIL: snake-user-abi host tests failed (exit $($abiTest.ExitCode))"
+        ($abiTest.Text -split "`n" | Select-Object -Last 25) | ForEach-Object { Write-Host ("  " + $_) }
         exit 1
     }
 

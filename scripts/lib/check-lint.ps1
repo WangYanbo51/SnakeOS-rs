@@ -35,12 +35,12 @@ function Invoke-Lint {
     # the same rustc version can wrap workspace crates directly.
     $clippy = Find-ToolchainTool -Root $Root -Name "clippy-driver.exe"
     if ($clippy) {
-        Write-Host "[baseline] clippy: kernel/demo/logic/bios (selftest,disk-write; x86_64-unknown-none)"
+        Write-Host "[baseline] clippy: kernel/demo/logic/user-abi/bios (selftest,disk-write; x86_64-unknown-none)"
         $env:RUSTC_WORKSPACE_WRAPPER = $clippy
         try {
             $r = Invoke-Capture -Exe $Cargo -LogPath (Join-Path $Baseline "lint-clippy.log") -Arguments @(
                 "check", "-p", "snake-kernel", "-p", "snake-demo", "-p", "snake-logic",
-                "-p", "snake-bios", "-p", "snake-bios-mbr",
+                "-p", "snake-user-abi", "-p", "snake-bios", "-p", "snake-bios-mbr",
                 "--target", "x86_64-unknown-none", "--release",
                 "--features", "snake-kernel/selftest,snake-kernel/disk-write"
             )
@@ -61,7 +61,7 @@ function Invoke-Lint {
     $rustfmt = Find-ToolchainTool -Root $Root -Name "rustfmt.exe"
     if ($rustfmt) {
         $files = @()
-        foreach ($dir in @("src\logic\src", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios")) {
+        foreach ($dir in @("src\logic\src", "src\user-abi\src", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios")) {
             $full = Join-Path $Root $dir
             if (Test-Path $full) {
                 $files += Get-ChildItem -Path $full -Recurse -Filter "*.rs" | ForEach-Object { $_.FullName }
