@@ -41,12 +41,12 @@
 //! the PS/2 IRQ lines stay masked/unrouted and the handlers ignore traffic, so
 //! only USB HID feeds the ring.
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
 
-use crate::arch::cpu::{self, inb, outb};
+use crate::arch::cpu::{inb, outb};
+use crate::arch::sync::IrqLock;
 use crate::kprintln;
 #[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
@@ -1129,21 +1129,19 @@ struct Ring {
     dropped: u32,
 }
 
-struct RingCell(UnsafeCell<Ring>);
-// SAFETY: single-core. The producer either runs inside an interrupt gate
-// (IF=0: IRQ1/xHCI) or in the single consumer thread between `pop()` calls;
-// the consumer (`pop`) disables interrupts around the read. `init` and the
-// self-test touch the ring only with interrupts disabled.
-unsafe impl Sync for RingCell {}
-
-static RING: RingCell = RingCell(UnsafeCell::new(Ring {
+/// Input event ring + PS/2 decoder state, guarded by the shared IRQ-safe
+/// cell (`arch::sync::IrqLock`). Producers (IRQ1/IRQ12 gates or the thread
+/// polling xHCI) and the consumer (`pop`) each acquire the cell once, which
+/// disables interrupts for the update; helper functions take `&mut Ring` so
+/// the cell is never acquired recursively.
+static RING: IrqLock<Ring> = IrqLock::new(Ring {
     slots: [None; QUEUE_LEN],
     head: 0,
     tail: 0,
     ps2: Ps2Decoder::new(),
     ps2_mouse: Ps2MouseDecoder::new(),
     dropped: 0,
-}));
+});
 
 /// True once `init(true)` has brought up the 8042. When false (`ps2_mode =
 /// none`), the IRQ handlers ignore any PS/2 traffic so only USB HID feeds the
@@ -1265,15 +1263,18 @@ static USB_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// around the ring update so a thread-context producer (xHCI `poll()`) cannot
 /// be preempted by IRQ1 halfway through a push.
 pub fn push_event(ev: InputEvent) {
-    let was_enabled = cpu::irq_save();
     if matches!(
         ev,
         InputEvent::PointerAbs(_) | InputEvent::Mouse(MouseEvent { source: Source::Usb, .. })
     ) {
         USB_POINTER_ACTIVE.store(true, Ordering::Relaxed);
     }
-    // SAFETY: interrupts are disabled, so no other producer can run.
-    let r = unsafe { &mut *RING.0.get() };
+    let mut r = RING.lock();
+    push_event_locked(&mut r, ev);
+}
+
+/// Push one event while the caller already holds the ring cell.
+fn push_event_locked(r: &mut Ring, ev: InputEvent) {
     // Coalesce consecutive absolute pointer reports: only the newest position
     // matters, so overwrite the pending one instead of filling the ring while
     // the pointer moves at the device's polling rate.
@@ -1281,7 +1282,6 @@ pub fn push_event(ev: InputEvent) {
         let last = (r.tail + QUEUE_LEN - 1) % QUEUE_LEN;
         if matches!(r.slots[last], Some(InputEvent::PointerAbs(_))) {
             r.slots[last] = Some(ev);
-            cpu::irq_restore(was_enabled);
             return;
         }
     }
@@ -1292,38 +1292,36 @@ pub fn push_event(ev: InputEvent) {
         r.slots[r.tail] = Some(ev);
         r.tail = next;
     }
-    cpu::irq_restore(was_enabled);
 }
 
 /// Push a decoded key event (PS/2 IRQ path, USB poll path, self-test).
-fn push_key(key: Key, pressed: bool, source: Source) {
-    push_event(InputEvent::Key(KeyEvent {
-        key,
-        pressed,
-        source,
-    }));
+fn push_key_locked(r: &mut Ring, key: Key, pressed: bool, source: Source) {
+    push_event_locked(
+        r,
+        InputEvent::Key(KeyEvent {
+            key,
+            pressed,
+            source,
+        }),
+    );
 }
 
 /// Pop the oldest input event. Safe to call with interrupts enabled.
 pub fn pop() -> Option<InputEvent> {
-    let was_enabled = cpu::irq_save();
-    // SAFETY: interrupts are disabled, so no producer can run.
-    let r = unsafe { &mut *RING.0.get() };
-    let ev = if r.head == r.tail {
+    let mut r = RING.lock();
+    let head = r.head;
+    if head == r.tail {
         None
     } else {
-        let ev = r.slots[r.head].take();
-        r.head = (r.head + 1) % QUEUE_LEN;
+        let ev = r.slots[head].take();
+        r.head = (head + 1) % QUEUE_LEN;
         ev
-    };
-    cpu::irq_restore(was_enabled);
-    ev
+    }
 }
 
-/// Clear queued events, decoder state and the drop counter (IF=0 callers).
+/// Clear queued events, decoder state and the drop counter.
 fn reset_ring() {
-    // SAFETY: callers hold interrupts disabled (init, self-test, start).
-    let r = unsafe { &mut *RING.0.get() };
+    let mut r = RING.lock();
     r.slots = [None; QUEUE_LEN];
     r.head = 0;
     r.tail = 0;
@@ -1552,17 +1550,11 @@ pub fn init(ps2: bool) {
 }
 
 /// Feed one port-1 (keyboard) byte through the PS/2 set-1 decoder and push
-/// the resulting key event. Must stay allocation-free and print-free.
-fn feed_keyboard_byte(byte: u8) {
-    // Feed the state machine with IF=0, then release the ring borrow before
-    // pushing the decoded event (never two live `&mut Ring`).
-    let decoded = {
-        // SAFETY: runs with IF=0 (IRQ1 or poll_ps2's critical section).
-        let r = unsafe { &mut *RING.0.get() };
-        r.ps2.feed(byte)
-    };
-    if let Some((key, pressed)) = decoded {
-        push_key(key, pressed, Source::Ps2);
+/// the resulting key event. The caller already holds the ring cell. Must stay
+/// allocation-free and print-free.
+fn feed_keyboard_byte(r: &mut Ring, byte: u8) {
+    if let Some((key, pressed)) = r.ps2.feed(byte) {
+        push_key_locked(r, key, pressed, Source::Ps2);
     }
 }
 
@@ -1592,7 +1584,8 @@ pub fn on_irq() {
             Ordering::Relaxed,
         );
     }
-    feed_keyboard_byte(byte);
+    let mut r = RING.lock();
+    feed_keyboard_byte(&mut r, byte);
 }
 
 /// Poll the 8042 output buffer from thread context. This is a fallback for
@@ -1604,7 +1597,7 @@ pub fn poll_ps2() -> bool {
     if !PS2_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
-    let was = crate::arch::cpu::irq_save();
+    let mut r = RING.lock();
     let status = unsafe { inb(KB_STATUS) };
     let mut got = false;
     if status & ST_OBF != 0 {
@@ -1612,14 +1605,9 @@ pub fn poll_ps2() -> bool {
         if status & ST_AUX != 0 {
             // Aux (mouse) byte: decode it like IRQ12 would, unless a USB
             // pointer already owns the cursor.
-            let decoded = {
-                // SAFETY: IF=0 critical section.
-                let r = unsafe { &mut *RING.0.get() };
-                r.ps2_mouse.feed(byte)
-            };
-            if let Some(ev) = decoded {
+            if let Some(ev) = r.ps2_mouse.feed(byte) {
                 if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
-                    push_event(InputEvent::Mouse(ev));
+                    push_event_locked(&mut r, InputEvent::Mouse(ev));
                 }
             }
         } else {
@@ -1633,11 +1621,10 @@ pub fn poll_ps2() -> bool {
                     Ordering::Relaxed,
                 );
             }
-            feed_keyboard_byte(byte);
+            feed_keyboard_byte(&mut r, byte);
         }
         got = true;
     }
-    crate::arch::cpu::irq_restore(was);
     got
 }
 
@@ -1653,16 +1640,12 @@ pub fn on_mouse_irq() {
         // PS/2 disabled by boot config: drain the stale byte, never decode.
         return;
     }
-    let decoded = {
-        // SAFETY: runs inside IRQ12, IF=0.
-        let r = unsafe { &mut *RING.0.get() };
-        r.ps2_mouse.feed(byte)
-    };
-    if let Some(ev) = decoded {
+    let mut r = RING.lock();
+    if let Some(ev) = r.ps2_mouse.feed(byte) {
         // A USB pointer has taken over (see `USB_POINTER_ACTIVE`): keep
         // draining/decoding PS/2 packets but do not push duplicate motion.
         if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
-            push_event(InputEvent::Mouse(ev));
+            push_event_locked(&mut r, InputEvent::Mouse(ev));
         }
     }
 }

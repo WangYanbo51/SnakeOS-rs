@@ -11,22 +11,21 @@
 //! - Alignment: blocks are 16-byte aligned; requests with a larger alignment
 //!   split off a leading free block so the returned pointer meets the layout
 //!   while deallocation still finds the header at `ptr - HEADER_SIZE`.
-//! - Single-core kernel: interrupts never allocate (rule kept since stage 1),
-//!   so the allocator needs no lock; the `UnsafeCell` only exists because
-//!   `GlobalAlloc` takes `&self`.
+//! - Single-core kernel: all free-list and segment state is guarded by the
+//!   shared `arch::sync::IrqLock` (interrupts disabled across each mutation).
+//!   Interrupt handlers still must not allocate: a recursive acquisition of
+//!   the same cell would spin forever (rule kept since stage 1).
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_abi::PAGE_SIZE;
 
-use crate::arch::cpu;
 #[cfg(feature = "selftest")]
 use crate::kprintln;
-use crate::mm::mem::PhysAllocator;
 use crate::arch::paging::phys_to_virt;
+use crate::arch::sync::IrqLock;
+use crate::mm::mem::PhysAllocator;
 #[cfg(feature = "selftest")]
 use crate::error::{Error, Result};
 
@@ -69,42 +68,14 @@ impl Heap {
 }
 
 /// The physical page allocator, kept separate from the heap free list so
-/// `with_phys` never aliases the heap state `GlobalAlloc` mutates. The `busy`
-/// flag turns a re-entrant `with_phys` (a closure that allocates from the
-/// heap, which would try to grow through the physical allocator) into `None`
+/// `with_phys` never aliases the heap state `GlobalAlloc` mutates. `try_lock`
+/// turns a re-entrant `with_phys` (a closure that allocates from the heap,
+/// which would try to grow through the physical allocator) into `None`
 /// instead of a second `&mut PhysAllocator`.
-struct PhysCell {
-    inner: UnsafeCell<Option<PhysAllocator>>,
-    busy: AtomicBool,
-}
-
-// SAFETY: single-core kernel; every access goes through the `irq_save`
-// critical section and the `busy` flag below.
-unsafe impl Sync for PhysCell {}
-
-static PHYS: PhysCell = PhysCell {
-    inner: UnsafeCell::new(None),
-    busy: AtomicBool::new(false),
-};
-
-pub struct KernelHeap {
-    inner: UnsafeCell<Heap>,
-}
-
-// SAFETY: single-core kernel; interrupt handlers never allocate, so all heap
-// access is sequential on the boot CPU.
-unsafe impl Sync for KernelHeap {}
-
-impl KernelHeap {
-    pub const fn new() -> Self {
-        Self {
-            inner: UnsafeCell::new(Heap::new()),
-        }
-    }
-}
+static PHYS: IrqLock<Option<PhysAllocator>> = IrqLock::new(None);
 
 #[global_allocator]
-static HEAP: KernelHeap = KernelHeap::new();
+static HEAP: IrqLock<Heap> = IrqLock::new(Heap::new());
 
 #[inline]
 fn align_up(v: usize, align: usize) -> usize {
@@ -243,38 +214,34 @@ unsafe fn grow(heap: &mut Heap, layout: Layout) -> bool {
     }
 }
 
-unsafe impl GlobalAlloc for KernelHeap {
+unsafe impl GlobalAlloc for IrqLock<Heap> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // Preemption is active since stage 3b: interrupts are disabled across
-        // the free-list/bitmap mutation so another thread cannot observe (or
-        // modify) the heap half-way through an allocation.
-        let was = cpu::irq_save();
-        // SAFETY: see the Sync impl above; IF=0 gives exclusive access.
-        let heap = &mut *self.inner.get();
+        // Preemption is active since stage 3b: the guard disables interrupts
+        // across the free-list/bitmap mutation so another thread cannot
+        // observe (or modify) the heap half-way through an allocation.
+        let mut guard = self.lock();
+        let heap = &mut *guard;
         let p = try_alloc(heap, layout);
-        let out = if !p.is_null() {
+        if !p.is_null() {
             p
         } else if !grow(heap, layout) {
             ptr::null_mut()
         } else {
             try_alloc(heap, layout)
-        };
-        cpu::irq_restore(was);
-        out
+        }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
         if ptr.is_null() {
             return;
         }
-        let was = cpu::irq_save();
-        let heap = &mut *self.inner.get();
+        let mut guard = self.lock();
+        let heap = &mut *guard;
         let header = (ptr as usize - HEADER_SIZE) as *mut Block;
         let size = (*header).size;
         heap.used_bytes = heap.used_bytes.saturating_sub(size);
         heap.alloc_count = heap.alloc_count.saturating_sub(1);
         insert_free(heap, header, size);
-        cpu::irq_restore(was);
     }
 }
 
@@ -282,11 +249,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 /// last direct `PhysAllocator` user (paging, ACPI, back buffer) and after the
 /// kernel's own page tables are active.
 pub fn init(phys: PhysAllocator) {
-    let was = cpu::irq_save();
-    // SAFETY: boot-time single-threaded initialisation; IF=0.
-    let slot = unsafe { &mut *PHYS.inner.get() };
-    *slot = Some(phys);
-    cpu::irq_restore(was);
+    *PHYS.lock() = Some(phys);
 }
 
 /// Run `f` with exclusive access to the physical allocator, with interrupts
@@ -296,19 +259,8 @@ pub fn init(phys: PhysAllocator) {
 /// The closure must not allocate from the heap (it may only use the physical
 /// allocator and page tables); used by the thread layer to map/unmap stacks.
 pub fn with_phys<R>(f: impl FnOnce(&mut PhysAllocator) -> R) -> Option<R> {
-    let was = cpu::irq_save();
-    if PHYS.busy.swap(true, Ordering::Acquire) {
-        // Re-entrant use: refuse rather than alias the allocator.
-        cpu::irq_restore(was);
-        return None;
-    }
-    // SAFETY: the `busy` flag gives exclusive access on this single-core
-    // kernel; `PhysCell` is a distinct object from the heap free list.
-    let slot = unsafe { &mut *PHYS.inner.get() };
-    let out = slot.as_mut().map(f);
-    PHYS.busy.store(false, Ordering::Release);
-    cpu::irq_restore(was);
-    out
+    let mut slot = PHYS.try_lock()?;
+    slot.as_mut().map(f)
 }
 
 /// Snapshot for logging and the status screen.
@@ -323,19 +275,15 @@ pub struct HeapStats {
 }
 
 pub fn stats() -> HeapStats {
-    let was = cpu::irq_save();
-    // SAFETY: IF=0; snapshot is consistent with respect to other threads.
-    let heap = unsafe { &*HEAP.inner.get() };
-    let out = HeapStats {
+    let heap = HEAP.lock();
+    HeapStats {
         total_bytes: heap.total_bytes,
         used_bytes: heap.used_bytes,
         #[cfg(feature = "selftest")]
         free_bytes: heap.total_bytes.saturating_sub(heap.used_bytes),
         alloc_count: heap.alloc_count,
         segments: heap.segments,
-    };
-    cpu::irq_restore(was);
-    out
+    }
 }
 
 /// Exercise the heap through the real `alloc` crate types: `Box`, `Vec`

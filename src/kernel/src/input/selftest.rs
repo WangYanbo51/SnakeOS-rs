@@ -1,6 +1,7 @@
 //! Input self-test: event ring, PS/2 decoders and USB HID report decoders.
 
 use super::*;
+use crate::arch::cpu;
 
 /// Self-test for the event ring, the PS/2 decoder and the USB HID boot
 /// report decoders. Interrupts are disabled across the check so the IRQ1
@@ -106,8 +107,7 @@ fn selftest_inner() -> Result<()> {
         }));
     }
     {
-        // SAFETY: self-test holds interrupts disabled.
-        let r = unsafe { &*RING.0.get() };
+        let r = RING.lock();
         if r.dropped != 0 {
             return Err(Error::corrupt("input selftest: capacity smaller than QUEUE_LEN - 1"));
         }
@@ -123,8 +123,7 @@ fn selftest_inner() -> Result<()> {
         source: Source::Usb,
     }));
     {
-        // SAFETY: self-test holds interrupts disabled.
-        let r = unsafe { &*RING.0.get() };
+        let r = RING.lock();
         if r.dropped != 2 {
             return Err(Error::corrupt("input selftest: full ring did not drop newest events"));
         }

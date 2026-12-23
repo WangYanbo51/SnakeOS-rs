@@ -16,13 +16,12 @@
 //! aliasing one `&mut Gfx`.
 //!
 //! All entry points are safe to call with interrupts enabled or disabled; the
-//! state is protected by the single-core `irq_save` critical section. The log
-//! layer calls the registered `sink` while already holding its own IF=0
-//! critical section.
+//! state is protected by the shared `arch::sync::IrqLock` critical section.
+//! The log layer calls the registered `sink` while already holding its own
+//! IF=0 critical section (nested `irq_save` is supported; the console cell is
+//! never acquired recursively).
 
-use core::cell::UnsafeCell;
-
-use crate::arch::cpu;
+use crate::arch::sync::IrqLock;
 use crate::ui::font_data::{GLYPH_H, GLYPH_W};
 use crate::ui::gfx::{self, Gfx};
 
@@ -68,13 +67,10 @@ struct Console {
     ptr_y: i32,
 }
 
-struct ConsoleCell(UnsafeCell<Console>);
-// SAFETY: accessed only through entry points below; every access runs inside
-// an `irq_save` critical section on this single-core kernel, and no console
-// entry point calls another one re-entrantly (rendering never logs).
-unsafe impl Sync for ConsoleCell {}
-
-static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
+/// Console state, guarded by the shared IRQ-safe cell. No entry point calls
+/// another console entry point (rendering never logs), so the cell is never
+/// acquired recursively.
+static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
     gfx_ready: false,
     cols: 0,
     rows: 0,
@@ -90,7 +86,7 @@ static CONSOLE: ConsoleCell = ConsoleCell(UnsafeCell::new(Console {
     ptr_on: false,
     ptr_x: 0,
     ptr_y: 0,
-}));
+});
 
 #[inline]
 fn cell_w() -> usize {
@@ -332,11 +328,8 @@ impl Console {
 /// Bind the console to the installed framebuffer surface and replay early
 /// logs. Call once after `ui::gfx::install`.
 pub fn attach() {
-    let was = cpu::irq_save();
-    // SAFETY: single-core critical section.
-    let c = unsafe { &mut *CONSOLE.0.get() };
+    let mut c = CONSOLE.lock();
     let Some((w, h)) = gfx::with_gfx(|g| (g.width(), g.height())) else {
-        cpu::irq_restore(was);
         return;
     };
     // Use double-size glyphs on high-resolution panels so 4K/1440p remains
@@ -366,17 +359,13 @@ pub fn attach() {
     c.pre_len = 0;
     c.visible = true;
     gfx::with_gfx(|g| c.render_full(g));
-    cpu::irq_restore(was);
 }
 
 /// Append text to the console (called by the logging macros).
 pub fn write_str(s: &str) {
-    let was = cpu::irq_save();
-    // SAFETY: single-core critical section.
-    let c = unsafe { &mut *CONSOLE.0.get() };
+    let mut c = CONSOLE.lock();
     if !c.gfx_ready {
         c.pre_push(s.as_bytes());
-        cpu::irq_restore(was);
         return;
     }
     // Lift the software pointer off the back buffer before new text lands on
@@ -399,16 +388,13 @@ pub fn write_str(s: &str) {
             c.put(b, None);
         }
     }
-    cpu::irq_restore(was);
 }
 
 /// Move the console's software mouse pointer by a relative delta (framebuffer
 /// pixels). The pointer starts at the screen centre on first use and is
 /// clamped to the screen. Only drawn while the console is visible.
 pub fn pointer_move(dx: i32, dy: i32) {
-    let was = cpu::irq_save();
-    // SAFETY: single-core critical section.
-    let c = unsafe { &mut *CONSOLE.0.get() };
+    let mut c = CONSOLE.lock();
     if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
         gfx::with_gfx(|g| {
             let (w, h) = (g.width() as i32, g.height() as i32);
@@ -426,15 +412,12 @@ pub fn pointer_move(dx: i32, dy: i32) {
             c.present_dirty(g);
         });
     }
-    cpu::irq_restore(was);
 }
 
 /// Place the console's software mouse pointer from an absolute pointer report
 /// (e.g. tablet / VMware virtual mouse): `x`/`y` in `0..=x_max`/`0..=y_max`.
 pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
-    let was = cpu::irq_save();
-    // SAFETY: single-core critical section.
-    let c = unsafe { &mut *CONSOLE.0.get() };
+    let mut c = CONSOLE.lock();
     if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
         gfx::with_gfx(|g| {
             if c.ptr_on {
@@ -454,29 +437,21 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
             c.present_dirty(g);
         });
     }
-    cpu::irq_restore(was);
 }
 
 /// Show the console (redraws the whole grid and presents it).
 pub fn show() {
-    let was = cpu::irq_save();
-    // SAFETY: single-core critical section.
-    let c = unsafe { &mut *CONSOLE.0.get() };
+    let mut c = CONSOLE.lock();
     c.visible = true;
     if c.gfx_ready {
         gfx::with_gfx(|g| c.render_full(g));
     }
-    cpu::irq_restore(was);
 }
 
 /// Hide the console: logs keep entering the grid, but nothing is drawn until
 /// `show()` is called again.
 pub fn hide() {
-    let was = cpu::irq_save();
-    unsafe {
-        (*CONSOLE.0.get()).visible = false;
-    }
-    cpu::irq_restore(was);
+    CONSOLE.lock().visible = false;
 }
 
 /// `log` sink: mirror one formatted log piece onto the framebuffer console.

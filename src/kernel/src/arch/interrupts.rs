@@ -31,15 +31,12 @@
 //! `task`. Unhandled vectors are counted (never printed from an ISR) and can
 //! be inspected through `unhandled_irqs` / `last_unhandled_vector`.
 
-use core::cell::UnsafeCell;
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::apic;
 use crate::arch::cpu::{self, inb, outb, ExceptionFrame};
+use crate::arch::sync::IrqLock;
 use crate::error::{Error, Result};
 use crate::kprintln;
 
@@ -77,66 +74,6 @@ const VECTOR_SPURIOUS: u64 = apic::SPURIOUS_VECTOR as u64;
 pub const VECTOR_BASE: u8 = 48;
 /// Number of vectors in the device/MSI pool (48..=63).
 pub const VECTOR_COUNT: u8 = 16;
-
-/// Small IRQ-safe lock owned by `arch` (the task layer's `SpinLock` tracks
-/// scheduler lock depth, which is an upper-layer concern). Interrupts are
-/// disabled for the critical section; on a single core contention cannot
-/// happen, the flag only documents the exclusion.
-struct IrqLock<T> {
-    locked: AtomicBool,
-    value: UnsafeCell<T>,
-}
-
-// SAFETY: the value is only reachable through a guard that holds IF=0 and the
-// lock flag.
-unsafe impl<T> Sync for IrqLock<T> {}
-
-impl<T> IrqLock<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            value: UnsafeCell::new(value),
-        }
-    }
-
-    fn lock(&self) -> IrqLockGuard<'_, T> {
-        let was_enabled = cpu::irq_save();
-        while self.locked.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        IrqLockGuard {
-            lock: self,
-            was_enabled,
-        }
-    }
-}
-
-struct IrqLockGuard<'a, T> {
-    lock: &'a IrqLock<T>,
-    was_enabled: bool,
-}
-
-impl<T> Deref for IrqLockGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: lock flag held with IF=0.
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for IrqLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: lock flag held with IF=0.
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for IrqLockGuard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-        cpu::irq_restore(self.was_enabled);
-    }
-}
 
 /// Device handlers indexed by vector number; only 48..=63 are ever populated.
 static VECTOR_HANDLERS: IrqLock<[Option<fn()>; 64]> = IrqLock::new([None; 64]);

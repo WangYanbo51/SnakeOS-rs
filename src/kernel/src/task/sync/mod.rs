@@ -24,11 +24,12 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::collections::VecDeque;
 
 use crate::arch::cpu;
+use crate::arch::sync::{IrqLock, IrqLockGuard};
 #[cfg(feature = "selftest")]
 use crate::kprintln;
 use crate::task::thread;
@@ -74,78 +75,61 @@ pub fn blocking_allowed() -> bool {
 // IRQ-safe spinlock
 // ---------------------------------------------------------------------------
 
+/// Task-layer spinlock: a thin wrapper around `arch::sync::IrqLock` that adds
+/// misuse detection on top of the arch-level IRQ critical section. Blocking
+/// primitives and the scheduler use it; low-level leaf cells (`arch`, `mm`,
+/// `input`, `ui`) use `IrqLock` directly to avoid an `arch -> task` dependency.
 pub struct SpinLock<T> {
-    locked: AtomicBool,
-    value: UnsafeCell<T>,
+    inner: IrqLock<T>,
 }
-
-// SAFETY: single-core kernel; `value` is only reachable through a guard that
-// holds IF=0 and the lock flag.
-unsafe impl<T> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
-            value: UnsafeCell::new(value),
+            inner: IrqLock::new(value),
         }
     }
 
     /// Acquire the lock with interrupts disabled. Panics when the lock is
     /// already held (recursive acquisition or re-entry from an IRQ handler).
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        let was_enabled = cpu::irq_save();
-        if self.locked.swap(true, Ordering::Acquire) {
-            cpu::irq_restore(was_enabled);
+        let Some(guard) = self.inner.try_lock() else {
             panic!("sync: spinlock already held (recursive lock or IRQ re-entry)");
-        }
+        };
         thread::lock_depth_enter();
         SPIN_LOCKS.fetch_add(1, Ordering::Relaxed);
-        SpinLockGuard {
-            lock: self,
-            was_enabled,
-        }
+        SpinLockGuard { guard }
     }
 
     /// Try to acquire the lock without panicking; returns None when held.
     #[cfg(feature = "selftest")]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        let was_enabled = cpu::irq_save();
-        if self.locked.swap(true, Ordering::Acquire) {
-            cpu::irq_restore(was_enabled);
-            return None;
-        }
+        let guard = self.inner.try_lock()?;
         thread::lock_depth_enter();
         SPIN_LOCKS.fetch_add(1, Ordering::Relaxed);
-        Some(SpinLockGuard {
-            lock: self,
-            was_enabled,
-        })
+        Some(SpinLockGuard { guard })
     }
 
     #[cfg(feature = "selftest")]
     pub fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Relaxed)
+        self.inner.is_locked()
     }
 }
 
 pub struct SpinLockGuard<'a, T> {
-    lock: &'a SpinLock<T>,
-    was_enabled: bool,
+    guard: IrqLockGuard<'a, T>,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: the guard holds the lock with IF=0.
-        unsafe { &*self.lock.value.get() }
+        &self.guard
     }
 }
 
 impl<T> DerefMut for SpinLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: the guard holds the lock with IF=0 and is exclusive.
-        unsafe { &mut *self.lock.value.get() }
+        &mut self.guard
     }
 }
 
@@ -155,8 +139,8 @@ impl<T> Drop for SpinLockGuard<'_, T> {
             panic!("sync: spinlock released with interrupts enabled");
         }
         thread::lock_depth_leave();
-        self.lock.locked.store(false, Ordering::Release);
-        cpu::irq_restore(self.was_enabled);
+        // The inner `IrqLockGuard` drops after this body: releases the flag
+        // and restores the interrupt state saved by `lock()`.
     }
 }
 

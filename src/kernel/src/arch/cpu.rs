@@ -18,9 +18,10 @@
 //! CPU-pushed interrupt frame can never clobber live locals below RSP.
 
 use core::arch::global_asm;
-use core::cell::UnsafeCell;
 use core::mem::size_of;
 use core::ptr;
+
+use crate::arch::sync::IrqLock;
 
 // ---------------------------------------------------------------------------
 // Port I/O
@@ -507,11 +508,8 @@ struct DescriptorTablePointer {
 
 const GDT_LEN: usize = 5;
 
-struct GdtCell(UnsafeCell<[u64; GDT_LEN]>);
-// SAFETY: only written during single-threaded early init with interrupts off.
-unsafe impl Sync for GdtCell {}
-
-static GDT: GdtCell = GdtCell(UnsafeCell::new([
+/// Kernel GDT, written once during early init (IF=0) and read by the CPU.
+static GDT: IrqLock<[u64; GDT_LEN]> = IrqLock::new([
     0,
     // base=0 limit=0xFFFFF, access=0x9A (present, ring0, code, readable),
     // flags=0xA (granularity=4K, long mode)
@@ -520,7 +518,7 @@ static GDT: GdtCell = GdtCell(UnsafeCell::new([
     0x00CF_9200_0000_FFFF,
     0,
     0,
-]));
+]);
 
 // 64-bit TSS layout (104 bytes):
 //   0x00 reserved (4)
@@ -532,32 +530,28 @@ const TSS_SIZE: usize = 104;
 const TSS_IST1_OFFSET: usize = 0x24;
 const TSS_IOMAP_OFFSET: usize = 0x66;
 
-struct TssCell(UnsafeCell<[u8; TSS_SIZE]>);
-// SAFETY: single-threaded early init only.
-unsafe impl Sync for TssCell {}
-
-static TSS: TssCell = TssCell(UnsafeCell::new([0u8; TSS_SIZE]));
+static TSS: IrqLock<[u8; TSS_SIZE]> = IrqLock::new([0u8; TSS_SIZE]);
 
 #[repr(C, align(16))]
 struct IstStack([u8; 8192]);
 
-struct IstCell(UnsafeCell<IstStack>);
-// SAFETY: only accessed by the CPU on #DF/#PF and early init.
-unsafe impl Sync for IstCell {}
-
-static IST1_STACK: IstCell = IstCell(UnsafeCell::new(IstStack([0; 8192])));
+static IST1_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
 
 unsafe fn init_tss() {
-    let tss = TSS.0.get().cast::<u8>();
+    let mut tss = TSS.lock();
+    let tss = tss.as_mut_ptr();
     ptr::write_bytes(tss, 0, TSS_SIZE);
-    let ist1_top = (IST1_STACK.0.get().cast::<u8>() as u64 + 8192) & !0xF;
+    let ist1_top = {
+        let mut ist = IST1_STACK.lock();
+        (ist.0.as_mut_ptr() as u64 + 8192) & !0xF
+    };
     ptr::write_unaligned(tss.add(TSS_IST1_OFFSET).cast::<u64>(), ist1_top);
     // Point the I/O permission bitmap past the TSS end: no bitmap present.
     ptr::write_unaligned(tss.add(TSS_IOMAP_OFFSET).cast::<u16>(), TSS_SIZE as u16);
 }
 
 fn init_gdt() {
-    let tss_base = TSS.0.get().cast::<u8>() as u64;
+    let tss_base = TSS.lock().as_ptr() as u64;
     let limit = (TSS_SIZE - 1) as u64;
     // Available 64-bit TSS system descriptor: access 0x89, L=0, G=0.
     let tss_low = (limit & 0xFFFF)
@@ -567,7 +561,8 @@ fn init_gdt() {
         | (((tss_base >> 24) & 0xFF) << 56);
     let tss_high = (tss_base >> 32) & 0xFFFF_FFFF;
 
-    let gdt = GDT.0.get().cast::<u64>();
+    let gdt_guard = GDT.lock();
+    let gdt = gdt_guard.as_ptr() as *mut u64;
     // SAFETY: GDT is ours; TSS descriptor occupies slots 3+4 (16 bytes).
     unsafe {
         ptr::write(gdt.add(3), tss_low);
@@ -984,38 +979,35 @@ struct ProbeState {
     cr2: u64,
 }
 
-struct ProbeCell(UnsafeCell<ProbeState>);
-// SAFETY: single-threaded, interrupts stay disabled; only the exception
-// handler touches it while a probe is armed.
-unsafe impl Sync for ProbeCell {}
-
-static PROBE: ProbeCell = ProbeCell(UnsafeCell::new(ProbeState {
+/// Recoverable-fault probe state: armed before the faulting access, read and
+/// updated by the exception handler, inspected after the fault returns.
+static PROBE: IrqLock<ProbeState> = IrqLock::new(ProbeState {
     active: false,
     recovery: 0,
     caught: false,
     error_code: 0,
     cr2: 0,
-}));
+});
 
 #[cfg(feature = "selftest")]
 unsafe fn probe_arm(recovery: u64) {
-    let s = PROBE.0.get();
-    (*s).active = true;
-    (*s).recovery = recovery;
-    (*s).caught = false;
-    (*s).error_code = 0;
-    (*s).cr2 = 0;
+    let mut s = PROBE.lock();
+    s.active = true;
+    s.recovery = recovery;
+    s.caught = false;
+    s.error_code = 0;
+    s.cr2 = 0;
 }
 
 #[cfg(feature = "selftest")]
 unsafe fn probe_finish(ret: u64) -> ProbeOutcome {
-    let s = PROBE.0.get();
+    let mut s = PROBE.lock();
     let outcome = ProbeOutcome {
-        caught: ret != 0 && (*s).caught,
-        error_code: (*s).error_code,
-        cr2: (*s).cr2,
+        caught: ret != 0 && s.caught,
+        error_code: s.error_code,
+        cr2: s.cr2,
     };
-    (*s).active = false;
+    s.active = false;
     outcome
 }
 
@@ -1043,14 +1035,14 @@ pub fn probe_exec(addr: u64) -> ProbeOutcome {
 
 /// If a probe is armed, record the fault and return the recovery RIP.
 unsafe fn probe_handle(cr2: u64, error_code: u64) -> Option<u64> {
-    let s = PROBE.0.get();
-    if !(*s).active {
+    let mut s = PROBE.lock();
+    if !s.active {
         return None;
     }
-    (*s).caught = true;
-    (*s).error_code = error_code;
-    (*s).cr2 = cr2;
-    Some((*s).recovery)
+    s.caught = true;
+    s.error_code = error_code;
+    s.cr2 = cr2;
+    Some(s.recovery)
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,14 +1223,12 @@ impl IdtEntry {
 #[repr(C, align(16))]
 struct Idt([IdtEntry; 256]);
 
-struct IdtCell(UnsafeCell<Idt>);
-// SAFETY: single-threaded kernel, interrupts remain disabled while we install it.
-unsafe impl Sync for IdtCell {}
-
-static IDT: IdtCell = IdtCell(UnsafeCell::new(Idt([IdtEntry::NULL; 256])));
+/// Interrupt descriptor table, filled once during early init (IF=0).
+static IDT: IrqLock<Idt> = IrqLock::new(Idt([IdtEntry::NULL; 256]));
 
 fn init_idt() {
-    let base = IDT.0.get().cast::<IdtEntry>();
+    let mut idt = IDT.lock();
+    let base = idt.0.as_mut_ptr();
     // SAFETY: whole table is owned by us and interrupts are disabled.
     unsafe {
         ptr::write_bytes(base.cast::<u8>(), 0, 256 * size_of::<IdtEntry>());

@@ -6,16 +6,14 @@
 //! native pixel layout the firmware selected (BGRX or RGBX) before hitting the
 //! back buffer.
 
-use core::cell::UnsafeCell;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use boot_abi::{PixelFormat, VideoConfig};
 
-use crate::ui::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
-use crate::mm::mem::PhysAllocator;
-use crate::arch::cpu;
 use crate::arch::paging::phys_to_virt;
+use crate::arch::sync::IrqLock;
+use crate::mm::mem::PhysAllocator;
+use crate::ui::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
 use crate::error::{Error, Result};
 
 const LAST_CHAR: u8 = 126;
@@ -411,48 +409,23 @@ impl Gfx {
 }
 
 /// Single owner of the kernel `Gfx` surface after boot. The console, the demo
-/// host proxy and the boot code all reach it through [`with_gfx`], which runs
-/// a closure inside an `irq_save` critical section; no `&mut Gfx` ever
-/// escapes, so there is no raw-pointer aliasing between the console and the
-/// demo host.
-struct GfxCell {
-    inner: UnsafeCell<Option<Gfx>>,
-    busy: AtomicBool,
-}
-
-// SAFETY: single-core kernel; every access goes through `with_gfx` (IF=0) and
-// the `busy` flag.
-unsafe impl Sync for GfxCell {}
-
-static GFX: GfxCell = GfxCell {
-    inner: UnsafeCell::new(None),
-    busy: AtomicBool::new(false),
-};
+/// host proxy and the boot code all reach it through [`with_gfx`], which takes
+/// the shared `IrqLock` cell with `try_lock` (IF=0, no spinning); no `&mut Gfx`
+/// ever escapes, so there is no raw-pointer aliasing between the console and
+/// the demo host.
+static GFX: IrqLock<Option<Gfx>> = IrqLock::new(None);
 
 /// Install the kernel `Gfx` surface as the global render target.
 pub fn install(gfx: Gfx) {
-    let was = cpu::irq_save();
-    // SAFETY: boot-time single-threaded installation; IF=0.
-    let slot = unsafe { &mut *GFX.inner.get() };
-    *slot = Some(gfx);
-    cpu::irq_restore(was);
+    *GFX.lock() = Some(gfx);
 }
 
 /// Run `f` with exclusive access to the installed surface (interrupts
 /// disabled). Returns `None` before [`install`] or when called re-entrantly
 /// (a closure that triggers another `with_gfx`, e.g. through logging).
 pub fn with_gfx<R>(f: impl FnOnce(&mut Gfx) -> R) -> Option<R> {
-    let was = cpu::irq_save();
-    if GFX.busy.swap(true, Ordering::Acquire) {
-        cpu::irq_restore(was);
-        return None;
-    }
-    // SAFETY: `busy` gives exclusive access on this single-core kernel.
-    let slot = unsafe { &mut *GFX.inner.get() };
-    let out = slot.as_mut().map(f);
-    GFX.busy.store(false, Ordering::Release);
-    cpu::irq_restore(was);
-    out
+    let mut slot = GFX.try_lock()?;
+    slot.as_mut().map(f)
 }
 
 #[inline]
