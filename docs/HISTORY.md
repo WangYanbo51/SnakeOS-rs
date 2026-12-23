@@ -241,3 +241,32 @@
   - `check_layers.py`：63 文件 / 14 模块 / 42 边无环；`check_fixtures.py`：4 个 FAT32 夹具常量一致。
   - 完整回归（`check.ps1 -Timeout 0`，后台任务，1m19s）：15 条 QEMU 链路 + 2 条 ACPI 动作全部 PASS（汇总行像素差显示问题已在拆分脚本中修复）。
 - 声明限制：ABI 偏移断言在 `boot-abi` 与 stage2 仍各一份；BIOS stage2 的 ISO-9660/ELF 加载仍为独立实现；内核树未批量 rustfmt，`loader` 不在 clippy wrapper 范围；ACPI 失败注入未做；edu 单实例。均记入 `docs/DESIGN.md` §7。
+
+### 真机 HID 诊断构建 `hid-diag`（`89650c2`，2026-12-23）
+- 背景：真机（AMD 平台，MCHOSE K99 V3 键盘 + G3 V2 鼠标，鼠标挂在 USB 2.1 Hub 下游）启动后鼠标仍无反应；现有 `[input] usb` 诊断输出冗长且分散在多行，单张照片难以看全设备、端点、报告布局与原始报告。
+- 改动（`src/kernel/Cargo.toml`、`src/diag.rs`、`src/drivers/xhci/{mod,diag}.rs`）：
+  1. 新增构建特性 `hid-diag = ["selftest"]`（隐含 `selftest`、保持只读，不启用 `disk-write`）；生产与普通 `selftest` 构建行为不变。
+  2. `xhci::dump_hid_diag()`（`diag.rs` 在 `boot_summary` 中 `#[cfg(feature = "hid-diag")]` 调用）：用紧凑单屏 `[hidd]` 面板汇总控制器/设备/端点（`dev`/`ep`/`lay`/`dsc`/`skip`/`skd`），打印指针与跳过接口的报告描述符及解析出的报告布局（report ID、body 位数、按钮/X/Y 位域、相对/绝对）。
+  3. `on_hid_transfer` 在 `hid-diag` 下限量记录原始指针报告 `[hidd] btn|mov|abs|raw ...`（按钮变化、移动、无事件报告，含十六进制字节与解码结果），并对相同字节去重/限量，避免日志淹没屏幕。
+- 验证：`cargo build --release -p snake-kernel --target x86_64-unknown-none --features hid-diag` 0 警告；生成诊断 ISO `build/SnakeOS-hid-diag.iso`（只读）。
+- 待真机确认：用诊断 ISO 启动，单张照片拍下 `[hidd]` 面板与按键/移动后的原始报告行。
+
+### 真机 FAT32/运行期自测在非夹具卷上跳过（`b0e42f5`，2026-12-23）
+- 背景：真机照片显示 `hid-diag`（隐含 `selftest`）内核在启动阶段 `[kernel] FATAL: open: no such file` 停机——`fat32::selftest_disk()` 把真机 NVMe 的 EFI 系统分区当成 FAT32 测试夹具卷去打开 `/HELLO.TXT`；`runtime::selftest_api()` 同样假定存在夹具文件。
+- 改动（`src/kernel/src/fs/fat32/selftest.rs`、`src/kernel/src/fs/runtime.rs`）：
+  1. `fat32/selftest.rs`：拆出 `ReadCheck` 与 `check_reads()`；新增 `is_fixture()` 校验 `HELLO.TXT` 与 `DOCS/README.TXT` 内容与夹具常量一致；`Outcome` 增加 `writable`；`mount_and_check()` 对非夹具卷打印 `[fat32] skipping FAT32 partition #N: not a SnakeOS test volume` 并返回 `Ok(None)`；按 `cfg!(feature = "disk-write")` 分派 `check_fs()`（读写自测）或只读的 `check_fs_readonly()`（`persist=skipped`，写/mkdir 报 `skipped`）。
+  2. `runtime.rs`：`api_impl::run()` 先读 `HELLO.TXT`，失败或内容不匹配则报 `fs.api=skipped` 返回 `Ok(())`；`!WRITE_ENABLED` 时打印 `[fs] runtime api read ok (HELLO.TXT); write checks skipped (read-only build)` 并报 `fs.api=read-only`。
+- 验证：QEMU 构造 GPT+FAT32（无夹具）模拟盘运行 `hid-diag` 内核，输出 `[fat32] skipping FAT32 partition #1: not a SnakeOS test volume`、`fs.api=skipped`、`kernel.ready=1` 与 `[hidd] ==== SnakeOS HID diag ====` 面板；`check.ps1` 17/17 PASS；生产 ISO 仍只读。
+
+### 真机鼠标解码修复：boot 鼠标接口上的 report-ID 报告（`fcb0a2e`，2026-12-23）
+- 背景：用户真机多轮照片（`build/machine_test` 对应照片）：`[hidd]` 面板显示 MCHOSE G3 V2（`3837:418c`）iface 0 为 boot-mouse 类接口（`03:01:02`，ep0x81，d3，mps 64，desc 148/148 B），但报告描述符声明 report ID 2（16 buttons、16-bit 相对 X/Y、wheel、AC 横向滚轮；`lay i0 e81 r0: ptr id 2 body 56b (8 B total) btn@0x5 X 16b@8 [-32768..32767] rel Y 16b@24 [-32768..32767] rel`）。原始报告 9 字节以 `02` 开头（如 `02 00 00 01 00 ...`、`02 01 00 00 00 ...`），解码结果却为 `Mouse dx=1/2/4 dy=0 btn=2` 或 `dx=0 dy=0 btn=2`：用户反馈“每次按键鼠标都往右移动相应 px、移动鼠标无反应、日志并非每次按键都有（`hid-diag` 去重/限量）”。
+- 根因：设备在 boot-mouse 接口上仍发送 report-protocol 报告（带 report ID 前缀）。旧 `HidSetup::BootMouse` 仅发 `SET_PROTOCOL(0)` 并用固定 3 字节 `HidMouseDecoder` 读取 `[buttons, dx, dy]`：report[0]=`0x02` 被当成 buttons，report[1..2] 的按钮位被当成 dx（左/右/中键分别产生 dx=1/2/4），真正 X 位移在 report[3..4] 被当成 dy 或忽略，导致点按键即右移、移动鼠标反而 no-event。
+- 改动：
+  1. `src/kernel/src/drivers/xhci/mod.rs`：把原先仅针对 boot 键盘（含 pointer collection）的“切 report protocol + `HidSetup::Map { boot_iface: true }`”分支扩展为同时覆盖“boot 鼠标但描述符含 report ID 且有指针集合”：`mouse_with_ids = protocol == HID_PROTOCOL_MOUSE && parsed.uses_report_ids() && parsed.has_pointer()`；命中则发 `SET_PROTOCOL wValue=1`、用 `HidMapDecoder` 按 report ID 解码，日志 `[usb] HID boot mouse iface .. ep .. uses report IDs: report protocol (N report(s), max M byte(s))` 与 `[usb] HID mouse (report map) configured: ...`；其他 boot 鼠标（无 report ID 的标准 3 字节报告）仍走原 `BootMouse` 路径。
+  2. `src/logic/src/hid.rs`：新增单元测试 `parses_boot_mouse_with_report_ids`，用 G3 V2 描述符（69 B）断言 `report_id=2`、`report_bits=64`、16 按钮、X 16b@16（-32768..32767）、Y 16b@32、`report_len=8`、`max_report_len=9`，`match_report` 只匹配 ID 2。
+  3. `src/kernel/src/input/selftest.rs`：新增 5c 段用同一描述符与实拍 9 字节报告断言：`[02 00 00 ff ff 00 00 00 00]` → `dx=-1,dy=0,buttons=0`；按钮字节 `01/02/04` → `dx=0,dy=0,buttons=1/2/4`；拖拽 `[02 01 00 01 00 01 ...]` → `dx=1,dy=1,buttons=1`；按住左键无位移报告为 no-event。
+- 验证：
+  - `cargo test -p snake-logic`：31 passed / 0 failed；四种特性内核编译 0 警告。
+  - `check.ps1 -Parallel 8`（2026-12-23 22:06）：17/17 PASS（15 条 QEMU 链路 + 2 条 ACPI；`usb-apic/usb-legacy/usb-hub` 鼠标像素差 7594/8338/8422；clippy 0 警告、rustfmt 15 文件通过、`check_layers`/`check_fixtures` ok）。
+  - 重新生成 `build/SnakeOS-hid-diag.iso`（hid-diag 内核，1,113,080 B KERNEL.ELF）与生产 `build/SnakeOS.iso`（无特性，KERNEL.ELF 623,184 B，SHA-256 前缀 `94ee929f31172c0a`；诊断 ISO 前缀 `4a40402523989751`）。
+- 待真机确认：用新 `build/SnakeOS-hid-diag.iso` 复测，启动日志应出现 `[usb] HID boot mouse iface 0 ep 0x81 uses report IDs: report protocol (1 report(s), max 9 byte(s))`、`[usb] HID mouse (report map) configured: iface 0 ep 0x81 ...`，`[hidd]` 面板中鼠标端点解码类型为 map，移动/左右中键/滚轮分别产生正确的 `Mouse dx/dy/buttons` 且不再出现按键导致 dx 跳变。
