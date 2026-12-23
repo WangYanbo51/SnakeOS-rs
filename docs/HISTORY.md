@@ -277,3 +277,9 @@
 - 改动（`src/kernel/src/ui/demo_host.rs`）：`KernelHost` 新增 `mouse_events`/`mouse_buttons`/`last_mouse_log_us`；`on_mouse` 只在事件序号 ≤2、按钮掩码变化、或距上次日志 ≥1 s 时输出 `[kernel] mouse event` 与 `[report] input.mouse`（与绝对指针路径一致的限流思路）。
 - 验证：四种特性组合内核 `cargo check` 0 警告；`check.ps1 -Parallel 8`（2026-12-23 22:15）17/17 PASS（`usb-apic/usb-legacy/usb-hub` 鼠标像素差 8431/8266/8390，`input.mouse` 仍解码出移动与按键事件）；重新生成 `build/SnakeOS-hid-diag.iso`（SHA-256 前缀 `468b9236044b6d98`）与生产 `build/SnakeOS.iso`（生产内核 623,152 B，SHA-256 前缀 `838f4398f5ba7261`）。
 - 待真机确认：新 ISO 下 demo 中移动鼠标应流畅无卡屏、光标实时跟随；`[kernel] mouse event` 日志仅在最初两条、按键变化和每秒采样时出现。
+
+### hid-diag 进入 demo 后关闭 `[hidd]` 原始报告日志（`03cb3e1`，2026-12-23）
+- 背景：用户真机复测：生产版 demo 鼠标流畅正常，`hid-diag` 版鼠标无反应。两版输入/解码代码相同，唯一差异是 `hid-diag` 在 `on_hid_transfer` 中对指针端点输出 `[hidd]` 原始报告行（COM1 38400 波特 ≈ 22 ms/行、关中断，且每端点最多 6 mov + 6 btn + 3 abs + 3 raw 行）；该日志本用于启动控制台面板，进入 demo 后控制台已隐藏、日志不可见，只会阻塞 demo 循环。另若用户仍在使用 22:07 旧诊断 ISO（未含 `d034fd9` 限流），则仍会每事件写 `[kernel] mouse event` 导致卡死。
+- 改动（`src/kernel/src/drivers/xhci/mod.rs`、`src/kernel/src/kernel.rs`）：新增 `hid-diag` 专用 `HID_DIAG_LOGGING: AtomicBool` 与 `set_hid_diag_logging(on)`；`HidEndpoint::diag_observe` 在关闭时直接返回；`enter_demo` 在 `ui::console::hide()` 后调用 `set_hid_diag_logging(false)`，demo 中 `hid-diag` 版行为与生产版一致，启动控制台仍保留 `[hidd]` 面板与原始报告日志。
+- 验证：五种特性组合内核 `cargo check` 0 警告；`check.ps1 -Parallel 8`（2026-12-23 22:29）17/17 PASS；重建 `build/SnakeOS-hid-diag.iso`（SHA-256 前缀 `7d96ca04e4d441877889`，诊断内核 1,113,288 B）与生产 `build/SnakeOS.iso`（SHA-256 前缀 `ab77bede07a34e5991c9`，生产内核 623,152 B，无 selftest 字符串）。
+- 待真机确认：重新烧录新 `build/SnakeOS-hid-diag.iso` 后 demo 中鼠标应与生产版一致；启动控制台仍可看到 `[hidd]` 面板与 `mov/btn` 原始报告行。
