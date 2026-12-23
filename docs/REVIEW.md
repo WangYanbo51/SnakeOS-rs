@@ -6,6 +6,7 @@
 > 方法：阅读模块顶层结构，扫描模块间 `use crate::` 依赖边、全局 `static`、`unsafe`/`UnsafeCell`、`selftest` 分布、宏展开路径与回归脚本守卫。
 > 文档同步（2026-12-22）：与 `docs/DESIGN.md` v0.2.1 及代码现状对齐——修正对 DESIGN 的引用与统计口径（15 条 QEMU 链路 + 2 条 ACPI 动作、日志宏 242 处、`let _`/`unwrap_or` 94 处、局部 `allow(dead_code)` 26 处），P1-10 随 README/DESIGN 重写关闭。
 > 修复同步（2026-12-22）：P0-2 部分修复（`disk-write` 独立特性、测试设施与仅自测项 `cfg(feature = "selftest")` 门控、`diag.rs` 收敛；crate 级 `allow(dead_code)` 已移除，四种特性组合 0 警告；剩余生产诊断计数器/汇总）；P0-1 已修复（`log.rs` 底座、中断注册 hook、`PageAlloc` trait、`scripts/check_layers.py` 真实依赖图守卫）；P1-7 部分修复。以下“问题”小节保留评审基线（`f4e41cf`）记录。
+> 修复同步（2026-12-23）：P0-2 已修复（`diag` 模块、`xhci` 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均只在 `selftest` 构建编译；生产构建无诊断汇总/每帧轮询/诊断计数，四种特性组合 0 警告）；同步 2026-12-23 评审批量修复的状态变化（P0-3/P0-4 部分修复；P1-1、P1-2、P1-6、P1-7、P2-2、P2-6、P2-7、P3-1、P3-3、P3-4、P3-5、P3-7、P3-8 已修复；P1-3、P1-8、P2-5 部分修复）。以下“问题”小节保留评审基线（`f4e41cf`）记录。
 
 ## 总评
 
@@ -79,7 +80,7 @@
 
 ### P0-2 测试特性与生产安全策略、生产行为耦合，诊断与测试设施留在产品路径
 
-**状态（2026-12-22）**：部分修复。写盘策略已拆为独立 `disk-write` feature（`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`；`check.ps1` 用 `--features selftest,disk-write`，单独打开 `selftest` 仍只读）；`edu` 模块与注册、`drivers::selftest`、`xhci::selftest`、`dma::selftest`、`runtime::selftest_api` 均 `#[cfg(feature = "selftest")]`；`ahci`/`nvme` 的非 selftest `skipped` 分支已删除；`xhci.selftest` 报告键从 `init()` 移入 `selftest()`；诊断收敛到顶层 `diag.rs`（`main`/`demo_host` 不再直调 `xhci::dump_*` 或 `input::ps2_*`，7 个 `ps2_*` accessor 收为 `pub(crate)`，`dump_new_samples` 加 `SAMPLE_PENDING` 原子门，空闲帧不再锁控制器）。**收尾**：crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]` 已移除，`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}` 的仅自测模块/函数/字段/常量逐项 `cfg(feature = "selftest")`，删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现，生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；四种特性组合编译 0 警告（保留 40 处局部 `allow(dead_code)`，均为数据模型字段或公开 API 常量/方法）。剩余：`diag` 汇总与诊断计数器仍在生产构建（`on_irq`/`poll_ps2` 热路径计数未门控）。以下为基线记录。
+**状态（2026-12-23）**：已修复。写盘策略为独立 `disk-write` feature（`runtime::WRITE_ENABLED = cfg!(feature = "disk-write")`；`check.ps1` 用 `--features selftest,disk-write`，单独打开 `selftest` 仍只读）；`edu` 模块与注册、`drivers::selftest`、`xhci::selftest`、`dma::selftest`、`runtime::selftest_api` 均 `#[cfg(feature = "selftest")]`；`ahci`/`nvme` 的非 selftest `skipped` 分支已删除；`xhci.selftest` 报告键从 `init()` 移入 `selftest()`。crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]` 已移除，仅自测模块/函数/字段/常量逐项 `cfg(feature = "selftest")`；生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键。**收尾**：诊断收敛到顶层 `diag.rs` 并只在 `selftest` 构建编译（`main.rs` 的 `mod diag`、`boot_summary`/`poll` 调用与 `demo_host::pop_event` 的 `diag::poll` 均门控）；`xhci` 的诊断记录（`SkippedHid`/`HubDiag`/设备标识/报告描述符/样本缓冲/报告计数/错误计数/`SAMPLE_PENDING`）与 `diag.rs` 子模块同样只在 `selftest` 构建存在；`input` 的 PS/2 诊断计数器（IRQ/轮询命中、首字节、8042 命令字节）与 `ps2_status`/`ps2_cmd_debug`/`ps2_port_status` 访问器只在 `selftest` 构建编译，`on_irq`/`poll_ps2` 热路径无诊断计数；`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法与 `EnumOutcome.slot` 也只在 `selftest` 构建编译。生产构建（无特性）无诊断汇总、无每帧轮询、无诊断计数器，四种特性组合编译 0 警告；QEMU 生产内核冒烟启动到 `kernel.ready`/demo loop 且串口无 `[input] ready`/`[input] ps2`/`[usb] ep slot` 诊断行。以下为基线记录。
 
 **问题**
 - **只读安全策略由测试特性决定**：`fs/runtime.rs:43` 的 `pub const WRITE_ENABLED: bool = cfg!(feature = "selftest");`。生产构建“不写盘”这一真机安全策略不是独立配置项，而是绑在 `selftest` 上；为回归或调试在生产镜像打开 `selftest` 就会同时变成可写盘。
@@ -104,6 +105,8 @@
 
 ### P0-3 全局单例 + 手工初始化顺序 + 自造 Cell 并发单元
 
+**状态（2026-12-23）**：部分修复。`acpi::INFO` 已移除（`AcpiInfo` 由 `main` 显式传给 `apic`/`poweroff`/`reboot`）；`Gfx` 改为单所有者（`ui::gfx::install`/`with_gfx`，`KernelHost` 用 `GfxProxy`）；`heap::with_phys` 用独立 `PhysCell` + `busy` 重入保护；`block` 注册表每设备独立锁；`runtime` 复用共享 `MountTable`；`partition` 缓存分区表。仍存全局单例：`thread` 调度器、`input` 环形队列、`console::CONSOLE`、`device` 的 `DEVICES/DRIVERS/ROOT`、`block` 注册表、`runtime` 挂载表、`heap` 堆状态、`xhci` 控制器表、`pci`/`apic`/`hpet` 状态及部分自造 `XxxCell`。
+
 **问题**
 内核至少 15 个独立全局状态：`acpi.rs:163 INFO`、`thread.rs:191 SCHED`、`input/mod.rs:1050 RING`、`console.rs:67 CONSOLE`、`device.rs:123-126 DEVICES/DRIVERS/ROOT`、`block.rs:56 DEVICES`、`runtime.rs:109 MOUNT`、`heap.rs:87 HEAP`、`xhci.rs:262-269,633 CONTROLLERS/OP_BASE/IR0_BASE/EVENT_PENDING/IRQ_COUNT`、`vmem.rs:41 NEXT_MMIO_VA`、`hpet.rs:20-22`、`apic.rs:55-59`、`pci.rs:37-39`、`fs/runtime.rs` 等。
 
@@ -122,6 +125,8 @@
 - 统一用 `SpinLock`/`Mutex`/IRQ 临界区原语，删除重复的 `XxxCell` 模板。
 
 ### P0-4 巨型文件与职责混杂
+
+**状态（2026-12-23）**：部分修复。`drivers/xhci`、`fs/fat32`、`fs/vfs`、`task/sync`、`task/thread` 已拆分为目录模块，`input/selftest.rs` 独立；`input/mod.rs` 仍未按 `ps2/`、`hid/`、`ring/` 拆分，`arch/cpu.rs` 未拆。
 
 **问题**
 
@@ -153,6 +158,8 @@
 
 ### P1-1 `heap::with_phys` 与堆分配共享 `UnsafeCell<Heap>`，闭包内分配即 UB
 
+**状态（2026-12-23）**：已修复。`heap::with_phys` 使用独立 `PhysCell`（`UnsafeCell<PhysAllocator>` + `busy` 重入保护），与 `GlobalAlloc` 的堆状态分离；`heap::selftest` 覆盖闭包内分配。
+
 **问题**
 `HEAP` 是单个 `UnsafeCell<Heap>`（`mm/heap.rs:71-87`）；`GlobalAlloc::alloc/dealloc` 与 `with_phys` 都直接取 `&mut *HEAP.inner.get()`（`mm/heap.rs:223-286`）。`with_phys` 的约定“闭包不得从堆分配”只写在注释里。`thread::alloc_stack`（`task/thread.rs:289-330`）、`free_stack`、`device::init` 的 BAR 映射都依赖这个约定。
 
@@ -163,6 +170,8 @@
 把物理分配器从 `Heap` 中拆出，成为独立可锁状态（例如 `Mutex<PhysAllocator>` 或单独的无锁槽位）；`with_phys` 只借用物理分配器，不再整体借用 `Heap`。
 
 ### P1-2 控制台全局 `*mut Gfx` 与 `KernelHost` 的 `&mut Gfx` 别名，挂载靠 `Box::leak`
+
+**状态（2026-12-23）**：已修复。`Gfx` 由 `ui::gfx::install(gfx)` 单所有者安装，控制台与 `KernelHost`（`GfxProxy`）经 `with_gfx`（IF=0 临界区）转发，内核无 `*mut Gfx`，`Box::leak` 已移除。
 
 **问题**
 - `ui/console.rs:67` 的全局 `CONSOLE` 保存 `gfx: *mut Gfx`；`main.rs:317` 调用 `console::attach(&mut gfx)` 指向 `kmain` 栈上的 `let mut gfx`，`main.rs:486` 又用 `KernelHost::new(&mut gfx, ...)` 同时持有 `&mut Gfx`。demo 中 F1 触发 `console::show()` 经裸指针再创建 `&mut Gfx`，与 `KernelHost` 的 `&mut` 形成别名（时间上错开，但违反 Rust 别名模型；`Gfx` 一旦移动或析构即悬垂）。`Console` 还依赖具体 `Gfx` 类型而非 `Canvas`/文本 sink trait。
@@ -177,6 +186,8 @@
 - `runtime` 用 `Arc<dyn BlockDevice>`/自有包装类型替代 `Box::leak`，或把 `Fat32`/`BlockCache` 的生命周期参数改为 owned。
 
 ### P1-3 I/O 完成全靠 1ms 轮询，`Completion`/MSI 没有闭环
+
+**状态（2026-12-23）**：部分修复。新增 `device::notify_io()`（递增 `IO_GENERATION` 并唤醒 `IO_WAITERS`），`device::wait_until` 由 ISR 唤醒；`xhci` ISR 已调用 `notify_io()`，其余驱动仍走 1 tick 轮询兜底。
 
 **问题**
 `device::wait_until` 的实现是 `cond()` + `thread::sleep_ms(1)`（`drivers/device.rs:404-415`），NVMe、AHCI、xHCI 的每条命令/控制传输都走它（`drivers/nvme.rs:176-198,341-380,417-450`、`drivers/ahci.rs:254-296,360-365`、`drivers/xhci.rs:1787-1813`）。xHCI 的 `wait_transfer` 在条件闭包里每次还要 `CONTROLLERS.lock()`；ISR 只置 `EVENT_PENDING`，等待方从不被中断唤醒。`Completion`、MSI/MSI-X 中断目前只在 `edu` 自测里使用。
@@ -215,6 +226,8 @@
 
 ### P1-6 VFS 抽象与生产路径脱节（`MountTable` 只给自测用；分区扫描重复且结果丢弃）
 
+**状态（2026-12-23）**：已修复。`runtime` 复用 `partition::cached_table(index)` 并挂入共享 `MountTable`，与 `vfs::selftest` 共用同一挂载表；分区探测结果缓存。
+
 **问题**
 - 全仓库只有 `fs/vfs.rs` 自己的 selftest 使用 `MountTable`（`fs/vfs.rs:662,954`）；生产路径 `runtime` 直接 `Mutex<Option<Mounted>>` 持有 `Fat32`（`fs/runtime.rs:109`），从不经过挂载表；`docs/DESIGN.md` 的 C-FS-3 却把“挂载经 `MountTable`/VFS 抽象完成”写成契约。非 selftest 构建里 `MountTable` 靠全局 `allow(dead_code)` 静音。
 - `partition::probe_all()`（`fs/partition.rs:377-421`）只打印和 report，不保存分区表；`runtime::mount()`（`fs/runtime.rs:145-200`）又独立遍历所有块设备、重新 `partition::probe` 并读 boot sector，两处策略还不一致（runtime 额外要求 512 字节扇区、至少 16 块）。
@@ -227,7 +240,7 @@
 
 ### P1-7 中断/异常上下文调用 `kprintln!`，违反内核自定规则
 
-**状态（2026-12-22）**：部分修复。`arch/interrupts.rs` 的 IRQ 分发不再 `kprintln!`（未注册/意外向量改为 `unhandled_irqs()`/`last_unhandled_vector()` 计数）；`arch/cpu.rs` 的 `exception_handler`（#PF/异常上下文）仍调用 `kprintln!`。以下为基线记录。
+**状态（2026-12-23）**：已修复。`arch/interrupts.rs` 的 IRQ 分发不再 `kprintln!`（未注册/意外向量改为 `unhandled_irqs()`/`last_unhandled_vector()` 计数）；`arch/cpu.rs` 的异常处理路径改用 COM1 `0x3F8` 直写的最小辅助（`crash_putc`/`crash_str`/`crash_hex`/`crash_dec`），文件内已无 `kprintln!`，不经过 `log`/控制台。以下为基线记录。
 
 **问题**
 `main.rs:13` 写明“interrupt handlers never draw, print normal logs or allocate”。但：
@@ -243,6 +256,8 @@
 IRQ 路径只置标志/计数，打印交给主循环；异常路径使用不经过 console 的最小裸串口输出（或仅写内存缓冲）。
 
 ### P1-8 物理页分配器静默丢弃区域；连续物理页依赖无降级
+
+**状态（2026-12-23）**：部分修复。`PhysAllocator` 报告丢弃区间（`mem.dropped_regions`/`mem.dropped_bytes`）与最大连续块（`mem.largest_contiguous_bytes`），新增 `allocate_zeroed`；连续物理页分配失败降级仍未实现。
 
 **问题**
 - `PhysAllocator::init` 中 `if count < MAX_REGIONS { ranges[count] = ...; count += 1; }`（`mm/mem.rs:134,310-345`），超过 64 个 conventional 区域的描述符被静默丢弃，但 `conventional_bytes` 仍然累加它们，summary 与实际可分配不一致；截断发生在排序合并之前，本可合并的相邻碎片段也会丢。`placed_all == false` 时直接返回 0 可用区（`mm/mem.rs:434-449`），无诊断信息。
@@ -300,6 +315,8 @@ BIOS 引导代码是回归盲区（只能靠 QEMU 链路间接验证）；纯逻
 
 ### P2-2 块设备裸下标句柄 + 全局锁跨整次 I/O
 
+**状态（2026-12-23）**：已修复。块设备句柄改为 `DeviceId { slot, generation }`，每设备独立锁（注册表锁不跨 I/O），`&mut D` 转发实现；`BlockCache<D>` 按值持有设备。
+
 **问题**
 `block::DEVICES` 是 `Mutex<Vec<Box<dyn BlockDevice>>>`（`fs/block.rs:56`）。`remove(index)` 会平移后续索引（`fs/block.rs:69-77`），而 `runtime::mount` 的 `KernelPartition` 长期保存 `index`（`fs/runtime.rs:60-68`）；`block::with_device` 在持有全局 `DEVICES` 锁期间执行整个读写（`fs/block.rs:87-90`），驱动在等待 I/O 时一直持锁，其他线程连 `block::info` 都拿不到。目前只有 selftest 会 `remove`，所以未暴露。
 
@@ -337,6 +354,8 @@ API 已暴露“可移除注册表 + 长期下标引用”的危险组合（以�
 
 ### P2-5 `snake-demo` 的 `Host`/`Snapshot` 过宽且承担持久化/报告职责
 
+**状态（2026-12-23）**：部分修复。`Host` 拆出 `StorageHost`（`read_file`/`write_file`/`fs_writable`/`on_high_score`/`on_boot_log`），`Snapshot` 拆为 `BootInfo`/`VideoInfo`/`MemInfo`/`HeapInfo`/`ThreadInfo`/`SyncInfo`/`PlatformInfo`/`StorageInfo` 子结构，卷标用 `FsLabel`；demo 绘制函数未拆。
+
 **问题**
 - `Snapshot` 平铺 45 个字段（`src/demo/src/lib.rs:69-116`），`demo_host.rs:119-220` 用约 80 行逐字段映射所有子系统内部统计；每加一项统计要同时改 demo crate、`demo_host` 和绘制代码。
 - `Host` trait（`src/demo/src/lib.rs:130-166`）混了画布、事件、帧同步、文件服务，以及 `on_high_score`/`on_boot_log` 这类明确为内核 `[report]` 契约服务的回调；`run()` 里还硬编码 `/SNAKE.HI`、`/SNAKE.LOG` 并负责写文件（`run()` 337-492 行，`draw_scene` 492-769 行一个函数 277 行）。
@@ -350,6 +369,8 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ### P2-6 工具链未固定：`rust-toolchain.toml` 使用浮动 `stable`，无 `rust-version`
 
+**状态（2026-12-23）**：已修复。`rust-toolchain.toml` 固定 `1.100.1-x86_64-pc-windows-gnu`，`Cargo.toml` 设置 `rust-version = "1.100"`；`common.ps1::Show-Toolchain` 校验实际 rustc 与锁定通道。
+
 **问题**
 `rust-toolchain.toml` 只写 `channel = "stable-x86_64-pc-windows-gnu"` 和两个 target，没有固定版本号；`Cargo.toml` 也没有 `rust-version`。仓库内 `.tools` 当前实际是 `rustc 1.100.1 (20ddd0171 2026-11-25)`，但 `Cargo.lock` 只锁 crate 版本，锁不住编译器。内核依赖 `-C code-model=large`、`-C no-redzone=y`、`global_asm!`、内联汇编、自定义 `linker.ld` 和 `-C panic=abort` 等对编译器/链接器行为敏感的特性。
 
@@ -360,6 +381,8 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 把 `channel` 固定到具体版本（如 `1.100.1-x86_64-pc-windows-gnu`），workspace 增加 `rust-version`；`check.ps1` 开头打印 `rustc -Vv`，并在版本不符时提示。
 
 ### P2-7 MBR 扩展分区（EBR 链）不支持且未在文档声明
+
+**状态（2026-12-23）**：已修复。`partition` 支持 MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85，最多 32 个逻辑分区）并缓存分区表；`partition::selftest` 覆盖。
 
 **问题**
 `parse_mbr` 只遍历 MBR 分区表的 4 个主分区项（`fs/partition.rs:158-189`）；扩展分区类型 `0x05`/`0x0F`/`0x85` 落入 `_ => PartitionKind::Other`，从不遍历 EBR 链。`DESIGN.md` 只写“`partition.rs` 解析 MBR/GPT”，没有说明逻辑分区不支持。另外 `parse_mbr` 只要发现任意一条主分区项 `start + count` 越界就整盘返回 `Corrupt`（`fs/partition.rs:170-175`），一个脏项会让 `runtime::mount` 跳过整块盘。
@@ -376,6 +399,8 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ### P3-1 FAT32 文件时间戳硬编码
 
+**状态（2026-12-23）**：已修复。新增 `arch/rtc.rs`（CMOS RTC）与 `task::time::fat_now()`，FAT 目录项时间戳取当前时间，RTC 不可用时回退固定时间（2024-01-01 09:17:02）。
+
 `FIXED_TIME`/`FIXED_DATE`（`fs/fat32.rs:53-54`）在创建目录项时直接写入（`fs/fat32.rs:684`），内核没有 RTC 驱动，新建/修改文件时间永远是固定值。对演示无影响，但接用户态工具后会暴露；建议至少在 scope 注释中注明，或预留 RTC 接口。
 
 ### P3-2 控制台每行日志 `present()` 整帧
@@ -384,13 +409,19 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ### P3-3 测试夹具与格式定义双份维护
 
+**状态（2026-12-23）**：已修复。新增 `scripts/check_fixtures.py`，由 `check.ps1` 在构建前校验 4 个 FAT32 夹具常量与 `tools/mkfat.py` 一致。
+
 `fs/fat32.rs:35` 注释明写 “Test volume contents shared with tools/mkfat.py (keep in sync)”，`HELLO.TXT` 等夹具在 Rust 与 Python 各一份；GPT/MBR/ISO 结构也在 `fs/partition.rs` 与 `tools/mkdisk.py`/`mkiso.py` 各实现一遍。建议由脚本生成共享清单文件，或加一条回归断言校验两边一致。
 
 ### P3-4 `scripts/run.ps1` 硬编码个人机器路径
 
+**状态（2026-12-23）**：已修复。新增 `scripts/common.ps1`（`Find-Python`/`Show-Toolchain`），`run.ps1`/`check.ps1`/`make-iso.ps1` 不再硬编码个人路径。
+
 `scripts/run.ps1:22` 的 Python 兜底路径写死为 `C:\Users\WYB51\AppData\Local\Python\pythoncore-3.15-64\python.exe`，并带 `-3.15` 参数；换机器或进 CI 即失效。建议只保留 `Get-Command` 查找并给出清晰报错。
 
 ### P3-5 `docs/ROADMAP.md` 把计划、状态与逐提交排查日记混在 146 KB 单文件
+
+**状态（2026-12-23）**：已修复。逐提交开发记录拆到 `docs/HISTORY.md`，`docs/ROADMAP.md` 只保留路线与状态。
 
 `docs/ROADMAP.md` 共 380 行、约 146 KB，前半是阶段路线图与能力对照，305-380 行却按提交追加了“真机输入排查/启动屏幕控制台/xHCI Hub 枚举”等逐条排查日记（含背景、根因、改动、验证）。两类内容生命周期不同（计划会更新，日记只增不改），混在一起既难检索也难维护。建议拆为 `docs/ROADMAP.md`（计划与状态）与 `docs/journal/`（按日期/提交的记录）或 `CHANGELOG.md`。
 
@@ -400,9 +431,13 @@ demo 与内核统计结构强耦合，子系统增减会波及示例程序；示
 
 ### P3-7 ACPI `_S5_` 采用字节模式扫描，无 AML 上下文校验
 
+**状态（2026-12-23）**：已修复。`parse_s5` 增加 AML 上下文校验（`NameOp` 前缀与包边界）。
+
 `arch/acpi.rs:344-366` 的 `parse_s5` 在 DSDT 字节流里用 `windows(4)` 找第一处 `_S5_`，然后假定紧跟 `0x12` 包并读两个整数；没有校验前面是否是 `NameOp`（`0x08`）、是否位于字符串字面量/方法名中、包长度是否越界，也不看 SSDT。多数固件能工作（注释已称 “minimal AML scanner”），但真机遇到多定义或字符串误匹配时可能取到错误的 `SLP_TYP`。建议至少校验 NameOp 前缀与包边界，或优先使用 FADT reset register 做兜底，并在文档中标明这一限制。
 
 ### P3-8 工具脚本：QEMU 下载无校验和；运行产物固定文件名不支持并行
+
+**状态（2026-12-23）**：已修复。`fetch_qemu.py` 增加 SHA-256 校验；`run-qemu.py` 支持 `--run-dir`、`--monitor-port`、`--prepare-images`，`check.ps1` 默认并行链路。
 
 `tools/fetch_qemu.py:83-98` 从镜像站下载 QEMU 包时只检查文件大小 `> 1000`，没有 sha256/签名校验（解压用了 `filter="data"`，有基本路径防护）；`scripts/run-qemu.py` 的中间产物固定写在 `build/` 下同名文件（`esp.img`、`serial.log`、`screen-1.png` 等），同时跑两条链路会互相覆盖。建议在脚本里固定并校验包哈希；运行产物按链路/临时目录隔离。
 

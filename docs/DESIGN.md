@@ -2,7 +2,7 @@
 
 > 本文是**规范**：只写“必须成立什么”和“靠什么保证”。实现证据只以符号名、测试名、
 > `[report]` key 引用，不写行数与计数；现状偏差与债务编号见 `docs/REVIEW.md`（P0–P3）。
-> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
+> 基线：代码 `f4e41cf` 起（含 2026-12-22 P0-1/P0-2 修复与 2026-12-23 评审批量修复，见 `docs/ROADMAP.md`）。修改契约须同步更新条目、§6 状态汇总与 §9 变更记录。
 >
 > 状态用语：**已强制**（有自动检验且当前满足）、**部分强制**（有检验但覆盖不全或
 > 实现有偏差）、**未强制**（仅为约定/愿望）、**声明**（范围限制，不是承诺）。
@@ -64,13 +64,13 @@
 | 反目标 | 检验方式 | 现状 |
 | --- | --- | --- |
 | 不在 `ExitBootServices` 后调用固件服务，不借固件栈/页表 | 评审约定（可补“内核源码不得出现 0x510/0x511”grep） | 符合，未自动检查 |
-| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 部分：`edu`、自测入口与 selftest-only 项已 `cfg(feature = "selftest")` 门控，生产构建无 selftest 报告键；诊断汇总 `diag` 仍在产品路径（P0-2） |
+| 不把测试通道留在产品路径 | 评审 / 可补 `cfg` 检查 | 符合：`edu`、自测入口、`diag` 模块、xHCI 诊断记录与样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法均 `cfg(feature = "selftest")`；生产构建无 selftest 报告键、无诊断输出，0 警告 |
 | 不静默降级、不吞错 | `error::Kind` 分支评审；ACPI 失败逐条记录 | 部分：`let _ =`/`unwrap_or` 未审计（P2-4） |
 | 不让演示程序假设内核特权 | 评审 `snake-demo` 的依赖与 `Host` 接口 | **违反**：`Host` 含文件服务与 `[report]` 回调（P2-5） |
-| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测与 `edu` 不编译不运行，生产构建 0 警告；诊断汇总 `diag` 仍在产品路径 → P0-2） |
+| 不在生产启动跑自测 | `cfg(feature = "selftest")` + `selftest!` 宏 | 符合（自测、`edu` 与 `diag` 不编译不运行，生产构建 0 警告） |
 | 不把日志文案当测试契约 | `check.ps1` 只断言 `report.json` 与截图差 | 部分：时序依赖 `entering demo loop`（P1-9） |
 | 不破坏设备原有状态 | `pci::selftest`、`edu` MSI/MSI-X 自测 | 符合 |
-| 不在中断里打印、绘制或分配 | 评审约定 | 部分：中断分发已改为只计数不打印（C-LAYER-3）；`cpu.rs` 异常处理仍有 `kprintln!`（P1-7） |
+| 不在中断里打印、绘制或分配 | 评审约定 | 符合：中断分发只计数不打印（C-LAYER-3）；`arch/cpu.rs` 异常路径改用 COM1 `crash_*` 直写，不经 `log`/控制台 |
 | 现阶段不引入 SMP、用户态、POSIX 兼容层 | 全局前提 G1 | 符合（声明） |
 
 ## 5. 契约清单
@@ -108,7 +108,7 @@
 #### C-LAYER-1 依赖方向
 
 - **边界**：`src/kernel/src` 内各顶层模块
-- **承诺**：模块依赖只允许下表方向；`ui/` 与 `diag.rs` 是消费层；`input/` 不得依赖 `drivers/`；除 `ui/`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`；依赖图无环。
+- **承诺**：模块依赖只允许下表方向；`ui/` 是消费层，`diag.rs`（仅 `selftest` 构建）是诊断消费层；`input/` 不得依赖 `drivers/`；除 `ui/`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`；依赖图无环。
 - **失败语义**：违反即回归 FAIL。
 - **强制**：`check.ps1` 调用 `scripts/check_layers.py`：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 展开，按下方依赖表逐边白名单校验（`drivers → fs` 仅允许 `fs::block`，宏只允许展开到 `$crate::log`），并对模块图做环检测；任何越界或环即 FAIL。
 - **状态**：已强制（模块图为 DAG：`arch` 只依赖 `error` 与 `log`，`mm`/`task`/`input` 单向依赖 `arch`，`mm` 不再依赖 `drivers`，`arch` 不依赖 `input`/`task`/`mm`）。
@@ -124,7 +124,7 @@
 | `input/` | `arch/`、`error`、`log` |
 | `fs/` | `task/`、`error`、`log` |
 | `drivers/` | `arch/`、`mm/`、`task/`、`input/`、`fs/`（仅 `block` 接口）、`error`、`log` |
-| `diag.rs` | `arch/`、`drivers/`、`input/`、`error`、`log` |
+| `diag.rs`（仅 `selftest` 构建） | `arch/`、`drivers/`、`input/`、`error`、`log` |
 | `ui/` | 以上全部 + `log` |
 | `main.rs` | 组装点，允许全部（`drivers/mod.rs` 属于 `drivers/`，按 `drivers/` 约束） |
 
@@ -134,7 +134,7 @@
 - **承诺**：宏只调用独立 `log` 底座的写入函数；serial / console 等 sink 由上层注册；宏展开不得引用 `ui::console` 或任何具体 UI 类型；写入不分配、不截断，格式化直接扇出到已注册 sink。
 - **失败语义**：无 sink 时丢弃并计数，不 panic；写入不分配。
 - **强制**：`scripts/check_layers.py` 禁止 `macro_rules!` 展开到 `$crate::log` 以外的模块；`log.rs` 只依赖 core，`main.rs` 在启动最早阶段注册 `serial::sink` / `ui::console::sink` 并注入 `arch::cpu::irq_save/irq_restore`。
-- **状态**：已强制（`kprint!`/`kprintln!`/`report!` 只调 `log::write_fmt`/`write_line`/`report`；无 sink 时计入 `log::dropped()`，`diag::boot_summary` 仅在非零时打印告警）。
+- **状态**：已强制（`kprint!`/`kprintln!`/`report!` 只调 `log::write_fmt`/`write_line`/`report`；无 sink 时丢弃，`selftest` 构建计入 `log::dropped()` 并由 `diag::boot_summary` 在非零时告警）。
 
 #### C-LAYER-3 中断分发只有注册机制
 
@@ -142,7 +142,7 @@
 - **承诺**：`arch` 只负责中断控制器、向量分配与 EOI；timer/keyboard/mouse/设备向量一律经注册的 handler 或 hook 接入，`arch` 不引用 `input`、`task` 等上层模块。
 - **失败语义**：未注册向量只计数/置标志，不在 ISR 打印；注册冲突返回 `Error`。
 - **强制**：`scripts/check_layers.py` 依赖表白名单禁止 `arch → input/task/mm`；`arch::interrupts` 只暴露 `set_timer_hook`/`set_keyboard_handler`/`set_mouse_handler`/`set_preempt_hook` 与向量池注册；`interrupts::selftest` 报告 `irq.unhandled`（非零时附 `irq.last_unhandled_vector`）。
-- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch` 自持 `IrqLock`，不依赖 `task::sync`；异常处理（`cpu.rs`）仍有打印，见 C-IRQ-1/P1-7）。
+- **状态**：已强制（`arch` 不再引用 `input`/`task`；PIT 与 LAPIC timer 编程归 `arch::interrupts`，时钟推进、调度 tick 与抢占点由 `main.rs` 注册的 hook 接入；`arch` 自持 `IrqLock`，不依赖 `task::sync`；异常处理（`cpu.rs`）改用 COM1 `crash_*` 直写，不经 `log`/控制台（C-IRQ-1））。
 
 #### C-LAYER-4 组装点集中
 
@@ -160,23 +160,23 @@
 - **承诺**：每个可用内存区域要么进入分配器，要么在启动日志/`[report]` 中明确报告被丢弃；summary 只统计实际入账；无法放置或超限返回错误，不静默返回零可用区。
 - **失败语义**：初始化失败返回 `Error` 并由 `main` `fatal`；截断必须可见。
 - **强制**：`mem::selftest`（2 MiB 拆分/合并、账目与重复释放检测）；不覆盖区域数超限截断。
-- **状态**：部分强制 → REVIEW P1-8。
+- **状态**：部分强制（已报告丢弃区间/字节与最大连续块：`mem.dropped_regions`/`mem.dropped_bytes`/`mem.largest_contiguous_bytes`；连续物理页分配仍依赖成功路径 → REVIEW P1-8）。
 
 #### C-MEM-2 堆与物理分配器不共享可变借用
 
 - **边界**：`mm::heap` 的 `GlobalAlloc` ↔ `with_phys` 闭包
 - **承诺**：`with_phys` 只借用物理分配器；闭包内发生堆分配不得形成第二个 `&mut Heap`，该约束由结构保证而非注释。
 - **失败语义**：违反即未定义行为，必须使这种写法在编译期或运行期不可达。
-- **强制**：仅注释约定（`with_phys` 文档）。
-- **状态**：未强制 → REVIEW P1-1。
+- **强制**：`heap::with_phys` 使用独立 `PhysCell` 与 `busy` 重入保护，闭包内分配不形成第二个 `&mut Heap`；`heap::selftest`。
+- **状态**：已强制（结构保证，不再依赖注释）。
 
 #### C-MEM-3 页清零责任明确
 
 - **边界**：`PhysAllocator::allocate` → 调用方
 - **承诺**：分配器返回的页内容未定义；每个调用方在使用前清零或证明无需清零（栈/DMA 必须清零；堆新段与帧缓冲后缓冲按用途显式声明）。提供 `allocate_zeroed` 或等价接口统一该责任。
 - **失败语义**：未清零即使用视为信息泄漏面；接口层不替调用方兜底。
-- **强制**：接口注释 + `alloc_stack` 清零；无统一 zeroed 接口。
-- **状态**：未强制（约定）→ REVIEW P2-3。
+- **强制**：接口注释 + `alloc_stack` 清零 + `PhysAllocator::allocate_zeroed` 接口；调用方逐项评审。
+- **状态**：部分强制（接口已提供，调用方审计未全覆盖 → REVIEW P2-3）。
 
 #### C-MEM-4 地址空间保护与 MMIO 隔离
 
@@ -191,16 +191,16 @@
 - **边界**：`ui::gfx::Gfx` ↔ `ui::console` / `ui::demo_host::KernelHost`
 - **承诺**：`Gfx` 同一时刻只有一个所有者或受检借用；console 不保存裸指针；日志输出经 trait/句柄转发，不依赖单线程时序。
 - **失败语义**：别名在编译期被拒绝；不得以“时间上错开”作为安全论证。
-- **强制**：无（当前 `console::CONSOLE` 持有 `*mut Gfx`，`attach(&mut gfx)` 与 `KernelHost::new(&mut gfx)` 并存）。
-- **状态**：未强制 → REVIEW P1-2。
+- **强制**：`ui::gfx::install(gfx)` 单所有者安装，所有绘制经 `with_gfx`（IF=0 临界区）转发；`KernelHost` 持 `GfxProxy` 而非指针，内核无 `*mut Gfx`。
+- **状态**：已强制（编译期无裸指针别名）。
 
 #### C-OWN-2 挂载生命周期不泄漏
 
 - **边界**：`fs::runtime` → `fat32::Fat32` / `BlockCache` / 分区设备
 - **承诺**：挂载不通过 `Box::leak` 逃逸生命周期；卷可卸载/重挂；设备句柄以 owned 或 `Arc` 持有。
 - **失败语义**：卸载后旧句柄的操作返回 `Error`，不悬垂。
-- **强制**：无（`runtime.rs` 两处 `Box::leak`）。
-- **状态**：未强制 → REVIEW P1-2、P1-6。
+- **强制**：`runtime` 复用 `partition::cached_table` 并挂入共享 `MountTable`，`BlockCache<D>` 按值持有设备；内核无 `Box::leak`。
+- **状态**：已强制。
 
 ### 5.4 中断、时钟与并发
 
@@ -209,8 +209,8 @@
 - **边界**：所有 ISR / exception handler → 内核其余部分
 - **承诺**：中断与异常处理不绘制、不打印普通日志、不分配；只做清中断、置标志、计数与投递事件；异常路径必须输出时只走不经过 console 的最小裸串口或内存缓冲。
 - **失败语义**：违反视为契约破坏（可能二次故障或延迟失控）。
-- **强制**：`interrupts::selftest` 报 `irq.unhandled`（ISR 未处理向量只计数）；异常路径打印无自动检查。
-- **状态**：部分强制（中断分发路径已无 `kprintln!`，改为 `unhandled_irqs()`/`last_unhandled_vector()` 计数；`arch/cpu.rs` 异常处理仍有 `kprintln!` → REVIEW P1-7）。
+- **强制**：`interrupts::selftest` 报 `irq.unhandled`（ISR 未处理向量只计数）；`arch/cpu.rs` 异常路径只用 COM1 直写 `crash_*` 辅助，不调用 `kprintln!`/`log`。
+- **状态**：已强制（中断分发只计数；异常打印不经 `log`/控制台）。
 
 #### C-IRQ-2 中断向量与 handler 所有权单一
 
@@ -225,8 +225,8 @@
 - **边界**：块设备 / USB 驱动 ↔ `task::sync::Completion` / MSI 向量
 - **承诺**：驱动等待完成走中断唤醒（`Completion::wait_timeout` 或等价机制）；轮询只作超时兜底或 legacy 无 MSI 路径；等待超时参数与实现粒度一致。
 - **失败语义**：超时返回 `Kind::Timeout`，不得无限等待。
-- **强制**：无（当前 `device::wait_until` 为 `cond()` + `sleep_ms(1)`）。
-- **状态**：未强制 → REVIEW P1-3。
+- **强制**：`device::wait_until` 由 `notify_io()` 递增 `IO_GENERATION` 并唤醒等待者（`IO_WAITERS`）；`xhci` ISR 已接入，其余驱动仍 1 tick 轮询兜底。
+- **状态**：部分强制 → REVIEW P1-3。
 
 #### C-CONC-1 同步原语等待路径可预测
 
@@ -299,24 +299,24 @@
 - **边界**：`fs::partition` / `fs::vfs::MountTable` / `fs::runtime` ↔ 存储设备
 - **承诺**：分区探测结果只产出一份并被挂载使用；挂载经 `MountTable`/VFS 抽象完成；路径解析拒绝相对路径、空路径、NUL 与超长路径。
 - **失败语义**：无 FAT32 卷时 `runtime` 返回 `Error::Missing`，demo 退回零初始值。
-- **强制**：`vfs::selftest`（`normalize_path`）、`partition::selftest`、`runtime::selftest_api`；`MountTable` 目前仅被 `vfs::selftest` 使用。
-- **状态**：部分强制 → REVIEW P1-6。
+- **强制**：`vfs::selftest`（`normalize_path`、`MountTable`）、`partition::selftest`（含 `cached_table`）、`runtime::selftest_api`；`runtime` 与 `vfs` 自测共用 `MountTable`。
+- **状态**：已强制。
 
 #### C-FS-4 块设备句柄稳定且锁不跨 I/O
 
 - **边界**：`fs::block` ↔ 驱动 / 文件系统
 - **承诺**：长期保存的块设备句柄在注册表增删后仍指向原设备（generation id 或 `Arc`）；全局注册表锁只覆盖查找/克隆，不覆盖实际读写。
 - **失败语义**：设备已移除时返回 `Error`（`Missing`），不静默读写到别的设备。
-- **强制**：无（当前为裸下标 + `with_device` 持锁执行整个操作）。
-- **状态**：未强制 → REVIEW P2-2。
+- **强制**：`DeviceId { slot, generation }` 句柄 + 每设备独立锁（注册表锁不跨 I/O）；`BlockCache<D>` 按值持有设备。
+- **状态**：已强制。
 
 #### C-FS-5 存储格式支持范围明确
 
 - **边界**：`fs::partition` / `fs::fat32` → 启动日志与文档
-- **承诺**：支持的格式与边界明确：GPT（头/表项 CRC 校验）与 MBR 主分区；FAT32（512 B 扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1）；只挂载首个 FAT32 卷、不卸载。不支持的形态（MBR 扩展分区/EBR 链）必须在文档与启动日志中显式声明，或实现。
+- **承诺**：支持的格式与边界明确：GPT（头/表项 CRC 校验）与 MBR（主分区 + 扩展分区/EBR 链，类型 0x05/0x0F/0x85，最多 32 个逻辑分区）；FAT32（512 B 扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1）；只挂载首个 FAT32 卷、不卸载。超出 EBR 链上限等形态在日志/文档中显式声明。
 - **失败语义**：分区表损坏/不支持返回 `Error` 并记录；单条脏分区项不应使整盘不可用。
-- **强制**：`partition::selftest`、`fat32::selftest`（坏 BPB 拒绝、FSInfo 回退、簇链分配/释放、跨簇写/截断/unlink、目录扩展、flush 重挂载）；`check.ps1` 的 GPT/MBR 数据盘链路。
-- **状态**：部分强制（扩展分区未声明 → REVIEW P2-7）。
+- **强制**：`partition::selftest`（MBR/GPT/EBR 链与缓存）、`fat32::selftest`（坏 BPB 拒绝、FSInfo 回退、簇链分配/释放、跨簇写/截断/unlink、目录扩展、flush 重挂载）；`check.ps1` 的 GPT/MBR 数据盘链路。
+- **状态**：已强制。
 
 ### 5.6 测试、报告与文档
 
@@ -334,7 +334,7 @@
 - **承诺**：`selftest!` 展开的代码只在 `--features selftest` 下存在；生产启动只做初始化；任何自测失败经 `fatal` 停机，不带病继续。
 - **失败语义**：`Err` → `fatal`；panic → `panic_handler` 打印 `PANIC` 并停机。
 - **强制**：`cfg(feature = "selftest")` + `selftest!` 宏；`check.ps1` 的 panic/FATAL 兜底。
-- **状态**：部分强制（`selftest!` 门控已强制，`edu`/驱动/文件系统/内存/输入/同步/线程的自测入口与仅自测项均已 `cfg(feature = "selftest")`；crate 级 `allow(dead_code)` 已移除，四种特性组合 0 警告；生产构建不再输出 selftest 报告键；诊断汇总 `diag` 与诊断计数器仍在产品路径 → REVIEW P0-2）。
+- **状态**：已强制（`selftest!` 门控；`edu`/驱动/文件系统/内存/输入/同步/线程的自测入口与仅自测项均已 `cfg(feature = "selftest")`；`diag` 模块、`xhci` 诊断记录/样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法只在 `selftest` 构建编译；crate 级 `allow(dead_code)` 已移除，生产构建无 selftest 报告键与诊断输出，四种特性组合 0 警告）。
 
 #### C-TEST-3 双轨进入同一回归且可强制选择
 
@@ -380,14 +380,14 @@
 | C-LAYER-3 | 中断分发只有注册机制 | 注册 hook + layering guard | 已强制 | — |
 | C-LAYER-4 | 组装点集中 | 评审约定 + 依赖表 | 部分强制 | — |
 | C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` | 部分强制 | P1-8 |
-| C-MEM-2 | 堆与物理分配器不共享可变借用 | 仅注释 | 未强制 | P1-1 |
-| C-MEM-3 | 页清零责任明确 | 接口注释 | 未强制 | P2-3 |
+| C-MEM-2 | 堆与物理分配器不共享可变借用 | `PhysCell` + `busy` 重入保护 + `heap::selftest` | 已强制 | — |
+| C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed` | 部分强制 | P2-3 |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
-| C-OWN-1 | 渲染目标唯一所有权 | 无 | 未强制 | P1-2 |
-| C-OWN-2 | 挂载生命周期不泄漏 | 无 | 未强制 | P1-2、P1-6 |
-| C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` | 部分强制 | P1-7（异常打印） |
+| C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install`/`with_gfx` + `GfxProxy` | 已强制 | — |
+| C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
+| C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
 | C-IRQ-2 | 中断向量与 handler 所有权单一 | `interrupts`/`edu` selftest | 已强制 | — |
-| C-IRQ-3 | I/O 完成由事件唤醒 | 无 | 未强制 | P1-3 |
+| C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci 已接） | 部分强制 | P1-3 |
 | C-CONC-1 | 同步原语等待路径可预测 | `sync::selftest` | 部分强制 | P1-4 |
 | C-CONC-2 | `join` 阻塞等待 | `thread` selftest | 部分强制 | P1-4 |
 | C-DEV-1 | 设备匹配与资源分发 | `device`/`pci` selftest | 已强制 | P2-1 |
@@ -396,17 +396,17 @@
 | C-IN-1 | 输入核心独立且双后端统一 | `input::selftest` + `check.ps1` | 部分强制 | — |
 | C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write` feature + `check.ps1` | 部分强制 | — |
 | C-FS-2 | 修改卷持久化语义一致 | 无 | 未强制 | P1-5 |
-| C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest | 部分强制 | P1-6 |
-| C-FS-4 | 块设备句柄稳定且锁不跨 I/O | 无 | 未强制 | P2-2 |
-| C-FS-5 | 存储格式支持范围明确 | `partition`/`fat32` selftest + 数据盘链路 | 部分强制 | P2-7 |
+| C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest（共享 `MountTable`） | 已强制 | — |
+| C-FS-4 | 块设备句柄稳定且锁不跨 I/O | `DeviceId{slot,generation}` + 每设备锁 | 已强制 | — |
+| C-FS-5 | 存储格式支持范围明确 | `partition`/`fat32` selftest + 数据盘链路 | 已强制 | — |
 | C-TEST-1 | `[report]` 是回归契约 | `check.ps1` + `report.json` | 部分强制 | P1-9 |
-| C-TEST-2 | 自测仅开发构建、失败响亮 | `cfg(selftest)` + `selftest!` | 部分强制 | P0-2 |
+| C-TEST-2 | 自测仅开发构建、失败响亮 | `cfg(selftest)` + `selftest!` | 已强制 | — |
 | C-TEST-3 | 双轨进入同一回归且可强制选择 | `check.ps1` 链路 + `BootConfig` | 已强制 | — |
 | C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + report | 部分强制 | P1-9 |
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | 无 | 未强制 | P1-9 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 
-未映射到单一契约的结构债：P0-3（全局单例与自造 Cell）、P0-4（巨型文件与职责混杂）、P2-5（demo `Host`/`Snapshot` 过宽）、P2-6（工具链未固定）、P3-1…P3-8（细节清理）。
+未映射到单一契约的结构债：P0-3（全局单例与自造 Cell）、P0-4（巨型文件与职责混杂，`input/` 与 `arch/cpu.rs` 尚未拆分）、P2-5（demo `Host`/`Snapshot` 过宽）、P3-2（控制台每行 present）、P3-6（输入键码模型）。
 
 ## 7. 范围与限制
 
@@ -415,11 +415,11 @@
 | 单核、ring 0、无 SMP/用户态/POSIX | 全局前提 G1、本文 | 声明 |
 | FAT32：512 B 扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1 | `fs/fat32.rs` 模块文档、C-FS-5 | 声明 |
 | 只挂载首个 FAT32 卷、不卸载 | C-FS-5、`fs/runtime.rs` | 声明 |
-| MBR 仅主分区，扩展分区/EBR 链不支持 | 未声明 | 缺口 → P2-7 |
+| MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85）最多 32 个逻辑分区，超出停止扫描 | `fs/partition.rs` 注释、C-FS-5 | 声明 |
 | BIOS stage2 仅处理前 4 GiB E820；VBE 仅 32bpp direct-color 线性帧缓冲 | `src/bios/stage2.rs` 注释 | 声明 |
-| 输入键码仅 Up/Down/Left/Right/Enter/F1，无修饰键与 LED | `input/mod.rs` 的 `Key` 枚举 | 范围，建议文档声明（P3-6） |
-| ACPI `_S5_` 为最小 AML 扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 范围（P3-7） |
-| 文件时间戳固定（`FIXED_TIME`/`FIXED_DATE`） | `fs/fat32.rs` 常量注释 | 范围（P3-1） |
+| 输入键码仅 Up/Down/Left/Right/Enter/F1（demo 另接受 WASD 别名），无修饰键与 LED | `input/mod.rs` 的 `Key` 枚举、`ui/demo_host.rs` | 范围（P3-6） |
+| ACPI `_S5_` 为带 AML 上下文校验的最小扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 声明 |
+| FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
 | `snake-demo` 与内核同地址空间，`demo_host.rs` 为临时适配层 | 本文、`main.rs` 模块注释 | 声明 |
 
 ## 8. 评审五问
@@ -432,6 +432,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.5（2026-12-23）**：随评审批量修复与 REVIEW P0-2 收尾更新：P0-2 已修复——`diag` 模块、`xhci` 诊断记录/样本缓冲、PS/2 诊断计数器与访问器、`log::dropped`、`apic::x2apic_enabled`、`HidMapDecoder` 诊断方法只在 `selftest` 构建编译，生产构建无诊断汇总/每帧轮询/诊断计数；同步 C-LAYER-1/2/3、C-MEM-1/2/3、C-OWN-1/2、C-IRQ-1/3、C-FS-3/4/5、C-TEST-2、§4、§6 与 §7（EBR 链、RTC 时间戳、`_S5_` 上下文校验、WASD 别名）。
 - **v0.2.4（2026-12-22）**：随 REVIEW P0-2 收尾更新：移除 `main.rs` 的 crate 级 `#[cfg_attr(not(feature = "selftest"), allow(dead_code))]`，把仅自测使用的模块/函数/字段/常量逐项 `cfg(feature = "selftest")` 门控（`task/{thread,sync}`、`drivers/{device,pci}`、`fs/{block,block_cache,fat32,partition,vfs}`、`input/mod.rs`、`mm/{dma,heap,mem}`、`arch/{acpi,cpu,interrupts,paging,vmem}`），删除 `block_cache`/`fat32`/`partition`/`vfs` 的非 selftest 空实现；生产构建不再输出 `ahci.selftest`/`nvme.selftest` 报告键；C-TEST-2 与 §4 两行同步。四种特性组合 0 警告，模块依赖图不变。
 - **v0.2.3（2026-12-22）**：随 REVIEW P0-1 修复更新：新增 `log.rs` 日志/报告底座（仅依赖 core，sink 与 IRQ 守卫由 `main.rs` 注册），宏不再引用 `ui`（C-LAYER-2）；`arch::interrupts` 改为 timer/keyboard/mouse/preempt 注册 hook、ISR 未处理向量只计数，PIT/LAPIC timer 编程与 `TICK_HZ` 归 `arch`（C-LAYER-3）；`arch::paging::PageAlloc` trait 断开 `arch↔mm`，`mm→drivers` 的 selftest 边移除，依赖图成为 DAG；C-LAYER-1 依赖表新增 `log.rs` 并更新守卫方式；C-LAYER-4、C-IRQ-1、C-IRQ-2、§4 与 §6 同步。
 - **v0.2.2（2026-12-22）**：随 REVIEW P0-2 首批修复更新：C-FS-1 写盘策略改为独立 `disk-write` feature（与 `selftest` 正交）；`edu` 与各驱动/运行时自测入口 `cfg(feature = "selftest")`；诊断收敛到顶层 `diag.rs`（C-LAYER-1 依赖表新增 `diag.rs` 行、消费层与守卫说明更新）；§4 两行与 §6 表（C-FS-1、C-TEST-2）同步。
