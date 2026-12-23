@@ -12,6 +12,11 @@
 //! `sleep_ticks`/`sleep_ms`/`wait_until_us` block the calling thread on the
 //! scheduler's sleep list instead of busy-waiting, so other threads (or the
 //! idle thread) run while it waits.
+//!
+//! Wall-clock time is separate from the monotonic tick counter: `wall_now`
+//! reads the platform RTC through `arch::rtc` and returns `None` when the
+//! hardware is absent or unreadable. Callers decide the fallback (`fat_now`
+//! uses a fixed deterministic stamp; stage 7 syscalls surface an error).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,23 +60,96 @@ pub fn frame_deadline_us(frame: u64) -> u64 {
     frame.saturating_mul(1_000_000) / FRAME_HZ
 }
 
+/// Wall-clock value read from the platform RTC (local time, as firmware
+/// leaves it). Re-exported so callers depend on the unified clock interface
+/// rather than the CMOS driver directly.
+pub use crate::arch::rtc::DateTime as WallClock;
+
+/// Read the current wall-clock time from the platform RTC.
+///
+/// Returns `None` when the RTC is absent, wedged or returns out-of-range
+/// fields; the monotonic clock (`ticks`/`uptime_us`) is independent and never
+/// fails. Callers choose the fallback policy: `fat_now` keeps a fixed stamp,
+/// while stage 7 syscalls report an error to user space.
+pub fn wall_now() -> Option<WallClock> {
+    crate::arch::rtc::read_datetime()
+}
+
 /// Fallback FAT timestamp: 2024-01-01 09:17:02, used when no usable RTC is
 /// present (keeps directory entries deterministic on such systems).
 const FALLBACK_FAT_DATE: u16 = 0x5821;
 const FALLBACK_FAT_TIME: u16 = 0x4A21;
 
-/// Encode the CMOS RTC wall clock as an MS-DOS FAT `(date, time)` pair.
-/// Falls back to the fixed 2024-01-01 09:17:02 stamp when the RTC cannot be
-/// read, so callers never fail on missing hardware. Years outside the FAT
-/// range (1980..=2107) are clamped.
-pub fn fat_now() -> (u16, u16) {
-    let Some(dt) = crate::arch::rtc::read_datetime() else {
-        return (FALLBACK_FAT_DATE, FALLBACK_FAT_TIME);
-    };
+/// Encode a wall-clock value as an MS-DOS FAT `(date, time)` pair. Years
+/// outside the FAT range (1980..=2107) are clamped; seconds are truncated to
+/// the 2-second granularity FAT stores.
+fn fat_timestamp(dt: WallClock) -> (u16, u16) {
     let year = (dt.year as u32).clamp(1980, 2107) - 1980;
     let date = ((year as u16) << 9) | ((dt.month as u16 & 0x0F) << 5) | (dt.day as u16 & 0x1F);
     let time = ((dt.hour as u16 & 0x1F) << 11)
         | ((dt.minute as u16 & 0x3F) << 5)
         | ((dt.second as u16 >> 1) & 0x1F);
     (date, time)
+}
+
+/// Encode the current wall clock as an MS-DOS FAT `(date, time)` pair.
+/// Falls back to the fixed 2024-01-01 09:17:02 stamp when the RTC cannot be
+/// read, so callers never fail on missing hardware.
+pub fn fat_now() -> (u16, u16) {
+    match wall_now() {
+        Some(dt) => fat_timestamp(dt),
+        None => (FALLBACK_FAT_DATE, FALLBACK_FAT_TIME),
+    }
+}
+
+/// Development self-test: the wall clock must either be a valid calendar
+/// value or `None` (no RTC), and `fat_now` must always yield an encodable
+/// pair (RTC time or the fixed fallback).
+#[cfg(feature = "selftest")]
+pub fn selftest() -> crate::error::Result<()> {
+    match wall_now() {
+        Some(dt) => {
+            if !(1..=12).contains(&dt.month)
+                || !(1..=31).contains(&dt.day)
+                || dt.hour > 23
+                || dt.minute > 59
+                || dt.second > 59
+            {
+                return Err(crate::error::Error::corrupt(
+                    "time: wall clock out of range",
+                ));
+            }
+            crate::report!("time.wall", "ok");
+            crate::report!(
+                "time.wall.local",
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                dt.year,
+                dt.month,
+                dt.day,
+                dt.hour,
+                dt.minute,
+                dt.second
+            );
+        }
+        None => {
+            crate::report!("time.wall", "none");
+            crate::report!("time.wall.local", "-");
+        }
+    }
+    let (date, time) = fat_now();
+    let month = (date >> 5) & 0x0F;
+    let day = date & 0x1F;
+    let hour = (time >> 11) & 0x1F;
+    let minute = (time >> 5) & 0x3F;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+    {
+        return Err(crate::error::Error::corrupt(
+            "time: FAT timestamp out of range",
+        ));
+    }
+    crate::report!("time.fat", "{:#06x}:{:#06x}", date, time);
+    Ok(())
 }

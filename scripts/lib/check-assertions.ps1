@@ -53,6 +53,9 @@ function Add-ModeChecks {
     Add-Check $checks "video mode + back buffer reported" `
         ((RepNum $Rep "video.height") -gt 0 -and (RepNum $Rep "video.stride") -gt 0 -and (Rep $Rep "video.format") -ne $null -and (RepNum $Rep "gfx.back_buffer_kib") -gt 0)
 
+    Add-Check $checks "time: wall clock (RTC ok|none) + FAT timestamp encodable" `
+        (((Rep $Rep "time.wall") -eq "ok" -or (Rep $Rep "time.wall") -eq "none") -and ((Rep $Rep "time.fat") -match '^0x[0-9a-f]{4}:0x[0-9a-f]{4}$'))
+
     # ---- threads ---------------------------------------------------------
     Add-Check $checks "thread: scheduler ready (boot + idle, guard pages)" ((Rep $Rep "thread.ready") -eq "1")
     Add-Check $checks "thread: context switch self-test" ((Rep $Rep "thread.context") -eq "ok" -and (Rep $Rep "thread.selftest") -eq "ok")

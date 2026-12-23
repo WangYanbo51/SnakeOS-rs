@@ -31,6 +31,8 @@ use crate::serial;
 use crate::task::thread;
 #[cfg(feature = "selftest")]
 use crate::task::sync;
+#[cfg(feature = "selftest")]
+use crate::task::time;
 use crate::ui;
 use crate::ui::demo_host::{Info, KernelHost};
 use crate::ui::gfx::Gfx;
@@ -385,6 +387,7 @@ impl Kernel {
     /// before the demo program starts consuming time and events.
     fn run_selftests(&mut self) {
         cpu::sti();
+        selftest!(time::selftest());
         selftest!(input::selftest());
         selftest!(interrupts::selftest());
         selftest!(thread::selftest());
