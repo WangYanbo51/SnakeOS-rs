@@ -104,6 +104,12 @@ pub struct KernelHost<'a> {
     abs_events: u32,
     /// Last absolute pointer button mask (log every change).
     abs_buttons: u8,
+    /// Relative mouse events seen so far (for rate-limited logging).
+    mouse_events: u32,
+    /// Last relative mouse button mask (log every change).
+    mouse_buttons: u8,
+    /// Uptime of the last relative mouse log line (periodic sample gate).
+    last_mouse_log_us: u64,
     /// High score loaded from disk at session start (reported alongside the
     /// best/saved values on new records).
     loaded_high_score: u32,
@@ -122,6 +128,9 @@ impl<'a> KernelHost<'a> {
             frame_origin_us: time::uptime_us(),
             abs_events: 0,
             abs_buttons: 0,
+            mouse_events: 0,
+            mouse_buttons: 0,
+            last_mouse_log_us: 0,
             loaded_high_score: 0,
         }
     }
@@ -338,21 +347,34 @@ impl Host for KernelHost<'_> {
     }
 
     fn on_mouse(&mut self, ev: MouseInfo) {
-        crate::kprintln!(
-            "[kernel] mouse event: dx={} dy={} buttons={:#x} ({})",
-            ev.dx,
-            ev.dy,
-            ev.buttons,
-            ev.source
-        );
-        crate::report!(
-            "input.mouse",
-            "{},{},{:#x},{}",
-            ev.dx,
-            ev.dy,
-            ev.buttons,
-            ev.source
-        );
+        // High-rate relative mice (report-ID gaming mice run at up to 1000 Hz)
+        // deliver many events per frame. Logging each one over the 38400-baud
+        // COM1 line stalls the demo loop for ~20 ms per event with interrupts
+        // disabled, freezing the screen until the mouse stops. Log only the
+        // first few events, every button change, and one periodic sample.
+        self.mouse_events = self.mouse_events.wrapping_add(1);
+        let buttons_changed = ev.buttons != self.mouse_buttons;
+        self.mouse_buttons = ev.buttons;
+        let now = time::uptime_us();
+        let sampled = now.saturating_sub(self.last_mouse_log_us) >= 1_000_000;
+        if self.mouse_events <= 2 || buttons_changed || sampled {
+            self.last_mouse_log_us = now;
+            crate::kprintln!(
+                "[kernel] mouse event: dx={} dy={} buttons={:#x} ({})",
+                ev.dx,
+                ev.dy,
+                ev.buttons,
+                ev.source
+            );
+            crate::report!(
+                "input.mouse",
+                "{},{},{:#x},{}",
+                ev.dx,
+                ev.dy,
+                ev.buttons,
+                ev.source
+            );
+        }
     }
 
     fn on_pointer_abs(&mut self, ev: AbsPointerInfo) {
