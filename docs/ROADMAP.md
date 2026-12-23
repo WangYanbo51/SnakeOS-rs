@@ -313,8 +313,9 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 
 #### 7e 用户态 I/O、ramfs/devfs 与 demo 迁移
 - 目标：用户态获得受控的设备与文件访问，`snake-demo` 迁到 ring 3。
-- [ ] devfs：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`）、`/dev/input`（统一输入事件）、`/dev/null`（`/dev/fb0` 视需要）；ramfs 独立挂载。
+- [ ] devfs：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`）、`/dev/input`（统一输入事件）、`/dev/null`（`/dev/fb0` 视需要）；ramfs 独立挂载于 `/tmp`（可写内存文件系统，掉电清空，总容量/单文件/文件数上限，超限 `ENOSPC`，`unlink` 打开文件延迟释放，`fsync`/`flush` 空操作成功）；`/` 保持 FAT32（生产只读），`/BIN` 为 FAT32 子目录，用户程序镜像不放入 ramfs。
 - [ ] 每进程 FD 表，0/1/2 默认指向 `/dev/console`；`open/read/write/close/stat/ioctl` 与 VFS 对接。
+- [ ] 持久化回落：demo 高分/启动计数在只读构建下写 `/tmp`（会话内有效）或跳过，`disk-write` 构建仍写 FAT32 根。
 - [ ] `snake-demo` 迁移为 ring 3 用户程序（`src/user/snake` 或独立 crate），`ui/demo_host.rs` 改为 syscall 封装后收缩/删除。
 - [ ] 回归：用户态 demo 链路进入 `check.ps1`（`user.*` 报告键与截图差基线更新）。
 - 完成标准：shell 与贪吃蛇在 ring 3 运行，双后端链路保持 PASS（C-IO-1）。

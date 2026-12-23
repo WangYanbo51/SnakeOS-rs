@@ -424,8 +424,8 @@
 #### C-IO-1 用户态 I/O 与设备访问
 
 - **边界**：用户程序 ↔ 内核 FS/设备
-- **承诺**：用户程序不直接触碰端口/MMIO/内核页，只能经 syscall 访问：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`）、`/dev/input`（统一输入事件）、`/dev/null`（`/dev/fb0` 视 7e 需要）；文件经 FAT32 与 ramfs 挂载点访问；devfs/ramfs 在 VFS 中作为独立挂载；FD 表每进程独立，0/1/2 默认指向 `/dev/console`。
-- **失败语义**：无设备/无权限/未挂载返回 `ENOENT`/`EACCES`/`EBADF`/`EINVAL` 等 `snake-user-abi::errno` 错误码。
+- **承诺**：用户程序不直接触碰端口/MMIO/内核页，只能经 syscall 访问：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`）、`/dev/input`（统一输入事件）、`/dev/null`（`/dev/fb0` 视 7e 需要）；文件经 FAT32 与 ramfs 挂载点访问；devfs/ramfs 在 VFS 中作为独立挂载；FD 表每进程独立，0/1/2 默认指向 `/dev/console`。挂载布局：`/` 为 FAT32 数据盘（生产只读，`disk-write` 构建可写），`/BIN` 为 FAT32 根下 8.3 大写目录（用户程序 ELF，不经内存文件系统加载），`/tmp` 为 ramfs，`/dev` 为 devfs；ramfs 为可写内存文件系统（掉电清空、无 swap/页回收语义、无 uid/权限模型，`fsync`/`flush` 为空操作成功），强制总容量、单文件与文件数上限（`RAMFS_*` 常量），`unlink` 打开中的文件延迟到最后一次 `close` 释放；`pipe()` 由内核环形缓冲实现，不落 ramfs。
+- **失败语义**：无设备/无权限/未挂载返回 `ENOENT`/`EACCES`/`EBADF`/`EINVAL` 等 `snake-user-abi::errno` 错误码；ramfs 达到容量/单文件/文件数上限返回 `ENOSPC`；只读挂载点写返回 `EACCES`（如需更精确可在 7e 增补 `EROFS`）。
 - **强制**：阶段 7e 的 devfs/ramfs selftest 与用户态链路（`init`/`sh` 经 console 读写）；`user.*` 报告键。
 - **状态**：未强制（阶段 7e 实现）。
 
