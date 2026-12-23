@@ -85,15 +85,15 @@ pub const MAX_USER_IMAGE: u64 = 16 * 1024 * 1024;
 
 const _: () = {
     assert!(PAGE_SIZE == 4096);
-    assert!(USER_BASE % PAGE_SIZE == 0);
+    assert!(USER_BASE.is_multiple_of(PAGE_SIZE));
     assert!(USER_BASE < USER_BRK_LIMIT);
     assert!(USER_BRK_LIMIT == USER_MMAP_BASE);
     assert!(USER_MMAP_BASE < USER_MMAP_TOP);
     assert!(USER_MMAP_TOP < USER_STACK_GUARD_BASE);
-    assert!(USER_STACK_GUARD_BASE % PAGE_SIZE == 0);
+    assert!(USER_STACK_GUARD_BASE.is_multiple_of(PAGE_SIZE));
     assert!(USER_STACK_BASE == USER_STACK_GUARD_BASE + USER_STACK_GUARD);
-    assert!(USER_STACK_SIZE % PAGE_SIZE == 0);
-    assert!(USER_STACK_TOP % PAGE_SIZE == 0);
+    assert!(USER_STACK_SIZE.is_multiple_of(PAGE_SIZE));
+    assert!(USER_STACK_TOP.is_multiple_of(PAGE_SIZE));
     assert!(USER_STACK_TOP < USER_LIMIT);
     // The whole user space must stay inside PML4 entry 0 (512 GiB).
     assert!(USER_LIMIT <= 0x0000_0080_0000_0000);
