@@ -63,8 +63,9 @@ impl Kernel {
     pub fn boot(boot: *const BootConfig) -> ! {
         serial::init();
         // Log base wiring: IF=0 critical section from the arch layer, then the
-        // two output sinks (serial first, framebuffer console second). Early
-        // lines are buffered by the console grid until `attach()`.
+        // two output sinks (serial first, framebuffer console second). Every
+        // line is also kept in the static log ring; the console replays it on
+        // `attach()` and `show()`.
         log::set_irq_guard(cpu::irq_save, cpu::irq_restore);
         // Sink registration cannot fail on a fresh boot (fixed table); if it
         // ever did, there is no output path left to report it, so halt.
@@ -258,7 +259,7 @@ impl Kernel {
         let back_buffer_addr = gfx.back_buffer_addr();
         let back_buffer_segments = gfx.back_buffer_segments();
         // Install the single render target, then bind the console to it (early
-        // logs were buffered in the console's static grid and are replayed now).
+        // logs are replayed from the static log ring now).
         ui::gfx::install(gfx);
         ui::console::attach();
         report!("gfx.back_buffer_kib", "{}", back_buffer_pages * 4);
@@ -387,6 +388,7 @@ impl Kernel {
     /// before the demo program starts consuming time and events.
     fn run_selftests(&mut self) {
         cpu::sti();
+        selftest!(crate::diag::selftest_log());
         selftest!(time::selftest());
         selftest!(input::selftest());
         selftest!(interrupts::selftest());
@@ -448,8 +450,8 @@ impl Kernel {
         kprintln!();
         kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
         wait_for_demo();
-        // The demo owns the framebuffer now; the console keeps buffering logs
-        // and F1 in the demo brings this screen back.
+        // The demo owns the framebuffer now; logs stay in the static ring and
+        // F1 in the demo replays the latest history back onto the screen.
         ui::console::hide();
         let mut host = KernelHost::new(&self.boot, &info);
         snake_demo::run(&mut host)

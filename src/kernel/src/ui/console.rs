@@ -1,14 +1,15 @@
 //! Framebuffer text console: mirrors every `kprint!`/`kprintln!`/`report!`
 //! line onto the screen the way a Linux boot console does on tty0.
 //!
-//! The console keeps its own static character grid, so log lines produced
-//! before the framebuffer is mapped (early boot) are buffered as raw bytes and
-//! replayed as soon as `attach()` binds the grid to the installed `Gfx`
-//! surface. After that each line is drawn incrementally into the back buffer
-//! and presented once per line; scrolling moves the back buffer up and clears
-//! the bottom text row. Rendering only happens while the console is visible:
-//! during the demo the grid keeps accumulating lines and `show()` replays the
-//! whole screen on demand (F1 in the demo toggles it).
+//! The console draws from the static log ring in `log` instead of keeping a
+//! duplicate history buffer: log lines produced before the framebuffer is
+//! mapped (early boot) or while the console is hidden stay in the ring, and
+//! `attach()`/`show()` replay it into the character grid. While visible each
+//! line is drawn incrementally into the back buffer and presented once per
+//! line; scrolling moves the back buffer up and clears the bottom text row.
+//! Rendering only happens while the console is visible: during the demo the
+//! ring keeps accumulating lines and `show()` rebuilds the screen on demand
+//! (F1 in the demo toggles it).
 //!
 //! The console never stores a pointer to the framebuffer: all drawing goes
 //! through `ui::gfx::with_gfx`, which owns the single `Gfx` instance inside an
@@ -28,8 +29,6 @@ use crate::ui::gfx::{self, Gfx};
 /// Largest supported text grid (covers 1920x1200 at scale 1 or 4K at scale 2).
 const MAX_COLS: usize = 240;
 const MAX_ROWS: usize = 80;
-/// Raw log bytes kept before `attach()` (early boot logs are replayed).
-const PRE_BUF: usize = 16 * 1024;
 
 const BG: u32 = 0x000B0F14;
 const FG: u32 = 0x00D8DEE9;
@@ -53,8 +52,6 @@ struct Console {
     cx: usize,
     cy: usize,
     cells: [[u8; MAX_COLS]; MAX_ROWS],
-    pre: [u8; PRE_BUF],
-    pre_len: usize,
     visible: bool,
     /// Dirty scanline range (pixel rows, `top == usize::MAX` means empty)
     /// accumulated since the last present, so each log line only copies the
@@ -78,8 +75,6 @@ static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
     cx: 0,
     cy: 0,
     cells: [[0u8; MAX_COLS]; MAX_ROWS],
-    pre: [0u8; PRE_BUF],
-    pre_len: 0,
     visible: false,
     dirty_top: usize::MAX,
     dirty_bottom: 0,
@@ -311,21 +306,20 @@ impl Console {
         self.ptr_y = self.ptr_y.clamp(0, max_y);
     }
 
-    fn pre_push(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.pre_len >= PRE_BUF {
-                // Drop the oldest half; the screen will show the newer logs.
-                self.pre.copy_within(PRE_BUF / 2..PRE_BUF, 0);
-                self.pre_len = PRE_BUF / 2;
+    /// Replay the log ring into the character grid without drawing. Caller
+    /// holds the console cell; `log::replay` runs under the log critical
+    /// section, so the grid is rebuilt atomically with respect to new lines.
+    fn replay_ring(&mut self) {
+        crate::log::replay(|chunk| {
+            for &b in chunk {
+                self.put(b, None);
             }
-            self.pre[self.pre_len] = b;
-            self.pre_len += 1;
-        }
+        });
     }
 }
 
-/// Bind the console to the installed framebuffer surface and replay early
-/// logs. Call once after `ui::gfx::install`.
+/// Bind the console to the installed framebuffer surface and replay the log
+/// ring. Call once after `ui::gfx::install`.
 pub fn attach() {
     let mut c = CONSOLE.lock();
     let Some((w, h)) = gfx::with_gfx(|g| (g.width(), g.height())) else {
@@ -343,28 +337,23 @@ pub fn attach() {
     c.cy = 0;
     c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
     c.gfx_ready = true;
-    c.visible = true;
+    c.visible = false;
     c.ptr_on = false;
     c.ptr_x = 0;
     c.ptr_y = 0;
 
-    // Replay early logs into the grid without drawing, then paint once.
-    let len = c.pre_len;
-    c.visible = false;
-    for i in 0..len {
-        let b = c.pre[i];
-        c.put(b, None);
-    }
-    c.pre_len = 0;
+    // Replay the log ring into the grid without drawing, then paint once.
+    c.replay_ring();
     c.visible = true;
     gfx::with_gfx(|g| c.render_full(g));
 }
 
-/// Append text to the console (called by the logging macros).
+/// Append text to the console (called by the logging macros). Lines emitted
+/// before `attach()` or while the console is hidden are kept by the log ring
+/// only and replayed by `attach()`/`show()`.
 pub fn write_str(s: &str) {
     let mut c = CONSOLE.lock();
-    if !c.gfx_ready {
-        c.pre_push(s.as_bytes());
+    if !c.gfx_ready || !c.visible {
         return;
     }
     // Lift the software pointer off the back buffer before new text lands on
@@ -438,13 +427,22 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
     }
 }
 
-/// Show the console (redraws the whole grid and presents it).
+/// Show the console: rebuild the grid from the log ring and present it.
 pub fn show() {
     let mut c = CONSOLE.lock();
     c.visible = true;
-    if c.gfx_ready {
-        gfx::with_gfx(|g| c.render_full(g));
+    if !c.gfx_ready {
+        return;
     }
+    // Rebuild the screen from the ring so the hidden console keeps no
+    // duplicate history.
+    c.cx = 0;
+    c.cy = 0;
+    c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
+    c.visible = false;
+    c.replay_ring();
+    c.visible = true;
+    gfx::with_gfx(|g| c.render_full(g));
 }
 
 /// Hide the console: logs keep entering the grid, but nothing is drawn until

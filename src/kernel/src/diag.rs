@@ -20,6 +20,29 @@ use crate::drivers::xhci;
 use crate::input;
 use crate::kprintln;
 
+/// Verify the static log ring captured the boot log and replays exactly its
+/// current occupancy; report capacity/bytes/lost.
+pub fn selftest_log() -> crate::error::Result<()> {
+    let stats = crate::log::ring_stats();
+    if stats.bytes == 0 || stats.capacity != crate::log::RING_SIZE {
+        return Err(crate::error::Error::corrupt(
+            "log: ring empty or bad capacity",
+        ));
+    }
+    let mut replayed = 0usize;
+    crate::log::replay(|chunk| replayed += chunk.len());
+    if replayed != stats.bytes {
+        return Err(crate::error::Error::corrupt(
+            "log: replay length differs from ring occupancy",
+        ));
+    }
+    crate::report!("log.ring", "ok");
+    crate::report!("log.ring.capacity", "{}", stats.capacity);
+    crate::report!("log.ring.bytes", "{}", stats.bytes);
+    crate::report!("log.ring.lost", "{}", stats.lost);
+    Ok(())
+}
+
 /// One-shot flags for the boot-console PS/2 arrival lines.
 static PS2_IRQ_SEEN: AtomicBool = AtomicBool::new(false);
 static PS2_POLL_SEEN: AtomicBool = AtomicBool::new(false);

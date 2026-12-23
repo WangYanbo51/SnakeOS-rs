@@ -3,7 +3,8 @@
 //!
 //! Exposed to the log layer as a sink (`sink`), registered by `main.rs` right
 //! after `serial::init()`; `log` owns the critical section, this module only
-//! touches the UART.
+//! touches the UART. Runs at 115200 8N1 (divisor 1) so boot/report output and
+//! demo logging stay cheap in wall-clock time.
 
 use crate::arch::cpu::{inb, outb};
 
@@ -13,7 +14,7 @@ pub fn init() {
     unsafe {
         outb(COM1 + 1, 0x00); // disable interrupts
         outb(COM1 + 3, 0x80); // DLAB on
-        outb(COM1, 0x03); // divisor 3 = 38400 baud
+        outb(COM1, 0x01); // divisor 1 = 115200 baud
         outb(COM1 + 1, 0x00);
         outb(COM1 + 3, 0x03); // 8 bits, no parity, one stop bit
         outb(COM1 + 2, 0xC7); // FIFO enabled, cleared
