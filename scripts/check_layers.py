@@ -33,6 +33,7 @@ MODULES = {
     "error",
     "fs",
     "input",
+    "kernel",
     "log",
     "main",
     "mm",
@@ -42,7 +43,8 @@ MODULES = {
 }
 
 # Allowed direct dependencies per module (docs/DESIGN.md C-LAYER-1).
-# `None` means the assembly point (`main.rs`) may reference every module.
+# `None` means an assembly point (`main.rs`, `kernel.rs`) may reference every
+# module.
 ALLOWED = {
     "log": set(),
     "error": set(),
@@ -56,6 +58,7 @@ ALLOWED = {
     "serial": {"arch"},
     "diag": {"arch", "drivers", "input", "error", "log"},
     "ui": {"arch", "diag", "drivers", "error", "fs", "input", "mm", "task", "log"},
+    "kernel": None,
     "main": None,
 }
 
