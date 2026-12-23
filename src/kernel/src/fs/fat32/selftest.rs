@@ -709,9 +709,8 @@ mod disk_impl {
         })
     }
 
-    /// Read-only verification for selftest builds without `disk-write`
-    /// (e.g. `hid-diag`): the fixture volume is checked without writing or
-    /// flushing anything.
+    /// Read-only verification for selftest builds without `disk-write`: the
+    /// fixture volume is checked without writing or flushing anything.
     fn check_fs_readonly<D: BlockDevice>(fs: &mut Fat32<D>) -> Result<Outcome> {
         let r = check_reads(fs)?;
         if !r.readdir_ok || !r.hello_ok || !r.subdir_ok {

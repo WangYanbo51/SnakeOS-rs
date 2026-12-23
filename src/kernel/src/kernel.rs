@@ -448,10 +448,6 @@ impl Kernel {
         // The demo owns the framebuffer now; the console keeps buffering logs
         // and F1 in the demo brings this screen back.
         ui::console::hide();
-        // The `[hidd]` raw-report lines are a boot-console diagnostic; in the
-        // demo they would only stall the frame loop on the real UART.
-        #[cfg(feature = "hid-diag")]
-        crate::drivers::xhci::set_hid_diag_logging(false);
         let mut host = KernelHost::new(&self.boot, &info);
         snake_demo::run(&mut host)
     }

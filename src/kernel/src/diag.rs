@@ -65,8 +65,6 @@ pub fn boot_summary(acpi: &AcpiInfo) {
         crate::arch::apic::lapic_id()
     );
     xhci::dump_input();
-    #[cfg(feature = "hid-diag")]
-    xhci::dump_hid_diag();
     let dropped = crate::log::dropped();
     if dropped != 0 {
         kprintln!(

@@ -275,17 +275,6 @@ static IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 /// builds only: production keeps no raw HID samples).
 #[cfg(feature = "selftest")]
 static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
-/// `hid-diag` builds: raw `[hidd]` report logging is meant for the boot
-/// console. Once the demo owns the screen the console is hidden, so the
-/// serial cost of those lines only stalls the demo loop; disable them.
-#[cfg(feature = "hid-diag")]
-static HID_DIAG_LOGGING: AtomicBool = AtomicBool::new(true);
-
-/// Enable/disable raw `[hidd]` report logging (`hid-diag` builds only).
-#[cfg(feature = "hid-diag")]
-pub(crate) fn set_hid_diag_logging(on: bool) {
-    HID_DIAG_LOGGING.store(on, Ordering::Relaxed);
-}
 
 /// Result of one command TRB: completion code + Slot ID from the event.
 #[derive(Clone, Copy)]
@@ -536,47 +525,6 @@ enum HidDecoder {
     Map(Box<HidMapDecoder>),
 }
 
-/// Longest raw report prefix kept for the `hid-diag` console lines.
-#[cfg(feature = "hid-diag")]
-const HID_DIAG_RAW_MAX: usize = 24;
-/// Per-endpoint caps for `[hidd] raw` lines: button changes, movement samples,
-/// absolute-pointer samples and reports that decoded to no event (bounded so
-/// the compact boot summary stays on screen next to them).
-#[cfg(feature = "hid-diag")]
-const HID_DIAG_BTN_LOGS: u8 = 6;
-#[cfg(feature = "hid-diag")]
-const HID_DIAG_MOV_LOGS: u8 = 6;
-#[cfg(feature = "hid-diag")]
-const HID_DIAG_ABS_LOGS: u8 = 3;
-#[cfg(feature = "hid-diag")]
-const HID_DIAG_RAW_LOGS: u8 = 3;
-
-/// Bounded raw-report logging state for the `hid-diag` boot screen.
-#[cfg(feature = "hid-diag")]
-#[derive(Clone)]
-struct HidDiagState {
-    btn_logged: u8,
-    mov_logged: u8,
-    abs_logged: u8,
-    raw_logged: u8,
-    last_raw: [u8; HID_DIAG_RAW_MAX],
-    last_len: u8,
-    last_buttons: u8,
-}
-
-#[cfg(feature = "hid-diag")]
-impl HidDiagState {
-    const NEW: Self = Self {
-        btn_logged: 0,
-        mov_logged: 0,
-        abs_logged: 0,
-        raw_logged: 0,
-        last_raw: [0; HID_DIAG_RAW_MAX],
-        last_len: 0,
-        last_buttons: 0,
-    };
-}
-
 /// A configured HID interface (stage 5d): its interrupt-IN ring, report slots
 /// and decoder state. Reports are decoded in `poll()` (thread context) and
 /// pushed into the unified input ring as `Source::Usb` events.
@@ -642,9 +590,6 @@ struct HidEndpoint {
     desc_len: u16,
     #[cfg(feature = "selftest")]
     desc_declared: u16,
-    /// Raw-report logging caps/state for the `hid-diag` console lines.
-    #[cfg(feature = "hid-diag")]
-    diag: HidDiagState,
 }
 
 impl HidEndpoint {
@@ -672,97 +617,6 @@ impl HidEndpoint {
             }
         }
         false
-    }
-}
-
-#[cfg(feature = "hid-diag")]
-impl HidEndpoint {
-    /// Log one raw pointer-endpoint report to the console (`hid-diag` builds
-    /// only): raw hex plus the decoded event, so one real-hardware photo shows
-    /// both what the device sent and what the decoder made of it. Reports whose
-    /// bytes equal the last logged report are skipped; button changes, movement
-    /// samples and no-event reports have separate caps to keep the compact
-    /// boot summary visible next to the log.
-    fn diag_observe(&mut self, raw: &[u8], ev: Option<&InputEvent>) {
-        if !HID_DIAG_LOGGING.load(Ordering::Relaxed) {
-            return;
-        }
-        let shown = raw.len().min(HID_DIAG_RAW_MAX);
-        let d = &mut self.diag;
-        if d.last_len as usize == raw.len() && d.last_raw[..shown] == raw[..shown] {
-            return;
-        }
-        let tag = match ev {
-            Some(InputEvent::Mouse(m)) if m.buttons != d.last_buttons => "btn",
-            Some(InputEvent::Mouse(m)) if m.dx != 0 || m.dy != 0 => "mov",
-            Some(InputEvent::PointerAbs(_)) => "abs",
-            _ => "raw",
-        };
-        let (count, limit) = match tag {
-            "btn" => (d.btn_logged, HID_DIAG_BTN_LOGS),
-            "mov" => (d.mov_logged, HID_DIAG_MOV_LOGS),
-            "abs" => (d.abs_logged, HID_DIAG_ABS_LOGS),
-            _ => (d.raw_logged, HID_DIAG_RAW_LOGS),
-        };
-        if count >= limit {
-            return;
-        }
-        match tag {
-            "btn" => d.btn_logged += 1,
-            "mov" => d.mov_logged += 1,
-            "abs" => d.abs_logged += 1,
-            _ => d.raw_logged += 1,
-        }
-        if let Some(InputEvent::Mouse(m)) = ev {
-            d.last_buttons = m.buttons;
-        }
-        d.last_len = raw.len().min(u8::MAX as usize) as u8;
-        d.last_raw[..shown].copy_from_slice(&raw[..shown]);
-        let mut hex = [0u8; HID_DIAG_RAW_MAX * 3];
-        let pos = diag::hex_text(&raw[..shown], &mut hex);
-        let text = core::str::from_utf8(&hex[..pos]).unwrap_or("?");
-        let (slot, iface, ep_addr, ep_dci) =
-            (self.slot_id, self.interface, self.ep_addr, self.ep_dci);
-        match ev {
-            Some(InputEvent::Mouse(m)) => kprintln!(
-                "[hidd] {} s{} i{} e{:02x} d{} len {}: {}| Mouse dx={} dy={} btn={}",
-                tag,
-                slot,
-                iface,
-                ep_addr,
-                ep_dci,
-                raw.len(),
-                text,
-                m.dx,
-                m.dy,
-                m.buttons
-            ),
-            Some(InputEvent::PointerAbs(a)) => kprintln!(
-                "[hidd] {} s{} i{} e{:02x} d{} len {}: {}| Abs x={} y={} btn={} max={}x{}",
-                tag,
-                slot,
-                iface,
-                ep_addr,
-                ep_dci,
-                raw.len(),
-                text,
-                a.x,
-                a.y,
-                a.buttons,
-                a.x_max,
-                a.y_max
-            ),
-            _ => kprintln!(
-                "[hidd] {} s{} i{} e{:02x} d{} len {}: {}| no-event",
-                tag,
-                slot,
-                iface,
-                ep_addr,
-                ep_dci,
-                raw.len(),
-                text
-            ),
-        }
     }
 }
 
@@ -1887,8 +1741,6 @@ impl Controller {
                     SAMPLE_PENDING.store(true, Ordering::Relaxed);
                 }
             }
-            #[cfg(feature = "hid-diag")]
-            let (mut diag_ev, mut diag_me): (Option<InputEvent>, bool) = (None, false);
             match &mut ep.decoder {
                 HidDecoder::Keyboard(kbd) => {
                     let blank = KeyEvent {
@@ -1908,11 +1760,6 @@ impl Controller {
                 }
                 HidDecoder::BootMouse(mouse) => {
                     let ev = mouse.feed(&buf[..actual]);
-                    #[cfg(feature = "hid-diag")]
-                    {
-                        diag_ev = ev.map(InputEvent::Mouse);
-                        diag_me = true;
-                    }
                     if let Some(ev) = ev {
                         input::push_event(InputEvent::Mouse(ev));
                     }
@@ -1933,16 +1780,6 @@ impl Controller {
                     for ev in &out[..n] {
                         input::push_event(InputEvent::Key(*ev));
                     }
-                    #[cfg(feature = "hid-diag")]
-                    {
-                        // Pointer-only maps log every report (even when the
-                        // decoder ignores it); mixed keyboard+pointer maps log
-                        // only reports whose ID belongs to the pointer layout.
-                        let is_ptr = map.is_pointer_report(&buf[..actual]);
-                        let has_kbd = map.summary().3;
-                        diag_ev = ptr_ev;
-                        diag_me = !has_kbd || is_ptr;
-                    }
                     if let Some(ev) = ptr_ev {
                         input::push_event(ev);
                     }
@@ -1958,10 +1795,6 @@ impl Controller {
                         ep.report_count += 1;
                     }
                 }
-            }
-            #[cfg(feature = "hid-diag")]
-            if diag_me {
-                ep.diag_observe(&buf[..actual], diag_ev.as_ref());
             }
         }
         // Re-arm: push the next TRB pointing at the report slot this
@@ -2693,8 +2526,6 @@ fn setup_hid_endpoint(
         desc_len,
         #[cfg(feature = "selftest")]
         desc_declared: info.report_len,
-        #[cfg(feature = "hid-diag")]
-        diag: HidDiagState::NEW,
     };
     arm_hid_ring(&mut ep, db);
     Ok(ep)
@@ -3877,5 +3708,3 @@ pub use selftest::selftest;
 mod diag;
 #[cfg(feature = "selftest")]
 pub(crate) use diag::{dump_input, dump_new_samples, ready_summary};
-#[cfg(feature = "hid-diag")]
-pub(crate) use diag::dump_hid_diag;
