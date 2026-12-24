@@ -612,9 +612,13 @@ def find_cycle(graph):
     return None
 
 
-def run_guard(src_dir):
+def run_guard(src_dir, abi_root=ROOT):
     """Return (violations, file_count, edge_count, module_count)."""
     violations = []
+    # Kernel code must import ABI numbers, including in nested modules.
+    abi_dir = os.path.join(abi_root, "src", "user-abi", "src")
+    with open(os.path.join(abi_dir, "errno.rs"), encoding="utf-8") as f:
+        errno_names = set(re.findall(r"pub\s+const\s+(E[A-Z0-9_]+)\s*:\s*Errno\b", f.read()))
     graph = {}
     file_count = 0
     symbol_owner = {}
@@ -636,6 +640,10 @@ def run_guard(src_dir):
             rel = f"src/kernel/src/{rel_under_src}"
             with open(full, "r", encoding="utf-8") as fh:
                 raw_text = fh.read()
+            clean = strip_comments_and_strings(raw_text)
+            for ident in re.findall(r"\b(?:const|static)\s+(?:mut\s+)?([A-Z][A-Z0-9_]*)\s*:", clean):
+                if ident.startswith("SYS_") or ident in errno_names:
+                    violations.append(f"{rel}: duplicate ABI number {ident}; import snake_user_abi")
             edges, owned, asm_refs = scan_file(
                 module, dir_parts_of(rel_under_src), raw_text, rel, violations
             )
@@ -680,6 +688,8 @@ def run_guard(src_dir):
 
 def selftest(repo_src):
     cases = [
+        ("main.rs", lambda t: t + "\nconst SYS_READ: u64 = 6;\n", "duplicate ABI number SYS_READ"),
+        ("main.rs", lambda t: t + "\nconst EFAULT: i32 = 14;\n", "duplicate ABI number EFAULT"),
         (
             "drivers/xhci/mod.rs",
             lambda t: t + "\nconst _: () = { let _ = super::super::ui::nonexistent_marker; };\n",
@@ -752,7 +762,7 @@ def main(argv=None):
     if "--selftest" in argv:
         return selftest(src_dir)
 
-    violations, file_count, edge_count, mod_count = run_guard(src_dir)
+    violations, file_count, edge_count, mod_count = run_guard(src_dir, root)
     if violations:
         print(f"[layers] FAIL: {len(violations)} layering violation(s):")
         for v in violations:

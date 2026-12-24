@@ -45,7 +45,6 @@ pub trait PageAlloc {
     fn allocate_aligned(&mut self, pages: usize, align: u64) -> Option<u64>;
     /// Release `pages` pages previously returned by `allocate`; false on
     /// invalid/double free.
-    #[cfg(feature = "selftest")]
     fn deallocate(&mut self, addr: u64, pages: usize) -> bool;
     /// Currently free pages (diagnostics / self-tests).
     #[cfg(feature = "selftest")]
@@ -815,62 +814,45 @@ pub fn merge_2m(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> bool {
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))] // production checks presence only
 pub struct MappingInfo {
     pub paddr: u64,
-    /// Leaf flags without the physical address bits (includes PRESENT, RW,
+    /// Leaf attributes with effective RW, USER and NX permissions (includes PRESENT, RW,
     /// USER, PWT, PCD, PAT/PS, NX, ...).
     pub flags: u64,
     pub huge: bool,
 }
 
-/// Walk the live page tables without allocating. Returns the leaf mapping
-/// covering `vaddr`, or `None` when non-present.
+/// Walk without allocating. RW and USER must be granted by every level;
+/// NX at any level prevents execution. Preserve leaf cache attributes.
 pub fn query(root: u64, vaddr: u64) -> Option<MappingInfo> {
-    // SAFETY: page-table pages are reachable through the direct map.
-    unsafe {
-        let pml4 = phys_to_virt(root) as *mut u64;
-        let e4 = read_entry(pml4, pml4_index(vaddr));
-        if e4 & PTE_PRESENT == 0 {
-            return None;
-        }
-        let pdpt = table_ptr(e4);
-        let e3 = read_entry(pdpt, pdpt_index(vaddr));
-        if e3 & PTE_PRESENT == 0 {
-            return None;
-        }
-        if e3 & PTE_PS != 0 {
-            let base = e3 & PTE_ADDR_MASK & !(0x4000_0000u64 - 1);
-            let off = vaddr & (0x4000_0000u64 - 1);
-            return Some(MappingInfo {
-                paddr: base + off,
-                flags: e3 & !PTE_ADDR_MASK,
-                huge: true,
-            });
-        }
-        let pd = table_ptr(e3);
-        let e2 = read_entry(pd, pd_index(vaddr));
-        if e2 & PTE_PRESENT == 0 {
-            return None;
-        }
-        if e2 & PTE_PS != 0 {
-            let base = e2 & PTE_ADDR_MASK & !(HUGE_SIZE - 1);
-            let off = vaddr & (HUGE_SIZE - 1);
-            return Some(MappingInfo {
-                paddr: base + off,
-                flags: e2 & !PTE_ADDR_MASK,
-                huge: true,
-            });
-        }
-        let pt = table_ptr(e2);
-        let e1 = read_entry(pt, pt_index(vaddr));
-        if e1 & PTE_PRESENT == 0 {
-            return None;
-        }
-        Some(MappingInfo {
-            paddr: (e1 & PTE_ADDR_MASK) + (vaddr & (PAGE_SIZE - 1)),
-            flags: e1 & !PTE_ADDR_MASK,
-            huge: false,
-        })
+    if !canonical_ok(vaddr) {
+        return None;
     }
+    let mut table = table_ptr(root);
+    let mut allowed = PTE_USER | PTE_WRITABLE;
+    let mut nx = 0;
+    for shift in [39, 30, 21, 12] {
+        let index = ((vaddr >> shift) & 511) as usize;
+        // SAFETY: root and every present table are live and direct-mapped.
+        let entry = unsafe { read_entry(table, index) };
+        if entry & PTE_PRESENT == 0 {
+            return None;
+        }
+        allowed &= entry;
+        nx |= entry & PTE_NX;
+        if shift == 12 || (shift != 39 && entry & PTE_PS != 0) {
+            let offset = (1u64 << shift) - 1;
+            let address_mask = PTE_ADDR_MASK & !offset;
+            return Some(MappingInfo {
+                paddr: (entry & address_mask) | (vaddr & offset),
+                flags: (entry & !(address_mask | PTE_USER | PTE_WRITABLE)) | allowed | nx,
+                huge: shift != 12,
+            });
+        }
+        table = table_ptr(entry);
+    }
+    None
 }
+
+pub mod user;
 
 // ---------------------------------------------------------------------------
 // Protection self-test

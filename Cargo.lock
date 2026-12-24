@@ -84,6 +84,7 @@ dependencies = [
  "boot-abi",
  "snake-demo",
  "snake-logic",
+ "snake-user-abi",
 ]
 
 [[package]]

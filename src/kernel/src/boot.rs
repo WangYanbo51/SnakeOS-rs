@@ -187,6 +187,7 @@ impl BootContext {
         // vmem aliases, PAT attributes, RO/NX checks, SMEP/SMAP probes and a
         // 2 MiB split/merge round trip (only with `selftest`).
         selftest!(vmem::selftest(&mut phys, paging.root));
+        selftest!(paging::user::selftest(&mut phys, paging.root));
         let feat = cpu::features();
         report!("cpu.pat", "{}", u8::from(feat.pat_enabled));
         report!("cpu.pcid", "{}", u8::from(feat.pcid_enabled));

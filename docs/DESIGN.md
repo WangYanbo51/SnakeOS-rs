@@ -380,8 +380,8 @@
 - **边界**：`mm` / `arch::paging` → 进程地址空间
 - **承诺**：每进程独立 PML4；用户态只映射 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`，PML4[0]），内核映射位于高半区（PML4[256..]），用户映射要求页表各级均允许用户访问，内核映射保持 Supervisor。用户映射不得暴露内核私有页、页表页或未经授权的设备内存；用户地址访问必须经 `copy_from_user`/`copy_to_user` 逐页校验（区间在用户范围、VMA 权限与访问方向一致，按需物化或处理 COW 后校验各级有效用户权限），并配合 SMEP/SMAP（`stac`/`clac`）；地址空间切换写 CR3 并刷新 TLB（PCID 不跨地址空间复用）；交付给用户的物理页必须清零或含初始文件内容（BSS、`brk`/`mmap` 按需分页缺页分配的零页、用户栈、COW 复制页），不得泄漏旧物理页内容（见 C-MEM-3）；`brk`/`mmap` 匿名区间建立 VMA 时不预分配物理页，首次合法访问（含内核用户复制）时才按需分配并清零（见 C-SYS-1.5）。
 - **失败语义**：非法用户指针遵循短传输或 `EFAULT` 规则，不 panic、不泄漏内核数据。建立或修改 VMA 提交前的元数据分配失败返回 `ENOMEM`；已建立合法 VMA 的按需物化或 COW 因内存耗尽失败，则终止当前用户进程（`faulted(14)`）而非返回 syscall 错误或触发内核 `fatal`。
-- **强制**：`snake-user-abi::layout` 编译期断言与宿主单测；阶段 7a 的 `paging`/`vmm` selftest（用户页与内核页隔离、`copy_from_user` 边界、新映射用户页清零）；7a 起启用 SMEP/SMAP。
-- **状态**：未强制（阶段 7a 实现）。
+- **强制**：`snake-user-abi::layout` 编译期断言与宿主单测；`paging::user::selftest`（`vmem.user_roots`）与后续阶段 7a 的 `vmm` selftest（用户页与内核页隔离、`copy_from_user` 边界、新映射用户页清零）；7a 起启用 SMEP/SMAP。
+- **状态**：部分强制。7a.1 通过 Ring 0 切换独立 CR3 验证同址隔离、上级权限、只读保护和页表回收。`UserRoot` 只拥有低半区页表，调用者负责数据页。高半区借用创建时已有的子树，并在根项屏蔽用户权限。新建高半区根项同步、VMA、用户复制与 Ring 3 访问测试仍待完成。
 
 #### C-PROC-1 进程与地址空间生命周期
 
@@ -413,8 +413,8 @@
 - **边界**：`snake-user-abi` ↔ 内核/用户程序
 - **承诺**：系统调用号、errno、结构体布局、标志位、地址空间常量、ELF ABI note 常量与退出状态编码与键盘 `KEY_*` 码表以 `snake-user-abi` 为唯一来源（内核 `input::Key` 为 `#[repr(u8)]`，显式判别值逐一等于 HID usage `KEY_*`，新增 `key_hid_usage()` 导出）（内核与用户库共同依赖，不各写一份；内核侧禁止重复定义 `SYS_*`/errno 数字）；破坏性变更（改号、改 errno 值、改结构布局、改标志位或地址空间常量）必须 bump `USER_ABI_VERSION` 并重建全部用户二进制；纯新增错误码或新增 syscall 不算破坏，但须同步登记到 `snake-user-abi` 与 `docs/abi/`。
 - **失败语义**：无（编码冻结；违反即回归失败）。
-- **强制**：`snake-user-abi` 宿主单测（字面值/结构布局/稳定性冻结、`errno::ALL` 覆盖）；`scripts/check_abi_docs.py`（`docs/abi/` 常量表、syscall 总表、逐条契约与结构体布局对 crate 互查，并交叉核对 `KEY_*` 与内核 `input::Key` 判别值；`--selftest` 6 个负向自测）；`scripts/check_fixtures.py`（`USER_ABI_VERSION`/`ABI_NOTE_*`/`MAX_USER_IMAGE`/`MAX_USER_VM_PAGES` 与 `mkuser.py`/`user.ld` 一致；`--selftest` 负向自测）；阶段 7a 的 `snake-kernel` 依赖与“内核禁止重复定义 `SYS_*`/errno”守卫。
-- **状态**：部分强制（crate/文档/夹具守卫已落地；内核依赖与重复定义守卫在阶段 7a）。
+- **强制**：`snake-user-abi` 宿主单测（字面值/结构布局/稳定性冻结、`errno::ALL` 覆盖）；`scripts/check_abi_docs.py`（`docs/abi/` 常量表、syscall 总表、逐条契约与结构体布局对 crate 互查，并交叉核对 `KEY_*` 与内核 `input::Key` 判别值；`--selftest` 9 个负向自测）；`scripts/check_fixtures.py`（`USER_ABI_VERSION`/`ABI_NOTE_*`/`MAX_USER_IMAGE`/`MAX_USER_VM_PAGES` 与 `mkuser.py`/`user.ld` 一致；`--selftest` 负向自测）；阶段 7a 的 `snake-kernel` 依赖与“内核禁止重复定义 `SYS_*`/errno”守卫。
+- **状态**：已强制（内核依赖共享 ABI。`check_layers.py` 检查内核源码中直接声明的同名 `const` 和 `static`，不分析宏展开或匿名数值）。
 
 **C-SYS-1.2 调用约定与入口**
 - **边界**：`SYSCALL`/`SYSRET` 入口 ↔ 分发器 ↔ 用户程序
@@ -513,7 +513,7 @@
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | `IrqLock<Option<PhysAllocator>>` + `try_lock` + 锁顺序 `HEAP → PHYS` + `heap::selftest` | 已强制 | — |
 | C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed`（堆/后缓冲）+ `alloc_stack` 清零 | 已强制 | — |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest（含冲突回滚、地址范围） | 已强制 | — |
-| C-MEM-5 | 用户/内核地址空间隔离 | `snake-user-abi::layout` 断言 + 阶段 7a `vmm` selftest（含交付页清零与按需分页物化清零）+ SMEP/SMAP | 未强制 | 阶段 7a |
+| C-MEM-5 | 用户/内核地址空间隔离 | `vmem.user_roots` + `snake-user-abi::layout` | 部分强制 | 7a.2–7a.4 物化、用户复制及 Ring 3 |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install(gfx, init)`/`with_gfx` + `console::attach(g)` + `GfxProxy` | 已强制 | — |
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
@@ -539,7 +539,7 @@
 | C-PROC-1.1 | 进程模型与调度 | 阶段 7b `process` selftest（进程槽/PID/页账目回零、抢占与睡眠）+ `proc.*` 报告键 | 未强制 | 阶段 7b |
 | C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | 阶段 7b `process` selftest（状态编码往返、孤儿重挂、`kill` 唤醒）+ `snake-user-abi::status` 单测 + `docs/abi/` 守卫 + `proc.*` 报告键 | 未强制 | 阶段 7b |
 | C-PROC-2 | 进程崩溃隔离 | 阶段 7b 异常注入链路 + `proc.fault` 报告键 | 未强制 | 阶段 7b |
-| C-SYS-1.1 | ABI 单一来源与编码冻结 | `snake-user-abi` 宿主单测（字面值/布局/稳定性/`ALL` 覆盖）+ `check_abi_docs.py`（常量/总表/逐条契约/布局互查 + `KEY_*`↔`input::Key` 交叉核对 + 6 项自测）+ `check_fixtures.py`（ABI note/配额常量与 `mkuser.py` 比对 + 17 项用户夹具）+ 阶段 7a 内核依赖与重复定义守卫 | 部分强制 | 阶段 7a（内核依赖与重复定义守卫） |
+| C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 | — |
 | C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7c 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 | 阶段 7c |
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | VMA 与 COW 用户复制、`layout` 冻结断言 + 阶段 7a `vmm` selftest + 阶段 7c 分发器 selftest | 未强制 | 阶段 7a/7c |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7c/7e 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 | 阶段 7c/7e |
@@ -595,6 +595,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.26（2026-12-24）**：7a.1 实施独立低半区页表、逐级权限查询、ABI 直接依赖与重复定义检查，更新 C-MEM-5、C-SYS-1.1。
 - **v0.2.25（2026-12-24）**：7.1.8 修订 C-MEM-5、C-SYS-1.1 至 1.6，统一用户复制和按需分页、权限、短传输与偏移溢出规则。宿主规则与内核实施状态分开记录。
 - **v0.2.24（2026-12-24）**：更新 C-IN-1 的输入仲裁和设备边界、C-CONC-1 的锁与守卫约束、C-MEM-4 的新映射失败语义。线程子模块拆分保持调度策略不变。
 - **v0.2.23（2026-12-24）**：阶段 7.1.2 结构复审收口批次 C（`docs/REVIEW-2026-12-24.md` S-3、S-4、S-1、S-6）：**S-3 块设备中立层与驱动生命周期**——`fs/block.rs` 提升为顶层 `block.rs`（只依赖 `task`/`error`），`fs` 依赖 `block`，`drivers` 删除 `fs` 依赖与 `check_layers.py` 的 `drivers → fs::block` 特例；`Driver` 描述符新增 `start_phase`/`start_thread`/`poll`（`START_PHASE_NONE`/`START_PHASE_STORAGE`/`START_PHASE_INPUT`），`drivers::init` 按 phase 稳定排序调用回调、`drivers::poll` 汇总轮询、新增 `drivers_snapshot()`，NVMe/AHCI/xHCI/edu 改为描述符声明，删除 `drivers/mod.rs` 手写名单与 `xhci::init` 重导出；**S-4 VFS 运行时与分区缓存**——`runtime` 的 `stat`/`list_dir`/`remove` 去掉 `selftest` 门控并新增 `mkdir`（生产构建无调用者处以局部 `#[allow(dead_code)]` 注明供 7c/7e），`FsInfo` 新增 `device_id` 且 `free_clusters: Option<u32>`（不再 `unwrap_or(0)`），`selftest_api` 增加 `mkdir("/APIDIR")` 与目录元数据校验；`partition::PROBED` 改为 `Mutex<Vec<(block::DeviceId, Option<PartitionTable>)>>`、`cached_table(DeviceId)` 精确匹配，`runtime::find_and_mount` 按设备 id 取回；**S-1 启动编排上下文**——`kernel.rs` 更名 `boot.rs`，`Kernel` → `BootContext`（模块文档明确子系统单例是单核架构的正式状态所有权、上下文只负责启动顺序与快照），删除 `drivers_register_all`/`drivers_selftest`/`drivers_init` 纯转发包装与 `wait_for_demo`，启动控制台事件循环移入 `ui::console::run_boot_screen_until_enter`；**S-6 demo 适配层与 UI 依赖面**——`ui/demo_host.rs` 提升为顶层 `host.rs`，`StorageHost` 收敛为裸字节块 I/O（`read_file`/`write_file`/`storage_writable`）与报告钩子（`on_session`/`on_high_score`），存档路径/文本格式/解析格式化移回 `snake-demo`（`HISCORE_PATH`/`BOOTLOG_PATH`/`parse_first_u32`/`format_counter`），状态栏块设备改取 `runtime::info().device_id`；`ui` 依赖白名单收窄为 `{arch, diag, drivers, error, input, log, mm, task}`（去掉 `fs`），`console::attach(g)` 显式接收渲染目标，`ui::gfx::install(gfx, init)` 单所有者安装并回调初始化 console；`check_layers.py` 模块表/白名单同步（69 文件/16 模块/57 边）；同步 §5.2/§5.3/§5.4/§5.5/§6/§7。

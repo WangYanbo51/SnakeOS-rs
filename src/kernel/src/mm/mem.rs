@@ -343,7 +343,6 @@ impl crate::arch::paging::PageAlloc for PhysAllocator {
         PhysAllocator::allocate_aligned(self, pages, align)
     }
 
-    #[cfg(feature = "selftest")]
     fn deallocate(&mut self, addr: u64, pages: usize) -> bool {
         PhysAllocator::deallocate(self, addr, pages)
     }
