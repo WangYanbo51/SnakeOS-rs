@@ -371,7 +371,7 @@
 
 ### 5.7 进程、用户态与系统调用
 
-> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.1 按 `docs/ABI-REVIEW.md` 补齐契约语义（初始栈布局、退出状态编码、路径/短读写/嵌套指针规则、ramfs 上限与只读策略范围），实现随 7a–7g 落地；在此之前状态为“未强制”（C-SYS-1/C-SYS-2 为“部分强制”）。
+> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.1 按 `docs/ABI-REVIEW.md` 补齐契约语义（初始栈布局、退出状态编码、路径/短读写/嵌套指针规则、ramfs 上限与只读策略范围），实现随 7a–7g 落地；在此之前状态为“未强制”（C-SYS-1/C-SYS-2/C-USER-1 为“部分强制”）。
 
 #### C-MEM-5 用户/内核地址空间隔离
 
@@ -419,7 +419,7 @@
 - **承诺**：用户程序为静态非 PIE 的 ELF64 `ET_EXEC`，入口与段 VMA 落在 `[USER_BASE, USER_BRK_LIMIT)`（`0x40_0000..0x1000_0000`）；加载器校验 ELF 头/程序头/段范围（拒绝内核地址、W+X 段、页合并后 W+X 的段、越界或重叠、触及栈 guard 的段），按 `PT_LOAD` 的 `PF_W` 映射（可写段不置 `PF_X`，W^X），BSS（`p_memsz > p_filesz`）清零；用户栈 `[USER_STACK_BASE, USER_STACK_TOP)` 64 KiB + 下方 4 KiB guard 页不映射，初始 RSP 16 字节对齐并指向 `argc/argv/envp/auxv` 布局（`[rsp]=argc`、`argv[0..argc]`、`NULL` 由内核写入、`envp[0]=NULL`、auxv 对 `(AT_PAGESZ, PAGE_SIZE)`、`(AT_ENTRY, entry)`、`(AT_ABI_VERSION, USER_ABI_VERSION)`（即键 `0x534E_0001`、值 `1`）、`(AT_NULL, 0)`，详见 `snake-user-abi::layout` 模块文档）；磁盘上用户程序约定为 `/BIN/*.ELF`（FAT32 8.3 短名，如 `HELLO.ELF`）；构建侧由 `tools/mkuser.py` 的 `validate_user_elf()` 对占位与构建产物执行同一窗口/对齐/非 W+X/页不重叠校验。
 - **失败语义**：格式错误或不支持（非 `ET_EXEC`、非 x86-64、段越界、W^X 冲突、重叠、触及 guard）返回 `ENOEXEC`/`EINVAL`，不留下半建成的地址空间。
 - **强制**：`snake-logic::elf` 宿主测试；`scripts/check_fixtures.py` 核对 `layout.rs`/`mkuser.py`/`user.ld` 的窗口与栈常量并校验占位 ELF；阶段 7d 加载器 selftest（坏 ELF 拒绝、W^X、BSS 清零、栈布局）；`user.*` 报告键。
-- **状态**：未强制（阶段 7d 实现）。
+- **状态**：部分强制（构建侧常量与占位/产物 ELF 校验已落地，内核加载器在阶段 7d 实现）。
 
 #### C-IO-1 用户态 I/O 与设备访问
 
@@ -516,6 +516,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.16（2026-12-24）**：文档一致性修正（不改任何契约承诺与冻结值）：`C-USER-1` 正文状态由“未强制”改为“部分强制”，与 §6 状态表及 §5.7 引言（`snake-logic::elf` 单测 + `check_fixtures.py` 常量/占位 ELF 校验已落地，加载器在 7d）对齐；`ROADMAP.md` 头部补 7.0.2 并改日期为 2026-12-24，`README.md` 阶段 7 进度补 7.0.2，`docs/ABI-REVIEW.md` 处理状态与 `docs/HISTORY.md` 7.0.1 条目日期按实际提交时间（2026-12-24）修正；`snake-user-libc` 补重导出 `status`（用户程序侧取退出状态编码不再绕 `abi`）。
 - **v0.2.15（2026-12-24）**：7.0.1 后的“去矛盾”修订（不改任何冻结数值，只改 ABI 注释与 §5.7 表述）：`MAX_ARGS` 明确为含内核写入的结尾 NULL 槽，故 `argc < MAX_ARGS`（`argc >= MAX_ARGS` → `E2BIG`）；`/dev/console` 读统一为**阻塞**直到至少 1 字节可用后返回可用字节（原始字节、无行规程/无回显，行编辑由 `sh` 处理），无 `O_NONBLOCK`、阻塞调用不返回 `EAGAIN`；删除“栈增长”合法 VMA 说法（用户栈固定 64 KiB + 4 KiB guard，不可增长）；`SYS_BRK` 明确 `addr == 0` 仅查询、其余越界 `-EINVAL`、`-ENOMEM` 保持原值；ramfs 文件数超限统一为 `ENOSPC`（`EFBIG` 仅单文件），`ENFILE`/`EAGAIN` 标为保留；`SYS_OPEN` 打开目录改用已冻结的 `EISDIR`；`SYS_MMAP` 明确 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一及 `fork` 后共享语义（`C-PROC-1` 同步）；`SYS_WAIT`/`SYS_KILL` 补边界（`pid == 0`/`< -1` → `EINVAL`，`kill(1)` → `EPERM`，僵尸空操作，`kill(self)` 允许）；`AT_ABI_VERSION` 明确是 auxv 键 `0x534E_0001`、其值为 `USER_ABI_VERSION`（1）；管道阻塞写允许短写（≥1 字节可写即返回）；`SYS_DUP2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 在 RTC 不可用时返回 `-ENOSYS`。
 - **v0.2.14（2026-12-23）**：阶段 7.0.1 契约补齐（按 `docs/ABI-REVIEW.md`）：`snake-user-abi` 补齐为五模块（新增 `status` 退出状态编码、syscall 19–25 `TIME_MS`/`DUP2`/`LSEEK`/`FSYNC`/`UNLINK`/`MKDIR`/`FSTAT`、errno `ESRCH`/`E2BIG`/`ENOEXEC`/`ENOTTY`/`EFBIG`/`ESPIPE`/`EROFS`/`ENOTSUP`、`O_CLOEXEC`/`SEEK_*`/`CLOCK_*`/`MODE_*`/`EV_*`/`BTN_*`/`REL_*`/`ABS_*`/`SRC_*`、`InputEvent`、`MAX_PATH`=1024、`MAX_ARG_BYTES`、`RAMFS_*`、初始栈 auxv `AT_*`），所有字面值与结构偏移由宿主单测冻结（`snake-user-abi` 20 项、`snake-logic` 32 项）；`tools/mkuser.py` 新增 `validate_user_elf()` 校验占位与构建产物，`scripts/check_fixtures.py` 扩展为 10 项用户夹具检查（`layout.rs`/`mkuser.py`/`user.ld` 常量一致、占位 ELF 通过校验）；§5.7 各契约补齐语义（新映射用户页清零、PID 单调递增/孤儿重挂/PID 1 退出停机、`proc.fault` 报告键、调用约定与嵌套指针/路径/短读写规则、`[USER_BASE, USER_BRK_LIMIT)` 窗口与初始栈布局、只读仅限 FAT32/ramfs 上限与 `EROFS`/`EFBIG`/`ENOTTY`、单参 `kill(pid)`/`-ESRCH`、无 `getdents`），§6/§7 同步；`d664097` 先定 ramfs `/tmp` 布局与持久化回落。
 - **v0.2.13（2026-12-23）**：阶段 7.0 启动：新增共享 ABI crate `src/user-abi`（`snake-user-abi`，`#![forbid(unsafe_code)]`，`layout`/`syscall`/`errno`/`types` 四模块，编译期断言 + 宿主单测，`cargo test -p snake-user-abi` 接入 `check.ps1`，clippy/`rustfmt --check` 门禁同步，`cafed7e`）；G1 修订为内核 ring 0 + 用户 ring 3（阶段 7 起），§4 反目标行同步；新增 §5.7 契约 C-MEM-5/C-PROC-1/C-PROC-2/C-SYS-1/C-SYS-2/C-USER-1/C-IO-1/C-IPC-1（C-SYS-1/2 部分强制，其余未强制）；C-TEST-1 补充阶段 7 报告键前缀约定（`user.*`/`proc.*`/`syscall.*`/`sh.*`）；C-TEST-5 纳入 `snake-user-abi`；§6/§7 同步（KPTI 不做、仅非 PIE ET_EXEC、信号简化）。

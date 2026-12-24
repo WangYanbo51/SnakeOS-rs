@@ -7,4 +7,4 @@
 #![no_std]
 
 pub use snake_user_abi as abi;
-pub use snake_user_abi::{errno, layout, syscall, types, Errno};
+pub use snake_user_abi::{errno, layout, status, syscall, types, Errno};
