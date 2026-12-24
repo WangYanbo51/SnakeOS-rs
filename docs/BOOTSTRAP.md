@@ -12,12 +12,11 @@
 | B4 操作系统自举 | B3，裸机和 UEFI 目标支持，原生镜像工具 | 在系统 A 编译内核、用户程序、BIOS 与 UEFI 加载器并生成独立镜像 B。从 B 启动后再重建 C，记录源码提交、工具链、依赖校验值和启动回归结果。 |
 | B5 编译器自举 | B4，Rust 源码与固定种子，构建系统和代码生成后端依赖 | 在 SnakeOS 内用 stage0 重建 stage1，再用 stage1 重建 stage2。以 stage2 编译测试程序并跑编译器测试，单独记录可复现性差异。 |
 
-## 现在应保留的边界
+## 前置条件
 
-- 内核继续使用 `x86_64-unknown-none`。用户程序当前也以该目标配合专用链接脚本构建。新增 SnakeOS 用户目标时分别验证入口栈、链接、ABI note 和运行库。内核 ABI 与用户态 libc 分层。
-- ABI v1 的 64 KiB 栈、16 MiB 文件段配额、2048 页映像配额、32 个 FD 和固定地址窗口用于早期验证。B2 前测量工具链需求，变更冻结常量时升级 ABI 并重建用户程序。
-- FAT32 保留给引导和交换。B2 前通过 VFS 接入支持长文件名、目录遍历、工作目录、原子重命名、链接和文件锁的开发卷，优先评估 ext2。补齐文件映射、TLS、线程等待、环境变量与随机源。
-- B3 前区分 build、host、target。先在外部构建编译器，验证本地链接、动态库或等价的过程宏加载方案。依赖以锁文件和本地 vendor 目录固定，SMP 属于性能改进。
-- B4 前将 PowerShell、Python 中构建与打包必需的步骤移植为原生工具或提供可运行的解释器。QEMU 可留在外部独立验收，不能由宿主代编译产物。
+- **B1**　内核继续使用 `x86_64-unknown-none`。用户目标单独验证链接脚本、入口栈、ABI note 和运行库。
+- **B2**　测量[现有配额](abi/arch/x86_64.md)能否容纳工具链。扩大冻结常量须升级 ABI。保留 FAT32，引入长文件名开发卷、文件映射、TLS 和线程同步。
+- **B3**　区分 build、host、target。验证本地链接和过程宏加载，锁定依赖并准备 vendor 目录。SMP 用于提升性能。
+- **B4**　移植构建、打包脚本或提供原生解释器。允许外部 QEMU 验收，编译和生成镜像须在 SnakeOS 内完成。
 
 参考 [Rust 新目标移植指南](https://rustc-dev-guide.rust-lang.org/building/new-target.html) 与 [编译器自举流程](https://rustc-dev-guide.rust-lang.org/building/bootstrapping/what-bootstrapping-does.html)。

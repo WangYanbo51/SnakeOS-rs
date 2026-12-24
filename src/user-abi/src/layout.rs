@@ -21,8 +21,8 @@
 //! 0x0000_0000_8000_0000  USER_LIMIT         end of user space (2 GiB)
 //! ```
 //!
-//! Nothing here is a mapping by itself: `7a` builds `AddressSpace` on top of
-//! these constants, and the ELF loader (`7d`) rejects images that would leave
+//! Nothing here is a mapping by itself: the kernel builds `AddressSpace` on top of
+//! these constants, and the ELF loader (stage 8) rejects images that would leave
 //! the `[USER_BASE, USER_BRK_LIMIT)` window (after merging segment
 //! permissions page by page, no user page may be writable and executable at
 //! the same time).
@@ -161,7 +161,7 @@ pub const MAX_USER_IMAGE: u64 = 16 * 1024 * 1024;
 pub const MAX_USER_VM_PAGES: u64 = 2048;
 
 // ---------------------------------------------------------------------------
-// ramfs (/tmp) limits — enforced by the kernel ramfs backend (stage 7e)
+// ramfs (/tmp) limits — enforced by the kernel ramfs backend (stage 9)
 // ---------------------------------------------------------------------------
 
 /// Total data bytes all ramfs files may hold (2 MiB).

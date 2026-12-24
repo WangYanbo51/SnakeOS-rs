@@ -1,15 +1,13 @@
 # 跨边界结构体、常量与错误码（`snake-user-abi::types` / `errno` / `status`）
 
-> 权威定义在 `src/user-abi/src/types/`、`errno.rs` 和 `status.rs`；本文件是审计视图。`scripts/check_abi_docs.py` 核对：
-> 每个结构体的总大小/对齐/字段偏移与 `types/` 和 `types.rs` 的 `size_of`/`align_of`/`offset_of!` 断言一致；每个常量的数值与 crate 常量一致；errno 表覆盖 `errno::ALL` 的全部条目。
-> 所有结构体都是 `#[repr(C)]`、只含定宽整数；当前没有隐式 padding（字段偏移连续，偏移 + 大小之和等于结构体大小）。
+所有结构体使用 `#[repr(C)]` 和定宽整数。大小、对齐和偏移均以字节计，定义见 [snake-user-abi](../../src/user-abi/src)。
 
 ## 结构体布局
 
 ### `Stat`
 
 - 大小: 24 B，对齐: 8
-- 由 `SYS_STAT` / `SYS_FSTAT` 由内核写出。
+- 由内核通过 `SYS_STAT` / `SYS_FSTAT` 写出。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -412,7 +410,7 @@ struct snake_input_event {
 
 ## padding 与写出规则
 
-- 当前所有跨边界结构体都没有隐式 padding（偏移表连续，字段大小之和等于总大小），因此不存在“未初始化字节被拷给用户态”的窗口；`check_abi_docs.py` 要求每个 `pub struct` 都有 `align_of!` 断言、`offset_of!` 覆盖全部字段，并与偏移表逐项核对，保证这一点持续成立（`PipeFds` 是类型别名，仅核对大小与字段连续性）。
-- `Stat`/`TtySize`/`PipeFds`/`InputEvent` 是内核写出（`SYS_STAT`/`SYS_FSTAT` 写 `Stat`、`SYS_IOCTL` 写 `TtySize`、`SYS_PIPE` 写 `PipeFds`、`/dev/input` 读写出 `InputEvent`）：内核整体写入全部字节，不读取调用方旧内容。
-- `PollFd` 是唯一的**用户传入**结构体：调用方填 `fd`/`events`，内核先整体拷入内核缓冲、只读取这两个字段，等待结束后只把 `revents`（2 B）写回用户；不读取用户未初始化的 `revents`，也不回写 `fd`/`events`。
-- 若未来引入带 padding 的结构体：内核写出前必须整体清零再填字段，用户传入结构体的 padding 不得被读取，padding 永不具有语义。
+- 当前布局无隐式 padding。守卫核对大小、对齐和各字段偏移，`PipeFds` 为别名，仅核对大小和字段连续性。
+- `Stat`、`TtySize`、`PipeFds`、`InputEvent` 由内核完整写出，不读取旧内容。
+- `PollFd` 拷入后只解析 `fd` 和 `events`，等待结束仅写回 2 字节 `revents`。
+- 将来若引入 padding，输出前整体清零再填字段，输入时忽略填充字节。

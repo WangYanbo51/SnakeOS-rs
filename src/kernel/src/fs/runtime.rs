@@ -399,13 +399,13 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
 
 /// Metadata of `path`. Compiled in every build; the future syscall layer is
 /// the production consumer of the full VFS operation set.
-#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
+#[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
 }
 
 /// List a directory, appending entries to `out`. Compiled in every build.
-#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
+#[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     with_mounted(|m| {
         let entries = m.table.readdir(path)?;
@@ -416,7 +416,7 @@ pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
 }
 
 /// Create a directory and flush the volume. Rejected on read-only builds.
-#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
+#[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn mkdir(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
         return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
@@ -428,7 +428,7 @@ pub fn mkdir(path: &str) -> Result<()> {
 }
 
 /// Remove a regular file and flush the volume. Rejected on read-only builds.
-#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
+#[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn remove(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
         return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));

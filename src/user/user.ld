@@ -2,7 +2,7 @@
  *
  * Static non-PIE ELF64 ET_EXEC loaded at USER_BASE (0x40_0000, see
  * src/user-abi/src/layout.rs). Code/rodata are one R-X PT_LOAD segment and
- * data/bss a separate RW- segment (W^X: never W+X; the loader in stage 7d
+ * data/bss a separate RW- segment (W^X: never W+X; the loader in stage 8
  * rejects writable+executable segments). Entry point e_entry is entered with
  * rsp % 16 == 0 and must point to an assembly _start trampoline (see
  * snake_user_libc::entry!) rather than a plain Rust function body.

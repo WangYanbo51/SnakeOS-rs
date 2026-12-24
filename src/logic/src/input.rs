@@ -274,7 +274,7 @@ pub enum Key {
 /// and the matching `KEY_*` constant in `snake-user-abi` (checked by
 /// `scripts/check_abi_docs.py`).
 // Canonical bridge to the user ABI `EV_KEY.code` (`KEY_*`) values; consumed
-// by the `/dev/input` syscall path in stage 7e.
+// by the `/dev/input` syscall path in stage 9.
 #[allow(dead_code)]
 pub const fn key_hid_usage(key: Key) -> u8 {
     key as u8

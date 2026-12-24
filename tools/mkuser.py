@@ -20,7 +20,7 @@ Stage 7.0 skeleton. Two responsibilities:
   ``MAX_USER_IMAGE`` and page-rounded ``p_memsz`` sum within ``MAX_USER_VM_PAGES``,
   plus exactly one ``PT_NOTE`` SnakeOS ABI note
   (name ``"SnakeOS\\0"``, type ``ABI_NOTE_TYPE``, descriptor
-  ``USER_ABI_VERSION``). Stage 7d replaces the placeholder with these real
+  ``USER_ABI_VERSION``). Stage 8 replaces the placeholder with these real
   programs as the default disk contents.
 
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
@@ -58,7 +58,7 @@ PLACEHOLDER_NAME = "HELLO.ELF"
 BIN_DIR_NAME = "BIN"
 
 # x86-64 `jmp .` (EB FE): the placeholder parks the CPU in user mode until the
-# loader/syscall layers exist (stage 7c/7d).
+# loader/syscall layers exist (stages 7–8).
 STUB_CODE = b"\xEB\xFE"
 
 # (package, cargo output binary, staged /BIN name) for --build.

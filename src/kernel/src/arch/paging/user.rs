@@ -46,7 +46,7 @@ fn permissions(prot: u32) -> Result<MapFlags> {
 #[must_use = "destroy an inactive root before releasing its frames"]
 pub struct UserRoot(u64);
 
-// Process ownership and scheduling arrive in 7b. Exercised at boot by selftest.
+// Process ownership and scheduling arrive in stage 8. Exercised at boot by selftest.
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 impl UserRoot {
     pub fn new(phys: &mut dyn PageAlloc) -> Result<Self> {

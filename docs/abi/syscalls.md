@@ -111,7 +111,6 @@
 - **Returns**：0。定时器同样会抢占 ring 3，因此该调用只是 hint，不保证切换。
 - **Errors**：无。
 - **Stability**：testing。
-- **Users**：`src/user/libc`（忙等/协作让出，8.7 起）。
 
 ### 2. `SYS_EXIT` — exit
 
@@ -120,7 +119,6 @@
 - **Returns**：永不返回。`wait` 得到的状态为 `status::exited(code & 0xFF)`。
 - **Errors**：无。
 - **Stability**：testing。
-- **Users**：`src/user/libc`（`_start` 返回路径）、`init`、`sh`（8.7/9.9）。
 
 ### 3. `SYS_GETPID` — getpid
 
@@ -129,7 +127,6 @@
 - **Returns**：正整数 pid（单调递增、不复用）。
 - **Errors**：无。
 - **Stability**：testing。
-- **Users**：`sh`、`snake`（9–10）。
 
 ### 4. `SYS_SLEEP_MS` — sleep_ms
 
@@ -138,7 +135,6 @@
 - **Returns**：0。
 - **Errors**：`EINVAL`（负值或超过上限）。
 - **Stability**：testing。
-- **Users**：`snake`（帧节拍）、`sh`（9–10）。
 
 ### 5. `SYS_WRITE` — write
 
@@ -148,7 +144,6 @@
 - **Errors**：`EBADF`（fd 无效或不可写，如 `/dev/input` 不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_from_user`。
 - **Stability**：testing。
-- **Users**：`libc` 封装、`init`/`sh`（控制台）、`snake`（8.7–10）。
 
 ### 6. `SYS_READ` — read
 
@@ -158,7 +153,6 @@
 - **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：testing。
-- **Users**：`libc` 封装、`sh`（控制台读）、`snake`（`/dev/input`，10）。
 
 ### 7. `SYS_OPEN` — open
 
@@ -168,7 +162,6 @@
 - **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空/相对路径、嵌入 NUL、组件超 255 字节、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`（`/BIN/*.ELF`、文件重定向）、`snake`（`/SNAKE.HI` 迁移后路径，9–10）。
 
 ### 8. `SYS_CLOSE` — close
 
@@ -177,7 +170,6 @@
 - **Returns**：0。
 - **Errors**：`EBADF`。
 - **Stability**：testing。
-- **Users**：`libc`、`sh`、`snake`（8.7–10）。
 
 ### 9. `SYS_STAT` — stat
 
@@ -187,7 +179,6 @@
 - **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`。
 - **Safety**：`path` 用户读、`Stat` 内核写（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`、`snake`（9–10）。
 
 ### 10. `SYS_BRK` — brk
 
@@ -196,7 +187,6 @@
 - **Returns**：新的（或当前的）break（总是页对齐）；收缩立即从 VMA 与页表中解除并释放已物化的物理页；增长只扩展 VMA（新区间在页表中尚未 present，首次合法访问（含内核用户复制）按需分配并清零后映射）；初始 break 已等于 `USER_BRK_LIMIT` 时只能查询或保持原值。调用方在首次触碰某页前应确保 break 已覆盖该页，否则访问未映射 VMA 外的地址仍触发 `#PF` 并终止进程。
 - **Errors**：`EINVAL`（非零 `addr` 未页对齐或越界）、`ENOMEM`（仅当建立/扩展 VMA 或页表元数据本身分配失败时返回，此时 break 保持原值，不做部分扩展）。注意：物理页不在 `SYS_BRK` 阶段分配，因此物理内存耗尽**不会**通过 `SYS_BRK` 返回 `ENOMEM`，而是延后到首次按需物化失败时**终止当前进程**（写入退出状态 `status::faulted(14)`，`proc.fault = 14`）。
 - **Stability**：testing。
-- **Users**：`src/user/libc` 的堆分配器（8.7 起）。
 
 ### 11. `SYS_MMAP` — mmap
 
@@ -205,7 +195,6 @@
 - **Returns**：映射基址；无 `MAP_FIXED` 时忽略 `addr`，从 `[USER_MMAP_BASE, USER_MMAP_TOP)` 选空闲区间；有 `MAP_FIXED` 时要求页对齐且在窗口内，并替换所有被重叠的既有映射（可跨多个映射）；`len` 向上取整到页。**建立映射时不分配/清零物理页**：各页首次合法访问（含取指和用户复制）才按需物化并映射（`PROT_NONE` 页不 present 且拒绝访问，访问即异常终止）。`MAP_FIXED` 的原子性是**区间 VMA 替换原子化**：VMA 记录与区间合并/拆分先在内核元数据中备好并一次性提交（失败时原 VMA 完全不变），无需“先分配全部物理页”；`MAP_PRIVATE` 在 `fork` 后按页 COW（未物化的按需零页父子各自缺页），`MAP_SHARED` 匿名页由父子按共享对象与页偏移共同引用，即使 `fork` 时尚未物化，任一方首次创建的清零页也必须对另一方可见且一侧 `munmap` 不影响另一侧。合法 VMA 的按需物化或 COW 若因内存耗尽失败，内核**终止当前进程**（`status::faulted(14)`，`proc.fault = 14`），不进入内核 `fatal` panic。
 - **Errors**：`EINVAL`（`len == 0`、页对齐或所需地址运算溢出、flags/prot 组合非法、`MAP_FIXED` 未对齐或越界）、`ENOMEM`（`mmap` 窗口内无足够连续空闲 VMA 区间，或 VMA/页表元数据分配失败——此时原映射全部保持不变）。
 - **Stability**：testing。
-- **Users**：`libc` 分配器、`sh`（8.7/9.9）。
 
 ### 12. `SYS_MUNMAP` — munmap
 
@@ -214,7 +203,6 @@
 - **Returns**：0；未映射的页是空操作成功。
 - **Errors**：`EINVAL`（`len == 0`、计算溢出、`addr` 未对齐、不在窗口内，或向上取整后的 `addr + len` 越过 `USER_MMAP_TOP`）。
 - **Stability**：testing。
-- **Users**：`libc` 分配器（8.7 起）。
 
 ### 13. `SYS_FORK` — fork
 
@@ -223,7 +211,6 @@
 - **Returns**：父进程得到子 pid，子进程得到 0。
 - **Errors**：`ENOMEM`（进程槽、页表或内核栈不足；原进程保持可运行）。
 - **Stability**：testing。
-- **Users**：`sh`（执行外部命令，9.9）。
 
 ### 14. `SYS_EXEC` — exec
 
@@ -233,7 +220,6 @@
 - **Errors**：`EFAULT`（嵌套指针非法）、`EINVAL`（路径/参数非法）、`E2BIG`（`argc >= MAX_ARGS` 或 argv 字符串总字节含 NUL 超过 `MAX_ARG_BYTES`）、`ENOENT`（路径不存在）、`EISDIR`（路径是目录）、`ENOEXEC`（非 `ET_EXEC`、非 x86-64、段越界/W^X/重叠/触及栈 guard、缺少或错误的 ABI note、超出 `MAX_USER_IMAGE` 文件大小配额或 `MAX_USER_VM_PAGES` 页数配额等）、`ENOMEM`（地址空间/页表/栈等内核元数据分配失败）。
 - **Safety**：`path` 与 `argv` 为 untrusted 嵌套指针，逐级 `copy_from_user` 校验（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`（`/BIN/*.ELF`）、`init`（8.7/9.9）。
 
 ### 15. `SYS_WAIT` — wait
 
@@ -243,7 +229,6 @@
 - **Errors**：`ECHILD`（无子进程或正数 pid 不是直接子进程）、`EINVAL`（`pid == 0` 或 `< -1`）、`EFAULT`（`status` 指针非法；子进程保持僵尸）。
 - **Safety**：`status` 可为 NULL，非 NULL 时内核写 `i32`（见上表）。
 - **Stability**：testing。
-- **Users**：`init`（回收孤儿）、`sh`（前台命令回收，8.7/9.9）。
 
 ### 16. `SYS_KILL` — kill
 
@@ -252,7 +237,6 @@
 - **Returns**：0；目标以 `status::killed()` 状态退出；阻塞在可中断等待（`SYS_READ` 的 console/input/pipe、`SYS_WAIT`、`SYS_SLEEP_MS`、`SYS_POLL`）中的目标被立即唤醒并退出、不再返回用户态；处于不可中断内核路径的目标在下次返回用户态前终止；僵尸为空操作成功；`kill(getpid())` 允许并终止调用者。
 - **Errors**：`EINVAL`（`pid <= 0`）、`EPERM`（`pid == 1`，init 不可杀）、`ESRCH`（不存在或已回收）。
 - **Stability**：testing。
-- **Users**：`sh`（前台进程终止，9.9）。
 
 ### 17. `SYS_PIPE` — pipe
 
@@ -262,7 +246,6 @@
 - **Errors**：`EINVAL`（`flags` 含未知位；先于其他检查）、`EMFILE`（FD 表不足两个空位）、`ENOMEM`（环形缓冲分配失败）、`EFAULT`（指针非法，写出失败时回滚）。
 - **Safety**：输出数组由内核写出（见上表）；`flags` 仅做位检查；`flags` 校验先于指针写出。
 - **Stability**：testing。
-- **Users**：`sh`（管道，9.9）。
 
 ### 18. `SYS_IOCTL` — ioctl
 
@@ -272,7 +255,6 @@
 - **Errors**：`EBADF`、`EFAULT`（`arg` 非法）、`ENOTTY`（未知请求或非 TTY 描述符）。
 - **Safety**：`arg` 按 `request` 解释，内核按请求校验并写入 `TtySize`（见上表）。
 - **Stability**：testing。
-- **Users**：`snake`（控制台尺寸，10）。
 
 ### 19. `SYS_TIME_MS` — time_ms
 
@@ -281,7 +263,6 @@
 - **Returns**：`i64` 毫秒数。
 - **Errors**：`EINVAL`（未知 clock id）、`ENOSYS`（`CLOCK_REALTIME` 且 RTC 不可用——不返回 0 或纪元时间以免与真实时间混淆）。
 - **Stability**：testing。
-- **Users**：`snake`（帧计时）、`sh`（9–10）。
 
 ### 20. `SYS_DUP2` — dup2
 
@@ -290,7 +271,6 @@
 - **Returns**：`newfd`；若 `newfd` 已打开则先关闭；`newfd == oldfd` 为空操作成功；新描述符清 `O_CLOEXEC`（标志属描述符，不属打开文件）；与 `oldfd` 共享打开文件与偏移。
 - **Errors**：`EBADF`（`oldfd` 未打开或 `newfd` 越界）。
 - **Stability**：testing。
-- **Users**：`sh`（管道重定向到 0/1/2，9.9）。
 
 ### 21. `SYS_LSEEK` — lseek
 
@@ -299,7 +279,6 @@
 - **Returns**：新偏移（非负）；允许 seek 过文件末尾（随后读返回 0）；在越过 EOF 的偏移写入时，ramfs 与 FAT32 均把空洞补零（不产生稀疏文件），并受与普通写入相同的上限约束（单文件 `EFBIG`、ramfs 容量/条目 `ENOSPC`）。
 - **Errors**：`EBADF`、`EINVAL`（`whence` 非法或结果为负）、`ESPIPE`（管道、控制台等不可 seek 的 FD）、`EOVERFLOW`（数学结果超过 `i64::MAX`）。失败时共享偏移保持原值，见 `types::seek_position`。
 - **Stability**：testing。
-- **Users**：`sh`、`snake`（9–10）。
 
 ### 22. `SYS_FSYNC` — fsync
 
@@ -308,7 +287,6 @@
 - **Returns**：0；ramfs、`/dev/*` 与管道为空操作成功；FAT32 在 `disk-write` 构建刷设备，只读构建无脏页直接成功。
 - **Errors**：`EBADF`。
 - **Stability**：testing。
-- **Users**：`sh`（写文件后落盘）、`snake`（9–10）。
 
 ### 23. `SYS_UNLINK` — unlink
 
@@ -318,7 +296,6 @@
 - **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`、`EISDIR`（任何目录，空或非空）、`EROFS`。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`（`rm`）、`snake`（9–10）。
 
 ### 24. `SYS_MKDIR` — mkdir
 
@@ -328,7 +305,6 @@
 - **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`EEXIST`、`ENOENT`（父目录不存在）、`ENOTDIR`、`EROFS`。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`（`mkdir`）、`snake`（9–10）。
 
 ### 25. `SYS_FSTAT` — fstat
 
@@ -338,7 +314,6 @@
 - **Errors**：`EBADF`、`EFAULT`。
 - **Safety**：`Stat` 由内核整体写出（见上表）。
 - **Stability**：testing。
-- **Users**：`sh`、`snake`（9–10）。
 
 ### 26. `SYS_POLL` — poll
 
@@ -348,13 +323,11 @@
 - **Errors**：`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。
 - **Safety**：`fds` 数组先整体拷入内核缓冲，等待结束后只写回每项 `revents`（见上表）；`PollFd` 无 padding。
 - **Stability**：testing。
-- **Users**：`snake`（无输入时阻塞到下一帧或输入，10）、`sh`（控制台输入，9.9；子进程回收用阻塞 `SYS_WAIT`）。
 
 ### 27. `SYS_FCNTL` — fcntl
 
-- **What**：查询或修改已打开描述符的描述符标志（`F_GETFD`/`F_SETFD`）与打开文件状态标志（`F_GETFL`/`F_SETFL`）。阶段 7 只提供最小子集，不支持 POSIX 记录锁、信号通知或任意 `O_APPEND` 动态开关。
+- **What**：查询或修改已打开描述符的描述符标志（`F_GETFD`/`F_SETFD`）与打开文件状态标志（`F_GETFL`/`F_SETFL`）。ABI v1 只提供最小子集，不支持 POSIX 记录锁、信号通知或任意 `O_APPEND` 动态开关。
 - **Args**：`fd`（低 32 位按 `i32` 解释）、`cmd`（`u32` 取低 32 位，取 `F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`，数值见 `structs.md`）、`arg`（`u32` 取低 32 位，仅 `F_SETFD`/`F_SETFL` 使用；`F_GETFD`/`F_GETFL` 忽略）。
 - **Returns**：`F_GETFD` 返回描述符标志（当前仅 `O_CLOEXEC` 位有效，其余位为 0）；`F_SETFD` 仅取 `arg` 的 `O_CLOEXEC` 位写入描述符（其余位忽略），返回 0；`F_GETFL` 返回打开文件的访问模式（`O_RDONLY`/`O_WRONLY`/`O_RDWR`，可用 `O_ACCMODE` 掩码取出）与状态位（含 `O_APPEND`/`O_NONBLOCK` 等已设置状态位，不含 `O_CREATE`/`O_TRUNC`，也不含描述符标志 `O_CLOEXEC`）；`F_SETFL` 仅取 `arg` 的 `O_NONBLOCK` 位更新打开文件（其余 `arg` 位忽略，访问模式与 `O_APPEND` 不变），返回 0。`F_SETFL` 改的是底层打开文件，因此同一打开文件的其他 fd（如 `dup2`/`fork` 共享者）同步看到 `O_NONBLOCK` 变化；`F_SETFD` 只改当前进程的单个 FD 表项。
 - **Errors**：`EBADF`（`fd` 无效或未打开）、`EINVAL`（`cmd` 不在 `1..=4` 内）。
 - **Stability**：testing。
-- **Users**：`src/user/libc` 封装、`sh`/`snake`（运行时切换控制台/输入非阻塞或设置 `O_CLOEXEC`，8.7–10）。
