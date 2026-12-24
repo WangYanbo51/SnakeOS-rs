@@ -45,6 +45,15 @@ impl<T> ProcessTable<T> {
             .ok_or(ESRCH)
     }
 
+    /// Borrow execution resources only while the process is alive.
+    pub fn live_mut(&mut self, pid: i64) -> Result<&mut T, Errno> {
+        let index = self.live_index(pid)?;
+        let State::Live(resources) = &mut self.entries[index].state else {
+            unreachable!()
+        };
+        Ok(resources)
+    }
+
     /// Publish only after all child resources have been prepared.
     pub fn spawn(
         &mut self,
@@ -95,7 +104,7 @@ impl<T> ProcessTable<T> {
         &mut self,
         parent: i64,
         target: i64,
-        copyout: impl FnOnce(i32) -> Result<(), Errno>,
+        copyout: impl FnOnce(&mut T, i32) -> Result<(), Errno>,
     ) -> Result<Option<i64>, Errno> {
         if target == 0 || target < -1 {
             return Err(EINVAL);
@@ -107,7 +116,7 @@ impl<T> ProcessTable<T> {
                 continue;
             }
             if let State::Zombie(raw) = e.state {
-                copyout(raw)?;
+                copyout(self.live_mut(parent)?, raw)?;
                 return Ok(Some(self.entries.swap_remove(index).pid));
             }
             pending = true;
@@ -144,8 +153,25 @@ mod tests {
         }
         t.exit(2, status::killed()).unwrap();
         assert_eq!(t.spawn(1, || panic!()), Err(ENOMEM));
-        assert_eq!(t.try_wait(1, -1, |_| Ok(())), Ok(Some(2)));
+        assert_eq!(t.try_wait(1, -1, |_, _| Ok(())), Ok(Some(2)));
         assert_eq!(t.spawn(1, || Ok(())), Ok(MAX_PROCS as i64 + 1));
+    }
+
+    #[test]
+    fn wait_writes_to_parent_before_reaping() {
+        let mut t = ProcessTable::new(0).unwrap();
+        let pid = t.spawn(1, || Ok(7)).unwrap();
+        assert_eq!(*t.live_mut(pid).unwrap(), 7);
+        t.exit(pid, status::exited(12)).unwrap();
+        assert_eq!(t.live_mut(pid), Err(ESRCH));
+        assert_eq!(
+            t.try_wait(1, pid, |parent, raw| {
+                *parent = raw;
+                Ok(())
+            }),
+            Ok(Some(pid))
+        );
+        assert_eq!(*t.live_mut(1).unwrap(), status::exited(12));
     }
 
     #[test]
@@ -156,21 +182,21 @@ mod tests {
         let b = t.spawn(p, || Ok(2)).unwrap();
         assert_eq!(t.exit(1, 0), Err(EPERM));
         assert_eq!(t.exit(p, 0x300), Err(EINVAL));
-        assert_eq!(t.try_wait(1, 0, |_| panic!()), Err(EINVAL));
-        assert_eq!(t.try_wait(1, a, |_| panic!()), Err(ECHILD));
-        assert_eq!(t.try_wait(p, -1, |_| panic!()), Ok(None));
+        assert_eq!(t.try_wait(1, 0, |_, _| panic!()), Err(EINVAL));
+        assert_eq!(t.try_wait(1, a, |_, _| panic!()), Err(ECHILD));
+        assert_eq!(t.try_wait(p, -1, |_, _| panic!()), Ok(None));
         t.exit(b, status::faulted(14)).unwrap();
         assert_eq!(t.exit(p, 0), Ok(42));
         assert_eq!(t.spawn(p, || panic!()), Err(ESRCH));
-        assert_eq!(t.try_wait(1, a, |_| panic!()), Ok(None));
-        assert_eq!(t.try_wait(1, b, |_| Err(EFAULT)), Err(EFAULT));
+        assert_eq!(t.try_wait(1, a, |_, _| panic!()), Ok(None));
+        assert_eq!(t.try_wait(1, b, |_, _| Err(EFAULT)), Err(EFAULT));
         assert_eq!(
-            t.try_wait(1, b, |s| {
+            t.try_wait(1, b, |_, s| {
                 assert_eq!(s, status::faulted(14));
                 Ok(())
             }),
             Ok(Some(b))
         );
-        assert_eq!(t.try_wait(1, b, |_| panic!()), Err(ECHILD));
+        assert_eq!(t.try_wait(1, b, |_, _| panic!()), Err(ECHILD));
     }
 }

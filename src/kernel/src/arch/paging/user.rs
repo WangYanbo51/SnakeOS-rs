@@ -42,7 +42,7 @@ fn permissions(prot: u32) -> Result<MapFlags> {
 }
 
 /// Owns the low-half paging structures only. The caller owns mapped frames.
-/// Only 4 KiB private mappings are supported until the VMA layer is present.
+/// Supports private 4 KiB mappings.
 #[must_use = "destroy an inactive root before releasing its frames"]
 pub struct UserRoot(u64);
 
@@ -83,6 +83,17 @@ impl UserRoot {
 
     pub fn unmap(&mut self, phys: &mut dyn PageAlloc, range: UserPages) -> Result<usize> {
         vmem::unmap(phys, self.0, range.start, range.len)
+    }
+
+    /// A direct-map access must still respect the entire user page walk.
+    pub fn permits(&self, va: u64, frame: u64, required: u32) -> bool {
+        query(self.0, va).is_some_and(|q| {
+            !q.huge
+                && q.paddr == frame
+                && q.flags & PTE_USER != 0
+                && (required & PROT_WRITE == 0 || q.flags & PTE_WRITABLE != 0)
+                && (required & PROT_EXEC == 0 || q.flags & PTE_NX == 0)
+        })
     }
 
     /// Change only RW and NX, preserving ownership, PAT and accessed/dirty bits.

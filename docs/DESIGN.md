@@ -227,7 +227,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-PROC-2 | 进程崩溃隔离 | 阶段 8 异常注入链路 + `proc.fault` 报告键 | 未强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7.8 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 |
-| C-SYS-1.3 | 用户指针与嵌套数据校验 | VMA 与 COW 用户复制、`layout` 冻结断言 + 阶段 7.6 `vmm` selftest + 阶段 7.8 分发器 selftest | 未强制 |
+| C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7.8/9 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |

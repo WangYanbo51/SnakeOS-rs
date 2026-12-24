@@ -1,5 +1,7 @@
 //! Inactive user roots only. Never drop an address space under the physical
 //! allocator lock or while running on its CR3.
+mod copy;
+
 use super::heap::with_phys;
 use crate::arch::paging::user::{UserPages, UserRoot};
 use alloc::vec::Vec;
@@ -15,8 +17,11 @@ pub struct AddressSpace {
     root: Option<UserRoot>,
     areas: Vmas,
     frames: Vec<(u64, u64)>,
+    #[cfg(feature = "selftest")]
+    pub(crate) fail_next_frame: bool,
 }
 
+#[derive(Clone, Copy)]
 pub enum Access {
     Read,
     Write,
@@ -32,6 +37,8 @@ impl AddressSpace {
             root: Some(root),
             areas: Vmas::default(),
             frames: Vec::new(),
+            #[cfg(feature = "selftest")]
+            fail_next_frame: false,
         })
     }
 
@@ -62,8 +69,29 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Resolve only non-present user faults. Protection faults (including
+    /// future COW), reserved bits and kernel faults must never retry here.
+    pub fn user_fault(&mut self, addr: u64, code: u64) -> Result<(), Errno> {
+        let access = match code {
+            0x04 => Access::Read,
+            0x06 => Access::Write,
+            0x14 => Access::Execute,
+            _ => return Err(EFAULT),
+        };
+        self.resolve_page(addr, access, true).map(|_| ())
+    }
+
     /// Return the physical page base, checking permissions even on cache hits.
     pub fn resolve(&mut self, addr: u64, access: Access) -> Result<u64, Errno> {
+        self.resolve_page(addr, access, false)
+    }
+
+    fn resolve_page(
+        &mut self,
+        addr: u64,
+        access: Access,
+        missing_only: bool,
+    ) -> Result<u64, Errno> {
         let prot = self.areas.protection(addr).ok_or(EFAULT)?;
         let required = match access {
             Access::Read => PROT_READ,
@@ -75,17 +103,32 @@ impl AddressSpace {
         }
         let va = addr & !(PAGE_SIZE - 1);
         let index = match self.frames.binary_search_by_key(&va, |&(v, _)| v) {
-            Ok(i) => return Ok(self.frames[i].1),
+            Ok(i) => {
+                let pa = self.frames[i].1;
+                if missing_only || !self.root.as_ref().unwrap().permits(va, pa, required) {
+                    return Err(EFAULT);
+                }
+                return Ok(pa);
+            }
             Err(i) => i,
         };
         let page = UserPages::new(va, PAGE_SIZE).map_err(|_| EFAULT)?;
         self.frames.try_reserve(1).map_err(|_| ENOMEM)?;
         let root = self.root.as_mut().unwrap();
+        #[cfg(feature = "selftest")]
+        if core::mem::take(&mut self.fail_next_frame) {
+            return Err(ENOMEM);
+        }
         let pa = with_phys(|p| {
             let pa = p.allocate_zeroed(1).ok_or(ENOMEM)?;
             if root.map(p, page, pa, prot).is_err() {
                 assert!(p.deallocate(pa, 1));
                 return Err(ENOMEM);
+            }
+            if !root.permits(va, pa, required) {
+                assert_eq!(root.unmap(p, page).expect("new user leaf"), 1);
+                assert!(p.deallocate(pa, 1));
+                return Err(EFAULT);
             }
             Ok(pa)
         })
@@ -147,5 +190,8 @@ pub fn selftest() -> crate::error::Result<()> {
     exercise().map_err(|_| crate::error::Error::corrupt("private page exercise"))?;
     assert_eq!(free(), before);
     crate::report!("vmem.vma", "ok");
+    copy::exercise().map_err(|_| crate::error::Error::corrupt("user copy exercise"))?;
+    assert_eq!(free(), before);
+    crate::report!("vmem.user_copy", "ok");
     Ok(())
 }

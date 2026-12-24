@@ -1,6 +1,6 @@
 //! Kernel threads, scheduling, synchronization primitives and timers.
 
-#[cfg(feature = "selftest")]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // scheduler integration pending
 pub mod process;
 pub mod sync;
 pub mod thread;
