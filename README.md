@@ -88,9 +88,9 @@ python scripts\run-qemu.py --keys
 
 `scripts\check.ps1` 是每次改内核前后都要跑的一键基线（`-SkipBuild` 只跳过 cargo 构建，宿主单测与 lint 仍执行；默认 `-Timeout 0` 自动：每条链路到达 `kernel.ready` 立即结束，panic/FATAL、QEMU 提前退出或串口日志 30s 无进展时提前失败，只有安全上限 300s，`-Timeout N` 才强制硬上限；默认 `-Parallel 0` 自动取 min(8, CPU 数)，`-Parallel 1` 串行）：
 
-- 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；随后跑 **fixtures guard**（`scripts/check_fixtures.py`）核对 `tools/mkfat.py` 与内核/测试共用的 FAT32 夹具常量；
-- **宿主单测**（`cargo test -p snake-logic`）：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path` 纯逻辑秒级回归，失败立即退出；
-- **静态检查**（`scripts/lib/check-lint.ps1`）：clippy 经 `RUSTC_WORKSPACE_WRAPPER=clippy-driver.exe` 覆盖 `kernel`/`demo`/`logic`/`bios`/`bios-mbr`（`--features snake-kernel/selftest,snake-kernel/disk-write`，出现任何 warning 即失败），`rustfmt --edition 2021 --check` 覆盖 `logic`/`boot-abi`/`demo`/`loader`/`bios` 小 crate；
+- 构建前先跑 **layering guard**（`scripts/check_layers.py`）：扫描内核全部源码的 `crate::`/`$crate::` 路径、`crate::{...}` 花括号导入、crate 根 `use mod::` 导入与 `macro_rules!` 体，按 `docs/DESIGN.md` C-LAYER-1 依赖表白名单逐边校验（`drivers → fs` 仅 `fs::block`，宏只允许展开到 `$crate::log`）并做环检测；当前模块图为无环 DAG，越界或成环立即 FAIL；随后跑 **fixtures guard**（`scripts/check_fixtures.py`）核对 `tools/mkfat.py` 与内核/测试共用的 FAT32 夹具常量，并核对用户映像窗口/链接脚本常量（`layout.rs`/`mkuser.py`/`user.ld`）与占位 ELF 校验；
+- **宿主单测**（`cargo test -p snake-logic`、`cargo test -p snake-user-abi`）：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path` 纯逻辑与 ABI 字面值/结构布局冻结测试，失败立即退出；
+- **静态检查**（`scripts/lib/check-lint.ps1`）：clippy 经 `RUSTC_WORKSPACE_WRAPPER=clippy-driver.exe` 覆盖 `kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`（`--features snake-kernel/selftest,snake-kernel/disk-write`，出现任何 warning 即失败），`rustfmt --edition 2021 --check` 覆盖 `kernel`/`user-abi`/`logic`/`boot-abi`/`demo`/`loader`/`bios`/`src/user`（94 文件）；`tools/mkuser.py --build` 构建 `src/user` 骨架并对每个产物执行 `validate_user_elf()` 校验（`src/user` 不在 clippy 范围，见 `docs/DESIGN.md` §7）；
 - 编译 `snake-loader`（`x86_64-unknown-uefi`）与 `snake-kernel`（`x86_64-unknown-none --features selftest,disk-write`：自测与写盘是两个正交特性）；
 - 依次跑 **15 条 QEMU 链路**并逐项断言（断言数据只取 `report.json` 的 key/value、退出码、解码事件与截图差，不断言自由日志文案）：
   1. `uefi-disk`：UEFI 磁盘（OVMF + virtio-blk），legacy PIC/PIT
@@ -184,19 +184,19 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 
 ## 已验证
 
-- `scripts\check.ps1`：layering guard（`check_layers.py`：63 文件、14 模块、42 边、无环）与 fixtures guard 通过；`cargo test -p snake-logic` 30 个宿主单测通过；clippy（`kernel`/`demo`/`logic`/`bios`/`bios-mbr`）0 警告、`rustfmt --check` 15 个文件通过；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`，局部 `allow(dead_code)` 27 处逐项注明）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
+- `scripts\check.ps1`：layering guard（`check_layers.py`：69 文件、14 模块、44 边、无环）与 fixtures guard（4 项 FAT32 夹具常量 + 10 项用户夹具检查）通过；`cargo test -p snake-logic` 32 个、`cargo test -p snake-user-abi` 20 个宿主单测通过；clippy（`kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`）0 警告、`rustfmt --check` 94 个文件通过；`tools/mkuser.py --build` 构建 `src/user` 骨架并校验产物 ELF；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`，局部 `allow(dead_code)` 27 处逐项注明）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
 - `scripts\make-iso.ps1`：生成生产 ISO `build/SnakeOS.iso`（无 `selftest` 特性，严格只读挂载 FAT32，不写盘、不 flush；ISO 内不含自测报告）；
 - 真机验证：UEFI 路径已在实机上启动并进入 demo（PS/2 与 USB 键盘；USB Hub 下游鼠标枚举已在 QEMU 回归覆盖，实机复测待确认，日志线索见 `docs/ROADMAP.md`）；`docs/REVIEW.md` 记录了当前代码评审的遗留债务与修复顺序。
 
 ## 已知边界 / 下一步
 
-- 单核、ring 0，无 SMP、用户态、系统调用与 POSIX 兼容层；`snake-demo` 与内核同地址空间链接，`ui/demo_host.rs` 是待用户态落地后替换的适配层，demo 核心只经 `StorageHost::session()`/`save_high_score()` 访问存储（`docs/REVIEW.md` P2-5 已修复）。
+- 单核，内核 ring 0 + 用户 ring 3（阶段 7 起逐步落地；当前尚无用户态/系统调用实现），无 SMP、无 POSIX 兼容层（仅 `docs/DESIGN.md` §5.7 声明的子集）；`snake-demo` 暂与内核同地址空间链接，`ui/demo_host.rs` 是待用户态落地后替换的适配层，demo 核心只经 `StorageHost::session()`/`save_high_score()` 访问存储（`docs/REVIEW.md` P2-5 已修复）。
 - 生产构建（`make-iso.ps1`，无特性）严格只读：不写盘、不 flush，`KernelHost` 在只读或未挂载时跳过写尝试并返回 `false`；写盘策略由独立 `disk-write` feature 控制（`WRITE_ENABLED = cfg!(feature = "disk-write")`），与 `selftest` 正交（`docs/REVIEW.md` P0-2 已修复：仅自测项全部 `cfg(feature = "selftest")` 门控，crate 级 `allow(dead_code)` 已移除、四种特性组合 0 警告，诊断收敛到 `diag.rs`）。
 - 存储：FAT32 仅 512 字节扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1；运行时只挂载首个 FAT32 卷且不卸载，与 `vfs` 共享 `MountTable`（P1-6 已修复）；MBR 支持主分区与扩展分区 EBR 链（最多 32 个逻辑分区，P2-7 已修复）；文件时间戳取 CMOS RTC，不可用时回退固定时间（P3-1 已修复）。
 - BIOS 路径：stage2 仅处理前 4 GiB E820 区间；VBE 仅支持 32bpp direct-color 线性帧缓冲；内核镜像从 ISO-9660 流式读取，不再受低内存暂存上限限制。
 - 输入：`Key` 覆盖完整 USB HID usage page 0x07（含 0xE0..=0xE7 修饰键）并提供 `LedState`/`input::leds()`，PS/2 通过 `0xED` 同步锁键 LED（P3-6 已修复）；USB HID 键盘 LED 输出报告（SET_REPORT）尚未发送、PS/2 `Pause`（`0xE1` 序列）未解码；USB Hub 最深 3 级，SuperSpeed Hub 下游端口跳过；无 HIDI2C 触控板与 USB 大容量存储驱动（后者仅枚举）。
 - I/O 等待：NVMe/AHCI/xHCI 在 APIC 后端由 MSI/MSI-X 中断唤醒，legacy PIC 由 1 ms 轮询兜底，`Completion` 已接入等待闭环（P1-3 已修复）；同步原语（`Mutex`/`Semaphore`/`Completion`）使用侵入式 `WaitQueue`，`join` 以 `joiner` 指针阻塞等待（P1-4 已修复）。
 - 内存：`PhysAllocator` 最多 64 个区域，相邻/重叠区间先合并，超限区间计入 `dropped_regions`/`dropped_bytes`（P1-8 已修复）；`heap::grow` 连续物理页分配失败时按 `pages/2` 降级；页清零责任按调用方写入契约（P2-3 已修复）；`heap::with_phys` 使用独立物理分配器状态（P1-1 已修复）。
-- 构建与验证：`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）已入 workspace，纯逻辑在宿主可测 crate `snake-logic`（P1-9 已修复）；声明限制：BIOS stage2 的 ISO-9660/ELF 加载与 `BootConfig` 偏移断言仍与 `boot-abi`/loader 各一份实现、`tools/mkbios.py` 仍直接调 rustc 编译同一源码、内核树未批量 rustfmt、`loader` 因 `uefi` crate 不在 clippy 范围、ACPI 失败注入未做（见 `docs/DESIGN.md` §7）。
+- 构建与验证：`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）已入 workspace，纯逻辑在宿主可测 crate `snake-logic`（P1-9 已修复），ABI 契约在 `snake-user-abi`（字面值与结构布局由宿主单测冻结）；声明限制：BIOS stage2 的 ISO-9660/ELF 加载与 `BootConfig` 偏移断言仍与 `boot-abi`/loader 各一份实现、`tools/mkbios.py` 仍直接调 rustc 编译同一源码、`loader` 因 `uefi` crate 不在 clippy 范围、`src/user` 由 `tools/mkuser.py --build` 构建校验而不在 clippy 范围、ACPI 失败注入未做（见 `docs/DESIGN.md` §7）。
 - 设备与错误信号：`Device` 以类型化 driver data 归属实例状态，`device::init` 按值接管设备表，NVMe/AHCI/xHCI 统一按实例持有控制器（AHCI 每槽独立 MSI 向量，xHCI 最多 4 个控制器），`edu` 单实例（P2-1 已修复）；`Error` 带 64 字节内联动态上下文并提供 `best_effort()`，`let _ =`/`unwrap_or` 已逐类审计（P2-4 已修复）。
-- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6、范围声明 §7）与 `docs/REVIEW.md`（P0–P3）；P0–P3 共 29 条已全部收口；之后进入用户态与系统调用阶段。
+- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6、范围声明 §7）、`docs/REVIEW.md`（P0–P3）与 `docs/ABI-REVIEW.md`（阶段 7 ABI 评审及处理状态）；P0–P3 共 29 条已全部收口；阶段 7 正在推进（7.0/7.0.1 准备完成，下一步 7a ring 3 与地址空间）。
