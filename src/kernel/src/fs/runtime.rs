@@ -492,10 +492,18 @@ mod api_impl {
         let listed = root
             .iter()
             .any(|e| e.name.eq_ignore_ascii_case("API.TXT") && e.kind == FileKind::File);
-        mkdir("/APIDIR")?;
-        let dir_ok = stat("/APIDIR").is_ok_and(|s| s.kind == FileKind::Directory);
+        // Fixture disks persist across boots. FAT32 unlink removes files only,
+        // so a successful first run leaves this directory on the volume.
+        match stat("/APIDIR") {
+            Err(e) if e.kind() == Kind::Missing => mkdir("/APIDIR")?,
+            Err(e) => return Err(e),
+            Ok(st) if st.kind == FileKind::Directory => {}
+            Ok(_) => return Err(Error::conflict("fs: /APIDIR is not a directory")),
+        }
+        let dir_ok = stat("/APIDIR")?.kind == FileKind::Directory
+            && matches!(mkdir("/APIDIR"), Err(e) if e.kind() == Kind::Conflict);
         remove("/API.TXT")?;
-        let gone = stat("/API.TXT").is_err();
+        let gone = matches!(stat("/API.TXT"), Err(e) if e.kind() == Kind::Missing);
 
         let ok = hello_ok
             && st.kind == FileKind::File

@@ -17,6 +17,8 @@ pub mod device;
 pub mod edu;
 pub mod nvme;
 pub mod pci;
+pub mod ps2;
+pub mod rtc;
 pub mod xhci;
 
 #[cfg(feature = "selftest")]
@@ -65,10 +67,8 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
-/// Poll input-producing drivers from thread context (xHCI HID interrupt-IN
-/// completions). The kernel host calls this when the unified input ring is
-/// empty; decoded reports are pushed into that same ring. Returns the number
-/// of controller events processed.
-pub fn poll() -> usize {
-    device::poll_drivers()
+/// Service the 8042 IRQ fallback and all registered pollers in thread context.
+pub fn poll() {
+    ps2::poll_ps2();
+    device::poll_drivers();
 }

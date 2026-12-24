@@ -1,7 +1,8 @@
 # SnakeOS-rs 总体路线图（兼容线 → 现代线）
 
 > 本文档是项目的长期路线基准。上下文压缩后先读本文件。
-> 最近更新：2026-12-24（阶段 7.1.2 结构复审收口批次 C：`docs/REVIEW-2026-12-24.md` S-3/S-4/S-1/S-6——`fs/block.rs` 提升为顶层中立 `block.rs`（`fs` 依赖 `block`，`drivers` 不再依赖 `fs`，删除 `drivers → fs::block` 特例）；`Driver` 描述符新增 `start_phase`/`start_thread`/`poll` 生命周期回调，`drivers::init`/`poll` 不再手写驱动名单；`partition` 缓存改 `DeviceId` 键、`runtime` 放开 `stat`/`list_dir`/`remove` 并补 `mkdir`、`FsInfo` 带 `device_id` 与 `Option<u32>` `free_clusters`；`kernel.rs` → `boot.rs`（`BootContext` 启动编排上下文），`wait_for_demo` 移入 `ui::console::run_boot_screen_until_enter`；`ui/demo_host.rs` → 顶层 `host.rs`，`StorageHost` 只传裸字节、存档格式移回 `snake-demo`，`ui` 白名单收窄（去掉 `fs`），`console::attach(g)` 显式传目标、`gfx::install(gfx, init)` 回调初始化；`docs/DESIGN.md` 升 v0.2.23，`check_layers.py` 69 文件/16 模块/57 边。此前 7.1.0/7.1.1 已收口，详见下方清单）。
+> 最近更新：2026-12-24（阶段 7.1.8 用户 ABI 修订，见下文）。
+> 上次更新：2026-12-24（阶段 7.1.2 结构复审收口批次 C：`docs/REVIEW-2026-12-24.md` S-3/S-4/S-1/S-6——`fs/block.rs` 提升为顶层中立 `block.rs`（`fs` 依赖 `block`，`drivers` 不再依赖 `fs`，删除 `drivers → fs::block` 特例）；`Driver` 描述符新增 `start_phase`/`start_thread`/`poll` 生命周期回调，`drivers::init`/`poll` 不再手写驱动名单；`partition` 缓存改 `DeviceId` 键、`runtime` 放开 `stat`/`list_dir`/`remove` 并补 `mkdir`、`FsInfo` 带 `device_id` 与 `Option<u32>` `free_clusters`；`kernel.rs` → `boot.rs`（`BootContext` 启动编排上下文），`wait_for_demo` 移入 `ui::console::run_boot_screen_until_enter`；`ui/demo_host.rs` → 顶层 `host.rs`，`StorageHost` 只传裸字节、存档格式移回 `snake-demo`，`ui` 白名单收窄（去掉 `fs`），`console::attach(g)` 显式传目标、`gfx::install(gfx, init)` 回调初始化；`docs/DESIGN.md` 升 v0.2.23，`check_layers.py` 69 文件/16 模块/57 边。此前 7.1.0/7.1.1 已收口，详见下方清单）。
 >
 > 目录约定（2026-12-22 整理，提交 `fa7334b`、`3ac6ef3`）：Rust 源码统一在 `src/` 下——`src/boot-abi/`、`src/bios/`（含 `mbr/`）、`src/demo/`、`src/kernel/`、`src/loader/`、`src/logic/`（`snake-logic` 纯逻辑宿主可测 crate：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`）；`scripts/lib/` 存放 `check.ps1` 拆出的 helpers/modes/runner/assertions/lint；`src/kernel/src/` 内部按 `arch/`（cpu/interrupts/paging/vmem/acpi/apic/hpet）、`mm/`（mem/heap/dma）、`task/`（thread/sync/time）、`drivers/`（mod/pci/device/ahci/edu/nvme/xhci）、`fs/`（block_cache/partition/vfs/fat32/runtime）、`input/`（mod/hid/ps2/ring，统一输入核心）、`ui/`（gfx/font_data/console）分组，根目录保留 `main.rs`/`boot.rs`（`BootContext` 启动编排）/`host.rs`（demo 内核适配层）/`block.rs`（中立块设备接口）/`entry.rs`/`error.rs`/`serial.rs`；工具链与 QEMU/OVMF 在 `.tools/`（`.tools/toolchain/`、`.tools/qemu/`、`.tools/ovmf/`）；所有构建产物（含 `target/`）在 `build/`（`build/target/`）；文档在 `docs/`。本文件历史条目中的旧路径（`kernel/src/...`、`bios/...`、`.toolchain/` 等）请按此对应到新位置。
 
@@ -346,11 +347,35 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 - [x] S-6 demo 适配层与 UI 依赖面：`git mv src/kernel/src/ui/demo_host.rs src/kernel/src/host.rs`，`StorageHost` 收敛为裸字节块 I/O（`read_file`/`write_file`/`storage_writable`）与报告钩子（`on_session`/`on_high_score`），存档路径/文本格式/解析格式化（`HISCORE_PATH`/`BOOTLOG_PATH`/`parse_first_u32`/`format_counter`）移回 `snake-demo`，`StorageInfo.fs_free_clusters` 改 `Option<u32>`（未知显示 “free unknown”）；状态栏块设备取 `runtime::info().device_id`；`ui` 白名单收窄为 `{arch, diag, drivers, error, input, log, mm, task}`（去掉 `fs`），`console::attach(g)` 显式接收渲染目标，`gfx::install(gfx, init)` 单所有者安装并回调。
 - 完成标准：`check_layers.py` 正向（69 文件/16 模块/57 边）与 `--selftest`（6 项拒绝）通过；四种特性组合 kernel 0 警告；完整回归 17/17 PASS，生产 ISO 重建。
 
+#### 7.1.3–7.1.7 用户态前的内核重构
+
+- 7.1.3 输入事件类型与 PS/2、HID 解码进入 `snake-logic`。8042 和 RTC 归入驱动层，启动时向 `task::time` 注入时钟。ABI 检查和负向自测共用按键源码路径。
+- 7.1.4 `drivers::poll` 统一处理 PS/2 后备轮询和已注册回调。轮询持有不可变注册表快照，回调执行时不持锁。按控制器和槽号隔离 USB 复合指针按钮，事件环保留按下与释放。
+- 7.1.5 锁共享要求 `T: Send`，守卫限定在获取锁的执行上下文。裸指针所有者分别声明安全依据，仍限单核。
+- 7.1.6 `task/thread` 下提取 `scheduler`、`wait_queue`、`stack`、`lifecycle`，保留原有外部接口。
+- 7.1.7 `vmem::map_at` 拒绝覆盖，冲突或分配失败时回滚新叶项。栈槽只在完整解除映射和释放物理页后进入回收表。
+
+- 回归修正：运行时文件系统自测保留持久盘上的 `/APIDIR`，首次创建后检查重复创建返回冲突，删除文件后明确检查缺失错误。
+
+**BIOS stage2 与宿主解析规则对照**（S-5）
+
+| 路径 | 共同规则 | 差异 |
+| --- | --- | --- |
+| `iso_find_kernel` 与 `snake_logic::iso9660` | 从 LBA 16 的主卷描述符定位根目录，按 2048 字节逻辑块寻找内核 | Rust 辅助函数定义目录与内核大小上限。实模式代码逐块扫描，依赖打包器生成的布局。 |
+| `load_kernel_elf` 与 `snake_logic::elf::parse` | ELF64、x86-64、ET_EXEC、程序头数量 1–64 | stage2 要求程序头表在首个 ISO 块内，以 32 位偏移访问。Rust 解析器校验小端、版本、精确头尺寸及文件范围，不能用其测试代替 BIOS 启动测试。 |
+
+#### 7.1.8 用户 ABI 修订
+
+- [x] 保留 ABI v1 编码，统一声明 27 个调用的编号、稳定性和参数签名。按领域拆分 `types/` 并保留原导入路径。
+- [x] 补齐按需分页、COW、共享匿名页首次访问、整条事件交付与偏移失败规则。宿主测试验证可独立计算的规则，文档守卫交叉验证签名和布局。
+- [ ] 7a/7c 集成测试：核对首次 `iretq` 和 `SYSRET` 的 CS/SS。将未触碰的匿名缓冲区直接传给 `read`，验证 COW 写入、只读页拒绝及父子首次访问共享页。
+- [ ] 7e 集成测试：跨页读失败不丢管道数据和输入事件，检查短读后的共享偏移及 `lseek` 溢出后偏移不变。
+
 #### 7a ring 3 与地址空间
 - 目标：用户态可运行的最小闭环——GDT 用户段、TSS.RSP0、每进程 PML4、安全进出 ring 3；`snake-kernel` 依赖 `snake-user-abi`（ABI 常量唯一来源，内核中不得重复定义 `SYS_*`/errno 数字）。
 - [ ] `snake-kernel` 依赖 `snake-user-abi` 并新增“内核禁止重复定义 `SYS_*`/errno”守卫（`scripts/check_layers.py` 或独立脚本），完成 `C-SYS-1.1` 债务。
-- [ ] GDT 增加用户代码/数据段（selector `0x1B`/`0x23`，DPL=3），`TSS.RSP0` 指向当前进程内核栈顶。
-- [ ] 进程地址空间抽象（每进程独立 PML4）：用户区间 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`），内核高半区共享且不置 `PTE_USER`；交付给用户的页（BSS/物化后的按需分页零页/栈/COW）清零或填入文件初值，按需分页在 `#PF` 物化时分配并清零。
+- [ ] GDT 增加用户数据/代码段（SS `0x1B`、CS `0x23`，DPL=3），TSS 移至 `0x28` 并占两项，`TSS.RSP0` 指向当前进程内核栈顶。
+- [ ] 进程地址空间抽象（每进程独立 PML4）：用户区间 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`），内核高半区共享且不置 `PTE_USER`；交付给用户的页（BSS/物化后的按需分页零页/栈/COW）清零或填入文件初值，按需分页在首次合法访问（含内核用户复制）时解析，首次分配时清零。
 - [ ] 进 ring 3 的 `iretq` 路径与异常/中断返回路径区分 ring0/ring3（异常帧按特权级补齐 `rsp`/`ss`）。
 - [ ] `copy_from_user`/`copy_to_user` 逐页校验 + `stac`/`clac`，启用 SMEP/SMAP；非法指针返回 `EFAULT`。
 - [ ] 自测：用户页与内核页隔离、新映射用户页清零、非法用户指针 `EFAULT`、ring 3 测试程序进入并安全返回。

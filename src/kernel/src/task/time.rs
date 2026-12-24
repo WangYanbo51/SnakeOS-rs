@@ -14,11 +14,15 @@
 //! idle thread) run while it waits.
 //!
 //! Wall-clock time is separate from the monotonic tick counter: `wall_now`
-//! reads the platform RTC through `arch::rtc` and returns `None` when the
-//! hardware is absent or unreadable. Callers decide the fallback (`fat_now`
-//! uses a fixed deterministic stamp; stage 7 syscalls surface an error).
+//! calls the RTC reader injected at boot (`drivers::rtc::read_datetime` via
+//! `set_wall_clock`, keeping `task` independent of `drivers`) and returns
+//! `None` when no reader is registered or the hardware is unreadable.
+//! Callers decide the fallback (`fat_now` uses a fixed deterministic stamp;
+//! stage 7 syscalls surface an error).
 
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::sync::IrqLock;
 
 /// Tick rate both backends are programmed to (PIT divisor 1193 -> 1000 Hz,
 /// LAPIC timer calibrated to 1000 interrupts/s). Owned by the interrupt layer.
@@ -61,18 +65,39 @@ pub fn frame_deadline_us(frame: u64) -> u64 {
 }
 
 /// Wall-clock value read from the platform RTC (local time, as firmware
-/// leaves it). Re-exported so callers depend on the unified clock interface
-/// rather than the CMOS driver directly.
-pub use crate::arch::rtc::DateTime as WallClock;
+/// leaves it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClock {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+type WallClockReader = fn() -> Option<WallClock>;
+
+/// Injected wall-clock reader (`drivers::rtc::read_datetime`). Kept as a
+/// function pointer so `task` never depends on `drivers`; the boot
+/// orchestration context registers it before any consumer runs.
+static WALL_CLOCK: IrqLock<Option<WallClockReader>> = IrqLock::new(None);
+
+/// Register the platform wall-clock reader (called once from `BootContext`).
+pub fn set_wall_clock(reader: WallClockReader) {
+    *WALL_CLOCK.lock() = Some(reader);
+}
 
 /// Read the current wall-clock time from the platform RTC.
 ///
-/// Returns `None` when the RTC is absent, wedged or returns out-of-range
-/// fields; the monotonic clock (`ticks`/`uptime_us`) is independent and never
-/// fails. Callers choose the fallback policy: `fat_now` keeps a fixed stamp,
-/// while stage 7 syscalls report an error to user space.
+/// Returns `None` when no reader was registered, the RTC is absent, wedged
+/// or returns out-of-range fields; the monotonic clock (`ticks`/`uptime_us`)
+/// is independent and never fails. Callers choose the fallback policy:
+/// `fat_now` keeps a fixed stamp, while stage 7 syscalls report an error to
+/// user space.
 pub fn wall_now() -> Option<WallClock> {
-    crate::arch::rtc::read_datetime()
+    let reader = *WALL_CLOCK.lock();
+    reader?()
 }
 
 /// Fallback FAT timestamp: 2024-01-01 09:17:02, used when no usable RTC is

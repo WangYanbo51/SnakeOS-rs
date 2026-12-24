@@ -277,7 +277,6 @@ impl Host for KernelHost<'_> {
                 None => {
                     // PS/2 polling fallback (works even if IRQ1 is not
                     // delivered) plus one xHCI event-ring drain.
-                    input::poll_ps2();
                     crate::drivers::poll();
                     #[cfg(feature = "selftest")]
                     crate::diag::poll();

@@ -302,6 +302,10 @@ pub struct PhysAllocator {
     max_phys_end: u64,
 }
 
+// SAFETY: Region bitmaps reside in reserved direct-mapped pages. Moving the
+// allocator transfers exclusive bitmap access without moving the pages.
+unsafe impl Send for PhysAllocator {}
+
 /// Result of walking the memory map once, for diagnostics.
 pub struct MapSummary {
     pub descriptors: usize,

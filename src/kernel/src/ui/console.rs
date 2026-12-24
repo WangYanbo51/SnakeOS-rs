@@ -466,14 +466,12 @@ pub fn run_boot_screen_until_enter() {
     let mut mouse_seen = false;
     let mut abs_seen = false;
     loop {
-        // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
-        crate::input::poll_ps2();
+        crate::drivers::poll();
         // One-shot boot-console diagnostics (selftest builds): show PS/2
         // bytes arriving on IRQ1 or only via polling, so a machine whose
         // built-in keyboard fails can be diagnosed from the boot screen alone.
         #[cfg(feature = "selftest")]
         crate::diag::watch_ps2();
-        crate::drivers::poll();
         #[cfg(feature = "selftest")]
         crate::diag::poll();
         while let Some(ev) = crate::input::pop() {

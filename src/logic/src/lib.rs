@@ -9,7 +9,9 @@
 //! - [`path`]: VFS path normalization and parent/name splitting,
 //! - [`fat`]: FAT32 8.3 short-name encoding/decoding and directory entries,
 //! - [`partition`]: MBR/GPT header and entry parsing, CRC-32,
-//! - [`hid`]: HID report descriptor parser (keyboard/pointer layouts),
+//! - [`input`]: hardware-independent key/event/LED types,
+//! - [`ps2`]: PS/2 set-1 keyboard and 3-byte mouse packet decoders,
+//! - [`hid`]: HID report descriptor parser and boot/generic report decoders,
 //! - [`iso9660`]: PVD and directory record parsing for the UEFI loader,
 //! - [`elf`]: the loader's ELF64 `ET_EXEC` contract.
 
@@ -21,6 +23,8 @@ extern crate alloc;
 pub mod elf;
 pub mod fat;
 pub mod hid;
+pub mod input;
 pub mod iso9660;
 pub mod partition;
 pub mod path;
+pub mod ps2;

@@ -111,7 +111,7 @@ pub struct FileHandle {
 }
 
 /// Filesystem backend interface.
-pub trait Vfs {
+pub trait Vfs: Send {
     /// Resolve `path` and return its metadata (fails with `Missing` if absent).
     #[allow(dead_code)]
     fn lookup(&mut self, path: &str) -> Result<FileStat>;

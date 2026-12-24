@@ -184,9 +184,9 @@
 #### C-MEM-4 地址空间保护与 MMIO 隔离
 
 - **边界**：`arch::paging` / `arch::vmem` → 全部内核代码
-- **承诺**：内核页表保持 W^X；CPU 支持时启用 SMEP/SMAP；MMIO 只映射到独立窗口（`MMIO_WINDOW_SIZE`），不占用直接映射；帧缓冲 WC 仅在 `Kind::Unsupported` 时回退 UC，其余映射错误停机。
+- **承诺**：内核页表保持 W^X；CPU 支持时启用 SMEP/SMAP；MMIO 只映射到独立窗口（`MMIO_WINDOW_SIZE`），不占用直接映射；`map_at` 只创建新映射，拒绝重叠、地址溢出及跨越非规范地址区间的请求。失败时撤销本次新增的叶映射，允许保留空的中间页表供复用。帧缓冲 WC 仅在 `Kind::Unsupported` 时回退 UC，其余映射错误停机。
 - **失败语义**：映射失败 `fatal`；WC→UC 回退必须记录并可通过 `[report] vmem.fb_mem` 观察。
-- **强制**：`paging`/`vmem` selftest（RO/NX/SMEP/SMAP 故障捕获、2 MiB 拆分/合并）；`boot.rs` 的 WC 回退分支。
+- **强制**：`paging`/`vmem` selftest（含冲突回滚、地址范围）（RO/NX/SMEP/SMAP 故障捕获、2 MiB 拆分/合并）；`boot.rs` 的 WC 回退分支。
 - **状态**：已强制。
 
 #### C-OWN-1 渲染目标唯一所有权
@@ -234,7 +234,7 @@
 #### C-CONC-1 同步原语等待路径可预测
 
 - **边界**：`task::sync::{SpinLock, Mutex, Semaphore, Completion}` ↔ 所有调用方
-- **承诺**：等待/唤醒路径不在关中断临界区内做堆分配；等待队列 FIFO 或有明确公平策略；`unlock` 直接移交所有权，不先清空再唤醒；`wake(tid)` 不线性扫描全部线程。
+- **承诺**：`IrqLock<T>` 与 `Mutex<T>` 仅在 `T: Send` 时允许共享，锁守卫不得跨任务传递。等待/唤醒路径不在关中断临界区内做堆分配；等待队列 FIFO 或有明确公平策略；`unlock` 直接移交所有权，不先清空再唤醒；`wake(tid)` 不线性扫描全部线程。
 - **失败语义**：资源不足返回 `Error` 而非 panic；误用（重复释放、未持有释放）由 selftest 检出。
 - **强制**：`task::thread::WaitQueue`（TCB 内嵌 `wait_next` 侵入式 FIFO 链）承载 `Mutex`/`Semaphore`/`Completion` 等待队列，入队/出队/唤醒不分配、可在 IF=0/IRQ 调用；睡眠链表双向（`sleep_prev`/`sleep_next`）由 `wake_ref` O(1) 摘除；`Mutex::unlock` 经 `front_tid`+`wake_front` 直接移交所有权；`sync::selftest` 覆盖原语与误用检测（`IrqLock` 非重入，递归获取由 `SpinLock`/`Mutex` 误用检测拦截）；同步原语双轨：`arch::sync::IrqLock` 供 `arch` 内部与跨上下文切换路径使用（`arch` 不得依赖 `task`，切换调度器时 lock-depth 语义不适用，另提供 `lock_irq_off`/`release_irq_off`），`task::sync::SpinLock` 是其薄封装并附加 `thread::lock_depth_enter()` 与重复/IRQ 重入 panic 检测（`try_lock` 仅 selftest）。
 - **状态**：已强制（双轨边界与锁顺序见 §7 声明）。
@@ -275,8 +275,8 @@
 
 #### C-IN-1 输入核心独立且双后端统一事件模型
 
-- **边界**：`input/` ↔ `arch/`（PS/2 端口）/ `drivers/xhci`（USB HID 投递）/ `ui/`（取事件）
-- **承诺**：`input/` 只依赖 `arch/` 与 `error`；统一 `InputEvent`/`MouseEvent`/`AbsPointerEvent` 与 `Source::{Ps2, Usb}`；PS/2 与 USB HID 进入同一有界事件环，来源可区分；绝对指针合并为最新位置。
+- **边界**：`input/` ↔ `drivers/ps2`（8042 端口）/ `drivers/xhci`（USB HID 投递）/ `ui/`（取事件）
+- **承诺**：`input/` 只依赖 `arch/` 与 `error`；统一 `InputEvent`/`MouseEvent`/`AbsPointerEvent` 与 `Source::{Ps2, Usb}`；PS/2 与 USB HID 进入同一有界事件环，来源可区分；USB 指针首次报告后抑制 PS/2 鼠标，保留键盘。相对接口的按钮状态仅覆盖同一 USB 设备的绝对接口。仅合并按钮状态和来源相同的连续绝对位置更新。
 - **失败语义**：环满或解码失败策略必须明确（丢最旧/丢新并计数），不得 panic。
 - **强制**：`input::selftest`（队列、PS/2 解码、HID boot 报表、完整 HID usage page 0x07 + 修饰位图 + `LedState`、`HidPointerLayout`、PS/2 鼠标 3 字节包）；`check.ps1` 的 `--no-ps2` 与 USB 键鼠链路；`[report] input.ps2_irq/input.hid`。
 - **状态**：部分强制（`input/` 对 `drivers` 的守卫已存在；VMware 绝对指针仅 selftest 与人工确认；USB HID 键盘 LED 输出报告（SET_REPORT）未发送、PS/2 `Pause`（`0xE1` 序列）未解码，见 §7）。
@@ -378,8 +378,8 @@
 #### C-MEM-5 用户/内核地址空间隔离
 
 - **边界**：`mm` / `arch::paging` → 进程地址空间
-- **承诺**：每进程独立 PML4；用户态只映射 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`，PML4[0]），内核映射位于高半区（PML4[256..]），任何用户可见页表项不得指向内核页或置 `PTE_USER`；用户地址访问必须经 `copy_from_user`/`copy_to_user` 逐页校验（区间在用户范围、页表存在且 `PTE_USER`），并配合 SMEP/SMAP（`stac`/`clac`）；地址空间切换写 CR3 并刷新 TLB（PCID 不跨地址空间复用）；交付给用户的物理页必须清零或含初始文件内容（BSS、`brk`/`mmap` 按需分页缺页分配的零页、用户栈、COW 复制页），不得泄漏旧物理页内容（见 C-MEM-3）；`brk`/`mmap` 匿名区间建立 VMA 时不预分配物理页，首次访问 `#PF` 时才按需分配并清零（见 C-SYS-1.5）。
-- **失败语义**：非法用户指针返回 `EFAULT`，不 panic、不泄漏内核数据；系统调用路径的页表/VMA 元数据分配失败返回 `ENOMEM`；已建立合法 VMA 内的缺页若因物理页耗尽无法物化零页，则终止当前用户进程（`faulted(14)`）而非返回 syscall 错误或触发内核 `fatal`。
+- **承诺**：每进程独立 PML4；用户态只映射 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`，PML4[0]），内核映射位于高半区（PML4[256..]），用户映射要求页表各级均允许用户访问，内核映射保持 Supervisor。用户映射不得暴露内核私有页、页表页或未经授权的设备内存；用户地址访问必须经 `copy_from_user`/`copy_to_user` 逐页校验（区间在用户范围、VMA 权限与访问方向一致，按需物化或处理 COW 后校验各级有效用户权限），并配合 SMEP/SMAP（`stac`/`clac`）；地址空间切换写 CR3 并刷新 TLB（PCID 不跨地址空间复用）；交付给用户的物理页必须清零或含初始文件内容（BSS、`brk`/`mmap` 按需分页缺页分配的零页、用户栈、COW 复制页），不得泄漏旧物理页内容（见 C-MEM-3）；`brk`/`mmap` 匿名区间建立 VMA 时不预分配物理页，首次合法访问（含内核用户复制）时才按需分配并清零（见 C-SYS-1.5）。
+- **失败语义**：非法用户指针遵循短传输或 `EFAULT` 规则，不 panic、不泄漏内核数据。建立或修改 VMA 提交前的元数据分配失败返回 `ENOMEM`；已建立合法 VMA 的按需物化或 COW 因内存耗尽失败，则终止当前用户进程（`faulted(14)`）而非返回 syscall 错误或触发内核 `fatal`。
 - **强制**：`snake-user-abi::layout` 编译期断言与宿主单测；阶段 7a 的 `paging`/`vmm` selftest（用户页与内核页隔离、`copy_from_user` 边界、新映射用户页清零）；7a 起启用 SMEP/SMAP。
 - **状态**：未强制（阶段 7a 实现）。
 
@@ -425,8 +425,8 @@
 
 **C-SYS-1.3 用户指针与嵌套数据校验**
 - **边界**：syscall 分发 ↔ `copy_from_user`/`copy_to_user` ↔ 用户内存
-- **承诺**：所有用户指针、长度、`argv` 与 `PollFd` 数组均视为 untrusted，经 `copy_from_user`/`copy_to_user` 逐页校验（区间在 `[USER_BASE, USER_LIMIT)`、页表存在且 `PTE_USER`），配合 SMEP/SMAP（`stac`/`clac`）；校验失败返回 `-EFAULT`，绝不把用户指针当内核地址解引用；嵌套指针（`SYS_EXEC` 的 `argv`、`SYS_POLL` 的 `PollFd` 数组）逐级校验；`argv` 个数 `< MAX_ARGS`（`MAX_ARGS` 含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES`，超限 `-E2BIG`，初始栈由内核按 `snake-user-abi::layout` 布置；`SYS_EXEC` 的 ELF 加载器校验 `PT_NOTE` ABI note 值等于 `USER_ABI_VERSION`（缺失/不符 `-ENOEXEC`；`PT_NOTE` 只按文件偏移 `p_offset`/`p_filesz` 解析，`p_vaddr` 无映射语义、不得映射）。逐参数的安全前提见 `docs/abi/syscalls.md` 的指针参数安全前提表。
-- **失败语义**：非法指针 `-EFAULT`，不 panic、不泄漏内核数据；页表/物理页分配失败 `-ENOMEM`。
+- **承诺**：所有用户指针、长度、`argv` 与 `PollFd` 数组均视为 untrusted，经 `copy_from_user`/`copy_to_user` 逐页校验（区间在 `[USER_BASE, USER_LIMIT)`、VMA 权限与访问方向一致，按需物化或处理 COW 后校验各级有效用户权限），配合 SMEP/SMAP（`stac`/`clac`）；校验失败按传输提交规则处理，绝不把用户指针当内核地址解引用；嵌套指针（`SYS_EXEC` 的 `argv`、`SYS_POLL` 的 `PollFd` 数组）逐级校验；`argv` 个数 `< MAX_ARGS`（`MAX_ARGS` 含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES`，超限 `-E2BIG`，初始栈由内核按 `snake-user-abi::layout` 布置；`SYS_EXEC` 的 ELF 加载器校验 `PT_NOTE` ABI note 值等于 `USER_ABI_VERSION`（缺失/不符 `-ENOEXEC`；`PT_NOTE` 只按文件偏移 `p_offset`/`p_filesz` 解析，`p_vaddr` 无映射语义、不得映射）。逐参数的安全前提见 `docs/abi/syscalls.md` 的指针参数安全前提表。
+- **失败语义**：首个交付单位无法复制返回 `-EFAULT`，已有进度按短传输返回。提交 VMA 前资源不足按调用返回 `-ENOMEM`。已提交映射的物化或 COW 耗尽内存时终止当前进程，见 C-MEM-5。
 - **强制**：`layout` 冻结断言 + 阶段 7a `paging`/`vmm` selftest（`copy_from_user` 边界、新映射清零、SMEP/SMAP）+ 阶段 7c 分发器 selftest。
 - **状态**：未强制（阶段 7a/7c 实现）。
 
@@ -439,14 +439,14 @@
 
 **C-SYS-1.5 进程与内存调用语义（brk/mmap/munmap/fork 内存）**
 - **边界**：syscall 分发 ↔ `mm` / 进程管理
-- **承诺**：`brk`/`mmap`/`munmap` 与 `fork` 的内存语义以 `docs/abi/syscalls.md` 为准；边界级承诺：`brk`/`mmap` 采用**按需分页（demand-zero）**，只建立/调整 VMA 而不预分配物理页，物理页在首次访问 `#PF` 时分配并**清零**后映射（`brk` 只接受页对齐且在 `[initial_brk, USER_BRK_LIMIT]` 内的非零 `addr`，`addr == 0` 仅查询）；`mmap` 仅匿名且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一、强制 W^X（拒绝 `PROT_WRITE|PROT_EXEC`），`MAP_FIXED` 的**区间 VMA 替换原子化**（一次性提交 VMA 变更并解除区间内旧映射，提交失败时原有 VMA 完全不变，而非先预分配全部物理页）；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享物理页（未物化零页各自缺页分配）且一侧 `munmap` 不影响另一侧。
-- **失败语义**：`-EINVAL` 见 `docs/abi/syscalls.md`；`-ENOMEM` 仅用于 VMA/页表元数据分配失败或无连续空闲虚拟区间（此时 `brk` 原值不变、`MAP_FIXED` 原映射不变）；已建立合法 VMA 内的 `#PF` 若物理页耗尽无法分配清零页，终止当前进程（`status::faulted(14)`，`proc.fault = 14`）而不进内核 `fatal`；`fork` 资源不足 `-ENOMEM` 且原进程保持可运行。
+- **承诺**：`brk`/`mmap`/`munmap` 与 `fork` 的内存语义以 `docs/abi/syscalls.md` 为准；边界级承诺：`brk`/`mmap` 采用**按需分页（demand-zero）**，只建立/调整 VMA 而不预分配物理页，物理页在首次合法访问（含内核用户复制）时分配并**清零**后映射（`brk` 只接受页对齐且在 `[initial_brk, USER_BRK_LIMIT]` 内的非零 `addr`，`addr == 0` 仅查询）；`mmap` 仅匿名且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一、写或执行隐含读，强制 W^X（拒绝 `PROT_WRITE|PROT_EXEC`），`MAP_FIXED` 的**区间 VMA 替换原子化**（一次性提交 VMA 变更并解除区间内旧映射，提交失败时原有 VMA 完全不变，而非先预分配全部物理页）；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享物理页（即使 fork 时未物化，也按共享对象和页偏移共同引用）且一侧 `munmap` 不影响另一侧。
+- **失败语义**：`-EINVAL` 见 `docs/abi/syscalls.md`；`-ENOMEM` 仅用于 VMA/页表元数据分配失败或无连续空闲虚拟区间（此时 `brk` 原值不变、`MAP_FIXED` 原映射不变）；已提交 VMA 的按需物化或 COW 若耗尽内存，终止当前进程（`status::faulted(14)`，`proc.fault = 14`）而不进内核 `fatal`；`fork` 资源不足 `-ENOMEM` 且原进程保持可运行。
 - **强制**：阶段 7b/7c selftest + `layout` 冻结断言 + `docs/abi/` 守卫。
 - **状态**：未强制（阶段 7b/7c 实现）。
 
 **C-SYS-1.6 文件、设备与时间调用语义**
 - **边界**：syscall 分发 ↔ VFS/设备/时钟
-- **承诺**：`open`/`read`/`write`/`close`/`lseek`/`stat`/`fstat`/`dup2`/`fsync`/`unlink`/`mkdir`/`ioctl`/`pipe`/`time_ms`/`fcntl`（`SYS_FCNTL = 27`） 的逐条语义与错误码以 `docs/abi/syscalls.md` 为准；边界级承诺：`unlink` 对目录一律 `EISDIR`（不提供 rmdir）；`lseek` 越过 EOF 的写入补零、不产生稀疏文件（受 `EFBIG`/`ENOSPC` 约束）；`open` 标志组合非法（未知位、`O_TRUNC`/`O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件、`/dev/input` 非 `O_RDONLY`）返回 `EINVAL`；`fcntl` 仅支持 `F_GETFD`/`F_SETFD`（`O_CLOEXEC`）与 `F_GETFL`/`F_SETFL`（仅改 `O_NONBLOCK`），未知 `cmd` 返回 `EINVAL`；`dup2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 把 RTC 按 UTC 解释（无时区、秒精度），RTC 不可用 `-ENOSYS`；`fsync` 对 ramfs/devfs/管道为空操作成功。
+- **承诺**：`open`/`read`/`write`/`close`/`lseek`/`stat`/`fstat`/`dup2`/`fsync`/`unlink`/`mkdir`/`ioctl`/`pipe`/`time_ms`/`fcntl`（`SYS_FCNTL = 27`） 的逐条语义与错误码以 `docs/abi/syscalls.md` 为准；边界级承诺：`unlink` 对目录一律 `EISDIR`（不提供 rmdir）；`lseek` 结果超过 `i64::MAX` 时返回 `EOVERFLOW`，失败保持原偏移。越过 EOF 的写入补零、不产生稀疏文件（受 `EFBIG`/`ENOSPC` 约束）；`open` 标志组合非法（未知位、`O_TRUNC`/`O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件、`/dev/input` 非 `O_RDONLY`）返回 `EINVAL`；`fcntl` 仅支持 `F_GETFD`/`F_SETFD`（`O_CLOEXEC`）与 `F_GETFL`/`F_SETFL`（仅改 `O_NONBLOCK`），未知 `cmd` 返回 `EINVAL`；`dup2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 把 RTC 按 UTC 解释（无时区、秒精度），RTC 不可用 `-ENOSYS`；`fsync` 对 ramfs/devfs/管道为空操作成功。
 - **失败语义**：见 `docs/abi/syscalls.md` 各条错误列。
 - **强制**：阶段 7e devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫。
 - **状态**：未强制（阶段 7e 实现）。
@@ -512,19 +512,19 @@
 | C-MEM-1 | 物理页账目与实际一致 | `mem::selftest` + 丢弃区间/最大连续块报告 + `heap::grow`/`Gfx` 降级 | 已强制 | — |
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | `IrqLock<Option<PhysAllocator>>` + `try_lock` + 锁顺序 `HEAP → PHYS` + `heap::selftest` | 已强制 | — |
 | C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed`（堆/后缓冲）+ `alloc_stack` 清零 | 已强制 | — |
-| C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest | 已强制 | — |
+| C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest（含冲突回滚、地址范围） | 已强制 | — |
 | C-MEM-5 | 用户/内核地址空间隔离 | `snake-user-abi::layout` 断言 + 阶段 7a `vmm` selftest（含交付页清零与按需分页物化清零）+ SMEP/SMAP | 未强制 | 阶段 7a |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install(gfx, init)`/`with_gfx` + `console::attach(g)` + `GfxProxy` | 已强制 | — |
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 | — |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 | — |
 | C-IRQ-2 | 中断向量与 handler 所有权单一 | `interrupts`/`edu` selftest | 已强制 | — |
 | C-IRQ-3 | I/O 完成由事件唤醒 | `notify_io` 唤醒（xhci/ahci/nvme ISR）+ `ahci.irq`/`nvme.irq` | 已强制 | — |
-| C-CONC-1 | 同步原语等待路径可预测 | 侵入式 `WaitQueue` + 双向 sleep 链 + `wake_ref` + `IrqLock`/`SpinLock` 双轨边界 + `sync::selftest` | 已强制 | — |
+| C-CONC-1 | 同步原语等待路径可预测 | 锁类型约束 + 侵入式 `WaitQueue` + 双向 sleep 链 + `wake_ref` + `IrqLock`/`SpinLock` 双轨边界 + `sync::selftest` | 已强制 | — |
 | C-CONC-2 | `join` 阻塞等待 | `joiner: *mut Thread` + `block_current`/`wake_ref` + `thread` selftest | 已强制 | — |
 | C-DEV-1 | 设备匹配与资源分发 | `Driver` 生命周期回调（`start_phase`/`start_thread`/`poll`）+ `device`/`pci` selftest + 按值接管 `Vec<PciDevice>` | 已强制 | — |
 | C-DEV-2 | 设备实例状态归属驱动实例 | `Device` driver data + 驱动 bring-up selftest | 已强制 | — |
 | C-DEV-3 | 不破坏设备原有状态 | `pci`/`edu` selftest | 已强制 | — |
-| C-IN-1 | 输入核心独立且双后端统一 | `input::selftest`（含完整 usage 表/修饰键/LED）+ `check.ps1` | 部分强制 | — |
+| C-IN-1 | 输入核心独立且双后端统一 | `input::selftest`（含按钮隔离、事件合并、完整 usage 表/修饰键/LED）+ `check.ps1` | 部分强制 | — |
 | C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write` feature + `check.ps1` | 部分强制 | — |
 | C-FS-2 | 修改卷持久化语义一致 | `runtime` 写操作统一 flush + 模块 Durability 文档 | 已强制 | — |
 | C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest（共享 `MountTable`，`DeviceId` 缓存键） | 已强制 | — |
@@ -541,10 +541,10 @@
 | C-PROC-2 | 进程崩溃隔离 | 阶段 7b 异常注入链路 + `proc.fault` 报告键 | 未强制 | 阶段 7b |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | `snake-user-abi` 宿主单测（字面值/布局/稳定性/`ALL` 覆盖）+ `check_abi_docs.py`（常量/总表/逐条契约/布局互查 + `KEY_*`↔`input::Key` 交叉核对 + 6 项自测）+ `check_fixtures.py`（ABI note/配额常量与 `mkuser.py` 比对 + 17 项用户夹具）+ 阶段 7a 内核依赖与重复定义守卫 | 部分强制 | 阶段 7a（内核依赖与重复定义守卫） |
 | C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7c 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 | 阶段 7c |
-| C-SYS-1.3 | 用户指针与嵌套数据校验 | `layout` 冻结断言 + 阶段 7a `vmm` selftest + 阶段 7c 分发器 selftest | 未强制 | 阶段 7a/7c |
-| C-SYS-1.4 | 路径、短传输与非阻塞等待 | 阶段 7c/7e 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 | 阶段 7c/7e |
-| C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | 阶段 7b/7c selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 | 阶段 7b/7c |
-| C-SYS-1.6 | 文件、设备与时间调用语义 | 阶段 7e devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 | 阶段 7e |
+| C-SYS-1.3 | 用户指针与嵌套数据校验 | VMA 与 COW 用户复制、`layout` 冻结断言 + 阶段 7a `vmm` selftest + 阶段 7c 分发器 selftest | 未强制 | 阶段 7a/7c |
+| C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7c/7e 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 | 阶段 7c/7e |
+| C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 7b/7c selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 | 阶段 7b/7c |
+| C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 7e devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 | 阶段 7e |
 | C-SYS-2 | 错误码与未知调用语义 | `snake-user-abi::errno` 宿主单测（`ALL` 冻结）+ `check_abi_docs.py`（errno 表、总表与逐条契约错误码互查）+ 阶段 7c selftest | 部分强制 | 阶段 7c |
 | C-USER-1 | 用户程序映像与加载 | `snake-logic::elf` 单测 + `check_fixtures.py`（`layout.rs`/`mkuser.py`/`user.ld` 常量与 ABI note + `validate_user_elf`）+ 阶段 7d 加载器 selftest | 部分强制 | 阶段 7d |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 7e devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 | 阶段 7e |
@@ -572,9 +572,9 @@
 | 只挂载首个 FAT32 卷、不卸载 | C-FS-5、`fs/runtime.rs` | 声明 |
 | MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85）最多 32 个逻辑分区，超出停止扫描 | `fs/partition.rs` 注释、C-FS-5 | 声明 |
 | BIOS stage2 仅处理前 4 GiB E820；VBE 仅 32bpp direct-color 线性帧缓冲 | `src/bios/src/lib.rs` 注释 | 声明 |
-| `Key` 覆盖完整 USB HID usage page 0x07（含修饰键）与 `LedState`；USB HID 键盘 LED 输出报告（SET_REPORT）未发送，PS/2 `Pause`（`0xE1` 序列）未解码 | `input/mod.rs`、`input/ps2.rs` 注释 | 声明 |
+| `Key` 覆盖完整 USB HID usage page 0x07（含修饰键）与 `LedState`；USB HID 键盘 LED 输出报告（SET_REPORT）未发送，PS/2 `Pause`（`0xE1` 序列）未解码 | `src/logic/src/{input,ps2}.rs`、`drivers/ps2.rs` 注释 | 声明 |
 | ACPI `_S5_` 为带 AML 上下文校验的最小扫描（`parse_s5`） | `arch/acpi.rs` 注释 | 声明 |
-| FAT 目录项时间戳取 CMOS RTC（`arch::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `arch/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
+| FAT 目录项时间戳取 CMOS RTC（`drivers::rtc` + `task::time::fat_now`），RTC 不可用时回退固定时间 | `drivers/rtc.rs`、`fs/fat32/mod.rs` | 声明 |
 | `snake-demo` 在阶段 7e 迁移前仍与内核同地址空间，`host.rs` 为临时适配层（`StorageHost` 只传裸字节，存档路径与文本格式归 `snake-demo`） | 本文、`host.rs` 模块注释 | 声明 |
 | BIOS stage2 的 ISO-9660/ELF 加载与 loader 各一份实现；`BootConfig` 偏移断言在 `boot-abi` 与 stage2 各一份；`tools/mkbios.py` 仍直接调 rustc 编译 `src/bios/src/lib.rs` 与 `src/bios/mbr/src/lib.rs`（与 workspace 共用同一源码） | `src/bios/src/lib.rs`、`src/bios/mbr/src/lib.rs`、`src/loader/src/`、C-ABI-1、C-TEST-5 | 声明 |
 | 内核树自阶段 7.0 起纳入 `rustfmt --check` 基线（覆盖 `kernel`/`user-abi`/`src/user`/`logic`/`boot-abi`/`demo`/`loader`/`bios`，共 94 文件）；`snake-loader`（x86_64-unknown-uefi）无法用 `clippy-driver` 包装（`can't find crate for uefi`），clippy 覆盖 `kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`（`scripts/lib/clippy-wrapper.{cmd,py}` 把工作区构建脚本转发给宿主 `rustc`、其余交 MSVC `clippy-driver`，使 `src/kernel/build.rs` 可在 GNU 宿主下编译），`src/user` 不在 clippy 范围（与内核同 triple 会继承根 `.cargo/config.toml` 的 codegen rustflags），改由 `tools/mkuser.py --build`（以 `RUSTFLAGS` 覆盖 codegen 与链接布局）构建并用 `validate_user_elf()` 校验产物（含 `PT_NOTE` ABI note）；内核链接脚本 `src/kernel/linker.ld` 与 `-z max-page-size=4096` 由 `src/kernel/build.rs` 输出 `cargo:rustc-link-arg`（`CARGO_MANIFEST_DIR` 绝对路径 + `cargo:rerun-if-changed`），根 `.cargo/config.toml` 只保留内核 codegen rustflags（`relocation-model=static`/`code-model=large`/`panic=abort`/`no-redzone=y`），不再全局注入链接脚本参数 | `scripts/lib/check-lint.ps1`、`scripts/check.ps1`、`tools/mkuser.py` | 声明 |
@@ -595,6 +595,8 @@
 
 ## 9. 变更记录
 
+- **v0.2.25（2026-12-24）**：7.1.8 修订 C-MEM-5、C-SYS-1.1 至 1.6，统一用户复制和按需分页、权限、短传输与偏移溢出规则。宿主规则与内核实施状态分开记录。
+- **v0.2.24（2026-12-24）**：更新 C-IN-1 的输入仲裁和设备边界、C-CONC-1 的锁与守卫约束、C-MEM-4 的新映射失败语义。线程子模块拆分保持调度策略不变。
 - **v0.2.23（2026-12-24）**：阶段 7.1.2 结构复审收口批次 C（`docs/REVIEW-2026-12-24.md` S-3、S-4、S-1、S-6）：**S-3 块设备中立层与驱动生命周期**——`fs/block.rs` 提升为顶层 `block.rs`（只依赖 `task`/`error`），`fs` 依赖 `block`，`drivers` 删除 `fs` 依赖与 `check_layers.py` 的 `drivers → fs::block` 特例；`Driver` 描述符新增 `start_phase`/`start_thread`/`poll`（`START_PHASE_NONE`/`START_PHASE_STORAGE`/`START_PHASE_INPUT`），`drivers::init` 按 phase 稳定排序调用回调、`drivers::poll` 汇总轮询、新增 `drivers_snapshot()`，NVMe/AHCI/xHCI/edu 改为描述符声明，删除 `drivers/mod.rs` 手写名单与 `xhci::init` 重导出；**S-4 VFS 运行时与分区缓存**——`runtime` 的 `stat`/`list_dir`/`remove` 去掉 `selftest` 门控并新增 `mkdir`（生产构建无调用者处以局部 `#[allow(dead_code)]` 注明供 7c/7e），`FsInfo` 新增 `device_id` 且 `free_clusters: Option<u32>`（不再 `unwrap_or(0)`），`selftest_api` 增加 `mkdir("/APIDIR")` 与目录元数据校验；`partition::PROBED` 改为 `Mutex<Vec<(block::DeviceId, Option<PartitionTable>)>>`、`cached_table(DeviceId)` 精确匹配，`runtime::find_and_mount` 按设备 id 取回；**S-1 启动编排上下文**——`kernel.rs` 更名 `boot.rs`，`Kernel` → `BootContext`（模块文档明确子系统单例是单核架构的正式状态所有权、上下文只负责启动顺序与快照），删除 `drivers_register_all`/`drivers_selftest`/`drivers_init` 纯转发包装与 `wait_for_demo`，启动控制台事件循环移入 `ui::console::run_boot_screen_until_enter`；**S-6 demo 适配层与 UI 依赖面**——`ui/demo_host.rs` 提升为顶层 `host.rs`，`StorageHost` 收敛为裸字节块 I/O（`read_file`/`write_file`/`storage_writable`）与报告钩子（`on_session`/`on_high_score`），存档路径/文本格式/解析格式化移回 `snake-demo`（`HISCORE_PATH`/`BOOTLOG_PATH`/`parse_first_u32`/`format_counter`），状态栏块设备改取 `runtime::info().device_id`；`ui` 依赖白名单收窄为 `{arch, diag, drivers, error, input, log, mm, task}`（去掉 `fs`），`console::attach(g)` 显式接收渲染目标，`ui::gfx::install(gfx, init)` 单所有者安装并回调初始化 console；`check_layers.py` 模块表/白名单同步（69 文件/16 模块/57 边）；同步 §5.2/§5.3/§5.4/§5.5/§6/§7。
 - **v0.2.22（2026-12-24）**：阶段 7.1.1 结构复审收口批次 B（`docs/REVIEW-2026-12-24.md` S-2、S-7.1、S-7.2、S-7.4）：**S-2 守卫与汇编归属**——`CURRENT_FX_PTR` 由 `task/thread/mod.rs` 移入 `arch/cpu/idt.rs` 为私有 `#[no_mangle]` 静态，新增 `arch::cpu::set_current_fx_ptr` 供调度器更新，消除 `arch → task` 汇编链接边；`scripts/check_layers.py` 重写为完整 `use` 树 token 解析（`super::` 逐级、`as` 别名归一、`pub(crate) use`、本地 `mod` 遮蔽排除）并新增 `global_asm!` 外部符号归属检查（`#[no_mangle]`/汇编标签/本地 `extern "C"`，跨模块仅白名单 `entry → main::kmain`，`arch` 禁止未拥有符号），新增 `--selftest` 6 个负向用例并接入 `check.ps1`（`C-LAYER-1`/`C-LAYER-3`）；**S-7.1 链接参数归属**——`-T src/kernel/linker.ld` 与 `-z max-page-size=4096` 从根 `.cargo/config.toml` 迁入新建 `src/kernel/build.rs` 输出 `cargo:rustc-link-arg`（`CARGO_MANIFEST_DIR` 绝对路径 + `cargo:rerun-if-changed`），config 只保留 codegen rustflags（`relocation-model=static`/`code-model=large`/`panic=abort`/`no-redzone=y`）；**S-7.2 BIOS 标准布局**——`src/bios/stage2.rs` → `src/bios/src/lib.rs`、`src/bios/mbr.rs` → `src/bios/mbr/src/lib.rs`，两个 `Cargo.toml` `[lib] path = "src/lib.rs"`，`tools/mkbios.py`/`mkiso.py`/`make-iso.ps1`/`mkuser.py` 与注释同步；**S-7.4 声明**——`C-CONC-1` 明确 `IrqLock`（`arch` 及跨切换路径）与 `SpinLock`（附加 lock-depth/重入检测）双轨边界，`C-MEM-2` 明确 `HEAP → PHYS` 锁顺序与禁止反序的机制，§6 结构债说明 `log.rs` `RingCell` 为日志底座唯一专用 `UnsafeCell`（只依赖 `core` + `BUSY` 自旋 + 注入 IRQ 保存/恢复）并更新 §7 声明；同步 §6 表与 §7 路径。
 - **v0.2.21（2026-12-24）**：阶段 7.1.0 结构/ABI 复审收口批次 A（`docs/REVIEW-2026-12-24.md` U-1..U-8 与 `_start` 对齐补充）：**按需分页（U-1，用户选定改承诺）**——`brk`/`mmap` 只建 VMA 不预分配物理页，首次访问 `#PF` 分配清零页；`ENOMEM` 仅用于 VMA/页表元数据失败，`MAP_FIXED` 原子性改为“区间 VMA 替换原子化”；合法 VMA 缺页物化 OOM 终止进程为 `faulted(14)`（`C-MEM-5`/`C-PROC-2`/`C-SYS-1.5` 与 §7 同步）；**参数位宽（U-2）**——`u32` 列表加 `cmd`/`arg`，`argc`/`nfds`/`len` 明确按完整 `u64` 解释（`C-SYS-1.2`）；**ELF 配额与 note（U-3）**——新增 `MAX_USER_VM_PAGES = 2048`，`MAX_USER_IMAGE`/`MAX_USER_VM_PAGES` 由 `mkuser.py` `validate_user_elf()` 强制超限报错，内核 `SYS_EXEC` 映射为 `ENOEXEC`；`PT_NOTE` 只按 `p_offset`/`p_filesz` 解析、`p_vaddr` 不映射，`user.ld` note 移至 `.text` 之后（`C-USER-1`）；**`SYS_FCNTL`（U-4）**——新增 `SYS_FCNTL = 27`（`SYSCALL_MAX = 27`，`F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`），`syscall.rs` 常量 rustdoc 瘦身指向 `docs/abi/syscalls.md`（`C-SYS-1.6`）；**`KEY_*`（U-5）**——内核 `Key` 改 `#[repr(u8)]` 显式 HID usage 判别值并加 `key_hid_usage()`，`types.rs` 导出 120 个 `KEY_*` 并由 `check_abi_docs.py` 交叉核对（新增第 6 个自测用例）；**设备/控制台（U-6）**——console 写 `0x7F` 与 `0x08` 同样退格擦除，`/dev/input` 仅 `O_RDONLY`，console/input 输入为全局共享队列、多读者竞争消费（`C-SYS-1.4`）；**errno/status 辅助与文档（U-7/U-8）**——`errno` 按私有上限 4095 安全判定（`check` 越界负数兜底 `EIO`），`status` 新增 `ExitStatus`/`decode` 严格无重叠分类（`is_killed` 仅 `0x100`、`is_faulted` 仅 `0x200..=0x21F`，`faulted` 拒绝 `vector > 31`）；**`_start` 对齐**——`snake-user-libc` 新增 `entry!` 宏生成 `global_asm!` 对齐蹦床，`init`/`sh`/`snake` 改用它；`snake-user-abi` 宿主测试为 26 项，`check_fixtures.py` 用户比对增至 17 项并支持简单常量算术表达式。

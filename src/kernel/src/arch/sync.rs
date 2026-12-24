@@ -28,7 +28,7 @@ pub struct IrqLock<T> {
 
 // SAFETY: the value is only reachable through a guard that holds IF=0 and the
 // lock flag.
-unsafe impl<T> Sync for IrqLock<T> {}
+unsafe impl<T: Send> Sync for IrqLock<T> {}
 
 impl<T> IrqLock<T> {
     pub const fn new(value: T) -> Self {
@@ -48,6 +48,7 @@ impl<T> IrqLock<T> {
         IrqLockGuard {
             lock: self,
             was_enabled,
+            _local: core::marker::PhantomData,
         }
     }
 
@@ -62,6 +63,7 @@ impl<T> IrqLock<T> {
         Some(IrqLockGuard {
             lock: self,
             was_enabled,
+            _local: core::marker::PhantomData,
         })
     }
 
@@ -97,6 +99,8 @@ impl<T> IrqLock<T> {
 pub struct IrqLockGuard<'a, T> {
     lock: &'a IrqLock<T>,
     was_enabled: bool,
+    // Drop must restore IF in the acquiring context.
+    _local: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> Deref for IrqLockGuard<'_, T> {

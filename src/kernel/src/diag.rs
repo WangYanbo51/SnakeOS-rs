@@ -16,8 +16,8 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::acpi::AcpiInfo;
+use crate::drivers::ps2;
 use crate::drivers::xhci;
-use crate::input;
 use crate::kprintln;
 
 /// Verify the static log ring captured the boot log and replays exactly its
@@ -51,7 +51,7 @@ static PS2_POLL_SEEN: AtomicBool = AtomicBool::new(false);
 /// readiness, 8042 status/command byte, the IOAPIC GSI used for ISA IRQ1 and
 /// the xHCI/HID endpoint dump.
 pub fn boot_summary(acpi: &AcpiInfo) {
-    let (ps2_irq, ps2_kbd, ps2_mouse) = input::ps2_status();
+    let (ps2_irq, ps2_kbd, ps2_mouse) = ps2::ps2_status();
     let (usb_ep, usb_kbd, usb_mouse) = xhci::ready_summary();
     kprintln!(
         "[input] ready: PS/2 irq {} scan-ack {} mouse {}; USB endpoints {} (keyboard {}, mouse {})",
@@ -66,8 +66,8 @@ pub fn boot_summary(acpi: &AcpiInfo) {
     // init lines scroll away): 8042 status/command byte and the IOAPIC GSI
     // used for ISA IRQ1, then one line per USB HID endpoint describing its
     // decoder and report map.
-    let (cmd_before, cmd_want, cmd_after) = input::ps2_cmd_debug();
-    let ps2_st = input::ps2_port_status();
+    let (cmd_before, cmd_want, cmd_after) = ps2::ps2_cmd_debug();
+    let ps2_st = ps2::ps2_port_status();
     let (gsi_kbd, gsi_flags) = acpi.isa_gsi(1);
     let (cb, cw, ca) = (
         cmd_before.unwrap_or(0xFF),
@@ -107,10 +107,10 @@ pub fn poll() {
 /// bytes only arrive through the polling fallback.
 pub fn watch_ps2() {
     if !PS2_IRQ_SEEN.load(Ordering::Relaxed) {
-        let hits = input::ps2_irq_hits();
+        let hits = ps2::ps2_irq_hits();
         if hits > 0 {
             PS2_IRQ_SEEN.store(true, Ordering::Relaxed);
-            if let Some(byte) = input::ps2_first_byte() {
+            if let Some(byte) = ps2::ps2_first_byte() {
                 kprintln!(
                     "[input] PS/2 IRQ1 active: {} byte(s), first scancode {:#04x}",
                     hits,
@@ -120,10 +120,10 @@ pub fn watch_ps2() {
         }
     }
     if !PS2_POLL_SEEN.load(Ordering::Relaxed) {
-        let hits = input::ps2_poll_hits();
+        let hits = ps2::ps2_poll_hits();
         if hits > 0 {
             PS2_POLL_SEEN.store(true, Ordering::Relaxed);
-            if let Some(byte) = input::ps2_poll_first() {
+            if let Some(byte) = ps2::ps2_poll_first() {
                 kprintln!(
                     "[input] PS/2 data via polling (IRQ1 not delivered): {} byte(s), first scancode {:#04x}",
                     hits,

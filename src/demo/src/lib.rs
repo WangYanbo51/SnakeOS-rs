@@ -517,13 +517,6 @@ pub fn run(host: &mut dyn Host) -> ! {
         buttons: 0,
     };
     let mut last_source: &'static str = "-";
-    // VMware's virtual USB mouse exposes two interfaces: an absolute pointer
-    // that carries the position and a relative mouse that carries the button
-    // state (button-only reports with dx = dy = 0). Once relative mouse
-    // events are seen, they own the button mask; otherwise an absolute-only
-    // device's own buttons are used.
-    let mut relative_seen = false;
-
     loop {
         while let Some(ev) = host.pop_event() {
             match ev {
@@ -554,7 +547,6 @@ pub fn run(host: &mut dyn Host) -> ! {
                     cursor.x = (cursor.x + m.dx).clamp(0, (w - CURSOR_W).max(0));
                     cursor.y = (cursor.y + m.dy).clamp(0, (h - CURSOR_H).max(0));
                     cursor.buttons = m.buttons;
-                    relative_seen = true;
                     last_source = m.source;
                     host.on_mouse(m);
                 }
@@ -565,9 +557,7 @@ pub fn run(host: &mut dyn Host) -> ! {
                     let sh = (h - CURSOR_H).max(0);
                     cursor.x = ((a.x.clamp(0, xmax) as i64 * sw as i64) / xmax as i64) as i32;
                     cursor.y = ((a.y.clamp(0, ymax) as i64 * sh as i64) / ymax as i64) as i32;
-                    if !relative_seen {
-                        cursor.buttons = a.buttons;
-                    }
+                    cursor.buttons = a.buttons;
                     last_source = a.source;
                     host.on_pointer_abs(a);
                 }

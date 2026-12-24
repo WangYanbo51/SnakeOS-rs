@@ -22,6 +22,7 @@
 //! through the device table in the same way.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -88,7 +89,7 @@ pub struct Device {
     pub vector: Option<u8>,
     pub state: DeviceState,
     /// Driver-private instance state attached by the bound driver's probe.
-    driver_data: Option<Box<dyn Any>>,
+    driver_data: Option<Box<dyn Any + Send>>,
 }
 
 impl Device {
@@ -98,7 +99,7 @@ impl Device {
     }
 
     /// Attach driver-private instance state, replacing any previous value.
-    pub fn set_driver_data<T: 'static>(&mut self, data: T) {
+    pub fn set_driver_data<T: Send + 'static>(&mut self, data: T) {
         self.driver_data = Some(Box::new(data));
     }
 
@@ -168,7 +169,7 @@ pub struct Driver {
 }
 
 static DEVICES: SpinLock<Vec<Device>> = SpinLock::new(Vec::new());
-static DRIVERS: SpinLock<Vec<Driver>> = SpinLock::new(Vec::new());
+static DRIVERS: SpinLock<Option<Arc<[Driver]>>> = SpinLock::new(None);
 /// Page-table root used for BAR mappings (for the mapping sanity check).
 static ROOT: SpinLock<u64> = SpinLock::new(0);
 
@@ -178,41 +179,36 @@ static ROOT: SpinLock<u64> = SpinLock::new(0);
 
 /// Register a driver; names must be unique.
 pub fn register_driver(driver: Driver) -> Result<()> {
-    let mut list = DRIVERS.lock();
+    let mut registry = DRIVERS.lock();
+    let list = registry.as_deref().unwrap_or_default();
     if list.iter().any(|d| d.name == driver.name) {
         return Err(Error::conflict("device: driver already registered"));
     }
-    list.push(driver);
+    let mut next = list.to_vec();
+    next.push(driver);
+    *registry = Some(next.into());
     Ok(())
 }
 
 /// Snapshot of the registered driver table (used by `drivers::init` to run
 /// bring-up callbacks by phase without holding the registry lock).
 pub fn drivers_snapshot() -> Vec<Driver> {
-    DRIVERS.lock().clone()
+    DRIVERS.lock().as_deref().unwrap_or_default().to_vec()
 }
 
 /// Poll every registered driver that exposes a poll callback, without holding
 /// the registry lock across the callbacks. Returns the summed event count.
 pub fn poll_drivers() -> usize {
-    let mut polls: [Option<fn() -> usize>; 8] = [None; 8];
-    let mut count = 0usize;
-    {
-        let list = DRIVERS.lock();
-        for d in list.iter() {
-            if let Some(p) = d.poll {
-                if count < polls.len() {
-                    polls[count] = Some(p);
-                    count += 1;
-                }
-            }
-        }
-    }
-    let mut total = 0usize;
-    for p in polls[..count].iter().flatten() {
-        total += p();
-    }
-    total
+    // Clone only the Arc. Callbacks run without a registry lock, allocation
+    // or an arbitrary limit on the number of registered pollers.
+    let snapshot = DRIVERS.lock().clone();
+    snapshot
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|d| d.poll)
+        .map(|poll| poll())
+        .sum()
 }
 
 /// Pure match test for a rule against a device identity.
@@ -417,7 +413,7 @@ pub fn init(root: u64, pci_devs: Vec<PciDevice>) -> Result<()> {
 
     // Bind drivers outside the registry lock so probes may allocate vectors,
     // register interrupt handlers or touch the device table.
-    let drivers: Vec<Driver> = DRIVERS.lock().clone();
+    let drivers = drivers_snapshot();
     let mut bound = 0usize;
     for dev in out.iter_mut() {
         match bind_device(dev, &drivers) {

@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""Guard `docs/abi/` against `src/user-abi` (stage 7.0.3, hardened in 7.0.4).
+"""Guard `docs/abi/` against `src/user-abi` (stage 7.1.8).
 
 The auditable ABI document set must agree with the numbers frozen in the
 `snake-user-abi` crate. Checked here on every regression:
 
 * every integer `pub const` (any identifier spelling) in `errno.rs`,
-  `types.rs`, `layout.rs`, `status.rs`, `lib.rs` and the non-`SYS_*` constants
+  `types.rs`, `types/*.rs`, `layout.rs`, `status.rs`, `lib.rs` and the non-`SYS_*` constants
   of `syscall.rs` is documented in a `| `NAME` | value |` table row with the
   exact value, and no documented constant is unknown to the crate; a scalar
   `pub const` whose type is not an integer type is reported instead of being
   silently skipped;
 * `errno::ALL` lists exactly the errno constants defined in `errno.rs`;
-* every `SYS_*` number, name, per-syscall stability and error-code column in
-  the `docs/abi/syscalls.md` table matches `syscall.rs` constants,
-  `syscall_name()` and `syscall_stability()` (one `match` arm per syscall, no
-  shared global level);
+* syscall numbers, names, typed signatures and stability match the single
+  `define_syscalls!` registry; all documented error codes exist in `errno::ALL`;
 * every per-syscall contract section (`### N. `SYS_X` — name`) exists exactly
   once per documented syscall, its heading name equals `syscall_name()` and
   its `**Stability**` / `**Errors**` lines equal the table row;
-* every cross-boundary struct in `types.rs` has a layout section whose size,
+* every cross-boundary struct in `types/` has a layout section whose size,
   alignment and field offsets match the `size_of`/`align_of`/`offset_of!`
   assertions, with contiguous fields (no implicit padding); every `pub
   struct` must have `size_of`, `align_of!` and `offset_of!` assertions and
@@ -26,8 +24,8 @@ The auditable ABI document set must agree with the numbers frozen in the
   are errors, not silent skips; type aliases such as `PipeFds` only need
   `size_of`); a layout section without a crate struct is an error;
 * `SYS_*` numbers form a contiguous, duplicate-free range `1..=SYSCALL_MAX`;
-* every `KEY_*` constant in `types.rs` matches the discriminant of the kernel
-  `input::Key` enum (``KEY_<SNAKE>`` for ``Variant``) and vice versa.
+* every `KEY_*` constant in `types/input.rs` matches the discriminant of the shared
+  `snake_logic::input::Key` enum (``KEY_<SNAKE>`` for ``Variant``) and vice versa.
 
 Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
 
@@ -35,7 +33,8 @@ Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
 `--selftest` copies the ABI inputs to a temporary directory, injects known
 corruptions (missing `offset_of!`/`align_of!` assertion, a hole in the
 `SYS_*` numbers, an undocumented lower-case constant, a non-integer
-constant type) and asserts that the guard rejects each one.
+constant type, key drift, signature drift, missing overflow or repr(C))
+and asserts that the guard rejects each one.
 """
 
 import pathlib
@@ -88,12 +87,15 @@ def eval_rust_int(expr: str, env: dict) -> int:
     return int(eval(e, {"__builtins__": {}}, {}))
 
 
-def rust_consts(path: pathlib.Path) -> dict:
+def rust_consts(path: pathlib.Path, syscall_count=None) -> dict:
     """All integer `pub const` items in file order; other consts are errors."""
     env = {}
     for m in CONST_RE.finditer(path.read_text(encoding="utf-8")):
         name, ty, expr = m.group(1), m.group(2).strip(), m.group(3)
-        if ty.startswith("["):
+        if syscall_count is not None and name == "SYSCALL_MAX" and expr == "SYSCALLS.len() as u64":
+            env[name] = syscall_count
+            continue
+        if ty.startswith("[") or (name == "SYSCALLS" and ty == "&[Syscall]"):
             continue  # arrays such as errno::ALL are handled separately
         if ty not in INT_TYPES:
             raise ValueError(f"{path.name}: const `{name}` has unhandled type `{ty}`")
@@ -146,13 +148,18 @@ def set_root(root: pathlib.Path) -> None:
     ABI_DOC = ROOT / "docs" / "abi"
 
 
+KEY_SOURCE = pathlib.Path("src/logic/src/input.rs")
+
 SELFTEST_CASES = (
     "missing offset_of!",
     "missing align_of!",
     "SYS_* number hole",
     "undocumented lower-case constant",
     "non-integer constant type",
-    "kernel Key discriminant drift from KEY_*",
+    "snake-logic Key discriminant drift from KEY_*",
+    "truncated ioctl pointer",
+    "lseek overflow contract removed",
+    "missing input struct representation",
 )
 
 
@@ -162,11 +169,11 @@ def selftest() -> int:
     repo = pathlib.Path(__file__).resolve().parent.parent
     rel_files = [
         p.relative_to(repo)
-        for p in sorted((repo / "src" / "user-abi" / "src").glob("*.rs"))
+        for p in sorted((repo / "src" / "user-abi" / "src").rglob("*.rs"))
     ] + [
         p.relative_to(repo)
         for p in sorted((repo / "docs" / "abi").rglob("*.md"))
-    ] + [pathlib.Path("src/kernel/src/input/mod.rs")]
+    ] + [KEY_SOURCE]
 
     def copy_inputs(dst: pathlib.Path) -> None:
         for rel in rel_files:
@@ -202,10 +209,10 @@ def selftest() -> int:
         drop_lines(types_rs, r"offset_of!\(Stat,")
 
     def mutate_missing_align_of():
-        drop_lines(types_rs, r"align_of::<PollFd>\(\) ==")
+        drop_lines("src/user-abi/src/types/poll.rs", r"align_of::<PollFd>\(\) ==")
 
     def mutate_number_hole():
-        edit(syscall_rs, "pub const SYS_POLL: u64 = 26;", "pub const SYS_POLL: u64 = 27;")
+        edit(syscall_rs, "26 => SYS_POLL,", "27 => SYS_POLL,")
 
     def mutate_lowercase_const():
         path = case / types_rs
@@ -215,8 +222,17 @@ def selftest() -> int:
         path = case / types_rs
         path.write_text(path.read_text(encoding="utf-8") + '\npub const BAD_TYPE: &str = "x";\n', encoding="utf-8")
 
-    def mutate_kernel_key_drift():
-        edit("src/kernel/src/input/mod.rs", "    A = 0x04,", "    A = 0x05,")
+    def mutate_logic_key_drift():
+        edit(KEY_SOURCE, "    A = 0x04,", "    A = 0x05,")
+
+    def mutate_ioctl_arg():
+        edit(syscall_rs, "request: U32, arg: Ptr", "request: U32, arg: U32")
+
+    def mutate_seek_overflow():
+        edit("docs/abi/syscalls.md", "`ESPIPE` `EOVERFLOW`", "`ESPIPE`")
+
+    def mutate_repr():
+        drop_lines("src/user-abi/src/types/input.rs", r"^#\[repr\(C\)\]")
 
     cases = (
         (mutate_missing_offset_of, "has no offset_of! assertions"),
@@ -224,7 +240,10 @@ def selftest() -> int:
         (mutate_number_hole, "must be contiguous"),
         (mutate_lowercase_const, "is not documented"),
         (mutate_bad_const_type, "unhandled type"),
-        (mutate_kernel_key_drift, "KEY_A"),
+        (mutate_logic_key_drift, "KEY_A"),
+        (mutate_ioctl_arg, "signature mismatch"),
+        (mutate_seek_overflow, "contract Errors"),
+        (mutate_repr, "missing repr(C)"),
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -282,36 +301,48 @@ def main(argv=None) -> int:
             )
 
         syscall_text = (ABI_SRC / "syscall.rs").read_text(encoding="utf-8")
-        syscall_all = rust_consts(ABI_SRC / "syscall.rs")
-        syscall_consts = {k: v for k, v in syscall_all.items() if k.startswith("SYS_")}
-        syscall_names = dict(
-            re.findall(r'(SYS_[A-Z0-9_]+) => "([a-z0-9_]+)"', syscall_text)
-        )
-        stabilities = dict(
-            re.findall(r"(SYS_[A-Z0-9_]+) => Some\(Stability::(\w+)\)", syscall_text)
-        )
-        for name in sorted(set(syscall_consts) - set(stabilities)):
-            errors.append(f"src/user-abi: `{name}` has no `syscall_stability()` arm")
-        for name in sorted(set(stabilities) - set(syscall_consts)):
-            errors.append(f"src/user-abi: `syscall_stability()` arm `{name}` is not a SYS_* constant")
-        for name in sorted(set(syscall_consts) - set(syscall_names)):
-            errors.append(f"src/user-abi: `{name}` has no `syscall_name()` arm")
-        for name in sorted(set(syscall_names) - set(syscall_consts)):
-            errors.append(f"src/user-abi: `syscall_name()` arm `{name}` is not a SYS_* constant")
+        table = re.search(r"define_syscalls!\s*\{([^}]*)\}", syscall_text, re.S)
+        if not table:
+            raise ValueError("missing define_syscalls! registry")
+        syscall_consts, syscall_names, stabilities, signatures = {}, {}, {}, {}
+        for row in table[1].split(";"):
+            if not row.strip():
+                continue
+            m = re.fullmatch(
+                r'\s*(\d+)\s*=>\s*(SYS_\w+)\s*,\s*"(\w+)"\s*,\s*(\w+)\s*,\s*\(([^)]*)\)\s*', row
+            )
+            if not m:
+                raise ValueError(f"invalid syscall declaration: {row}")
+            nr, key, label, level, args = m.groups()
+            if key in syscall_consts or label in syscall_names.values():
+                raise ValueError(f"duplicate syscall {key} or name {label}")
+            syscall_consts[key] = int(nr)
+            syscall_names[key] = label
+            stabilities[key] = level
+            signatures[key] = f"{label}({args.strip()})"
+        syscall_all = rust_consts(ABI_SRC / "syscall.rs", len(syscall_consts))
+        if any(k.startswith("SYS_") for k in syscall_all):
+            raise ValueError("declare SYS_* numbers inside define_syscalls!")
         max_nr = syscall_all.get("SYSCALL_MAX")
         if max_nr is None:
             errors.append("src/user-abi: `SYSCALL_MAX` constant not found")
         else:
-            numbers = sorted(syscall_consts.values())
-            if numbers != list(range(1, max_nr + 1)):
+            numbers = list(syscall_consts.values())
+            if not numbers or max_nr != len(numbers) or numbers != list(range(1, max_nr + 1)):
                 errors.append(
                     "src/user-abi: SYS_* numbers must be contiguous 1..=SYSCALL_MAX "
                     f"({max_nr}) without duplicates, got {numbers}"
                 )
 
         layout_consts = rust_consts(ABI_SRC / "layout.rs")
-        types_text = (ABI_SRC / "types.rs").read_text(encoding="utf-8")
-        types_consts = rust_consts(ABI_SRC / "types.rs")
+        type_files = [ABI_SRC / "types.rs", *sorted((ABI_SRC / "types").rglob("*.rs"))]
+        types_text = "\n".join(path.read_text(encoding="utf-8") for path in type_files)
+        types_consts = {}
+        for path in type_files:
+            for key, value in rust_consts(path).items():
+                if key in types_consts:
+                    raise ValueError(f"duplicate type constant {key}")
+                types_consts[key] = value
         status_consts = rust_consts(ABI_SRC / "status.rs")
         lib_consts = rust_consts(ABI_SRC / "lib.rs")
         if "USER_ABI_VERSION" not in lib_consts:
@@ -450,10 +481,10 @@ def main(argv=None) -> int:
                 f"docs/abi: `{name}` heading name {entry['label']!r} != "
                 f"`syscall_name()` {syscall_names.get(name, '')!r}"
             )
-        if not row["signature"].startswith(entry["label"] + "("):
+        if re.sub(r"\s+", "", row["signature"]) != re.sub(r"\s+", "", signatures.get(name, "")):
             errors.append(
-                f"docs/abi: `{name}` signature {row['signature']!r} does not start with "
-                f"`{entry['label']}(`"
+                f"docs/abi: `{name}` signature mismatch {row['signature']!r} vs "
+                f"{signatures.get(name)!r}"
             )
         if entry["stability"] != row["stability"]:
             errors.append(
@@ -483,6 +514,9 @@ def main(argv=None) -> int:
     for m in re.finditer(r"offset_of!\((\w+), (\w+)\), (\d+)", types_text):
         offsets.setdefault(m.group(1), {})[m.group(2)] = int(m.group(3))
     structs_defined = set(re.findall(r"pub struct (\w+)", types_text))
+    repr_c = set(re.findall(r"#\[repr\(C\)\]\s*(?:#\[derive\([^]]+\)\]\s*)?pub struct (\w+)", types_text))
+    for name in sorted(structs_defined - repr_c):
+        errors.append(f"src/user-abi: struct {name} missing repr(C)")
 
     structs_text = (ABI_DOC / "structs.md").read_text(encoding="utf-8")
     doc_structs = {}
@@ -511,7 +545,7 @@ def main(argv=None) -> int:
             errors.append(f"docs/abi: struct `{name}` has a layout section but no crate struct")
     for name in sorted(structs_defined):
         if name not in sizes:
-            errors.append(f"src/user-abi: struct `{name}` has no size_of! assertion in types.rs")
+            errors.append(f"src/user-abi: struct `{name}` has no size_of! assertion in types/")
         if name not in doc_structs:
             errors.append(f"docs/abi: struct `{name}` has no layout section")
     for name, size in sorted(sizes.items()):
@@ -527,7 +561,7 @@ def main(argv=None) -> int:
             if sec["align"] != aligns[name]:
                 errors.append(f"docs/abi: `{name}` align {sec['align']} != crate {aligns[name]}")
         elif is_struct:
-            errors.append(f"src/user-abi: struct `{name}` has no align_of! assertion in types.rs")
+            errors.append(f"src/user-abi: struct `{name}` has no align_of! assertion in types/")
         fields = sec["fields"]
         field_names = [f for _, _, f in fields]
         running = 0
@@ -554,13 +588,13 @@ def main(argv=None) -> int:
                     f"but documented fields are {sorted(field_names)}"
                 )
         elif is_struct:
-            errors.append(f"src/user-abi: struct `{name}` has no offset_of! assertions in types.rs")
+            errors.append(f"src/user-abi: struct `{name}` has no offset_of! assertions in types/")
 
-    # ---- 3b. KEY_* constants vs kernel input::Key discriminants -------------
-    kernel_mod_path = ROOT / "src" / "kernel" / "src" / "input" / "mod.rs"
+    # ---- 3b. KEY_* constants vs snake_logic::input::Key discriminants -------------
+    key_path = ROOT / KEY_SOURCE
     try:
-        kernel_mod_text = kernel_mod_path.read_text(encoding="utf-8")
-        enum_m = re.search(r"pub enum Key \{(.*?)\n\}", kernel_mod_text, re.S)
+        key_text = key_path.read_text(encoding="utf-8")
+        enum_m = re.search(r"pub enum Key \{(.*?)\n\}", key_text, re.S)
         if not enum_m:
             raise ValueError("input::Key enum not found")
         disc = {
@@ -579,19 +613,19 @@ def main(argv=None) -> int:
         for cname, (usage, variant) in sorted(expected_keys.items()):
             if cname not in crate_keys:
                 errors.append(
-                    f"key codes: types.rs is missing `{cname}` for kernel `Key::{variant}`"
+                    f"key codes: types/ is missing `{cname}` for snake-logic `Key::{variant}`"
                 )
             elif crate_keys[cname] != usage:
                 errors.append(
-                    f"key codes: `{cname}` = {crate_keys[cname]:#x} in types.rs != kernel "
+                    f"key codes: `{cname}` = {crate_keys[cname]:#x} in types/ != snake-logic "
                     f"`input::Key::{variant}` discriminant {usage:#x}"
                 )
         for cname in sorted(set(crate_keys) - set(expected_keys)):
             errors.append(
-                f"key codes: `{cname}` in types.rs has no matching kernel `input::Key` variant"
+                f"key codes: `{cname}` in types/ has no matching snake-logic `input::Key` variant"
             )
     except Exception as exc:  # noqa: BLE001
-        errors.append(f"key codes: cannot parse kernel input::Key ({exc})")
+        errors.append(f"key codes: cannot parse snake_logic::input::Key ({exc})")
 
     if errors:
         for e in errors:

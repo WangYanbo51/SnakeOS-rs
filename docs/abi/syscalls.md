@@ -1,6 +1,6 @@
 # 系统调用契约（`snake-user-abi::syscall`）
 
-> 编码（syscall 号、名称、稳定性函数、errno 集合）以 `src/user-abi/src/syscall.rs` 等为准；逐条语义（参数、返回、错误条件、字符语义、指针安全前提）以本文件为准；`docs/DESIGN.md` §5.7 只保留边界级承诺与失败语义。表格中的编号、名称、稳定性与错误码由 `scripts/check_abi_docs.py` 与 crate 常量/`syscall_name`/`syscall_stability`/`errno::ALL` 逐项核对，逐条契约的 `Stability`/`Errors` 行与总表互查。
+> 编码（syscall 号、名称、稳定性函数、errno 集合）以 `src/user-abi/src/syscall.rs` 等为准；逐条语义（参数、返回、错误条件、字符语义、指针安全前提）以本文件为准；`docs/DESIGN.md` §5.7 只保留边界级承诺与失败语义。表格中的编号、名称、稳定性、带类型签名与错误码由 `scripts/check_abi_docs.py` 与 crate 常量/`syscall_name`/`syscall_stability`/`errno::ALL` 逐项核对，逐条契约的 `Stability`/`Errors` 行与总表互查。
 > 调用约定（寄存器、`SYSCALL`/`SYSRET` 语义、返回值编码）见 [`arch/x86_64.md`](arch/x86_64.md)，错误码数值见 [`structs.md`](structs.md)。
 
 ## 总览
@@ -9,7 +9,8 @@
 - **稳定性**：全部已定义调用当前为 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 逐项给出；提升规则见 [`README.md`](README.md)）。
 - **返回值**：`rax >= 0` 成功，`rax < 0` 为 `-(errno)`（`snake_user_abi::errno::neg`）；不使用全局 `errno` 变量。允许短读/短写，返回实际传输字节数。
 - **错误码列**：只列契约明确写出的 `-errno`；“—”表示该调用不定义错误（总是成功或永不返回）。所有列出的名字都属于 `snake_user_abi::errno::ALL`。
-- **参数位宽**：寄存器参数均为 64 位，但只按语义类型读取——语义类型为 `u32` 的参数（`flags`、`prot`、`request`、`whence`、`clock_id`、`SYS_FCNTL` 的 `cmd` 与 `arg`）取低 32 位，高 32 位不参与检查（`arg as u32`）；`fd` 参数取低 32 位按 `i32` 解释（符号扩展）；`SYS_EXEC` 的 `argc`、`SYS_POLL` 的 `nfds` 与 `SYS_READ`/`SYS_WRITE` 的 `len` 按**完整 64 位 `u64`（无符号）**解释（`argc >= MAX_ARGS`、`nfds > MAX_FDS` 直接拒绝，`len` 参与 `ptr + len` 溢出/用户区间检查时按 `u64` 判定，因此寄存器传 `-1`（`0xFFFF_FFFF_FFFF_FFFF`）不会被截断成小正数而绕过校验）；`SYS_WAIT`/`SYS_KILL` 的 `pid`、`SYS_POLL` 的 `timeout_ms` 与 `SYS_LSEEK` 的 `offset` 按完整 64 位 `i64` 解释。
+- **寄存器解码**：签名按寄存器传参顺序列出。`U8`、`U32`、`I32` 取低 8 或 32 位，`I32` 再按有符号数解释。`U64` 与 `I64` 使用完整 64 位。`Ptr` 是完整 64 位的用户地址值，不是 Rust 引用。只有实际访问内存的参数才执行用户复制检查，`brk`、`mmap`、`munmap` 的地址按各自区间规则处理。`ioctl.arg` 是指针，`fcntl.arg` 是低 32 位标量。未使用的寄存器不参与校验。
+- **数值边界**：先按签名解码，再检查范围，最后才允许缩窄。长度、数组字节数、地址末端、页对齐与超时换算不得回绕。PID 使用 `1..=i64::MAX`，成功返回值必须可由非负 `i64` 表示。等待使用单调时间，长超时可分段等待，禁止因换算溢出变成零等待或无限等待。
 - **阻塞与非阻塞**：`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若打开文件带 `O_NONBLOCK`（`SYS_OPEN` 或 `SYS_PIPE` 的 `flags` 设置，或事后经 `SYS_FCNTL` `F_SETFL` 修改），这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
 - **设备队列与多读者共享**：`/dev/console` 输入队列与 `/dev/input` 事件队列是**全局设备队列，由多个打开者/描述符共享消费**（不是每 fd 一份副本，同一进程开两次或父子继承读到的是同一份竞争队列）。`SYS_POLL` 的 `POLLIN` 只表示**查询时刻**队列非空；从 `poll` 返回到 `read` 之间数据可能被另一个读者消费掉，因此 `poll` 后 `read` 仍应处理阻塞或 `-EAGAIN`。
 
@@ -18,41 +19,51 @@
 | 编号 | 名称 | 稳定性 | 签名 | 返回 | 错误码 |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `SYS_YIELD` | testing | `yield()` | 0 | — |
-| 2 | `SYS_EXIT` | testing | `exit(code)` | 不返回 | — |
+| 2 | `SYS_EXIT` | testing | `exit(code: U8)` | 不返回 | — |
 | 3 | `SYS_GETPID` | testing | `getpid()` | 当前 pid（> 0） | — |
-| 4 | `SYS_SLEEP_MS` | testing | `sleep_ms(ms)` | 0 | `EINVAL` |
-| 5 | `SYS_WRITE` | testing | `write(fd, buf, len)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` |
-| 6 | `SYS_READ` | testing | `read(fd, buf, len)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` |
-| 7 | `SYS_OPEN` | testing | `open(path, path_len, flags)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
-| 8 | `SYS_CLOSE` | testing | `close(fd)` | 0 | `EBADF` |
-| 9 | `SYS_STAT` | testing | `stat(path, path_len, *mut Stat)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
-| 10 | `SYS_BRK` | testing | `brk(addr)` | 新的 program break | `EINVAL` `ENOMEM` |
-| 11 | `SYS_MMAP` | testing | `mmap(addr, len, prot, flags)` | 映射基址 | `EINVAL` `ENOMEM` |
-| 12 | `SYS_MUNMAP` | testing | `munmap(addr, len)` | 0 | `EINVAL` |
+| 4 | `SYS_SLEEP_MS` | testing | `sleep_ms(ms: I64)` | 0 | `EINVAL` |
+| 5 | `SYS_WRITE` | testing | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` |
+| 6 | `SYS_READ` | testing | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` |
+| 7 | `SYS_OPEN` | testing | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
+| 8 | `SYS_CLOSE` | testing | `close(fd: I32)` | 0 | `EBADF` |
+| 9 | `SYS_STAT` | testing | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
+| 10 | `SYS_BRK` | testing | `brk(addr: Ptr)` | 新的 program break | `EINVAL` `ENOMEM` |
+| 11 | `SYS_MMAP` | testing | `mmap(addr: Ptr, len: U64, prot: U32, flags: U32)` | 映射基址 | `EINVAL` `ENOMEM` |
+| 12 | `SYS_MUNMAP` | testing | `munmap(addr: Ptr, len: U64)` | 0 | `EINVAL` |
 | 13 | `SYS_FORK` | testing | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` |
-| 14 | `SYS_EXEC` | testing | `exec(path, path_len, argv, argc)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` |
-| 15 | `SYS_WAIT` | testing | `wait(pid, *mut i32)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
-| 16 | `SYS_KILL` | testing | `kill(pid)` | 0 | `EINVAL` `EPERM` `ESRCH` |
-| 17 | `SYS_PIPE` | testing | `pipe(*mut [i32; 2], flags)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
-| 18 | `SYS_IOCTL` | testing | `ioctl(fd, request, arg)` | 0 | `EBADF` `EFAULT` `ENOTTY` |
-| 19 | `SYS_TIME_MS` | testing | `time_ms(clock_id)` | 毫秒数 | `EINVAL` `ENOSYS` |
-| 20 | `SYS_DUP2` | testing | `dup2(oldfd, newfd)` | `newfd` | `EBADF` |
-| 21 | `SYS_LSEEK` | testing | `lseek(fd, offset, whence)` | 新文件偏移 | `EBADF` `EINVAL` `ESPIPE` |
-| 22 | `SYS_FSYNC` | testing | `fsync(fd)` | 0 | `EBADF` |
-| 23 | `SYS_UNLINK` | testing | `unlink(path, path_len)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` |
-| 24 | `SYS_MKDIR` | testing | `mkdir(path, path_len)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `EEXIST` `ENOENT` `ENOTDIR` `EROFS` |
-| 25 | `SYS_FSTAT` | testing | `fstat(fd, *mut Stat)` | 0 | `EBADF` `EFAULT` |
-| 26 | `SYS_POLL` | testing | `poll(fds, nfds, timeout_ms)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` |
-| 27 | `SYS_FCNTL` | testing | `fcntl(fd, cmd, arg)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
+| 14 | `SYS_EXEC` | testing | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` |
+| 15 | `SYS_WAIT` | testing | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
+| 16 | `SYS_KILL` | testing | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
+| 17 | `SYS_PIPE` | testing | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
+| 18 | `SYS_IOCTL` | testing | `ioctl(fd: I32, request: U32, arg: Ptr)` | 0 | `EBADF` `EFAULT` `ENOTTY` |
+| 19 | `SYS_TIME_MS` | testing | `time_ms(clock_id: U32)` | 毫秒数 | `EINVAL` `ENOSYS` |
+| 20 | `SYS_DUP2` | testing | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
+| 21 | `SYS_LSEEK` | testing | `lseek(fd: I32, offset: I64, whence: U32)` | 新文件偏移 | `EBADF` `EINVAL` `ESPIPE` `EOVERFLOW` |
+| 22 | `SYS_FSYNC` | testing | `fsync(fd: I32)` | 0 | `EBADF` |
+| 23 | `SYS_UNLINK` | testing | `unlink(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` |
+| 24 | `SYS_MKDIR` | testing | `mkdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `EEXIST` `ENOENT` `ENOTDIR` `EROFS` |
+| 25 | `SYS_FSTAT` | testing | `fstat(fd: I32, stat: Ptr)` | 0 | `EBADF` `EFAULT` |
+| 26 | `SYS_POLL` | testing | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` |
+| 27 | `SYS_FCNTL` | testing | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
 
 ## 指针参数安全前提表
 
-所有用户指针都是 untrusted：内核经 `copy_from_user`/`copy_to_user` 逐页校验（区间在 `[USER_BASE, USER_LIMIT)`、页表存在且 `PTE_USER`），配合 SMEP/SMAP；校验失败返回 `-EFAULT`，不 panic、不泄漏内核数据。用户态**不需要**保证指针有效，但需保证自己不想让内核读写的区域不被覆盖。
+所有用户指针均不可信。`copy_from_user`、`copy_to_user` 与用户态缺页处理共用同一套页面解析规则。读入要求用户可读，写出要求用户可写。不得直接将用户地址转成 Rust 引用。仅在 CPU 已启用 SMAP 时用 `stac`/`clac` 包围实际复制，所有退出路径恢复访问限制。
+
+| 访问情况 | 内核处理 |
+| --- | --- |
+| 地址运算溢出、访问越出 `[USER_BASE, USER_LIMIT)`、无 VMA、`PROT_NONE` 或方向权限不符 | 用户复制按下述错误或短传输规则处理。用户指令直接越权则终止进程。 |
+| VMA 合法但匿名页尚未分配 | 按需分配清零页，或引用已经创建的共享页。不能仅凭 PTE 不存在返回 `EFAULT`。 |
+| 可写私有 VMA 的 COW 页 | 读可共享，写出前先完成私有化。不得把普通只读映射升级为可写。 |
+| 已建立映射 | 检查页表各级合成的用户权限及写权限。阻塞后须重新确认映射仍有效。 |
+| 已提交合法 VMA 的按需物化或 COW 因内存耗尽失败 | 与用户指令缺页一致，终止当前进程并报告 `faulted(14)`。建立地址空间或提交 VMA 前的资源不足依各调用返回 `ENOMEM`。 |
+
+**传输提交规则**：`read`、`write` 先校验 fd 和方向，长度为零直接成功。非零长度的请求若地址加长度回绕，返回 `EFAULT`，不产生传输。其余请求按实际传输逐页检查。首个交付单位无法复制时返回 `EFAULT`，已有进度时返回已交付字节数。普通文件偏移和队列消费量只计成功交付的数据。读控制台或管道时先确保目标可写，再提交消费。`/dev/input` 每次提交完整事件，跨页记录的全部目标页必须先确认可写，失败的记录不得部分写出或出队。固定大小的输出（如 `Stat`、`PipeFds`）写出前检查整个目标区间。
 
 | 调用 | 指针参数 | 方向 | 校验与前提 | 失败 |
 | --- | --- | --- | --- | --- |
 | `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
-| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 逐页拷贝；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
+| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 按传输提交规则逐页写出；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
 | `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc` 按完整 `u64` 判定且 `argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `E2BIG` |
@@ -145,7 +156,7 @@
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
 - **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
-- **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_to_user`。
+- **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：testing。
 - **Users**：`libc` 封装、`sh`（控制台读）、`snake`（`/dev/input`，7e）。
 
@@ -182,26 +193,26 @@
 
 - **What**：查询/设置 program break（映像末尾向上取整到页的初始值 `initial_brk`）；采用**按需分页（demand-zero）**模型，`brk` 只管理 VMA（虚拟内存区域）而不预分配物理页。
 - **Args**：`addr`；`addr == 0` 仅查询；非零 `addr` 必须页对齐且在 `[initial_brk, USER_BRK_LIMIT]` 内。
-- **Returns**：新的（或当前的）break（总是页对齐）；收缩立即从 VMA 与页表中解除并释放已物化的物理页；增长只扩展 VMA（新区间在页表中尚未 present，首次读写触发 `#PF` 时由缺页处理程序分配一页物理内存、**清零后**映射再继续指令）；初始 break 已等于 `USER_BRK_LIMIT` 时只能查询或保持原值。调用方在首次触碰某页前应确保 break 已覆盖该页，否则访问未映射 VMA 外的地址仍触发 `#PF` 并终止进程。
-- **Errors**：`EINVAL`（非零 `addr` 未页对齐或越界）、`ENOMEM`（仅当建立/扩展 VMA 或页表元数据本身分配失败时返回，此时 break 保持原值，不做部分扩展）。注意：物理页不在 `SYS_BRK` 阶段分配，因此物理内存耗尽**不会**通过 `SYS_BRK` 返回 `ENOMEM`，而是延后到 `#PF` 按需分配失败时**终止当前进程**（写入退出状态 `status::faulted(14)`，`proc.fault = 14`）。
+- **Returns**：新的（或当前的）break（总是页对齐）；收缩立即从 VMA 与页表中解除并释放已物化的物理页；增长只扩展 VMA（新区间在页表中尚未 present，首次合法访问（含内核用户复制）按需分配并清零后映射）；初始 break 已等于 `USER_BRK_LIMIT` 时只能查询或保持原值。调用方在首次触碰某页前应确保 break 已覆盖该页，否则访问未映射 VMA 外的地址仍触发 `#PF` 并终止进程。
+- **Errors**：`EINVAL`（非零 `addr` 未页对齐或越界）、`ENOMEM`（仅当建立/扩展 VMA 或页表元数据本身分配失败时返回，此时 break 保持原值，不做部分扩展）。注意：物理页不在 `SYS_BRK` 阶段分配，因此物理内存耗尽**不会**通过 `SYS_BRK` 返回 `ENOMEM`，而是延后到首次按需物化失败时**终止当前进程**（写入退出状态 `status::faulted(14)`，`proc.fault = 14`）。
 - **Stability**：testing。
 - **Users**：`src/user/libc` 的堆分配器（7d 起）。
 
 ### 11. `SYS_MMAP` — mmap
 
 - **What**：建立匿名映射（**按需分页** VMA；阶段 7 只支持匿名映射，`flags` 必须含 `MAP_ANONYMOUS`）。
-- **Args**：`addr`、`len`、`prot`（`PROT_READ|PROT_WRITE|PROT_EXEC` 子集，0 即 `PROT_NONE` 允许；`PROT_WRITE|PROT_EXEC` 同时出现返回 `EINVAL`，W^X；权限在 VMA 上记录并在缺页物化时写入 PTE，越权访问触发 `#PF` 终止）、`flags`（必须含 `MAP_ANONYMOUS`，且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一；可选 `MAP_FIXED`）。
-- **Returns**：映射基址；无 `MAP_FIXED` 时忽略 `addr`，从 `[USER_MMAP_BASE, USER_MMAP_TOP)` 选空闲区间；有 `MAP_FIXED` 时要求页对齐且在窗口内，并替换所有被重叠的既有映射（可跨多个映射）；`len` 向上取整到页。**建立映射时不分配/清零物理页**：各页首次读写触发 `#PF` 时才分配物理页并**清零**后映射（`PROT_NONE` 页不 present 且拒绝访问，访问即异常终止）。`MAP_FIXED` 的原子性是**区间 VMA 替换原子化**：VMA 记录与区间合并/拆分先在内核元数据中备好并一次性提交（失败时原 VMA 完全不变），无需“先分配全部物理页”；`MAP_PRIVATE` 在 `fork` 后按页 COW（未物化的按需零页父子各自缺页），`MAP_SHARED` 匿名页父子共享同一 VMA 对应物理页且一侧 `munmap` 不影响另一侧。合法 VMA 内 `#PF` 若因物理页耗尽无法分配清零页，内核**终止当前进程**（`status::faulted(14)`，`proc.fault = 14`），不进入内核 `fatal` panic。
-- **Errors**：`EINVAL`（`len == 0`、flags/prot 组合非法、`MAP_FIXED` 未对齐或越界）、`ENOMEM`（`mmap` 窗口内无足够连续空闲 VMA 区间，或 VMA/页表元数据分配失败——此时原映射全部保持不变）。
+- **Args**：`addr`、`len`、`prot`（`PROT_READ|PROT_WRITE|PROT_EXEC` 子集，0 即 `PROT_NONE` 允许；`PROT_WRITE|PROT_EXEC` 同时出现返回 `EINVAL`，W^X；未知位返回 `EINVAL`。x86-64 上 W 或 X 隐含 R，有效权限仅为无、R、RW、RX，见 `types::effective_prot`。VMA 和用户复制采用同一有效权限。用户指令越权触发 `#PF` 终止）、`flags`（必须含 `MAP_ANONYMOUS`，且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一；可选 `MAP_FIXED`）。
+- **Returns**：映射基址；无 `MAP_FIXED` 时忽略 `addr`，从 `[USER_MMAP_BASE, USER_MMAP_TOP)` 选空闲区间；有 `MAP_FIXED` 时要求页对齐且在窗口内，并替换所有被重叠的既有映射（可跨多个映射）；`len` 向上取整到页。**建立映射时不分配/清零物理页**：各页首次合法访问（含取指和用户复制）才按需物化并映射（`PROT_NONE` 页不 present 且拒绝访问，访问即异常终止）。`MAP_FIXED` 的原子性是**区间 VMA 替换原子化**：VMA 记录与区间合并/拆分先在内核元数据中备好并一次性提交（失败时原 VMA 完全不变），无需“先分配全部物理页”；`MAP_PRIVATE` 在 `fork` 后按页 COW（未物化的按需零页父子各自缺页），`MAP_SHARED` 匿名页由父子按共享对象与页偏移共同引用，即使 `fork` 时尚未物化，任一方首次创建的清零页也必须对另一方可见且一侧 `munmap` 不影响另一侧。合法 VMA 的按需物化或 COW 若因内存耗尽失败，内核**终止当前进程**（`status::faulted(14)`，`proc.fault = 14`），不进入内核 `fatal` panic。
+- **Errors**：`EINVAL`（`len == 0`、页对齐或所需地址运算溢出、flags/prot 组合非法、`MAP_FIXED` 未对齐或越界）、`ENOMEM`（`mmap` 窗口内无足够连续空闲 VMA 区间，或 VMA/页表元数据分配失败——此时原映射全部保持不变）。
 - **Stability**：testing。
 - **Users**：`libc` 分配器、`sh`（7d/7f）。
 
 ### 12. `SYS_MUNMAP` — munmap
 
 - **What**：解除匿名映射。
-- **Args**：`addr`（页对齐且在 mmap 窗口内）、`len`（向上取整到页，`addr + len` 不得越过 `USER_MMAP_TOP`）。
+- **Args**：`addr`（页对齐且在 mmap 窗口内）、`len`（必须非零，向上取整到页，`addr + len` 不得越过 `USER_MMAP_TOP`）。
 - **Returns**：0；未映射的页是空操作成功。
-- **Errors**：`EINVAL`（`addr` 未对齐、不在窗口内，或向上取整后的 `addr + len` 越过 `USER_MMAP_TOP`）。
+- **Errors**：`EINVAL`（`len == 0`、计算溢出、`addr` 未对齐、不在窗口内，或向上取整后的 `addr + len` 越过 `USER_MMAP_TOP`）。
 - **Stability**：testing。
 - **Users**：`libc` 分配器（7d 起）。
 
@@ -286,7 +297,7 @@
 - **What**：重定位文件偏移。
 - **Args**：`fd`、`offset: i64`、`whence`（`SEEK_SET`/`SEEK_CUR`/`SEEK_END`）。
 - **Returns**：新偏移（非负）；允许 seek 过文件末尾（随后读返回 0）；在越过 EOF 的偏移写入时，ramfs 与 FAT32 均把空洞补零（不产生稀疏文件），并受与普通写入相同的上限约束（单文件 `EFBIG`、ramfs 容量/条目 `ENOSPC`）。
-- **Errors**：`EBADF`、`EINVAL`（`whence` 非法或结果为负）、`ESPIPE`（管道、控制台等不可 seek 的 FD）。
+- **Errors**：`EBADF`、`EINVAL`（`whence` 非法或结果为负）、`ESPIPE`（管道、控制台等不可 seek 的 FD）、`EOVERFLOW`（数学结果超过 `i64::MAX`）。失败时共享偏移保持原值，见 `types::seek_position`。
 - **Stability**：testing。
 - **Users**：`sh`、`snake`（7e/7f）。
 

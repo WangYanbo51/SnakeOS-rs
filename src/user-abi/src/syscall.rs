@@ -3,7 +3,7 @@
 //! Semantic authority: per-syscall arguments, return values, error conditions,
 //! character mapping, pointer safety rules and ELF ABI note format are
 //! specified in `docs/abi/syscalls.md` and `docs/abi/arch/x86_64.md`; this file
-//! owns the numeric encodings only and keeps rustdoc summaries short to avoid
+//! owns the numeric encodings and typed register signatures and keeps rustdoc summaries short to avoid
 //! duplicated semantics (U-7).
 //!
 //! Convention (x86-64 `SYSCALL`/`SYSRET`):
@@ -12,132 +12,13 @@
 //! - result in `rax`: `>= 0` on success, `-(errno)` on failure ([`crate::errno`]);
 //! - `rcx` and `r11` are clobbered by hardware; other registers and FPU/SSE
 //!   state are preserved; `DF` is 0, `IF` is set on return, `fs`/`gs` zero;
-//! - register arguments are 64-bit and read by semantic type:
-//!   - `u32` parameters (`flags`, `prot`, `request`, `whence`, `clock_id`,
-//!     `cmd`, `arg`) use the low 32 bits only (`arg as u32`);
-//!   - `fd` parameters use the low 32 bits interpreted as `i32`;
-//!   - full 64-bit `u64`/`i64` parameters: `SYS_EXEC`'s `argc` and
-//!     `SYS_POLL`'s `nfds` are unsigned `u64` (`argc >= MAX_ARGS` ->
-//!     `-E2BIG`, `nfds > MAX_FDS` -> `-EINVAL`, so negative/wrapped values
-//!     are rejected by range alone); `SYS_READ`/`SYS_WRITE`'s `len` is
-//!     unsigned `u64`; `SYS_WAIT`'s `pid`, `SYS_POLL`'s `timeout_ms` and
-//!     `SYS_LSEEK`'s `offset` are signed `i64`;
-//! - user pointers are untrusted and validated via `copy_from_user` /
-//!   `copy_to_user` (`-EFAULT` on failure, never a kernel fault);
+//! - [`SYSCALLS`] lists the argument kinds in register order. `U8`, `U32`
+//!   and `I32` ignore high bits. `I64`, `U64` and `Ptr` use all 64 bits.
+//!   For example, `ioctl.arg` is a pointer, while `fcntl.arg` is a `U32`.
+//! - user copies check VMA permissions, resolve demand-zero and COW, then
+//!   check effective user access. See the short transfer rules in syscalls.md.
 //! - every defined syscall is [`Stability::Testing`] in stage 7
 //!   (`docs/abi/README.md` gives the promotion rules).
-
-/// Cooperate and yield the CPU (`SYS_YIELD() -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_YIELD: u64 = 1;
-/// Terminate the current process (`SYS_EXIT(code)`, never returns).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_EXIT: u64 = 2;
-/// Return the current process id (`SYS_GETPID() -> pid`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_GETPID: u64 = 3;
-/// Sleep for `ms` milliseconds (`SYS_SLEEP_MS(ms) -> 0`; `TICK_HZ` granularity).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_SLEEP_MS: u64 = 4;
-/// Write bytes to an fd (`SYS_WRITE(fd, buf, len) -> written`); may short-write.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_WRITE: u64 = 5;
-/// Read bytes from an fd (`SYS_READ(fd, buf, len) -> read`); may short-read.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_READ: u64 = 6;
-/// Open a path and return a new fd (`SYS_OPEN(path, path_len, flags) -> fd`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_OPEN: u64 = 7;
-/// Close an fd and drop one reference (`SYS_CLOSE(fd) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_CLOSE: u64 = 8;
-/// Query metadata of a path (`SYS_STAT(path, path_len, *mut Stat) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_STAT: u64 = 9;
-/// Query or grow/shrink the program break (`SYS_BRK(addr) -> new_brk`); demand-zero pages.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_BRK: u64 = 10;
-/// Create an anonymous mapping (`SYS_MMAP(addr, len, prot, flags) -> base`); demand-zero pages.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_MMAP: u64 = 11;
-/// Unmap an anonymous range (`SYS_MUNMAP(addr, len) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_MUNMAP: u64 = 12;
-/// Fork the current process (`SYS_FORK() -> child pid or 0`); COW private memory.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_FORK: u64 = 13;
-/// Execute a user ELF image (`SYS_EXEC(path, path_len, argv, argc)`, returns only on failure).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_EXEC: u64 = 14;
-/// Wait for and reap a child (`SYS_WAIT(pid, *mut i32) -> pid`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_WAIT: u64 = 15;
-/// Terminate a process by pid (`SYS_KILL(pid) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_KILL: u64 = 16;
-/// Create a pipe (`SYS_PIPE(*mut [i32; 2], flags) -> 0`); failure installs no fd.
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_PIPE: u64 = 17;
-/// Device control (`SYS_IOCTL(fd, request, arg) -> 0`; stage 7: `IOCTL_TTY_GETSIZE`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_IOCTL: u64 = 18;
-/// Read a clock in milliseconds (`SYS_TIME_MS(clock_id) -> ms`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_TIME_MS: u64 = 19;
-/// Duplicate an fd onto a target number (`SYS_DUP2(oldfd, newfd) -> newfd`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_DUP2: u64 = 20;
-/// Reposition a file offset (`SYS_LSEEK(fd, offset, whence) -> new offset`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_LSEEK: u64 = 21;
-/// Flush a descriptor (`SYS_FSYNC(fd) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_FSYNC: u64 = 22;
-/// Remove a regular file (`SYS_UNLINK(path, path_len) -> 0`; directories fail `EISDIR`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_UNLINK: u64 = 23;
-/// Create a directory (`SYS_MKDIR(path, path_len) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_MKDIR: u64 = 24;
-/// Query metadata of an open fd (`SYS_FSTAT(fd, *mut Stat) -> 0`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_FSTAT: u64 = 25;
-/// Wait for readiness on descriptors (`SYS_POLL(fds, nfds, timeout_ms) -> ready count`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_POLL: u64 = 26;
-
-/// Get/set descriptor and status flags (`SYS_FCNTL(fd, cmd, arg) -> value`).
-///
-/// Details: `docs/abi/syscalls.md`.
-pub const SYS_FCNTL: u64 = 27;
-
-pub const SYSCALL_MAX: u64 = SYS_FCNTL;
 
 /// Number of arguments the calling convention carries in registers.
 pub const SYSCALL_ARG_COUNT: usize = 6;
@@ -147,7 +28,7 @@ pub const SYSCALL_ARG_COUNT: usize = 6;
 /// * [`Stability::Stable`] — backwards compatible; user programs may depend
 ///   on it and changes require a new interface plus a `USER_ABI_VERSION`
 ///   bump.
-/// * [`Stability::Testing`] — present and implemented, but may still change;
+/// * [`Stability::Testing`] — specified, possibly unimplemented, but may still change;
 ///   callers use it at their own risk.
 /// * [`Stability::Deprecated`] — still works, scheduled for removal; the
 ///   entry in `docs/abi/` names the replacement and the removal condition.
@@ -172,77 +53,103 @@ impl Stability {
     }
 }
 
-/// Stability of syscall number `nr`; `None` for undefined numbers.
-///
-/// Stage 7 has no real user-space load yet, so every defined syscall is
-/// [`Stability::Testing`]. A syscall is promoted to [`Stability::Stable`]
-/// once a real user program depends on it (stage 7d onwards) by changing its
-/// arm below and the matching row in `docs/abi/syscalls.md` in the same
-/// commit; `scripts/check_abi_docs.py` compares the two per syscall.
+/// Register decoding only. Ptr is a full-width user address, never a Rust reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgKind {
+    U8,
+    U32,
+    I32,
+    U64,
+    I64,
+    Ptr,
+}
+
+/// Descriptive metadata, not a structure passed across the syscall boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Syscall {
+    pub nr: u64,
+    pub name: &'static str,
+    pub stability: Stability,
+    pub args: &'static [ArgKind],
+}
+
+macro_rules! define_syscalls {
+    ($($nr:literal => $id:ident, $name:literal, $level:ident, ($($arg:ident: $ty:ident),*);)+) => {
+        $(
+            #[doc = concat!("`", $name, "(", stringify!($($arg: $ty),*), ")`. See docs/abi/syscalls.md.")]
+            pub const $id: u64 = $nr;
+        )+
+
+        pub const SYSCALLS: &[Syscall] = &[
+            $(Syscall {
+                nr: $id, name: $name, stability: Stability::$level,
+                args: &[$(ArgKind::$ty),*],
+            },)+
+        ];
+    };
+}
+
+// Numbers are explicit so reordering a line cannot renumber the ABI.
+define_syscalls! {
+    1 => SYS_YIELD, "yield", Testing, ();
+    2 => SYS_EXIT, "exit", Testing, (code: U8);
+    3 => SYS_GETPID, "getpid", Testing, ();
+    4 => SYS_SLEEP_MS, "sleep_ms", Testing, (ms: I64);
+    5 => SYS_WRITE, "write", Testing, (fd: I32, buf: Ptr, len: U64);
+    6 => SYS_READ, "read", Testing, (fd: I32, buf: Ptr, len: U64);
+    7 => SYS_OPEN, "open", Testing, (path: Ptr, path_len: U64, flags: U32);
+    8 => SYS_CLOSE, "close", Testing, (fd: I32);
+    9 => SYS_STAT, "stat", Testing, (path: Ptr, path_len: U64, stat: Ptr);
+    10 => SYS_BRK, "brk", Testing, (addr: Ptr);
+    11 => SYS_MMAP, "mmap", Testing, (addr: Ptr, len: U64, prot: U32, flags: U32);
+    12 => SYS_MUNMAP, "munmap", Testing, (addr: Ptr, len: U64);
+    13 => SYS_FORK, "fork", Testing, ();
+    14 => SYS_EXEC, "exec", Testing, (path: Ptr, path_len: U64, argv: Ptr, argc: U64);
+    15 => SYS_WAIT, "wait", Testing, (pid: I64, status: Ptr);
+    16 => SYS_KILL, "kill", Testing, (pid: I64);
+    17 => SYS_PIPE, "pipe", Testing, (fds: Ptr, flags: U32);
+    18 => SYS_IOCTL, "ioctl", Testing, (fd: I32, request: U32, arg: Ptr);
+    19 => SYS_TIME_MS, "time_ms", Testing, (clock_id: U32);
+    20 => SYS_DUP2, "dup2", Testing, (oldfd: I32, newfd: I32);
+    21 => SYS_LSEEK, "lseek", Testing, (fd: I32, offset: I64, whence: U32);
+    22 => SYS_FSYNC, "fsync", Testing, (fd: I32);
+    23 => SYS_UNLINK, "unlink", Testing, (path: Ptr, path_len: U64);
+    24 => SYS_MKDIR, "mkdir", Testing, (path: Ptr, path_len: U64);
+    25 => SYS_FSTAT, "fstat", Testing, (fd: I32, stat: Ptr);
+    26 => SYS_POLL, "poll", Testing, (fds: Ptr, nfds: U64, timeout_ms: I64);
+    27 => SYS_FCNTL, "fcntl", Testing, (fd: I32, cmd: U32, arg: U32);
+}
+
+pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
+
+const _: () = {
+    let mut i = 0;
+    while i < SYSCALLS.len() {
+        assert!(SYSCALLS[i].nr == i as u64 + 1);
+        assert!(SYSCALLS[i].args.len() <= SYSCALL_ARG_COUNT);
+        i += 1;
+    }
+};
+
+/// Resolve a raw register value without truncation.
+pub const fn lookup(nr: u64) -> Option<&'static Syscall> {
+    if nr == 0 || nr > SYSCALL_MAX {
+        return None;
+    }
+    Some(&SYSCALLS[(nr - 1) as usize])
+}
+
 pub const fn syscall_stability(nr: u64) -> Option<Stability> {
-    match nr {
-        SYS_YIELD => Some(Stability::Testing),
-        SYS_EXIT => Some(Stability::Testing),
-        SYS_GETPID => Some(Stability::Testing),
-        SYS_SLEEP_MS => Some(Stability::Testing),
-        SYS_WRITE => Some(Stability::Testing),
-        SYS_READ => Some(Stability::Testing),
-        SYS_OPEN => Some(Stability::Testing),
-        SYS_CLOSE => Some(Stability::Testing),
-        SYS_STAT => Some(Stability::Testing),
-        SYS_BRK => Some(Stability::Testing),
-        SYS_MMAP => Some(Stability::Testing),
-        SYS_MUNMAP => Some(Stability::Testing),
-        SYS_FORK => Some(Stability::Testing),
-        SYS_EXEC => Some(Stability::Testing),
-        SYS_WAIT => Some(Stability::Testing),
-        SYS_KILL => Some(Stability::Testing),
-        SYS_PIPE => Some(Stability::Testing),
-        SYS_IOCTL => Some(Stability::Testing),
-        SYS_TIME_MS => Some(Stability::Testing),
-        SYS_DUP2 => Some(Stability::Testing),
-        SYS_LSEEK => Some(Stability::Testing),
-        SYS_FSYNC => Some(Stability::Testing),
-        SYS_UNLINK => Some(Stability::Testing),
-        SYS_MKDIR => Some(Stability::Testing),
-        SYS_FSTAT => Some(Stability::Testing),
-        SYS_POLL => Some(Stability::Testing),
-        SYS_FCNTL => Some(Stability::Testing),
-        _ => None,
+    match lookup(nr) {
+        Some(spec) => Some(spec.stability),
+        None => None,
     }
 }
 
-/// Symbolic name of a syscall number (for kernel logs and tracing).
 pub const fn syscall_name(nr: u64) -> &'static str {
-    match nr {
-        SYS_YIELD => "yield",
-        SYS_EXIT => "exit",
-        SYS_GETPID => "getpid",
-        SYS_SLEEP_MS => "sleep_ms",
-        SYS_WRITE => "write",
-        SYS_READ => "read",
-        SYS_OPEN => "open",
-        SYS_CLOSE => "close",
-        SYS_STAT => "stat",
-        SYS_BRK => "brk",
-        SYS_MMAP => "mmap",
-        SYS_MUNMAP => "munmap",
-        SYS_FORK => "fork",
-        SYS_EXEC => "exec",
-        SYS_WAIT => "wait",
-        SYS_KILL => "kill",
-        SYS_PIPE => "pipe",
-        SYS_IOCTL => "ioctl",
-        SYS_TIME_MS => "time_ms",
-        SYS_DUP2 => "dup2",
-        SYS_LSEEK => "lseek",
-        SYS_FSYNC => "fsync",
-        SYS_UNLINK => "unlink",
-        SYS_MKDIR => "mkdir",
-        SYS_FSTAT => "fstat",
-        SYS_POLL => "poll",
-        SYS_FCNTL => "fcntl",
-        _ => "unknown",
+    match lookup(nr) {
+        Some(spec) => spec.name,
+        None => "unknown",
     }
 }
 
@@ -298,6 +205,18 @@ mod tests {
         }
         assert_eq!(syscall_name(0), "unknown");
         assert_eq!(syscall_name(SYSCALL_MAX + 1), "unknown");
+    }
+
+    #[test]
+    fn argument_widths_and_unknown_numbers() {
+        use ArgKind::*;
+        assert_eq!(lookup(u64::MAX), None);
+        assert_eq!(lookup(1 << 32 | SYS_READ), None);
+        assert_eq!(lookup(SYS_READ).unwrap().args, &[I32, Ptr, U64]);
+        assert_eq!(lookup(SYS_IOCTL).unwrap().args, &[I32, U32, Ptr]);
+        assert_eq!(lookup(SYS_FCNTL).unwrap().args, &[I32, U32, U32]);
+        assert_eq!(lookup(SYS_POLL).unwrap().args, &[Ptr, U64, I64]);
+        assert_eq!(lookup(SYS_LSEEK).unwrap().args, &[I32, I64, U32]);
     }
 
     #[test]

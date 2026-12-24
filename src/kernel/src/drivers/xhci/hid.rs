@@ -135,7 +135,7 @@ impl HidEndpoint {
 
     /// Decode one interrupt-IN report: record a diagnostic sample (selftest
     /// builds) and push the decoded input events into the unified input ring.
-    pub(super) fn handle_report(&mut self, raw: &[u8]) {
+    pub(super) fn handle_report(&mut self, raw: &[u8], pointer: &mut input::UsbPointer) {
         // Keep a few raw samples for the boot-screen diagnostics (selftest
         // builds only) so a mouse/keyboard collection that produces reports
         // without a decoded event can be told apart from one that stays
@@ -182,7 +182,7 @@ impl HidEndpoint {
             HidDecoder::BootMouse(mouse) => {
                 let ev = mouse.feed(raw);
                 if let Some(ev) = ev {
-                    input::push_event(InputEvent::Mouse(ev));
+                    pointer.submit(InputEvent::Mouse(ev));
                 }
                 #[cfg(feature = "selftest")]
                 {
@@ -202,7 +202,7 @@ impl HidEndpoint {
                     input::push_event(InputEvent::Key(*ev));
                 }
                 if let Some(ev) = ptr_ev {
-                    input::push_event(ev);
+                    pointer.submit(ev);
                 }
                 #[cfg(feature = "selftest")]
                 {

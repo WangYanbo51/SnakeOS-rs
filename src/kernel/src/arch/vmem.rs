@@ -4,7 +4,7 @@
 //! - `MemType`: WB, WT, UC-, UC and WC (PAT entry 4, programmed by `cpu`).
 //! - `MapFlags`: memory type + write (RO/RW) + execute (NX/X) + user bit.
 //! - `map_mmio`: allocate virtual pages in the MMIO window and map a physical
-//!   device range there (4 KiB pages, splitting huge leaves if necessary).
+//!   device range there using fresh 4 KiB mappings.
 //! - `map_at` / `unmap` / `query`: fixed-address mapping, unmapping and
 //!   page-table introspection (used by the self-test and future drivers).
 //!
@@ -191,6 +191,9 @@ fn alloc_va(pages: usize) -> Option<u64> {
     }
 }
 
+/// Install fresh mappings only. The caller serializes page-table changes.
+/// On error all new leaves are removed. Empty intermediate tables may remain
+/// in the address space for reuse. Existing mappings are never replaced.
 /// Map `len` bytes at a fixed page-aligned virtual address `va` to page-aligned
 /// physical `paddr` with `flags`.
 pub fn map_at(
@@ -208,12 +211,36 @@ pub fn map_at(
     {
         return Err(Error::invalid("map_at: bad address/length"));
     }
+    let last = va
+        .checked_add(len - 1)
+        .ok_or(Error::invalid("map_at: virtual overflow"))?;
+    if !paging::canonical_ok(va)
+        || va >> 47 != last >> 47
+        || paddr
+            .checked_add(len - 1)
+            .is_none_or(|end| end > (paging::PTE_ADDR_MASK | (PAGE_SIZE - 1)))
+    {
+        return Err(Error::invalid("map_at: invalid virtual or physical range"));
+    }
     let pte_flags = flags.pte_flags()?;
-    let pages = (len / PAGE_SIZE) as usize;
-    for i in 0..pages {
-        let v = va + (i as u64) * PAGE_SIZE;
-        let p = paddr + (i as u64) * PAGE_SIZE;
-        paging::map_4k(phys, root, v, p, pte_flags)?;
+    for i in 0..len / PAGE_SIZE {
+        let v = va + i * PAGE_SIZE;
+        let result = if paging::query(root, v).is_some() {
+            Err(Error::conflict("map_at: address already mapped"))
+        } else {
+            paging::map_4k(phys, root, v, paddr + i * PAGE_SIZE, pte_flags)
+        };
+        if let Err(error) = result {
+            for j in 0..i {
+                // Fresh 4 KiB leaves cannot need a split. Never return backing
+                // pages to the allocator if this invariant has been broken.
+                assert!(
+                    matches!(paging::unmap_page(phys, root, va + j * PAGE_SIZE), Ok(true)),
+                    "map_at: failed to remove a newly installed leaf"
+                );
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -237,22 +264,12 @@ pub fn map_mmio(
         .checked_add(len)
         .ok_or(Error::invalid("map_mmio: length overflow"))?;
     let pages = total.div_ceil(PAGE_SIZE) as usize;
-    let pte_flags = flags.pte_flags()?;
     let va = alloc_va(pages).ok_or(Error::exhausted("map_mmio: virtual MMIO window exhausted"))?;
-    for i in 0..pages {
-        let v = va + (i as u64) * PAGE_SIZE;
-        let p = start_phys + (i as u64) * PAGE_SIZE;
-        if let Err(e) = paging::map_4k(phys, root, v, p, pte_flags) {
-            // Best-effort rollback of partial mappings.
-            for j in 0..i {
-                crate::error::best_effort(paging::unmap_page(
-                    phys,
-                    root,
-                    va + (j as u64) * PAGE_SIZE,
-                ));
-            }
-            return Err(e);
-        }
+    let bytes = pages as u64 * PAGE_SIZE;
+    if let Err(e) = map_at(phys, root, va, start_phys, bytes, flags) {
+        // Only rewind if no later reservation has been made.
+        let _ = NEXT_MMIO_VA.compare_exchange(va + bytes, va, Ordering::AcqRel, Ordering::Relaxed);
+        return Err(e);
     }
     Ok(va + offset)
 }
@@ -268,7 +285,16 @@ pub fn unmap(phys: &mut dyn PageAlloc, root: u64, va: u64, len: u64) -> Result<u
         .checked_add(len)
         .ok_or(Error::invalid("unmap: length overflow"))?;
     let pages = total.div_ceil(PAGE_SIZE);
-    paging::unmap_range(phys, root, start, pages * PAGE_SIZE)
+    let bytes = pages
+        .checked_mul(PAGE_SIZE)
+        .ok_or(Error::invalid("unmap: rounded length overflow"))?;
+    let end = start
+        .checked_add(bytes - 1)
+        .ok_or(Error::invalid("unmap: virtual overflow"))?;
+    if !paging::canonical_ok(start) || start >> 47 != end >> 47 {
+        return Err(Error::invalid("unmap: noncanonical range"));
+    }
+    paging::unmap_range(phys, root, start, bytes)
 }
 
 /// Query the leaf mapping covering `va`.
@@ -310,8 +336,19 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
     let va1 = VM_TEST_BASE;
     let va2 = VM_TEST_BASE + PAGE_SIZE;
     let rw_wb = MapFlags::new(MemType::Wb).write(true);
-    map_at(phys, root, va1, p, PAGE_SIZE, rw_wb)?;
     map_at(phys, root, va2, p, PAGE_SIZE, rw_wb)?;
+    // A conflict on the second page must undo the first and preserve va2.
+    if map_at(phys, root, va1, p, PAGE_SIZE * 2, rw_wb).is_ok()
+        || query(root, va1).is_some()
+        || query(root, va2).map(|m| m.paddr) != Some(p)
+        || map_at(phys, root, va1, u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, rw_wb).is_ok()
+        || map_at(phys, root, (1 << 47) - PAGE_SIZE, p, PAGE_SIZE * 2, rw_wb).is_ok()
+    {
+        return Err(Error::corrupt(
+            "vmem selftest: conflict rollback or invalid range",
+        ));
+    }
+    map_at(phys, root, va1, p, PAGE_SIZE, rw_wb)?;
     // SAFETY: all three addresses map the same freshly allocated page.
     unsafe {
         core::ptr::write_volatile(phys_to_virt(p) as *mut u64, 0x1122_3344_5566_7788);
@@ -564,13 +601,15 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
         .allocate(1)
         .ok_or(Error::exhausted("vmem selftest: sub page alloc failed"))?;
     let sub_va = va_huge + 0x1000;
-    map_at(
+    paging::map_4k(
         phys,
         root,
         sub_va,
         sub_phys,
-        PAGE_SIZE,
-        MapFlags::new(MemType::Uc).write(false).exec(false),
+        MapFlags::new(MemType::Uc)
+            .write(false)
+            .exec(false)
+            .pte_flags()?,
     )?;
     let q0 =
         query(root, va_huge).ok_or(Error::missing("vmem selftest: split base query missing"))?;
@@ -588,13 +627,12 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
         }
     }
     // Restore the sub-page to the original WB RW NX mapping, then merge.
-    map_at(
+    paging::map_4k(
         phys,
         root,
         sub_va,
         p2m + 0x1000,
-        PAGE_SIZE,
-        MapFlags::new(MemType::Wb).write(true),
+        MapFlags::new(MemType::Wb).write(true).pte_flags()?,
     )?;
     if !phys.deallocate(sub_phys, 1) {
         return Err(Error::corrupt("vmem selftest: sub page free failed"));

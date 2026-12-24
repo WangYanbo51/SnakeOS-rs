@@ -116,6 +116,7 @@ pub(super) struct Controller {
     /// Enumerated devices (stage 5c) and configured HID endpoints (5d).
     pub(super) devices: Vec<UsbDevice>,
     pub(super) endpoints: Vec<HidEndpoint>,
+    pointers: Vec<input::UsbPointer>,
     /// HID interfaces found but skipped during enumeration (diagnostics,
     /// selftest builds only).
     #[cfg(feature = "selftest")]
@@ -596,6 +597,7 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
         cmd_count: 0,
         devices: Vec::new(),
         endpoints: Vec::new(),
+        pointers: alloc::vec![input::UsbPointer::default(); max_slots + 1],
         #[cfg(feature = "selftest")]
         skipped_hid: Vec::new(),
         #[cfg(feature = "selftest")]
@@ -952,7 +954,7 @@ impl Controller {
                 let src = ep.report_buf.virt_ptr().add(index * HID_REPORT_SLOT);
                 core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), actual);
             }
-            ep.handle_report(&buf[..actual]);
+            ep.handle_report(&buf[..actual], &mut self.pointers[slot_id as usize]);
         }
         // Re-arm: push the next TRB pointing at the report slot this
         // completion freed (the ring enqueue position equals the completed

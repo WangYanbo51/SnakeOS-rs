@@ -9,7 +9,7 @@
 //! Per-syscall error conditions (including path rules, `O_NONBLOCK` scope
 //! and mount write policy) are specified in `docs/abi/syscalls.md`; error
 //! codes are the ABI, and unknown errors are never invented by this crate
-//! (see [`MAX_ERRNO`] for the `errno` numeric bound).
+//! (see `MAX_ERRNO` for the `errno` numeric bound).
 /// Error number carried negated in a syscall result.
 pub type Errno = i32;
 

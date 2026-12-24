@@ -3,7 +3,7 @@
 //! The user address space lives in the lower half, entirely inside PML4 entry
 //! 0 (the first 512 GiB). The kernel keeps its higher-half mapping in PML4
 //! entries 256..511 with supervisor-only permissions; a per-process address
-//! space is a fresh PML4 with the kernel entries copied and PML4[0] owned by
+//! space is a fresh PML4 with the kernel entries copied and `PML4[0]` owned by
 //! the process.
 //!
 //! ```text

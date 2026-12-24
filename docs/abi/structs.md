@@ -1,7 +1,7 @@
 # 跨边界结构体、常量与错误码（`snake-user-abi::types` / `errno` / `status`）
 
-> 权威定义在 `src/user-abi/src/{types,errno,status}.rs`；本文件是审计视图。`scripts/check_abi_docs.py` 核对：
-> 每个结构体的总大小/对齐/字段偏移与 `types.rs` 的 `size_of`/`align_of`/`offset_of!` 断言一致；每个常量的数值与 crate 常量一致；errno 表覆盖 `errno::ALL` 的全部条目。
+> 权威定义在 `src/user-abi/src/types/`、`errno.rs` 和 `status.rs`；本文件是审计视图。`scripts/check_abi_docs.py` 核对：
+> 每个结构体的总大小/对齐/字段偏移与 `types/` 和 `types.rs` 的 `size_of`/`align_of`/`offset_of!` 断言一致；每个常量的数值与 crate 常量一致；errno 表覆盖 `errno::ALL` 的全部条目。
 > 所有结构体都是 `#[repr(C)]`、只含定宽整数；当前没有隐式 padding（字段偏移连续，偏移 + 大小之和等于结构体大小）。
 
 ## 结构体布局
@@ -163,8 +163,8 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `PROT_READ` | 1 | 可读 |
-| `PROT_WRITE` | 2 | 可写 |
-| `PROT_EXEC` | 4 | 可执行（与 `PROT_WRITE` 不可同时置位，W^X） |
+| `PROT_WRITE` | 2 | 可写，隐含可读 |
+| `PROT_EXEC` | 4 | 可执行，隐含可读（与 `PROT_WRITE` 不可同时置位，W^X） |
 | `MAP_PRIVATE` | 1 | 私有映射（`fork` 后 COW）；与 `MAP_SHARED` 恰带其一 |
 | `MAP_SHARED` | 2 | 共享映射（`fork` 后共享物理页）；与 `MAP_PRIVATE` 恰带其一 |
 | `MAP_ANONYMOUS` | 4 | 匿名映射（必需） |

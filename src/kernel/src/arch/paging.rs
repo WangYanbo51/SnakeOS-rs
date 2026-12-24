@@ -104,7 +104,7 @@ pub const fn virt_to_phys(vaddr: u64) -> Option<u64> {
 }
 
 #[inline]
-fn canonical_ok(vaddr: u64) -> bool {
+pub(super) fn canonical_ok(vaddr: u64) -> bool {
     let top = vaddr >> 47;
     top == 0 || top == 0x1FFFF
 }
@@ -812,7 +812,7 @@ pub fn merge_2m(phys: &mut dyn PageAlloc, root: u64, vaddr: u64) -> bool {
 
 /// Decoded leaf information for a virtual address (read-only page-table walk).
 #[derive(Clone, Copy)]
-#[cfg(feature = "selftest")]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))] // production checks presence only
 pub struct MappingInfo {
     pub paddr: u64,
     /// Leaf flags without the physical address bits (includes PRESENT, RW,
@@ -823,7 +823,6 @@ pub struct MappingInfo {
 
 /// Walk the live page tables without allocating. Returns the leaf mapping
 /// covering `vaddr`, or `None` when non-present.
-#[cfg(feature = "selftest")]
 pub fn query(root: u64, vaddr: u64) -> Option<MappingInfo> {
     // SAFETY: page-table pages are reachable through the direct map.
     unsafe {

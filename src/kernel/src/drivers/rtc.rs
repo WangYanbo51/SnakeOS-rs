@@ -1,11 +1,15 @@
-//! CMOS real-time clock (MC146818-compatible) wall-clock reader.
+//! CMOS real-time clock (MC146818-compatible) legacy platform driver.
 //!
-//! Only used to stamp filesystem directory entries and boot logs; the
-//! scheduler's monotonic clock stays in `task::time`. The reader is
-//! deliberately defensive: a missing or wedged RTC yields `None` and callers
-//! fall back to a fixed timestamp instead of hanging the boot.
+//! Port I/O on the architectural CMOS index/data ports; the pure wall-clock
+//! value type lives in `task::time` (`WallClock`). `task::time` does not
+//! depend on this driver: `BootContext` injects `read_datetime` via
+//! `task::time::set_wall_clock`, keeping the module graph acyclic
+//! (`drivers → task`, never `task → drivers`). The reader is deliberately
+//! defensive: a missing or wedged RTC yields `None` and callers fall back to
+//! a fixed timestamp instead of hanging the boot.
 
-use super::cpu::{inb, outb};
+use crate::arch::cpu::{inb, outb};
+use crate::task::time::WallClock;
 
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
@@ -19,17 +23,6 @@ const REG_YEAR: u8 = 0x09;
 const REG_STATUS_A: u8 = 0x0A;
 const REG_STATUS_B: u8 = 0x0B;
 const REG_CENTURY: u8 = 0x32;
-
-/// Wall-clock value read from the RTC (local time, as the firmware leaves it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DateTime {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-}
 
 unsafe fn cmos_read(reg: u8) -> u8 {
     // Keep NMI disabled while selecting the register; bit 7 of the index port
@@ -67,7 +60,7 @@ fn raw_fields() -> [u8; 7] {
     }
 }
 
-fn decode(fields: [u8; 7], status_b: u8) -> Option<DateTime> {
+fn decode(fields: [u8; 7], status_b: u8) -> Option<WallClock> {
     let binary = status_b & 0x04 != 0;
     let twenty_four_hour = status_b & 0x02 != 0;
     let conv = |v: u8| if binary { v } else { from_bcd(v) };
@@ -105,7 +98,7 @@ fn decode(fields: [u8; 7], status_b: u8) -> Option<DateTime> {
     {
         return None;
     }
-    Some(DateTime {
+    Some(WallClock {
         year,
         month,
         day,
@@ -117,7 +110,7 @@ fn decode(fields: [u8; 7], status_b: u8) -> Option<DateTime> {
 
 /// Read the current RTC wall-clock time, or `None` when the update-in-progress
 /// flag never clears or the decoded fields are out of range.
-pub fn read_datetime() -> Option<DateTime> {
+pub fn read_datetime() -> Option<WallClock> {
     if !wait_not_updating() {
         return None;
     }

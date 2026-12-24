@@ -28,7 +28,7 @@ use crate::task::sync::Mutex;
 pub const SECTOR_SIZE: usize = 512;
 
 /// A random-access block device with fixed-size blocks.
-pub trait BlockDevice {
+pub trait BlockDevice: Send {
     /// Stable short name (e.g. "nvme0").
     fn name(&self) -> &'static str;
     /// Logical block size in bytes.

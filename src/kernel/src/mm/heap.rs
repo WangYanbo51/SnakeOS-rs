@@ -55,6 +55,10 @@ struct Heap {
     segments: usize,
 }
 
+// SAFETY: Free-list links point into kernel-owned pages, never task-local storage.
+// Only the heap lock owner can mutate those links.
+unsafe impl Send for Heap {}
+
 impl Heap {
     const fn new() -> Self {
         Self {

@@ -28,6 +28,7 @@ use crate::fs::runtime;
 #[cfg(feature = "selftest")]
 use crate::fs::{block_cache, fat32, vfs};
 use crate::host::{Info, KernelHost};
+#[cfg(feature = "selftest")]
 use crate::input;
 use crate::log;
 use crate::mm::heap;
@@ -85,6 +86,9 @@ impl BootContext {
         kprintln!("==============================================");
 
         cpu::init();
+        // Inject the legacy RTC driver into the unified clock interface
+        // (`task` does not depend on `drivers`; see task::time).
+        crate::task::time::set_wall_clock(crate::drivers::rtc::read_datetime);
         kprintln!("[kernel] own GDT and IDT installed");
 
         // SAFETY: the loader passes a valid, aligned BootConfig in rdi.
@@ -347,14 +351,14 @@ impl BootContext {
         // APIC/IOAPIC/LAPIC-timer backend or the legacy PIC/PIT backend
         // according to `BootConfig::irq_mode`, enable interrupts and enter the
         // 60 fps loop.
-        input::init(self.ps2);
+        crate::drivers::ps2::init(self.ps2);
         if let Err(e) = interrupts::set_timer_hook(on_timer_tick) {
             fatal(e);
         }
-        if let Err(e) = interrupts::set_keyboard_handler(input::on_irq) {
+        if let Err(e) = interrupts::set_keyboard_handler(crate::drivers::ps2::on_irq) {
             fatal(e);
         }
-        if let Err(e) = interrupts::set_mouse_handler(input::on_mouse_irq) {
+        if let Err(e) = interrupts::set_mouse_handler(crate::drivers::ps2::on_mouse_irq) {
             fatal(e);
         }
         if let Err(e) = interrupts::set_preempt_hook(thread::preempt_point) {

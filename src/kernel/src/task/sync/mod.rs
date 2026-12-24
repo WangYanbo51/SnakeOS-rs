@@ -161,7 +161,7 @@ pub struct Mutex<T> {
 
 // SAFETY: single-core kernel; the owner invariant plus IF=0 critical sections
 // give exclusive access to `value` through `MutexGuard`.
-unsafe impl<T> Sync for Mutex<T> {}
+unsafe impl<T: Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
@@ -214,7 +214,10 @@ impl<T> Mutex<T> {
             if state == 2 {
                 cpu::irq_restore(was);
                 MUTEX_LOCKS.fetch_add(1, Ordering::Relaxed);
-                return MutexGuard { mutex: self };
+                return MutexGuard {
+                    mutex: self,
+                    _local: core::marker::PhantomData,
+                };
             }
             thread::block_current();
             // Spurious wake: detach from the queue before retrying. On a
@@ -244,7 +247,10 @@ impl<T> Mutex<T> {
         cpu::irq_restore(was);
         if got {
             MUTEX_LOCKS.fetch_add(1, Ordering::Relaxed);
-            Some(MutexGuard { mutex: self })
+            Some(MutexGuard {
+                mutex: self,
+                _local: core::marker::PhantomData,
+            })
         } else {
             None
         }
@@ -307,6 +313,8 @@ impl<T> Mutex<T> {
 
 pub struct MutexGuard<'a, T> {
     mutex: &'a Mutex<T>,
+    // Only the acquiring thread may unlock this mutex.
+    _local: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> Deref for MutexGuard<'_, T> {

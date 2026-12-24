@@ -1,14 +1,19 @@
-//! PS/2 8042 driver, PS/2 decoders and IRQ/poll paths.
+//! PS/2 8042 controller driver (ISA/legacy device, not PCI): port I/O,
+//! controller bring-up, IRQ1/IRQ12 handlers, polling fallback and keyboard
+//! LED sync.
+//!
+//! The scancode/packet decoders are pure state machines in `snake-logic`
+//! (`snake_logic::ps2`); this driver only moves bytes between the 8042 and
+//! the input subsystem's convergence layer (`crate::input`), which owns the
+//! decoder state, the event ring and source arbitration.
 
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::arch::cpu::{self, inb, outb};
+use crate::input::{feed_ps2_keyboard, feed_ps2_mouse, leds, reset_ring};
 use crate::kprintln;
-
-use super::ring::{push_event_locked, push_key_locked, reset_ring, Ring, RING, USB_POINTER_ACTIVE};
-use super::{InputEvent, Key, LedState, MouseEvent, Source};
 
 const KB_DATA: u16 = 0x60;
 const KB_STATUS: u16 = 0x64;
@@ -17,109 +22,6 @@ const ST_OBF: u8 = 0x01;
 const ST_IBF: u8 = 0x02;
 const ST_AUX: u8 = 0x20;
 const WAIT_SPINS: usize = 100_000;
-
-/// PS/2 mouse three-byte packet decoder (8042 aux port, stream mode).
-///
-/// A packet is `[flags, dx, dy]`: flags bit 3 is always 1 (used to resync
-/// after a lost byte), bits 0..2 are left/right/middle, bits 4/5 are the
-/// sign bits of the 9-bit two's-complement dx/dy, bits 6/7 are overflow
-/// flags. PS/2 Y grows upward while `MouseEvent` uses screen coordinates, so
-/// dy is negated.
-#[derive(Clone, Copy)]
-pub struct Ps2MouseDecoder {
-    buf: [u8; 3],
-    len: u8,
-    prev_buttons: u8,
-}
-
-impl Ps2MouseDecoder {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0; 3],
-            len: 0,
-            prev_buttons: 0,
-        }
-    }
-
-    pub fn feed(&mut self, byte: u8) -> Option<MouseEvent> {
-        if self.len == 0 && byte & 0x08 == 0 {
-            return None; // not a packet start; drop until resync
-        }
-        self.buf[self.len as usize] = byte;
-        self.len += 1;
-        if self.len < 3 {
-            return None;
-        }
-        self.len = 0;
-        let flags = self.buf[0];
-        if flags & 0xC0 != 0 {
-            return None; // X/Y overflow: packet unusable
-        }
-        let buttons = flags & 0x07;
-        let dx = self.buf[1] as i16 - if flags & 0x10 != 0 { 256 } else { 0 };
-        let dy = self.buf[2] as i16 - if flags & 0x20 != 0 { 256 } else { 0 };
-        let dy = -dy;
-        if dx == 0 && dy == 0 && buttons == self.prev_buttons {
-            return None;
-        }
-        self.prev_buttons = buttons;
-        Some(MouseEvent {
-            dx,
-            dy,
-            buttons,
-            source: Source::Ps2,
-        })
-    }
-}
-
-/// PS/2 set-1 scancode decoder (one instance per 8042 port).
-///
-/// Keeps the `0xE0` prefix state across calls because the prefix and the
-/// following code can arrive in separate IRQs, and tracks the lock LED state
-/// toggled by CapsLock/NumLock/ScrollLock presses. Pure state machine, so
-/// the self-test can feed synthetic byte sequences through it.
-#[derive(Clone, Copy)]
-pub(super) struct Ps2Decoder {
-    extended: bool,
-    leds: LedState,
-}
-
-impl Ps2Decoder {
-    pub(super) const fn new() -> Self {
-        Self {
-            extended: false,
-            leds: LedState::new(),
-        }
-    }
-
-    /// Lock LED state tracked from lock-key presses.
-    #[cfg(feature = "selftest")]
-    pub(super) fn leds(&self) -> LedState {
-        self.leds
-    }
-
-    /// Feed one data byte from port 0x60. Returns the decoded key and whether
-    /// it was a press (`true`) or release (`false`); `None` for the `0xE0`
-    /// prefix itself or unmapped keys.
-    pub(super) fn feed(&mut self, byte: u8) -> Option<(Key, bool)> {
-        if byte == 0xE0 {
-            self.extended = true;
-            return None;
-        }
-        let pressed = byte & 0x80 == 0;
-        let code = byte & 0x7F;
-        let decoded = if self.extended {
-            self.extended = false;
-            map_extended(code).map(|k| (k, pressed))
-        } else {
-            map_make(code).map(|k| (k, pressed))
-        };
-        if let Some((key, down)) = decoded {
-            self.leds.apply_key(key, down);
-        }
-        decoded
-    }
-}
 
 /// True once `init(true)` has brought up the 8042. When false (`ps2_mode =
 /// none`), the IRQ handlers ignore any PS/2 traffic so only USB HID feeds the
@@ -452,15 +354,6 @@ pub fn init(ps2: bool) {
     crate::report!("input.ps2_kbd", "{}", u8::from(kbd_ack));
 }
 
-/// Feed one port-1 (keyboard) byte through the PS/2 set-1 decoder and push
-/// the resulting key event. The caller already holds the ring cell. Must stay
-/// allocation-free and print-free.
-fn feed_keyboard_byte(r: &mut Ring, byte: u8) {
-    if let Some((key, pressed)) = r.ps2.feed(byte) {
-        push_key_locked(r, key, pressed, Source::Ps2);
-    }
-}
-
 /// IRQ1 handler: read one byte from the controller and decode make/break into
 /// a `KeyEvent`. Must stay allocation-free, print-free and fast.
 pub fn on_irq() {
@@ -488,8 +381,7 @@ pub fn on_irq() {
             Ordering::Relaxed,
         );
     }
-    let mut r = RING.lock();
-    feed_keyboard_byte(&mut r, byte);
+    feed_ps2_keyboard(byte);
 }
 
 /// Mirror the input layer's lock LED state onto the PS/2 keyboard using the
@@ -498,7 +390,7 @@ pub fn on_irq() {
 /// and only when the state changed; every controller wait is bounded, so a
 /// wedged 8042 cannot hang the main loop.
 fn sync_leds() {
-    let want = crate::input::leds();
+    let want = leds();
     let bits = want.bits();
     if bits == PS2_LED_SENT.load(Ordering::Relaxed) {
         return;
@@ -535,24 +427,25 @@ fn sync_leds() {
 /// so the boot console can tell "no IRQ" from "no keyboard data at all").
 /// Also pushes lock-LED changes to the keyboard. Returns true when a byte
 /// was consumed.
-pub fn poll_ps2() -> bool {
+pub(super) fn poll_ps2() -> bool {
     if !PS2_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
-    let got = {
-        let mut r = RING.lock();
-        let status = unsafe { inb(KB_STATUS) };
-        let mut got = false;
-        if status & ST_OBF != 0 {
-            let byte = unsafe { inb(KB_DATA) };
+    // Read the status/data pair with interrupts masked so an IRQ1/IRQ12 byte
+    // cannot slip in between the two port reads; decoding happens in the
+    // input convergence layer afterwards.
+    let was = cpu::irq_save();
+    let status = unsafe { inb(KB_STATUS) };
+    let byte = if status & ST_OBF != 0 {
+        Some(unsafe { inb(KB_DATA) })
+    } else {
+        None
+    };
+    cpu::irq_restore(was);
+    let got = match byte {
+        Some(byte) => {
             if status & ST_AUX != 0 {
-                // Aux (mouse) byte: decode it like IRQ12 would, unless a USB
-                // pointer already owns the cursor.
-                if let Some(ev) = r.ps2_mouse.feed(byte) {
-                    if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
-                        push_event_locked(&mut r, InputEvent::Mouse(ev));
-                    }
-                }
+                feed_ps2_mouse(byte);
             } else {
                 #[cfg(feature = "selftest")]
                 {
@@ -565,11 +458,11 @@ pub fn poll_ps2() -> bool {
                         Ordering::Relaxed,
                     );
                 }
-                feed_keyboard_byte(&mut r, byte);
+                feed_ps2_keyboard(byte);
             }
-            got = true;
+            true
         }
-        got
+        None => false,
     };
     sync_leds();
     got
@@ -587,137 +480,5 @@ pub fn on_mouse_irq() {
         // PS/2 disabled by boot config: drain the stale byte, never decode.
         return;
     }
-    let mut r = RING.lock();
-    if let Some(ev) = r.ps2_mouse.feed(byte) {
-        // A USB pointer has taken over (see `USB_POINTER_ACTIVE`): keep
-        // draining/decoding PS/2 packets but do not push duplicate motion.
-        if !USB_POINTER_ACTIVE.load(Ordering::Relaxed) {
-            push_event_locked(&mut r, InputEvent::Mouse(ev));
-        }
-    }
-}
-
-/// Set 1 make codes (after the controller's translation) mapped to logical
-/// keys: the main typing block (letters, digits, punctuation, Enter, Esc,
-/// Backspace, Tab, Space), modifiers (Ctrl/Shift/Alt), lock keys, F1..F12,
-/// and the keypad cluster (non-extended codes). `E0`-prefixed codes are
-/// handled by `map_extended`.
-fn map_make(sc: u8) -> Option<Key> {
-    Some(match sc {
-        0x01 => Key::Esc,
-        0x02 => Key::Digit1,
-        0x03 => Key::Digit2,
-        0x04 => Key::Digit3,
-        0x05 => Key::Digit4,
-        0x06 => Key::Digit5,
-        0x07 => Key::Digit6,
-        0x08 => Key::Digit7,
-        0x09 => Key::Digit8,
-        0x0A => Key::Digit9,
-        0x0B => Key::Digit0,
-        0x0C => Key::Minus,
-        0x0D => Key::Equal,
-        0x0E => Key::Backspace,
-        0x0F => Key::Tab,
-        0x10 => Key::Q,
-        0x11 => Key::W,
-        0x12 => Key::E,
-        0x13 => Key::R,
-        0x14 => Key::T,
-        0x15 => Key::Y,
-        0x16 => Key::U,
-        0x17 => Key::I,
-        0x18 => Key::O,
-        0x19 => Key::P,
-        0x1A => Key::LeftBracket,
-        0x1B => Key::RightBracket,
-        0x1C => Key::Enter,
-        0x1D => Key::LeftCtrl,
-        0x1E => Key::A,
-        0x1F => Key::S,
-        0x20 => Key::D,
-        0x21 => Key::F,
-        0x22 => Key::G,
-        0x23 => Key::H,
-        0x24 => Key::J,
-        0x25 => Key::K,
-        0x26 => Key::L,
-        0x27 => Key::Semicolon,
-        0x28 => Key::Apostrophe,
-        0x29 => Key::Grave,
-        0x2A => Key::LeftShift,
-        0x2B => Key::Backslash,
-        0x2C => Key::Z,
-        0x2D => Key::X,
-        0x2E => Key::C,
-        0x2F => Key::V,
-        0x30 => Key::B,
-        0x31 => Key::N,
-        0x32 => Key::M,
-        0x33 => Key::Comma,
-        0x34 => Key::Period,
-        0x35 => Key::Slash,
-        0x36 => Key::RightShift,
-        0x37 => Key::NumPadMultiply,
-        0x38 => Key::LeftAlt,
-        0x39 => Key::Space,
-        0x3A => Key::CapsLock,
-        0x3B => Key::F1,
-        0x3C => Key::F2,
-        0x3D => Key::F3,
-        0x3E => Key::F4,
-        0x3F => Key::F5,
-        0x40 => Key::F6,
-        0x41 => Key::F7,
-        0x42 => Key::F8,
-        0x43 => Key::F9,
-        0x44 => Key::F10,
-        0x45 => Key::NumLock,
-        0x46 => Key::ScrollLock,
-        0x47 => Key::NumPad7,
-        0x48 => Key::NumPad8,
-        0x49 => Key::NumPad9,
-        0x4A => Key::NumPadMinus,
-        0x4B => Key::NumPad4,
-        0x4C => Key::NumPad5,
-        0x4D => Key::NumPad6,
-        0x4E => Key::NumPadPlus,
-        0x4F => Key::NumPad1,
-        0x50 => Key::NumPad2,
-        0x51 => Key::NumPad3,
-        0x52 => Key::NumPad0,
-        0x53 => Key::NumPadDecimal,
-        0x56 => Key::IntlBackslash,
-        0x57 => Key::F11,
-        0x58 => Key::F12,
-        _ => return None,
-    })
-}
-
-/// Second byte after an `0xE0` prefix: navigation cluster, right-side
-/// modifiers, the Meta/Menu keys, and the extended editing/keypad keys
-/// (keypad `/`, keypad Enter, PrintScreen). `Pause` (the `0xE1` sequence) is
-/// not decoded.
-fn map_extended(sc: u8) -> Option<Key> {
-    Some(match sc {
-        0x1C => Key::NumPadEnter,
-        0x1D => Key::RightCtrl,
-        0x35 => Key::NumPadDivide,
-        0x37 => Key::PrintScreen,
-        0x38 => Key::RightAlt,
-        0x47 => Key::Home,
-        0x48 => Key::Up,
-        0x49 => Key::PageUp,
-        0x4B => Key::Left,
-        0x4D => Key::Right,
-        0x4F => Key::End,
-        0x50 => Key::Down,
-        0x51 => Key::PageDown,
-        0x52 => Key::Insert,
-        0x53 => Key::Delete,
-        0x5B => Key::LeftMeta,
-        0x5C => Key::RightMeta,
-        0x5D => Key::Menu,
-        _ => return None,
-    })
+    feed_ps2_mouse(byte);
 }

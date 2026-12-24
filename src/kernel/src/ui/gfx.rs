@@ -65,6 +65,10 @@ pub struct Gfx {
     back_phys: u64,
 }
 
+// SAFETY: The framebuffer and owned back-buffer pages have stable kernel
+// mappings. Their pointers are independent of the rendering thread.
+unsafe impl Send for Gfx {}
+
 impl Gfx {
     /// Validate the video configuration and allocate the back buffer from
     /// conventional physical memory (never a giant static array).

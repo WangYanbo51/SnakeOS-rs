@@ -1,11 +1,13 @@
 //! Input self-test: event ring, PS/2 decoders and USB HID report decoders.
 
-use super::ps2::{Ps2Decoder, Ps2MouseDecoder};
+use super::ring::pointer_source;
 use super::ring::{reset_ring, QUEUE_CAPACITY, RING};
 use super::*;
 use crate::arch::cpu;
 use crate::error::{Error, Result};
 use crate::kprintln;
+use snake_logic::hid::HidPointerDecoder;
+use snake_logic::ps2::{Ps2Decoder, Ps2MouseDecoder};
 
 /// Self-test for the event ring, the PS/2 decoder and the USB HID boot
 /// report decoders. Interrupts are disabled across the check so the IRQ1
@@ -76,6 +78,90 @@ fn selftest_inner() -> Result<()> {
             "input selftest: queue not empty after draining",
         ));
     }
+
+    // 1b. Source arbitration: PS/2 mouse deltas flow until a USB pointer
+    //     reports; from then on PS/2 mouse events are dropped while keyboard
+    //     events from both backends still pass.
+    reset_ring();
+    let ps2_move = MouseEvent {
+        dx: 1,
+        dy: 1,
+        buttons: 0,
+        source: Source::Ps2,
+    };
+    let usb_move = MouseEvent {
+        dx: 2,
+        dy: 2,
+        buttons: 0,
+        source: Source::Usb,
+    };
+    push_event(InputEvent::Mouse(ps2_move));
+    if pop() != Some(InputEvent::Mouse(ps2_move)) || pointer_source().is_some() {
+        return Err(Error::corrupt(
+            "input selftest: PS/2 pointer should pass before any USB pointer",
+        ));
+    }
+    push_event(InputEvent::Mouse(usb_move));
+    push_event(InputEvent::Mouse(ps2_move));
+    push_event(InputEvent::Key(KeyEvent {
+        key: Key::A,
+        pressed: true,
+        source: Source::Ps2,
+    }));
+    if pointer_source() != Some(Source::Usb)
+        || pop() != Some(InputEvent::Mouse(usb_move))
+        || pop()
+            != Some(InputEvent::Key(KeyEvent {
+                key: Key::A,
+                pressed: true,
+                source: Source::Ps2,
+            }))
+        || pop().is_some()
+    {
+        return Err(Error::corrupt(
+            "input selftest: USB pointer arbitration did not suppress PS/2 mouse",
+        ));
+    }
+    reset_ring();
+
+    // Split-interface buttons belong to one USB device only. Motion can
+    // collapse, but both edges of a click must survive a single poll.
+    let absolute = |x, buttons| {
+        InputEvent::PointerAbs(AbsPointerEvent {
+            x,
+            y: 0,
+            x_max: 100,
+            y_max: 100,
+            buttons,
+            source: Source::Usb,
+        })
+    };
+    let mut split = UsbPointer::default();
+    let mut tablet = UsbPointer::default();
+    let press = InputEvent::Mouse(MouseEvent {
+        buttons: 1,
+        ..usb_move
+    });
+    split.submit(press);
+    split.submit(absolute(1, 0));
+    split.submit(absolute(2, 0));
+    tablet.submit(absolute(3, 0));
+    tablet.submit(absolute(4, 1));
+    tablet.submit(absolute(5, 0));
+    for expected in [
+        press,
+        absolute(2, 1),
+        absolute(3, 0),
+        absolute(4, 1),
+        absolute(5, 0),
+    ] {
+        if pop() != Some(expected) {
+            return Err(Error::corrupt(
+                "input selftest: pointer button isolation or coalescing",
+            ));
+        }
+    }
+    reset_ring();
 
     // 2. PS/2 set-1 decoder: make/break for the main block, modifiers,
     //    0xE0-prefixed arrows/navigation/right modifiers/keypad keys.
