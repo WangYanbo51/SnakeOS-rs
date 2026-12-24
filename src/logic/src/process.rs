@@ -1,0 +1,176 @@
+//! Single-owner process registry. PID 1 is permanent until shutdown.
+//! A zombie retains its slot but no longer owns execution resources.
+use alloc::vec::Vec;
+use snake_user_abi::{
+    errno::{ECHILD, EINVAL, ENOMEM, EPERM, ESRCH},
+    layout::MAX_PROCS,
+    status, Errno,
+};
+
+enum State<T> {
+    Live(T),
+    Zombie(i32),
+}
+
+struct Entry<T> {
+    pid: i64,
+    parent: i64,
+    state: State<T>,
+}
+
+pub struct ProcessTable<T> {
+    entries: Vec<Entry<T>>,
+    last_pid: i64,
+}
+
+impl<T> ProcessTable<T> {
+    pub fn new(init: T) -> Result<Self, Errno> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(MAX_PROCS).map_err(|_| ENOMEM)?;
+        entries.push(Entry {
+            pid: 1,
+            parent: 0,
+            state: State::Live(init),
+        });
+        Ok(Self {
+            entries,
+            last_pid: 1,
+        })
+    }
+
+    fn live_index(&self, pid: i64) -> Result<usize, Errno> {
+        self.entries
+            .iter()
+            .position(|e| e.pid == pid && matches!(e.state, State::Live(_)))
+            .ok_or(ESRCH)
+    }
+
+    /// Publish only after all child resources have been prepared.
+    pub fn spawn(
+        &mut self,
+        parent: i64,
+        prepare: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<i64, Errno> {
+        self.live_index(parent)?;
+        if self.entries.len() >= MAX_PROCS {
+            return Err(ENOMEM);
+        }
+        let pid = self.last_pid.checked_add(1).ok_or(ENOMEM)?;
+        let child = prepare()?;
+        self.entries.push(Entry {
+            pid,
+            parent,
+            state: State::Live(child),
+        });
+        self.last_pid = pid;
+        Ok(pid)
+    }
+
+    /// Caller handles init shutdown separately and defers dropping the returned
+    /// resources until execution has switched away from this process.
+    pub fn exit(&mut self, pid: i64, raw: i32) -> Result<T, Errno> {
+        if pid == 1 {
+            return Err(EPERM);
+        }
+        if matches!(status::decode(raw), status::ExitStatus::Other(_)) {
+            return Err(EINVAL);
+        }
+        let index = self.live_index(pid)?;
+        let State::Live(resources) =
+            core::mem::replace(&mut self.entries[index].state, State::Zombie(raw))
+        else {
+            unreachable!()
+        };
+        for e in &mut self.entries {
+            if e.parent == pid {
+                e.parent = 1;
+            }
+        }
+        Ok(resources)
+    }
+
+    /// None means the scheduler must block and retry. A failed copyout
+    /// leaves the zombie available for a subsequent call.
+    pub fn try_wait(
+        &mut self,
+        parent: i64,
+        target: i64,
+        copyout: impl FnOnce(i32) -> Result<(), Errno>,
+    ) -> Result<Option<i64>, Errno> {
+        if target == 0 || target < -1 {
+            return Err(EINVAL);
+        }
+        self.live_index(parent)?;
+        let mut pending = false;
+        for (index, e) in self.entries.iter().enumerate() {
+            if e.parent != parent || (target != -1 && e.pid != target) {
+                continue;
+            }
+            if let State::Zombie(raw) = e.state {
+                copyout(raw)?;
+                return Ok(Some(self.entries.swap_remove(index).pid));
+            }
+            pending = true;
+        }
+        if pending {
+            Ok(None)
+        } else {
+            Err(ECHILD)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snake_user_abi::errno::EFAULT;
+
+    #[test]
+    fn publication_and_pid_exhaustion() {
+        let mut t = ProcessTable::new(()).unwrap();
+        assert_eq!(t.spawn(2, || panic!()), Err(ESRCH));
+        assert_eq!(t.spawn(1, || Err(ENOMEM)), Err(ENOMEM));
+        assert_eq!(t.spawn(1, || Ok(())), Ok(2));
+        t.last_pid = i64::MAX - 1;
+        assert_eq!(t.spawn(1, || Ok(())), Ok(i64::MAX));
+        assert_eq!(t.spawn(1, || panic!()), Err(ENOMEM));
+    }
+
+    #[test]
+    fn zombies_count_against_capacity() {
+        let mut t = ProcessTable::new(()).unwrap();
+        for _ in 1..MAX_PROCS {
+            t.spawn(1, || Ok(())).unwrap();
+        }
+        t.exit(2, status::killed()).unwrap();
+        assert_eq!(t.spawn(1, || panic!()), Err(ENOMEM));
+        assert_eq!(t.try_wait(1, -1, |_| Ok(())), Ok(Some(2)));
+        assert_eq!(t.spawn(1, || Ok(())), Ok(MAX_PROCS as i64 + 1));
+    }
+
+    #[test]
+    fn reparent_live_and_zombie() {
+        let mut t = ProcessTable::new(0).unwrap();
+        let p = t.spawn(1, || Ok(42)).unwrap();
+        let a = t.spawn(p, || Ok(1)).unwrap();
+        let b = t.spawn(p, || Ok(2)).unwrap();
+        assert_eq!(t.exit(1, 0), Err(EPERM));
+        assert_eq!(t.exit(p, 0x300), Err(EINVAL));
+        assert_eq!(t.try_wait(1, 0, |_| panic!()), Err(EINVAL));
+        assert_eq!(t.try_wait(1, a, |_| panic!()), Err(ECHILD));
+        assert_eq!(t.try_wait(p, -1, |_| panic!()), Ok(None));
+        t.exit(b, status::faulted(14)).unwrap();
+        assert_eq!(t.exit(p, 0), Ok(42));
+        assert_eq!(t.spawn(p, || panic!()), Err(ESRCH));
+        assert_eq!(t.try_wait(1, a, |_| panic!()), Ok(None));
+        assert_eq!(t.try_wait(1, b, |_| Err(EFAULT)), Err(EFAULT));
+        assert_eq!(
+            t.try_wait(1, b, |s| {
+                assert_eq!(s, status::faulted(14));
+                Ok(())
+            }),
+            Ok(Some(b))
+        );
+        assert_eq!(t.try_wait(1, b, |_| panic!()), Err(ECHILD));
+    }
+}

@@ -295,6 +295,7 @@ impl BootContext {
         heap::init(phys);
         selftest!(heap::selftest());
         selftest!(crate::mm::address_space::selftest());
+        selftest!(crate::task::process::selftest());
 
         // Kernel threads: register the boot thread as tid 1 and create the idle
         // thread (tid 2) with a vmem-mapped stack (guard page below it).

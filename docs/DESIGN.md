@@ -390,14 +390,14 @@
 - **承诺**：进程 = PID + 独立地址空间 + 内核栈 + 用户上下文（RIP/RSP/RFLAGS/通用寄存器/FPU）+ FD 表 + 父子关系 + 退出状态；PID 为正数且单调递增、不复用；进程退出后槽位、物理页、内核栈与 TCB 可回收、不泄漏；用户进程可被 timer tick 抢占（`SYS_YIELD` 仅为主动让出），`SYS_SLEEP_MS` 以 tick（`TICK_HZ`）为精度、被抢占唤醒不提前返回；父进程退出时子进程重挂到 PID 1（init）；PID 1 退出视为系统终止（内核记录后停机，不返回 demo）。
 - **失败语义**：进程创建资源不足返回 `ENOMEM` 且原进程保持可运行。
 - **强制**：阶段 8 的 `process` selftest（进程槽/PID/页账目回零、抢占与睡眠）+ `proc.*` 报告键。
-- **状态**：未强制（阶段 8 实现）。
+- **状态**：部分强制。8.1 的 `snake_logic::process` 验证容量、单调 PID、失败回滚与父子关系。`proc.table` 检查非活动地址空间回收。用户线程调度仍待实现。
 
 **C-PROC-1.2 生命周期调用（fork/exec/exit/wait/kill）**
 - **边界**：syscall 分发 ↔ 进程管理
 - **承诺**：逐条参数、返回与错误码见 `docs/abi/syscalls.md`（`SYS_FORK` 13、`SYS_EXEC` 14、`SYS_WAIT` 15、`SYS_KILL` 16 与 `SYS_EXIT` 2）；边界级承诺：`fork` 复制地址空间（`MAP_PRIVATE` 页与映像页 COW，独立页表根、私有数据页只读共享并在写缺页时复制；`MAP_SHARED` 匿名页父子共享同一物理页，一侧 `munmap` 不影响另一侧）并复制 FD 表；`exec` 以新 ELF 映像替换地址空间并按 `O_CLOEXEC` 关闭旧 FD，失败时旧映像保持完整；`exit` 关闭全部 FD、释放用户地址空间与页表、唤醒 `wait` 者；`wait` 阻塞回收（首参 `-1` 表示任一子进程，正数必须是直接子进程），退出状态使用 `snake-user-abi::status` 编码并由 `status::decode` 严格分类（`0x00..=0xFF` → `Exited`、仅 `0x100` → `Killed`、`0x200..=0x21F` → `Faulted`，其余为 `Other` 且三个 `is_*` 均不命中；`faulted(vector)` 要求 `vector <= 31`）；`kill` 为单参终止（阶段 7 无信号处理器，不投递用户信号）；孤儿重挂 PID 1。
 - **失败语义**：`fork`/`exec` 资源不足返回 `ENOMEM` 且原进程保持可运行；`wait` 无子进程返回 `ECHILD`；其余见 `docs/abi/syscalls.md`。
 - **强制**：阶段 8 的 `process` selftest（fork/exec/exit/wait 与页账目回零、退出状态编码往返、孤儿重挂、阻塞目标被 `kill` 唤醒）+ `snake-user-abi::status` 宿主单测 + `docs/abi/` 守卫 + `proc.*` 报告键。
-- **状态**：未强制（阶段 8 实现）。
+- **状态**：部分强制。退出与等待的状态转换已覆盖孤儿重挂、写回失败重试和回收。系统调用、阻塞与唤醒仍待实现。
 
 #### C-PROC-2 进程崩溃隔离
 
@@ -536,8 +536,8 @@
 | C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + `snake-logic` 宿主单测 + report | 部分强制 | — |
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `snake-logic`/`snake-user-abi` 宿主单测 + `cargo test -p snake-logic`/`-p snake-user-abi` | 已强制 | — |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
-| C-PROC-1.1 | 进程模型与调度 | 阶段 8 `process` selftest（进程槽/PID/页账目回零、抢占与睡眠）+ `proc.*` 报告键 | 未强制 | 阶段 8 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | 阶段 8 `process` selftest（状态编码往返、孤儿重挂、`kill` 唤醒）+ `snake-user-abi::status` 单测 + `docs/abi/` 守卫 + `proc.*` 报告键 | 未强制 | 阶段 8 |
+| C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` | 部分强制 | 8.2–8.10 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `snake_logic::process` 单测 + `proc.table` | 部分强制 | 8.2–8.10 |
 | C-PROC-2 | 进程崩溃隔离 | 阶段 8 异常注入链路 + `proc.fault` 报告键 | 未强制 | 阶段 8 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 | — |
 | C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7.8 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 | 阶段 7.8 |
@@ -595,6 +595,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.28（2026-12-24）**：8.1 进程表与 8.3 非阻塞状态转换，更新 C-PROC-1.1/1.2。
 - **v0.2.27（2026-12-24）**：按新路线图修订阶段编号。7.4–7.5 加入私有匿名 VMA 和非活动地址空间的按需页解析。
 - **v0.2.26（2026-12-24）**：7a.1 实施独立低半区页表、逐级权限查询、ABI 直接依赖与重复定义检查，更新 C-MEM-5、C-SYS-1.1。
 - **v0.2.25（2026-12-24）**：7.1.8 修订 C-MEM-5、C-SYS-1.1 至 1.6，统一用户复制和按需分页、权限、短传输与偏移溢出规则。宿主规则与内核实施状态分开记录。

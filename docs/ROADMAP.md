@@ -1,7 +1,7 @@
 # SnakeOS-rs 总体路线图（兼容线 → 现代线）
 
 > 本文档是项目的长期路线基准。上下文压缩后先读本文件。
-> 最近更新：2026-12-24。阶段 7–19 使用下文的新编号。当前推进 7.4–7.5 与 8.1。长期目标见 [Rust 原生开发与自举](BOOTSTRAP.md)。
+> 最近更新：2026-12-24。阶段 7–19 使用下文的新编号。已完成 7.4 与 8.1，7.5 和 8.3 部分完成。接下来优先推进 7.5–7.7，再接入 8.2 调度与 8.3 阻塞等待。长期目标见 [Rust 原生开发与自举](BOOTSTRAP.md)。
 >
 > 目录约定（2026-12-22 整理，提交 `fa7334b`、`3ac6ef3`）：Rust 源码统一在 `src/` 下——`src/boot-abi/`、`src/bios/`（含 `mbr/`）、`src/demo/`、`src/kernel/`、`src/loader/`、`src/logic/`（`snake-logic` 纯逻辑宿主可测 crate：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`）；`scripts/lib/` 存放 `check.ps1` 拆出的 helpers/modes/runner/assertions/lint；`src/kernel/src/` 内部按 `arch/`（cpu/interrupts/paging/vmem/acpi/apic/hpet）、`mm/`（mem/heap/dma）、`task/`（thread/sync/time）、`drivers/`（mod/pci/device/ahci/edu/nvme/xhci）、`fs/`（block_cache/partition/vfs/fat32/runtime）、`input/`（mod/hid/ps2/ring，统一输入核心）、`ui/`（gfx/font_data/console）分组，根目录保留 `main.rs`/`boot.rs`（`BootContext` 启动编排）/`host.rs`（demo 内核适配层）/`block.rs`（中立块设备接口）/`entry.rs`/`error.rs`/`serial.rs`；工具链与 QEMU/OVMF 在 `.tools/`（`.tools/toolchain/`、`.tools/qemu/`、`.tools/ovmf/`）；所有构建产物（含 `target/`）在 `build/`（`build/target/`）；文档在 `docs/`。本文件历史条目中的旧路径（`kernel/src/...`、`bios/...`、`.toolchain/` 等）请按此对应到新位置。
 
@@ -392,9 +392,11 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 
 ### 阶段 8：进程与 ELF 执行
 
-- [ ] 8.1 进程表与 PID。分离进程槽和不可复用的正 PID，验证容量、父子关系、失败回滚。
+- [x] 8.1 进程表与 PID。分离进程槽和不可复用的正 PID，验证容量、父子关系、失败回滚。
 - [ ] 8.2 用户线程和调度。保存通用寄存器与 FPU，切换 CR3、内核栈、TSS.RSP0，验证抢占隔离。
 - [ ] 8.3 exit/wait。先交付状态再回收僵尸，阻塞唤醒不丢失，切走后释放当前栈和地址空间。
+  - [x] `ProcessTable::try_wait` 支持指定或任一子进程，写回失败保留僵尸，孤儿重挂 PID 1。`proc.table` 使用真实非活动地址空间验证回收。
+  - [ ] 对接调度器、用户指针复制、阻塞唤醒和 PID 1 退出停机。
 - [ ] 8.4 ELF64。仅接受静态 ET_EXEC，校验 ABI note、段边界、配额、重叠和页合并后的 W^X，清零 BSS。
 - [ ] 8.5 初始化用户栈。64 KiB 栈、4 KiB guard、入口 16 字节对齐，验证 argc、argv、envp 和 auxv。
 - [ ] 8.6 FD 表和 OpenFile。区分描述符标志与共享偏移、状态位。

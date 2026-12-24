@@ -27,5 +27,6 @@ pub mod input;
 pub mod iso9660;
 pub mod partition;
 pub mod path;
+pub mod process;
 pub mod ps2;
 pub mod vma;
