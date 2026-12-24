@@ -305,8 +305,10 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
         raise RuntimeError(f"cargo not found in project toolchain: {cargo}")
     # The user workspace targets the same triple as the kernel and sits under
     # the repository's `.cargo/config.toml`; cargo would concatenate that
-    # config's target rustflags (including `-Tsrc/kernel/linker.ld` and
-    # `code-model=large`). RUSTFLAGS takes precedence over all config
+    # config's target codegen rustflags (`code-model=large`,
+    # `relocation-model=static`, etc.; the kernel linker script itself is
+    # emitted by snake-kernel's build.rs and is no longer in config).
+    # RUSTFLAGS takes precedence over all config
     # rustflags, so the user link layout is pinned here (and checked by
     # `validate_user_elf` below).
     ld = os.path.abspath(USER_LD).replace("\\", "/")

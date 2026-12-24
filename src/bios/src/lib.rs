@@ -4,7 +4,7 @@
 //! entered in one of two ways:
 //!   * CD-ROM boot: the BIOS loads it at 0x0800:0000 (linear 0x8000) and
 //!     INT 13h reads use 2048-byte sectors;
-//!   * hybrid disk/USB boot: `src/bios/mbr.rs` (the ISO's first 512 bytes) reads
+//!   * hybrid disk/USB boot: `src/bios/mbr/src/lib.rs` (the ISO's first 512 bytes) reads
 //!     it from its fixed 512-byte LBA to 0x0000:0x8000 and jumps to it; INT 13h
 //!     reads use 512-byte sectors.
 //!

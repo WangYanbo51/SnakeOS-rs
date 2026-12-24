@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [lib]
 name = "snake_bios_stage2"
-path = "stage2.rs"
+path = "src/lib.rs"
 test = false
 bench = false
 

@@ -23,10 +23,11 @@ param(
 #
 # Before building, static checks run and fail the run immediately on error:
 #   - `scripts/check_layers.py`: top-level module dependency graph from
-#     crate::/$crate:: paths, brace imports, crate-root `use mod::` imports and
-#     macro bodies checked against docs/DESIGN.md (C-LAYER-1): allowed edges
-#     only, drivers -> fs limited to fs::block, macros only expand to
-#     $crate::log, graph acyclic.
+#     crate::/$crate:: paths (incl. `super` chains, `as` aliases, `pub(crate) use`),
+#     brace imports and macro bodies checked against docs/DESIGN.md (C-LAYER-1):
+#     allowed edges only, drivers -> fs limited to fs::block, macros only expand
+#     to $crate::log, graph acyclic; global_asm! symbol ownership (arch cannot
+#     reference foreign/unowned asm symbols). Followed by `--selftest`.
 #   - `scripts/check_fixtures.py`: test-volume constants shared with tools/
 #     and the user image window/linker script (`src/user-abi` layout vs
 #     `tools/mkuser.py`/`src/user/user.ld`, placeholder ELF validation).
@@ -150,8 +151,8 @@ Write-Host "[baseline] parallel: $Parallel chain(s) at a time"
 Push-Location $root
 try {
     # Layering guard: build the real top-level module dependency graph
-    # (crate::/$crate:: paths, brace imports, crate-root `use mod::`, macro
-    # bodies) and check it against the dependency table in docs/DESIGN.md
+    # (crate::/$crate:: paths incl. super chains and aliases, macro bodies,
+    # global_asm! symbol ownership) and check it against docs/DESIGN.md
     # (C-LAYER-1): allowed edges only, drivers -> fs limited to fs::block,
     # macros may only expand to $crate::log, and the graph must be acyclic.
     $layerScript = Join-Path $root "scripts\check_layers.py"
@@ -160,6 +161,14 @@ try {
     $layerOut | ForEach-Object { Write-Host $_ }
     if ($layerCode -ne 0) {
         Write-Host "[baseline] FAIL: source layering violations (see above)"
+        exit 1
+    }
+    # Guard self-test: inject known layering bypasses and assert the guard rejects them.
+    $layerSelfOut = & $pyExe @($layerScript, "--selftest") 2>&1 | ForEach-Object { "$_" }
+    $layerSelfCode = $LASTEXITCODE
+    $layerSelfOut | ForEach-Object { Write-Host $_ }
+    if ($layerSelfCode -ne 0) {
+        Write-Host "[baseline] FAIL: layer guard self-test failed (see above)"
         exit 1
     }
 

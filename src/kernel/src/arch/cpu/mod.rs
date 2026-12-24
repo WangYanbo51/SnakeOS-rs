@@ -44,6 +44,7 @@ pub use features::{
     pcid_supported, set_pat_wc, set_smap, set_smep, smap_enabled, smap_supported, smep_enabled,
     smep_supported, FeatureSet,
 };
+pub use idt::set_current_fx_ptr;
 #[allow(unused_imports)]
 pub use idt::ExceptionFrame;
 #[allow(unused_imports)]

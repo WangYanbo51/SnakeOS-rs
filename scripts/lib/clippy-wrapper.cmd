@@ -1,0 +1,2 @@
+@echo off
+"%SNAKE_CLIPPY_PY%" "%SNAKE_CLIPPY_WRAPPER%" %*

@@ -36,7 +36,16 @@ function Invoke-Lint {
     $clippy = Find-ToolchainTool -Root $Root -Name "clippy-driver.exe"
     if ($clippy) {
         Write-Host "[baseline] clippy: kernel/demo/logic/user-abi/bios (selftest,disk-write; x86_64-unknown-none)"
-        $env:RUSTC_WORKSPACE_WRAPPER = $clippy
+        # The pinned GNU toolchain has no clippy-driver, so clippy comes from
+        # the MSVC toolchain; wrap it through scripts/lib/clippy-wrapper.cmd so
+        # workspace build scripts (e.g. src/kernel/build.rs) still compile with
+        # the real host rustc instead of the MSVC clippy-driver.
+        $wrapperCmd = Join-Path $Root "scripts\lib\clippy-wrapper.cmd"
+        $wrapperPy = Join-Path $Root "scripts\lib\clippy-wrapper.py"
+        $env:RUSTC_WORKSPACE_WRAPPER = $wrapperCmd
+        $env:SNAKE_CLIPPY_PY = $PyExe
+        $env:SNAKE_CLIPPY_WRAPPER = $wrapperPy
+        $env:SNAKE_CLIPPY_DRIVER = $clippy
         try {
             $r = Invoke-Capture -Exe $Cargo -LogPath (Join-Path $Baseline "lint-clippy.log") -Arguments @(
                 "check", "-p", "snake-kernel", "-p", "snake-demo", "-p", "snake-logic",
@@ -46,6 +55,9 @@ function Invoke-Lint {
             )
         } finally {
             Remove-Item Env:RUSTC_WORKSPACE_WRAPPER -ErrorAction SilentlyContinue
+            Remove-Item Env:SNAKE_CLIPPY_PY -ErrorAction SilentlyContinue
+            Remove-Item Env:SNAKE_CLIPPY_WRAPPER -ErrorAction SilentlyContinue
+            Remove-Item Env:SNAKE_CLIPPY_DRIVER -ErrorAction SilentlyContinue
         }
         if ($r.ExitCode -ne 0 -or $r.Text -match '(?m)^warning: ') {
             Write-Host "[baseline] FAIL: clippy reported warnings/errors (see lint-clippy.log)"

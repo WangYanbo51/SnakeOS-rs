@@ -2,7 +2,7 @@
 # and pack build\SnakeOS.iso (dual-boot ISO-9660: legacy BIOS via El Torito
 # no-emulation + UEFI via the EFI section; /KERNEL.ELF is stored once in the
 # ISO-9660 tree and read by both boot paths). The ISO is also hybrid: MBR
-# boot code (src/bios/mbr.rs) + GPT ESP entry point at the same EFIBOOT.IMG
+# boot code (src/bios/mbr/src/lib.rs) + GPT ESP entry point at the same EFIBOOT.IMG
 # extent, so the same file can be written to a USB stick or hard disk and
 # booted by BIOS or UEFI (512-byte sectors).
 # This is the real-hardware build: no `selftest` or `disk-write` feature, so

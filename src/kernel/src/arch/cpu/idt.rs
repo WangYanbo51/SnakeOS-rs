@@ -3,6 +3,7 @@
 use core::arch::global_asm;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::sync::IrqLock;
 
@@ -116,9 +117,23 @@ isr_fx_area:
 // general-purpose registers, calls `irq_dispatch(frame)` and restores
 // everything before `iretq`. Interrupt gates clear IF, so handlers never nest.
 //
+// Pointer to the running thread's FPU/SSE save area, read by the IRQ stubs
+// below. Owned by `arch` (not `task`) so the interrupt entry code has no
+// link-time symbol dependency on upper layers; the scheduler updates it via
+// `set_current_fx_ptr` before switching `rsp`/`cr3`.
+#[no_mangle]
+static CURRENT_FX_PTR: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+
+/// Set the FPU/SSE save area pointer used by the IRQ stubs (`fxsave` on IRQ
+/// entry, `fxrstor` on IRQ exit). `p` must be 16-byte aligned and point to at
+/// least 512 bytes; call with interrupts disabled when changing `current`.
+pub fn set_current_fx_ptr(p: *mut u8) {
+    CURRENT_FX_PTR.store(p, Ordering::Relaxed);
+}
+
 // FPU/SSE state is saved per thread: the stubs read `CURRENT_FX_PTR` (kept in
-// sync with the running thread by the scheduler in `thread.rs`) at entry and
-// again at exit. A thread preempted inside `irq_dispatch` therefore gets its
+// sync with the running thread by the scheduler through `set_current_fx_ptr`)
+// at entry and again at exit. A thread preempted inside `irq_dispatch` therefore gets its
 // own area restored when it is resumed later, no matter which thread ran in
 // between. `fxsave` needs a register-indirect memory operand, so the entry
 // pushes rax, uses it as scratch and pops it again before the normal frame

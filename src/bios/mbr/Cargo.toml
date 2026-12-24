@@ -6,6 +6,6 @@ rust-version.workspace = true
 
 [lib]
 name = "snake_bios_mbr"
-path = "../mbr.rs"
+path = "src/lib.rs"
 test = false
 bench = false

@@ -27,7 +27,7 @@
 //!   thread is never queued either and is picked only when the ready list is
 //!   empty.
 //! - FPU/SSE state: the IRQ stubs save into / restore from the area pointed to
-//!   by `CURRENT_FX_PTR` (kept in sync with `current` on every switch). A
+//!   by `arch::cpu::set_current_fx_ptr` (kept in sync with `current` on every switch). A
 //!   thread that is preempted inside its IRQ frame therefore gets its own XMM
 //!   state restored when it is resumed, regardless of which thread switched
 //!   back to it. Cooperative switches from normal code need no FPU restore
@@ -45,7 +45,7 @@
 
 use core::arch::global_asm;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -206,12 +206,6 @@ fn with_sched<R>(f: impl FnOnce(*mut Scheduler) -> R) -> R {
     let s: *mut Scheduler = &mut *guard;
     f(s)
 }
-
-/// Pointer to the FPU/SSE save area of the currently running thread. Read by
-/// the IRQ stubs in `cpu.rs` (`fxsave` on entry, `fxrstor` on exit) and
-/// updated under IF=0 whenever `current` changes.
-#[no_mangle]
-pub static CURRENT_FX_PTR: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
 /// Number of times the idle thread woke from `hlt` (used by the self-test to
 /// prove the idle thread ran while the boot thread was blocked).
@@ -482,7 +476,7 @@ pub fn init(root: u64) -> Result<()> {
         (*s).stack_bytes_live = STACK_SIZE;
         Ok::<(), Error>(())
     })?;
-    CURRENT_FX_PTR.store(fx_ptr(main_tcb), Ordering::Relaxed);
+    cpu::set_current_fx_ptr(fx_ptr(main_tcb));
     kprintln!(
         "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks, guard pages)",
         STACK_SIZE >> 10
@@ -555,7 +549,7 @@ unsafe fn schedule_locked(s: *mut Scheduler) {
     (*s).switches += 1;
     // The IRQ stubs restore XMM state from this pointer on their exit path,
     // so a resumed thread finds its own state regardless of who switched in.
-    CURRENT_FX_PTR.store(fx_ptr(next), Ordering::Relaxed);
+    cpu::set_current_fx_ptr(fx_ptr(next));
     // The next thread (or the resumed one) must find the scheduler cell free,
     // while IF stays 0 so no IRQ can observe the half-switched state.
     unsafe {
