@@ -24,8 +24,8 @@ use snake_logic::partition::{
     parse_gpt_entries, parse_gpt_header, PartitionError,
 };
 
+use crate::block::{self, BlockDevice};
 use crate::error::{Error, Result};
-use crate::fs::block::{self, BlockDevice};
 use crate::kprintln;
 use crate::task::sync::Mutex;
 
@@ -285,15 +285,19 @@ pub fn kind_name(kind: PartitionKind) -> &'static str {
     }
 }
 
-/// Partition tables captured by the last `probe_all` scan, indexed by block
-/// device index, so later users (the runtime filesystem) reuse the scan
-/// instead of re-reading LBA 0 of every disk.
-static PROBED: Mutex<Vec<Option<PartitionTable>>> = Mutex::new(Vec::new());
+/// Partition tables captured by the last `probe_all` scan, keyed by the
+/// stable `block::DeviceId` handle (slot + generation) so a reused slot never
+/// aliases a cached table from an older device. Later users (the runtime
+/// filesystem) reuse the scan instead of re-reading LBA 0 of every disk.
+static PROBED: Mutex<Vec<(block::DeviceId, Option<PartitionTable>)>> = Mutex::new(Vec::new());
 
-/// Cached partition table of block device `index` from the last `probe_all`
-/// scan (`None` when the device had no table or was not scanned).
-pub fn cached_table(index: usize) -> Option<PartitionTable> {
-    PROBED.lock().get(index).and_then(|t| t.clone())
+/// Cached partition table of block device `id` from the last `probe_all`
+/// scan (`None` when the device had no table, is stale or was not scanned).
+pub fn cached_table(id: block::DeviceId) -> Option<PartitionTable> {
+    let list = PROBED.lock();
+    list.iter()
+        .find(|(key, _)| *key == id)
+        .and_then(|(_, table)| table.clone())
 }
 
 /// Probe every registered block device for a partition table (runs after the
@@ -311,14 +315,13 @@ pub fn probe_all() -> Result<()> {
     if devices == 0 {
         report_none("none");
     }
-    let mut probed: Vec<Option<PartitionTable>> = Vec::with_capacity(devices);
+    let mut probed: Vec<(block::DeviceId, Option<PartitionTable>)> = Vec::with_capacity(devices);
     for index in 0..devices {
         let Some(id) = block::id_at(index) else {
-            probed.push(None);
             continue;
         };
         let Some((name, block_size, num_blocks)) = block::info(id) else {
-            probed.push(None);
+            probed.push((id, None));
             continue;
         };
         let result = match block::with_device(id, |dev| probe(dev)) {
@@ -326,10 +329,7 @@ pub fn probe_all() -> Result<()> {
             None => Err(Error::missing("partition: device disappeared")
                 .context(core::format_args!("device {}", id))),
         };
-        probed.push(match &result {
-            Ok(t) => Some(t.clone()),
-            Err(_) => None,
-        });
+        probed.push((id, result.as_ref().ok().cloned()));
         match &result {
             Ok(table) => {
                 kprintln!(

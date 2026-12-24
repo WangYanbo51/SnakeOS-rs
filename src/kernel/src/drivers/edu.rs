@@ -46,6 +46,9 @@ pub const DRIVER: Driver = Driver {
     name: "edu",
     rule: MatchRule::VendorDevice(VENDOR, DEVICE),
     probe,
+    start_phase: device::START_PHASE_NONE,
+    start_thread: None,
+    poll: None,
 };
 
 static MSI_HITS: AtomicU32 = AtomicU32::new(0);

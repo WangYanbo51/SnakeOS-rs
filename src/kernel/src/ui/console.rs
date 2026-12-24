@@ -318,13 +318,12 @@ impl Console {
     }
 }
 
-/// Bind the console to the installed framebuffer surface and replay the log
-/// ring. Call once after `ui::gfx::install`.
-pub fn attach() {
+/// Bind the console to the supplied framebuffer surface and replay the log
+/// ring. Called by the boot orchestration with the render target it just
+/// installed, so the console does not look up the global surface implicitly.
+pub fn attach(g: &mut Gfx) {
     let mut c = CONSOLE.lock();
-    let Some((w, h)) = gfx::with_gfx(|g| (g.width(), g.height())) else {
-        return;
-    };
+    let (w, h) = (g.width(), g.height());
     // Use double-size glyphs on high-resolution panels so 4K/1440p remains
     // readable (240 cols max, 67 rows at 4K).
     let scale = if w > 1920 || h > 1200 { 2 } else { 1 };
@@ -345,7 +344,7 @@ pub fn attach() {
     // Replay the log ring into the grid without drawing, then paint once.
     c.replay_ring();
     c.visible = true;
-    gfx::with_gfx(|g| c.render_full(g));
+    c.render_full(g);
 }
 
 /// Append text to the console (called by the logging macros). Lines emitted
@@ -454,4 +453,66 @@ pub fn hide() {
 /// `log` sink: mirror one formatted log piece onto the framebuffer console.
 pub fn sink(s: &str) {
     write_str(s);
+}
+
+/// Hold on the boot log console (Linux-tty style) until the user presses
+/// Enter. Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI
+/// event rings so USB keyboards work even without a working MSI/MSI-X
+/// interrupt. PS/2 is also polled here: if the 8042 raises OBF but IRQ1 never
+/// reaches the CPU, the scancode is still read, decoded and reported. Mouse
+/// events move a software pointer over the console so pointer input can be
+/// checked without entering the demo.
+pub fn run_boot_screen_until_enter() {
+    let mut mouse_seen = false;
+    let mut abs_seen = false;
+    loop {
+        // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
+        crate::input::poll_ps2();
+        // One-shot boot-console diagnostics (selftest builds): show PS/2
+        // bytes arriving on IRQ1 or only via polling, so a machine whose
+        // built-in keyboard fails can be diagnosed from the boot screen alone.
+        #[cfg(feature = "selftest")]
+        crate::diag::watch_ps2();
+        crate::drivers::poll();
+        #[cfg(feature = "selftest")]
+        crate::diag::poll();
+        while let Some(ev) = crate::input::pop() {
+            match ev {
+                crate::input::InputEvent::Key(k) => {
+                    if k.pressed && k.key == crate::input::Key::Enter {
+                        // Forward nothing: Enter just dismisses the console.
+                        // Swallow the matching release too by draining later.
+                        return;
+                    }
+                }
+                crate::input::InputEvent::Mouse(m) => {
+                    if !mouse_seen {
+                        mouse_seen = true;
+                        crate::kprintln!(
+                            "[input] mouse: dx {} dy {} buttons {} ({})",
+                            m.dx,
+                            m.dy,
+                            m.buttons,
+                            m.source.as_str()
+                        );
+                    }
+                    pointer_move(m.dx as i32, m.dy as i32);
+                }
+                crate::input::InputEvent::PointerAbs(a) => {
+                    if !abs_seen {
+                        abs_seen = true;
+                        crate::kprintln!(
+                            "[input] pointer: x {} y {} buttons {} ({})",
+                            a.x,
+                            a.y,
+                            a.buttons,
+                            a.source.as_str()
+                        );
+                    }
+                    pointer_abs(a.x, a.y, a.x_max, a.y_max);
+                }
+            }
+        }
+        crate::task::thread::sleep_ms(10);
+    }
 }

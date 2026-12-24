@@ -2,7 +2,7 @@
 //!
 //! Compiled only with `--features selftest`: production builds carry no
 //! diagnostic summary, no per-frame polling and no sample buffers. `main` and
-//! `ui::demo_host` used to reach into `drivers::xhci` and `input` diagnostic
+//! the former `ui::demo_host` used to reach into `drivers::xhci` and `input` diagnostic
 //! accessors directly, and the demo loop locked the xHCI controller every
 //! frame to look for new HID samples. Diagnostics now live behind this module:
 //! the boot summary is printed once from `main`, and the main loop calls

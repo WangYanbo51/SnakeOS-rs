@@ -28,8 +28,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::block::BlockDevice;
 use crate::error::{Error, Result};
-use crate::fs::block::BlockDevice;
 use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
 use snake_logic::fat::{
     decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, rd16, rd32, set_entry_cluster,

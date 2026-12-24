@@ -14,16 +14,16 @@ Scans every `.rs` file under `src/kernel/src` and checks:
     local `extern "C"` declarations), unless explicitly whitelisted here.
     (`asm!` `sym` operands are Rust paths and are caught by the path rules.)
   - `macro_rules!` bodies expanding only to `$crate::log`,
-  - `drivers -> fs` restricted to the `fs::block` interface (enforced on
-    normalised paths, not just literal `crate::fs::` strings),
   - top-level module graph acyclicity against `docs/DESIGN.md` C-LAYER-1.
+    The neutral block layer (`block`) is shared by `drivers` and `fs`; there
+    is no special-case edge anymore.
 
 `--root PATH` points the guard at another repository root; `--selftest` copies
 the kernel source tree to a temporary directory and verifies that injected
 `super` escapes, alias escapes and cross-module/unowned assembly symbol
 references are rejected. Known remaining limits: checks top-level module
-granularity (not intra-module sibling files), and `ui`/`kernel`/`main` have
-wide C-LAYER-1 allowances (see DESIGN §5.2).
+granularity (not intra-module sibling files), and `ui`/`host`/`boot`/`main`
+have wide C-LAYER-1 allowances (see DESIGN §5.2).
 
 Exit code 0 = ok, 1 = violations (printed one per line).
 """
@@ -39,13 +39,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 MODULES = {
     "arch",
+    "block",
+    "boot",
     "diag",
     "drivers",
     "entry",
     "error",
     "fs",
+    "host",
     "input",
-    "kernel",
     "log",
     "main",
     "mm",
@@ -55,8 +57,8 @@ MODULES = {
 }
 
 # Allowed direct dependencies per module (docs/DESIGN.md C-LAYER-1).
-# `None` means an assembly point (`main.rs`, `kernel.rs`) may reference every
-# module.
+# `None` means an assembly/orchestration point (`main.rs`, `boot.rs`) may
+# reference every module.
 ALLOWED = {
     "log": set(),
     "error": set(),
@@ -65,12 +67,17 @@ ALLOWED = {
     "mm": {"arch", "error", "log"},
     "task": {"arch", "mm", "error", "log"},
     "input": {"arch", "error", "log"},
-    "fs": {"task", "error", "log"},
-    "drivers": {"arch", "mm", "task", "input", "fs", "error", "log"},
+    "block": {"task", "error"},
+    "fs": {"block", "task", "error", "log"},
+    "drivers": {"arch", "block", "mm", "task", "input", "error", "log"},
     "serial": {"arch"},
-    "diag": {"arch", "drivers", "input", "error", "log"},
-    "ui": {"arch", "diag", "drivers", "error", "fs", "input", "mm", "task", "log"},
-    "kernel": None,
+    "diag": {"arch", "block", "drivers", "input", "error", "log"},
+    "ui": {"arch", "diag", "drivers", "error", "input", "log", "mm", "task"},
+    "host": {
+        "arch", "block", "diag", "drivers", "error", "fs", "input", "log",
+        "mm", "task", "ui",
+    },
+    "boot": None,
     "main": None,
 }
 
@@ -497,14 +504,6 @@ def check_module_path(module, segs, pos, text, violations, relpath, edges):
         violations.append(
             f"{relpath}:{line_of(text, pos)}: {module} -> {target} is not an allowed dependency"
         )
-    if module == "drivers" and target == "fs":
-        if len(segs) < 2 or segs[1] != "block":
-            sub = segs[1] if len(segs) >= 2 else "(whole fs module)"
-            violations.append(
-                f"{relpath}:{line_of(text, pos)}: drivers -> fs::{sub} (only fs::block is allowed)"
-            )
-
-
 def scan_file(module, dir_parts, raw_text, relpath, violations):
     text = strip_comments_and_strings(raw_text)
     edges = set()
@@ -564,7 +563,6 @@ def scan_file(module, dir_parts, raw_text, relpath, violations):
             sub_segs = [s for s in sub_segs if s != "self"]
             segs = list(target_segs) + sub_segs
             if segs and segs[0] in MODULES:
-                # Check up to the second component for fs::block granularity.
                 check_module_path(module, segs[:2], am.start(), text, violations, relpath, edges)
 
     # Inline `super::super::<mod>::...` code paths.
@@ -690,17 +688,17 @@ def selftest(repo_src):
         (
             "drivers/xhci/mod.rs",
             lambda t: t + "\nuse crate::fs as f;\nconst _: () = { let _ = f::runtime::nonexistent_marker; };\n",
-            "only fs::block is allowed",
+            "drivers -> fs is not an allowed dependency",
         ),
         (
             "drivers/xhci/mod.rs",
             lambda t: t + "\nuse super::super::fs as f;\nconst _: () = { let _ = f::fat32::nonexistent_marker; };\n",
-            "only fs::block is allowed",
+            "drivers -> fs is not an allowed dependency",
         ),
         (
             "drivers/xhci/mod.rs",
             lambda t: t + "\nuse crate::fs::runtime;\n",
-            "only fs::block is allowed",
+            "drivers -> fs is not an allowed dependency",
         ),
         (
             "arch/cpu/idt.rs",

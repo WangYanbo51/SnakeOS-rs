@@ -36,10 +36,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::interrupts;
+use crate::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
 use crate::drivers::pci;
 use crate::error::{Error, Result};
-use crate::fs::block::{self, BlockDevice};
 use crate::kprintln;
 use crate::mm::dma::DmaBuffer;
 use crate::task::sync::Mutex;
@@ -48,6 +48,9 @@ pub const DRIVER: device::Driver = device::Driver {
     name: "nvme",
     rule: device::MatchRule::ClassProgIf(0x01, 0x08, 0x02),
     probe,
+    start_phase: device::START_PHASE_STORAGE,
+    start_thread: Some(init),
+    poll: None,
 };
 
 // Controller registers (offsets from BAR0).

@@ -25,9 +25,10 @@ param(
 #   - `scripts/check_layers.py`: top-level module dependency graph from
 #     crate::/$crate:: paths (incl. `super` chains, `as` aliases, `pub(crate) use`),
 #     brace imports and macro bodies checked against docs/DESIGN.md (C-LAYER-1):
-#     allowed edges only, drivers -> fs limited to fs::block, macros only expand
-#     to $crate::log, graph acyclic; global_asm! symbol ownership (arch cannot
-#     reference foreign/unowned asm symbols). Followed by `--selftest`.
+#     allowed edges only (drivers and fs share the neutral `block` layer; no
+#     drivers -> fs special case), macros only expand to $crate::log, graph
+#     acyclic; global_asm! symbol ownership (arch cannot reference
+#     foreign/unowned asm symbols). Followed by `--selftest`.
 #   - `scripts/check_fixtures.py`: test-volume constants shared with tools/
 #     and the user image window/linker script (`src/user-abi` layout vs
 #     `tools/mkuser.py`/`src/user/user.ld`, placeholder ELF validation).
@@ -153,7 +154,8 @@ try {
     # Layering guard: build the real top-level module dependency graph
     # (crate::/$crate:: paths incl. super chains and aliases, macro bodies,
     # global_asm! symbol ownership) and check it against docs/DESIGN.md
-    # (C-LAYER-1): allowed edges only, drivers -> fs limited to fs::block,
+    # (C-LAYER-1): allowed edges only (drivers and fs share the neutral
+    # `block` layer; no drivers -> fs special case),
     # macros may only expand to $crate::log, and the graph must be acyclic.
     $layerScript = Join-Path $root "scripts\check_layers.py"
     $layerOut = & $pyExe @($layerScript) 2>&1 | ForEach-Object { "$_" }

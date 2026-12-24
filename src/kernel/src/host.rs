@@ -15,8 +15,9 @@ use snake_demo::{
 };
 
 use crate::arch::interrupts;
+use crate::block;
 use crate::drivers::device;
-use crate::fs::{block, runtime};
+use crate::fs::runtime;
 use crate::input;
 use crate::mm::{dma, heap};
 use crate::task::{sync, thread, time};
@@ -168,18 +169,23 @@ impl Host for KernelHost<'_> {
             interrupts::Backend::Pic => "PIC 8259 + PIT 1000 Hz (compatibility backend)",
         };
         let blk_devices = block::count();
-        let (mut blk_name, mut blk_blocks, mut blk_block_size) = ("-", 0u64, 0usize);
-        if blk_devices > 0 {
-            if let Some(id) = block::id_at(0) {
-                if let Some((name, block_size, num_blocks)) = block::info(id) {
-                    blk_name = name;
-                    blk_blocks = num_blocks;
-                    blk_block_size = block_size;
-                }
-            }
-        }
+        let fs_info = runtime::info();
+        // The status bar shows the block device that actually backs the
+        // mounted volume; only when nothing is mounted does it fall back to
+        // the first registered device.
+        let (blk_name, blk_blocks, blk_block_size) = match fs_info {
+            Some(i) => match block::info(i.device_id) {
+                Some((name, block_size, num_blocks)) => (name, num_blocks, block_size),
+                None => (i.device, 0, 0),
+            },
+            None if blk_devices > 0 => match block::id_at(0).and_then(block::info) {
+                Some((name, block_size, num_blocks)) => (name, num_blocks, block_size),
+                None => ("-", 0, 0),
+            },
+            None => ("-", 0, 0),
+        };
         let (fs_mounted, fs_device, fs_label, fs_cluster_bytes, fs_clusters, fs_free_clusters) =
-            match runtime::info() {
+            match fs_info {
                 Some(i) => (
                     true,
                     i.device,
@@ -188,7 +194,7 @@ impl Host for KernelHost<'_> {
                     i.clusters,
                     i.free_clusters,
                 ),
-                None => (false, "-", snake_demo::FsLabel::EMPTY, 0, 0, 0),
+                None => (false, "-", snake_demo::FsLabel::EMPTY, 0, 0, None),
             };
         Snapshot {
             boot: BootInfo {
@@ -416,74 +422,7 @@ impl Host for KernelHost<'_> {
     }
 }
 
-/// Files the host persists on the kernel filesystem: `/SNAKE.HI` holds the
-/// best score as decimal text, `/SNAKE.LOG` the boot counter. Keeping the
-/// paths and formats here (not in `snake-demo`) keeps the demo independent of
-/// kernel persistence and report contracts.
-const HISCORE_PATH: &str = "/SNAKE.HI";
-const BOOTLOG_PATH: &str = "/SNAKE.LOG";
-
-/// Parse the first run of ASCII digits in `bytes` (None when none).
-fn parse_first_u32(bytes: &[u8]) -> Option<u32> {
-    let mut i = 0;
-    while i < bytes.len() && !bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    let start = i;
-    let mut value: u32 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        value = value
-            .saturating_mul(10)
-            .saturating_add((bytes[i] - b'0') as u32);
-        i += 1;
-    }
-    if i == start {
-        None
-    } else {
-        Some(value)
-    }
-}
-
 impl KernelHost<'_> {
-    /// Read a persisted decimal counter (0 when missing or unreadable).
-    fn read_counter(&mut self, path: &str) -> u32 {
-        let mut buf = [0u8; 32];
-        match runtime::read_file(path, &mut buf) {
-            Ok(n) => parse_first_u32(&buf[..n]).unwrap_or(0),
-            Err(_) => 0,
-        }
-    }
-
-    /// Write `value` as decimal text plus newline, flushing the volume.
-    fn write_counter(&mut self, path: &str, value: u32) -> bool {
-        let mut buf = [0u8; 16];
-        let mut digits = [0u8; 10];
-        let mut d = 0usize;
-        let mut v = value;
-        loop {
-            digits[d] = b'0' + (v % 10) as u8;
-            d += 1;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        let mut n = 0usize;
-        for i in (0..d).rev() {
-            buf[n] = digits[i];
-            n += 1;
-        }
-        buf[n] = b'\n';
-        n += 1;
-        match runtime::write_file(path, &buf[..n]) {
-            Ok(()) => true,
-            Err(e) => {
-                crate::kprintln!("[kernel] fs: write {} failed: {}", path, e);
-                false
-            }
-        }
-    }
-
     fn report_high_score(&mut self, loaded: u32, best: u32, saved: Option<u32>) {
         match saved {
             Some(v) => {
@@ -524,36 +463,34 @@ impl KernelHost<'_> {
 }
 
 impl StorageHost for KernelHost<'_> {
-    fn session(&mut self) -> Session {
-        let loaded = self.read_counter(HISCORE_PATH);
-        self.loaded_high_score = loaded;
-        self.report_high_score(loaded, loaded, None);
-        let loaded_boots = self.read_counter(BOOTLOG_PATH);
-        let writable = runtime::is_mounted() && runtime::writable();
-        let boots = if writable {
-            loaded_boots.saturating_add(1)
-        } else {
-            loaded_boots
-        };
-        let saved = if writable {
-            self.write_counter(BOOTLOG_PATH, boots)
-        } else {
-            false
-        };
-        self.report_boot_log(boots, saved);
-        Session {
-            high_score: loaded,
-            boot_count: boots,
+    // Raw byte-block file I/O only: the demo owns its file names, text
+    // format and session bookkeeping; the host reports what happened.
+    fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Option<usize> {
+        runtime::read_file(path, buf).ok()
+    }
+
+    fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
+        match runtime::write_file(path, data) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::kprintln!("[kernel] fs: write {} failed: {}", path, e);
+                false
+            }
         }
     }
 
-    fn save_high_score(&mut self, score: u32) -> bool {
-        if !(runtime::is_mounted() && runtime::writable()) {
-            return false;
-        }
-        let saved = self.write_counter(HISCORE_PATH, score);
+    fn storage_writable(&self) -> bool {
+        runtime::is_mounted() && runtime::writable()
+    }
+
+    fn on_session(&mut self, session: Session, boot_log_saved: bool) {
+        self.loaded_high_score = session.high_score;
+        self.report_high_score(session.high_score, session.high_score, None);
+        self.report_boot_log(session.boot_count, boot_log_saved);
+    }
+
+    fn on_high_score(&mut self, best: u32, saved: Option<u32>) {
         let loaded = self.loaded_high_score;
-        self.report_high_score(loaded, score, if saved { Some(score) } else { None });
-        saved
+        self.report_high_score(loaded, best, saved);
     }
 }

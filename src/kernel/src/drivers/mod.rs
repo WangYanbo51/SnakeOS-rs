@@ -51,10 +51,18 @@ pub fn selftest() -> Result<()> {
 
 /// Start drivers that were only probed (PCI-level) during `device::init`.
 /// Runs from thread context with interrupts enabled, after the self-tests.
+/// Drivers are started through the callbacks registered in their `Driver`
+/// descriptor, ordered by explicit phase (`START_PHASE_STORAGE` before
+/// `START_PHASE_INPUT`); no driver name is hard-coded here.
 pub fn init() -> Result<()> {
-    nvme::init()?;
-    ahci::init()?;
-    xhci::init()
+    let mut drivers = device::drivers_snapshot();
+    drivers.sort_by_key(|d| d.start_phase);
+    for d in drivers {
+        if let Some(start) = d.start_thread {
+            start()?;
+        }
+    }
+    Ok(())
 }
 
 /// Poll input-producing drivers from thread context (xHCI HID interrupt-IN
@@ -62,5 +70,5 @@ pub fn init() -> Result<()> {
 /// empty; decoded reports are pushed into that same ring. Returns the number
 /// of controller events processed.
 pub fn poll() -> usize {
-    xhci::poll()
+    device::poll_drivers()
 }

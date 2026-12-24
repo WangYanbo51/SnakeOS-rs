@@ -35,17 +35,14 @@
 //! that as "optional persistence unavailable".
 
 use alloc::boxed::Box;
-#[cfg(feature = "selftest")]
 use alloc::vec::Vec;
 
+use crate::block::{self, BlockDevice};
 use crate::error::{Error, Kind, Result};
-use crate::fs::block::{self, BlockDevice};
 use crate::fs::block_cache::BlockCache;
 use crate::fs::fat32::Fat32;
 use crate::fs::partition;
-#[cfg(feature = "selftest")]
-use crate::fs::vfs::{DirEntry, FileStat};
-use crate::fs::vfs::{MountTable, OpenFlags};
+use crate::fs::vfs::{DirEntry, FileStat, MountTable, OpenFlags};
 use crate::task::sync::Mutex;
 
 /// Whether this build may write to the mounted volume.
@@ -154,6 +151,7 @@ struct Mounted {
     table: MountTable,
     mount_id: u32,
     device: &'static str,
+    device_id: block::DeviceId,
     label: VolumeLabel,
     cluster_bytes: u32,
     clusters: u32,
@@ -165,10 +163,14 @@ static MOUNT: Mutex<Option<Mounted>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 pub struct FsInfo {
     pub device: &'static str,
+    /// Stable block-device handle backing the mounted volume.
+    pub device_id: block::DeviceId,
     pub label: VolumeLabel,
     pub cluster_bytes: u32,
     pub clusters: u32,
-    pub free_clusters: u32,
+    /// Live free-cluster count when the backend tracks it; `None` is reported
+    /// as-is instead of being folded to zero.
+    pub free_clusters: Option<u32>,
 }
 
 /// Cheap BPB pre-filter so non-FAT32 partitions (e.g. the FAT12/16 EFI
@@ -209,7 +211,7 @@ fn find_and_mount() -> Result<Option<Mounted>> {
         if block_size != block::SECTOR_SIZE || num_blocks == 0 {
             continue;
         }
-        let table = match partition::cached_table(index) {
+        let table = match partition::cached_table(id) {
             Some(t) => t,
             None => match block::with_device(id, |dev| partition::probe(dev)) {
                 Some(Ok(t)) => t,
@@ -261,6 +263,7 @@ fn find_and_mount() -> Result<Option<Mounted>> {
                 table,
                 mount_id,
                 device: name,
+                device_id: id,
                 label,
                 cluster_bytes,
                 clusters,
@@ -329,10 +332,11 @@ pub fn info() -> Option<FsInfo> {
     let mut guard = MOUNT.lock();
     guard.as_mut().map(|m| FsInfo {
         device: m.device,
+        device_id: m.device_id,
         label: m.label,
         cluster_bytes: m.cluster_bytes,
         clusters: m.clusters,
-        free_clusters: m.table.free_clusters(m.mount_id).unwrap_or(0),
+        free_clusters: m.table.free_clusters(m.mount_id),
     })
 }
 
@@ -393,14 +397,15 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
     })
 }
 
-/// Metadata of `path` (self-test builds only until a user-mode consumer exists).
-#[cfg(feature = "selftest")]
+/// Metadata of `path`. Compiled in every build; the future syscall layer is
+/// the production consumer of the full VFS operation set.
+#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
 pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
 }
 
-/// List a directory, appending entries to `out` (self-test builds only).
-#[cfg(feature = "selftest")]
+/// List a directory, appending entries to `out`. Compiled in every build.
+#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
 pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     with_mounted(|m| {
         let entries = m.table.readdir(path)?;
@@ -410,9 +415,20 @@ pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     })
 }
 
-/// Remove a regular file and flush the volume. Rejected on read-only builds
-/// (self-test builds only until a user-mode consumer exists).
-#[cfg(feature = "selftest")]
+/// Create a directory and flush the volume. Rejected on read-only builds.
+#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
+pub fn mkdir(path: &str) -> Result<()> {
+    if !WRITE_ENABLED {
+        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
+    }
+    with_mounted(|m| {
+        m.table.mkdir(path)?;
+        m.table.flush(m.mount_id)
+    })
+}
+
+/// Remove a regular file and flush the volume. Rejected on read-only builds.
+#[allow(dead_code)] // consumed by the future syscall layer (7c/7e) and selftest builds
 pub fn remove(path: &str) -> Result<()> {
     if !WRITE_ENABLED {
         return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
@@ -476,6 +492,8 @@ mod api_impl {
         let listed = root
             .iter()
             .any(|e| e.name.eq_ignore_ascii_case("API.TXT") && e.kind == FileKind::File);
+        mkdir("/APIDIR")?;
+        let dir_ok = stat("/APIDIR").is_ok_and(|s| s.kind == FileKind::Directory);
         remove("/API.TXT")?;
         let gone = stat("/API.TXT").is_err();
 
@@ -485,6 +503,7 @@ mod api_impl {
             && rn == 700
             && back == pattern
             && listed
+            && dir_ok
             && gone;
         if !ok {
             crate::report!("fs.api", "failed");

@@ -5,8 +5,8 @@ use super::*;
 #[cfg(feature = "selftest")]
 mod selftest_impl {
     use super::*;
+    use crate::block;
     use crate::error::Kind;
-    use crate::fs::block;
 
     const SEC: usize = 512;
     const TOTAL: usize = 261;
@@ -504,8 +504,8 @@ mod selftest_impl {
 
 mod disk_impl {
     use super::*;
+    use crate::block;
     use crate::error::Kind;
-    use crate::fs::block;
     use crate::fs::block_cache::BlockCache;
     use crate::fs::partition::{self, Partition, PartitionSlice};
 

@@ -422,9 +422,16 @@ impl Gfx {
 /// the demo host.
 static GFX: IrqLock<Option<Gfx>> = IrqLock::new(None);
 
-/// Install the kernel `Gfx` surface as the global render target.
-pub fn install(gfx: Gfx) {
-    *GFX.lock() = Some(gfx);
+/// Install the kernel `Gfx` surface as the global render target and run
+/// `init` with the installed surface while it is still exclusively held
+/// (used by the boot orchestration to hand the target to the console
+/// explicitly instead of letting it look up the global cell).
+pub fn install(gfx: Gfx, init: impl FnOnce(&mut Gfx)) {
+    let mut slot = GFX.lock();
+    *slot = Some(gfx);
+    if let Some(g) = slot.as_mut() {
+        init(g);
+    }
 }
 
 /// Run `f` with exclusive access to the installed surface (interrupts

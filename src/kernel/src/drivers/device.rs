@@ -138,12 +138,33 @@ pub struct DeviceStats {
     pub vectors_in_use: u32,
 }
 
-/// A registered driver: match rule + probe callback.
+/// Lifecycle phase for thread-context driver bring-up (`drivers::init`).
+/// Lower phases start first; drivers registered in the same phase keep their
+/// registration order.
+///
+/// `START_PHASE_NONE` is the default for drivers with no thread-context start
+/// callback (e.g. the selftest-only `edu` driver); it is part of the public
+/// descriptor vocabulary even when a production build registers none.
+#[allow(dead_code)]
+pub const START_PHASE_NONE: u8 = 0;
+pub const START_PHASE_STORAGE: u8 = 1;
+pub const START_PHASE_INPUT: u8 = 2;
+
+/// A registered driver: match rule, probe callback and optional thread-context
+/// lifecycle callbacks. Registering a driver is enough to wire its probe,
+/// bring-up and polling into the device model; `drivers::init`/`drivers::poll`
+/// never hard-code driver names.
 #[derive(Clone, Copy)]
 pub struct Driver {
     pub name: &'static str,
     pub rule: MatchRule,
     pub probe: fn(&mut Device) -> Result<()>,
+    /// Ordering phase for [`start_thread`](Self::start_thread).
+    pub start_phase: u8,
+    /// Optional thread-context start callback (interrupts enabled).
+    pub start_thread: Option<fn() -> Result<()>>,
+    /// Optional thread-context poll callback (input-producing drivers).
+    pub poll: Option<fn() -> usize>,
 }
 
 static DEVICES: SpinLock<Vec<Device>> = SpinLock::new(Vec::new());
@@ -163,6 +184,35 @@ pub fn register_driver(driver: Driver) -> Result<()> {
     }
     list.push(driver);
     Ok(())
+}
+
+/// Snapshot of the registered driver table (used by `drivers::init` to run
+/// bring-up callbacks by phase without holding the registry lock).
+pub fn drivers_snapshot() -> Vec<Driver> {
+    DRIVERS.lock().clone()
+}
+
+/// Poll every registered driver that exposes a poll callback, without holding
+/// the registry lock across the callbacks. Returns the summed event count.
+pub fn poll_drivers() -> usize {
+    let mut polls: [Option<fn() -> usize>; 8] = [None; 8];
+    let mut count = 0usize;
+    {
+        let list = DRIVERS.lock();
+        for d in list.iter() {
+            if let Some(p) = d.poll {
+                if count < polls.len() {
+                    polls[count] = Some(p);
+                    count += 1;
+                }
+            }
+        }
+    }
+    let mut total = 0usize;
+    for p in polls[..count].iter().flatten() {
+        total += p();
+    }
+    total
 }
 
 /// Pure match test for a rule against a device identity.
@@ -720,11 +770,17 @@ mod selftests {
                 name: "virtio-test",
                 rule: MatchRule::VendorDevice(0x1AF4, 0x1001),
                 probe: selftest_probe_ok,
+                start_phase: START_PHASE_NONE,
+                start_thread: None,
+                poll: None,
             },
             Driver {
                 name: "storage-test",
                 rule: MatchRule::Class(0x01, 0x06),
                 probe: selftest_probe_fail,
+                start_phase: START_PHASE_NONE,
+                start_thread: None,
+                poll: None,
             },
         ];
 

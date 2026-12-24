@@ -1,26 +1,33 @@
-//! Kernel context object: owns the boot-time resources and the fixed bring-up
-//! order.
+//! Boot orchestration context: sequences the fixed bring-up order and keeps
+//! the boot-time diagnostic snapshots.
 //!
 //! `main.rs` stays the thin assembly point (logging macros, panic handler,
-//! `kmain`); `Kernel::boot` validates the `BootConfig`, keeps the resources
+//! `kmain`); `BootContext::boot` validates the `BootConfig`, keeps the facts
 //! produced along the way (memory summary, page-table info, ACPI tables, PCI
 //! device list, framebuffer/back-buffer facts, boot flags) and drives the
-//! initialization steps as methods in one explicit order. Interrupt handlers
-//! and global hot paths still reach their subsystem state through the
-//! module-level `IrqLock`/`SpinLock`/`Mutex`/atomic cells in this single
-//! address space.
+//! initialization steps as methods in one explicit order.
+//!
+//! **State ownership:** subsystem state is owned by module-level
+//! `IrqLock`/`SpinLock`/`Mutex`/atomic singletons with a fixed initialization
+//! order — that is the deliberate single-core architecture (interrupt and hot
+//! paths must reach their subsystem without dependency injection). This
+//! context only sequences boot and holds snapshots; it does not own those
+//! singletons.
 
 use alloc::vec::Vec;
 
 use boot_abi::{BootConfig, PixelFormat, BOOT_ABI_VERSION, BOOT_MAGIC, PAGE_SIZE};
 
 use crate::arch::{acpi, cpu, interrupts, paging, vmem};
+#[cfg(feature = "selftest")]
+use crate::block;
 use crate::drivers::{device, pci};
 use crate::error;
 use crate::fs::partition;
 use crate::fs::runtime;
 #[cfg(feature = "selftest")]
-use crate::fs::{block, block_cache, fat32, vfs};
+use crate::fs::{block_cache, fat32, vfs};
+use crate::host::{Info, KernelHost};
 use crate::input;
 use crate::log;
 use crate::mm::heap;
@@ -34,13 +41,13 @@ use crate::task::thread;
 #[cfg(feature = "selftest")]
 use crate::task::time;
 use crate::ui;
-use crate::ui::demo_host::{Info, KernelHost};
 use crate::ui::gfx::Gfx;
 
 use crate::{kprintln, report, selftest};
 
-/// Boot-time resources handed from one initialization step to the next.
-pub struct Kernel {
+/// Boot-time orchestration context (not a subsystem owner): carries the facts
+/// handed from one initialization step to the next.
+pub struct BootContext {
     boot: BootConfig,
     mem: MapSummary,
     paging: paging::PagingInfo,
@@ -57,7 +64,7 @@ pub(crate) fn fatal(msg: impl core::fmt::Display) -> ! {
     cpu::halt_loop();
 }
 
-impl Kernel {
+impl BootContext {
     /// Entry from `kmain`: validate the boot hand-off, bring up every
     /// subsystem in the fixed order and enter the demo loop.
     pub fn boot(boot: *const BootConfig) -> ! {
@@ -265,10 +272,9 @@ impl Kernel {
         let back_buffer_pages = gfx.back_buffer_pages();
         let back_buffer_addr = gfx.back_buffer_addr();
         let back_buffer_segments = gfx.back_buffer_segments();
-        // Install the single render target, then bind the console to it (early
-        // logs are replayed from the static log ring now).
-        ui::gfx::install(gfx);
-        ui::console::attach();
+        // Install the single render target and hand it explicitly to the
+        // console (early logs are replayed from the static log ring now).
+        ui::gfx::install(gfx, ui::console::attach);
         report!("gfx.back_buffer_kib", "{}", back_buffer_pages * 4);
         report!("gfx.back_buffer_addr", "{:#x}", back_buffer_addr);
         report!("gfx.back_buffer_segments", "{}", back_buffer_segments);
@@ -299,7 +305,7 @@ impl Kernel {
         };
 
         let boot_cfg = *cfg;
-        let mut kernel = Kernel {
+        let mut boot = BootContext {
             boot: boot_cfg,
             mem: summary,
             paging,
@@ -310,10 +316,10 @@ impl Kernel {
             ps2,
             loop_note: "",
         };
-        kernel.init_devices_and_interrupts();
-        kernel.run_selftests();
-        kernel.start_storage();
-        kernel.enter_demo()
+        boot.init_devices_and_interrupts();
+        boot.run_selftests();
+        boot.start_storage();
+        boot.enter_demo()
     }
 
     /// Device model, input, interrupt hooks/controller and the optional
@@ -322,7 +328,7 @@ impl Kernel {
         let cfg = self.boot;
         // Device model: map every MMIO BAR (UC/RW/NX), record I/O port ranges,
         // then match registered drivers and run their probes. Still IF=0.
-        if let Err(e) = drivers_register_all() {
+        if let Err(e) = crate::drivers::register_all() {
             fatal(e);
         }
         // The PCI self-test inspects the raw enumeration table (BAR probe
@@ -405,7 +411,7 @@ impl Kernel {
         selftest!(thread::selftest_churn_and_stress());
         selftest!(sync::selftest());
         selftest!(device::selftest());
-        selftest!(drivers_selftest());
+        selftest!(crate::drivers::selftest());
         selftest!(dma::selftest());
         selftest!(block::selftest());
         selftest!(partition::selftest());
@@ -419,7 +425,7 @@ impl Kernel {
     fn start_storage(&mut self) {
         // Runs after the self-tests because they expect an empty device vector
         // pool and a balanced DMA pool.
-        if let Err(e) = drivers_init() {
+        if let Err(e) = crate::drivers::init() {
             fatal(e);
         }
 
@@ -456,7 +462,7 @@ impl Kernel {
         crate::diag::boot_summary(&self.acpi);
         kprintln!();
         kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
-        wait_for_demo();
+        ui::console::run_boot_screen_until_enter();
         // The demo owns the framebuffer now; logs stay in the static ring and
         // F1 in the demo replays the latest history back onto the screen.
         ui::console::hide();
@@ -465,87 +471,10 @@ impl Kernel {
     }
 }
 
-/// Thin wrappers keeping the driver registry out of the `Kernel` struct: the
-/// driver table is global module state, the context only sequences the calls.
-fn drivers_register_all() -> error::Result<()> {
-    crate::drivers::register_all()
-}
-
-#[cfg(feature = "selftest")]
-fn drivers_selftest() -> error::Result<()> {
-    crate::drivers::selftest()
-}
-
-fn drivers_init() -> error::Result<()> {
-    crate::drivers::init()
-}
-
 /// Timer IRQ hook registered with `arch::interrupts`: advance the monotonic
 /// clock, then hand the new tick to the scheduler (wakes sleepers, accounts
 /// time slices). Runs in interrupt context with IF=0.
 fn on_timer_tick() {
     let now = crate::task::time::advance_tick();
     thread::on_tick(now);
-}
-
-/// Hold on the boot log (Linux-tty style) until the user presses Enter.
-/// Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI event
-/// rings so USB keyboards work even without a working MSI/MSI-X interrupt.
-/// PS/2 is also polled here: if the 8042 raises OBF but IRQ1 never reaches
-/// the CPU, the scancode is still read, decoded and reported. Mouse events
-/// move a software pointer over the console so pointer input can be checked
-/// without entering the demo.
-fn wait_for_demo() {
-    let mut mouse_seen = false;
-    let mut abs_seen = false;
-    loop {
-        // Polling fallback for the 8042 (no-op when IRQ1 already drained it).
-        crate::input::poll_ps2();
-        // One-shot boot-console diagnostics (selftest builds): show PS/2
-        // bytes arriving on IRQ1 or only via polling, so a machine whose
-        // built-in keyboard fails can be diagnosed from the boot screen alone.
-        #[cfg(feature = "selftest")]
-        crate::diag::watch_ps2();
-        crate::drivers::poll();
-        #[cfg(feature = "selftest")]
-        crate::diag::poll();
-        while let Some(ev) = crate::input::pop() {
-            match ev {
-                crate::input::InputEvent::Key(k) => {
-                    if k.pressed && k.key == crate::input::Key::Enter {
-                        // Forward nothing: Enter just dismisses the console.
-                        // Swallow the matching release too by draining later.
-                        return;
-                    }
-                }
-                crate::input::InputEvent::Mouse(m) => {
-                    if !mouse_seen {
-                        mouse_seen = true;
-                        kprintln!(
-                            "[input] mouse: dx {} dy {} buttons {} ({})",
-                            m.dx,
-                            m.dy,
-                            m.buttons,
-                            m.source.as_str()
-                        );
-                    }
-                    crate::ui::console::pointer_move(m.dx as i32, m.dy as i32);
-                }
-                crate::input::InputEvent::PointerAbs(a) => {
-                    if !abs_seen {
-                        abs_seen = true;
-                        kprintln!(
-                            "[input] pointer: x {} y {} buttons {} ({})",
-                            a.x,
-                            a.y,
-                            a.buttons,
-                            a.source.as_str()
-                        );
-                    }
-                    crate::ui::console::pointer_abs(a.x, a.y, a.x_max, a.y_max);
-                }
-            }
-        }
-        thread::sleep_ms(10);
-    }
 }

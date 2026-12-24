@@ -3,7 +3,7 @@
 //! This crate is deliberately a *program*, not part of the kernel: it only
 //! talks to the outside world through the [`Host`] / [`Canvas`] traits. Today
 //! the kernel links it in-process and provides a thin adapter
-//! (`src/kernel/src/ui/demo_host.rs`); once ring 3 and syscalls exist, the same crate
+//! (`src/kernel/src/host.rs`); once ring 3 and syscalls exist, the same crate
 //! becomes a user-mode binary whose host is a syscall wrapper. Nothing in this
 //! file may assume kernel privileges.
 
@@ -175,7 +175,8 @@ pub struct StorageInfo {
     pub fs_label: FsLabel,
     pub fs_cluster_bytes: u32,
     pub fs_clusters: u32,
-    pub fs_free_clusters: u32,
+    /// Free clusters when the mounted backend tracks them (`None` otherwise).
+    pub fs_free_clusters: Option<u32>,
 }
 
 /// Read-only facts the host provides each frame (kernel stats today, a
@@ -203,9 +204,7 @@ pub trait Canvas {
     fn present(&mut self);
 }
 
-/// Persisted session facts handed to the demo at startup. The host owns the
-/// storage location, text format and report hooks; the demo only sees the
-/// numbers it displays/uses.
+/// Persisted session facts handed to the demo at startup.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Session {
     /// Best score persisted by the host (0 when none).
@@ -214,21 +213,123 @@ pub struct Session {
     pub boot_count: u32,
 }
 
-/// Persistence hooks, split from the core [`Host`] trait so a minimal host
-/// only has to implement the drawing/event surface. The demo never knows
-/// file paths or on-disk formats: it asks for the session numbers and hands
-/// back a new high score when it beats the record.
-pub trait StorageHost {
-    /// Load persisted session state and perform host-side boot bookkeeping
-    /// (incrementing/persisting the boot counter and emitting host reports).
-    fn session(&mut self) -> Session {
-        Session::default()
+/// Application-owned persistence files (paths and text format live here so
+/// the kernel host only provides raw byte-block file I/O).
+const HISCORE_PATH: &str = "/SNAKE.HI";
+const BOOTLOG_PATH: &str = "/SNAKE.LOG";
+
+/// Parse the first run of ASCII digits in `bytes` (None when none).
+fn parse_first_u32(bytes: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
     }
-    /// Persist a new high score. Returns `true` when the host stored it;
+    let start = i;
+    let mut value: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as u32);
+        i += 1;
+    }
+    if i == start {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Format `value` as decimal text plus newline into `buf`, returning length.
+fn format_counter(value: u32, buf: &mut [u8; 16]) -> usize {
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = value;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut n = 0usize;
+    for i in (0..d).rev() {
+        buf[n] = digits[i];
+        n += 1;
+    }
+    buf[n] = b'\n';
+    n + 1
+}
+
+/// Persistence hooks, split from the core [`Host`] trait so a minimal host
+/// only has to implement the drawing/event surface. The kernel host only
+/// offers raw byte-block file I/O; the demo owns its file names, text format
+/// and session bookkeeping. Hosts may override the report hooks to log what
+/// happened.
+pub trait StorageHost {
+    /// Read up to `buf.len()` bytes of `path`; returns bytes read, or `None`
+    /// when storage is unavailable or the file is missing.
+    fn read_file(&mut self, _path: &str, _buf: &mut [u8]) -> Option<usize> {
+        None
+    }
+    /// Replace `path` with `data`; returns `true` when the bytes were stored.
+    fn write_file(&mut self, _path: &str, _data: &[u8]) -> bool {
+        false
+    }
+    /// Whether the storage backend accepts writes right now.
+    fn storage_writable(&self) -> bool {
+        false
+    }
+    /// Report hook called once after session loading/boot bookkeeping.
+    fn on_session(&mut self, _session: Session, _boot_log_saved: bool) {}
+    /// Report hook called after a high-score write attempt.
+    fn on_high_score(&mut self, _best: u32, _saved: Option<u32>) {}
+
+    /// Load persisted session state and perform the boot-counter bookkeeping
+    /// using the demo's own file names and text format.
+    fn session(&mut self) -> Session {
+        let mut buf = [0u8; 32];
+        let loaded = match self.read_file(HISCORE_PATH, &mut buf) {
+            Some(n) => parse_first_u32(&buf[..n]).unwrap_or(0),
+            None => 0,
+        };
+        let loaded_boots = match self.read_file(BOOTLOG_PATH, &mut buf) {
+            Some(n) => parse_first_u32(&buf[..n]).unwrap_or(0),
+            None => 0,
+        };
+        let writable = self.storage_writable();
+        let boots = if writable {
+            loaded_boots.saturating_add(1)
+        } else {
+            loaded_boots
+        };
+        let saved = if writable {
+            let mut out = [0u8; 16];
+            let n = format_counter(boots, &mut out);
+            self.write_file(BOOTLOG_PATH, &out[..n])
+        } else {
+            false
+        };
+        let session = Session {
+            high_score: loaded,
+            boot_count: boots,
+        };
+        self.on_session(session, saved);
+        session
+    }
+
+    /// Persist a new high score. Returns `true` when the bytes were stored;
     /// read-only or filesystem-less hosts return `false` and keep the score
     /// in memory only.
-    fn save_high_score(&mut self, _score: u32) -> bool {
-        false
+    fn save_high_score(&mut self, score: u32) -> bool {
+        if !self.storage_writable() {
+            return false;
+        }
+        let mut out = [0u8; 16];
+        let n = format_counter(score, &mut out);
+        let saved = self.write_file(HISCORE_PATH, &out[..n]);
+        self.on_high_score(score, if saved { Some(score) } else { None });
+        saved
     }
 }
 
@@ -727,19 +828,33 @@ fn draw_info_panel(canvas: &mut dyn Canvas, s: &Snapshot, l: &Layout) {
 
     canvas.draw_text(label_x, y as usize, 1, MUTED, "fs");
     if s.storage.fs_mounted {
-        text!(
-            canvas,
-            value_x,
-            y as usize,
-            1,
-            TEXT,
-            "FAT32 \"{}\" on {}   {} clusters x {} B   {} free",
-            s.storage.fs_label,
-            s.storage.fs_device,
-            s.storage.fs_clusters,
-            s.storage.fs_cluster_bytes,
-            s.storage.fs_free_clusters
-        );
+        match s.storage.fs_free_clusters {
+            Some(free) => text!(
+                canvas,
+                value_x,
+                y as usize,
+                1,
+                TEXT,
+                "FAT32 \"{}\" on {}   {} clusters x {} B   {} free",
+                s.storage.fs_label,
+                s.storage.fs_device,
+                s.storage.fs_clusters,
+                s.storage.fs_cluster_bytes,
+                free
+            ),
+            None => text!(
+                canvas,
+                value_x,
+                y as usize,
+                1,
+                TEXT,
+                "FAT32 \"{}\" on {}   {} clusters x {} B   free unknown",
+                s.storage.fs_label,
+                s.storage.fs_device,
+                s.storage.fs_clusters,
+                s.storage.fs_cluster_bytes
+            ),
+        }
     } else {
         canvas.draw_text(value_x, y as usize, 1, TEXT, "not mounted");
     }

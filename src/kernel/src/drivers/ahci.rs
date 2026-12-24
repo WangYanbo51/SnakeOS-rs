@@ -37,10 +37,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::interrupts;
+use crate::block::{self, BlockDevice};
 use crate::drivers::device::{self, Device, DeviceState, MmioRegion};
 use crate::drivers::pci;
 use crate::error::{Error, Kind, Result};
-use crate::fs::block::{self, BlockDevice};
 use crate::kprintln;
 use crate::mm::dma::DmaBuffer;
 use crate::task::sync::Mutex;
@@ -49,6 +49,9 @@ pub const DRIVER: device::Driver = device::Driver {
     name: "ahci",
     rule: device::MatchRule::ClassProgIf(0x01, 0x06, 0x01),
     probe,
+    start_phase: device::START_PHASE_STORAGE,
+    start_thread: Some(init),
+    poll: None,
 };
 
 // Generic host control registers (offsets from ABAR / BAR5).

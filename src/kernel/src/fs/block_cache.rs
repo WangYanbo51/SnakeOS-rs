@@ -19,8 +19,8 @@
 
 use alloc::vec::Vec;
 
+use crate::block::{self, BlockDevice};
 use crate::error::{Error, Result};
-use crate::fs::block::{self, BlockDevice};
 
 /// Cache chunk sizes exercised by the cache (any multiple of the device
 /// block size works, these are the two conventional ones).

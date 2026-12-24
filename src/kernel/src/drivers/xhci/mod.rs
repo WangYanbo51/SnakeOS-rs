@@ -103,12 +103,13 @@ use hub::*;
 use regs::*;
 use xfer::*;
 
-pub use ctrl::init;
-
 pub const DRIVER: Driver = Driver {
     name: "xhci",
     rule: MatchRule::ClassProgIf(0x0C, 0x03, 0x30),
     probe,
+    start_phase: device::START_PHASE_INPUT,
+    start_thread: Some(ctrl::init),
+    poll: Some(poll),
 };
 
 /// Maximum number of xHCI controllers we bring up (AMD laptops expose two:

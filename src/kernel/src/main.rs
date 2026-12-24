@@ -3,8 +3,8 @@
 //! Booted by `snake-loader` at a fixed physical address (see `linker.ld` and
 //! `boot-abi`). Entry details live in `entry.rs`: `_start` switches to the
 //! kernel's own stack and calls `kmain(rdi = &BootConfig)` with interrupts off.
-//! `kmain` only forwards to `kernel::Kernel::boot`, which owns the boot-time
-//! resources and the fixed initialization order (see `kernel.rs`).
+//! `kmain` only forwards to `boot::BootContext::boot`, which sequences the
+//! fixed initialization order and keeps boot-time snapshots (see `boot.rs`).
 //!
 //! Ground rules kept throughout:
 //! - never touch the firmware's IDT/GDT/stack; build our own first,
@@ -19,7 +19,7 @@
 //! development tool: they are compiled only with `--features selftest` (used
 //! by `scripts/check.ps1`) and must never run in a normal boot. The demo is
 //! not kernel code either: `snake-demo` is a separate crate that only sees
-//! the `Host`/`Canvas` traits, through the temporary `demo_host` adapter.
+//! the `Host`/`Canvas` traits, through the temporary `host` adapter.
 
 #![no_std]
 #![no_main]
@@ -27,14 +27,16 @@
 extern crate alloc;
 
 mod arch;
+mod block;
+mod boot;
 #[cfg(feature = "selftest")]
 mod diag;
 mod drivers;
 mod entry;
 mod error;
 mod fs;
+mod host;
 mod input;
-mod kernel;
 mod log;
 mod mm;
 mod serial;
@@ -52,7 +54,7 @@ use arch::cpu;
 // ---------------------------------------------------------------------------
 //
 // The macros only call the `log` base (which depends on `core` alone); serial
-// and console output are sinks registered by `Kernel::boot`. No layer is
+// and console output are sinks registered by `BootContext::boot`. No layer is
 // forced to reference `ui` because it logs.
 
 #[macro_export]
@@ -107,5 +109,5 @@ fn panic_handler(info: &PanicInfo) -> ! {
 
 #[no_mangle]
 pub extern "C" fn kmain(boot: *const BootConfig) -> ! {
-    kernel::Kernel::boot(boot)
+    boot::BootContext::boot(boot)
 }
