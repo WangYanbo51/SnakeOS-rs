@@ -92,20 +92,23 @@ pub const SYS_WRITE: u64 = 5;
 /// `ESC [ A/B/C/D`, Home `ESC [ H`, End `ESC [ F`, Insert `ESC [ 2 ~`,
 /// Delete `ESC [ 3 ~`, PageUp `ESC [ 5 ~`, PageDown `ESC [ 6 ~`); modifier
 /// keys alone and all other non-character keys are dropped, there is no line
-/// discipline, no echo and no auto-repeat, and each key's bytes are queued
-/// as one unit. `/dev/input` returns whole [`crate::types::InputEvent`]
-/// records (raw HID key codes; `len < 24` -> `-EINVAL`, otherwise `len` is
-/// rounded down to a multiple of 24). `/dev/console`, `/dev/input` and pipes
-/// block until at least one byte/record is available (console/input) or
-/// while the pipe is empty with a writer, unless `O_NONBLOCK` is set, in
-/// which case they return `-EAGAIN` when they would block. Regular files
-/// return 0 at end of file; `/dev/null` reads 0.
+/// discipline (always raw), no echo, no auto-repeat and no termios. Reads
+/// are a plain byte stream: short reads are allowed and an escape sequence
+/// may be split across several reads (callers assemble sequences with an
+/// incremental parser); `len == 0` returns 0 without consuming input.
+/// `/dev/input` returns whole [`crate::types::InputEvent`] records (raw HID
+/// key codes; `len == 0` returns 0, otherwise `len < 24` -> `-EINVAL` and
+/// `len` is rounded down to a multiple of 24). `/dev/console`, `/dev/input`
+/// and pipes block until at least one byte/record is available
+/// (console/input) or while the pipe is empty with a writer, unless
+/// `O_NONBLOCK` is set, in which case they return `-EAGAIN` when they would
+/// block. Regular files return 0 at end of file; `/dev/null` reads 0.
 pub const SYS_READ: u64 = 6;
 /// Open a path (`SYS_OPEN(path, path_len, flags) -> fd`); `flags` are the
 /// `O_*` constants from [`crate::types`]: access mode `O_RDONLY` (default) /
 /// `O_WRONLY` / `O_RDWR`, optionally `O_CREATE`, `O_TRUNC`, `O_APPEND`,
-/// `O_CLOEXEC` and `O_NONBLOCK`. Unknown flag bits and `O_TRUNC` without
-/// write access return `-EINVAL`; `O_CREATE` on an existing regular file is
+/// `O_CLOEXEC` and `O_NONBLOCK`. Unknown flag bits, and `O_TRUNC` or
+/// `O_APPEND` without write access, return `-EINVAL`; `O_CREATE` on an existing regular file is
 /// a success no-op; `O_CREATE`/`O_TRUNC` targeting an existing non-regular
 /// file (`/dev/*`, a directory) return `-EINVAL` (`-EISDIR` for a directory
 /// before the flag checks). `O_CREATE`/`O_TRUNC`/`O_WRONLY`/`O_RDWR` on a
@@ -138,7 +141,9 @@ pub const SYS_BRK: u64 = 10;
 /// ignored and the kernel picks a free range in `[USER_MMAP_BASE,
 /// USER_MMAP_TOP)`; with `MAP_FIXED` the range must be page-aligned and
 /// inside that window and replaces every existing mapping it overlaps (across
-/// any number of mappings). New pages are zeroed. Failure returns `-ENOMEM`.
+/// any number of mappings). New pages are zeroed. Failure returns `-ENOMEM`;
+/// a `MAP_FIXED` replacement is atomic: if any new page cannot be allocated,
+/// `-ENOMEM` is returned and every existing mapping stays unchanged.
 pub const SYS_MMAP: u64 = 11;
 /// Unmap memory (`SYS_MUNMAP(addr, len) -> 0`). `addr` must be page-aligned
 /// and inside the mmap window and `addr + len` (with `len` rounded up) must
@@ -185,14 +190,17 @@ pub const SYS_WAIT: u64 = 15;
 /// returning to user mode; a target inside an uninterruptible kernel path is
 /// terminated before it next returns to user mode.
 pub const SYS_KILL: u64 = 16;
-/// Create a pipe (`SYS_PIPE(*mut [i32; 2]) -> 0`), writing
-/// `[read_end, write_end]`. Capacity is `PIPE_CAPACITY` bytes; reads block
-/// when empty and a writer exists (or return `-EAGAIN` with `O_NONBLOCK`),
-/// writes block when full (or return `-EAGAIN` with `O_NONBLOCK`); a blocked
-/// write returns as soon as at least one byte fits (short write allowed,
-/// never waits for the whole buffer); EOF is reported once all write ends are
-/// closed, and writing with no readers returns `-EPIPE`. The kernel ring
-/// buffer allocation can fail with `-ENOMEM`.
+/// Create a pipe (`SYS_PIPE(*mut [i32; 2], flags) -> 0`), writing
+/// `[read_end, write_end]`. `flags` may contain `O_NONBLOCK` (set on the
+/// open file description of both ends) and `O_CLOEXEC` (set on both
+/// descriptors); any other bit returns `-EINVAL`. Capacity is
+/// `PIPE_CAPACITY` bytes; reads block when empty and a writer exists (or
+/// return `-EAGAIN` with `O_NONBLOCK`), writes block when full (or return
+/// `-EAGAIN` with `O_NONBLOCK`); a blocked write returns as soon as at least
+/// one byte fits (short write allowed, never waits for the whole buffer);
+/// EOF is reported once all write ends are closed, and writing with no
+/// readers returns `-EPIPE`. The kernel ring buffer allocation can fail with
+/// `-ENOMEM`.
 pub const SYS_PIPE: u64 = 17;
 /// Device-specific control (`SYS_IOCTL(fd, request, arg) -> 0`). Stage 7
 /// defines `IOCTL_TTY_GETSIZE` (`arg` points to [`crate::types::TtySize`]);
@@ -242,9 +250,11 @@ pub const SYS_FSTAT: u64 = 25;
 /// MAX_FDS`, otherwise `-EINVAL`); the kernel reads `fd`/`events`, writes
 /// `revents` only, and leaves `fd`/`events` untouched. `timeout_ms == 0`
 /// polls without waiting, `-1` waits indefinitely, a positive value waits up
-/// to that many milliseconds (`timeout_ms < -1` -> `-EINVAL`); with `nfds ==
-/// 0` and a non-negative timeout the call sleeps up to `timeout_ms` and
-/// returns 0 (`nfds == 0` with `-1` -> `-EINVAL`). Supported descriptors are
+/// to that many milliseconds (`timeout_ms < -1` -> `-EINVAL`); a positive
+/// timeout has `TICK_HZ` tick granularity (same as `SYS_SLEEP_MS`) and may
+/// wait up to one tick longer; with `nfds == 0` and a non-negative timeout
+/// the call sleeps up to `timeout_ms` (same granularity) and returns 0
+/// (`nfds == 0` with `-1` -> `-EINVAL`). Supported descriptors are
 /// `/dev/console`, `/dev/input`, both pipe ends, regular files and
 /// `/dev/null`: regular files and `/dev/null` are always ready for the
 /// requested `POLLIN`/`POLLOUT`; `/dev/console` reports `POLLIN` when input

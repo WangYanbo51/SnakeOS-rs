@@ -1,8 +1,8 @@
 # SnakeOS-rs 用户态 ABI 文档（可审计契约）
 
 > 本目录把“内核承诺给用户态什么”从代码里的隐式约定变成可审计、可测试、可演进的显式契约。
-> **唯一事实来源**仍是 `src/user-abi`（`snake-user-abi`，数字、布局与稳定性函数）与 `docs/DESIGN.md` §5.7（规范条文）；本目录是面向调用方与评审者的**审计视图 + 稳定性声明**。
-> **文档不脱节**：`scripts/check_abi_docs.py` 在每次 `scripts/check.ps1` 回归里解析本目录**表格与逐条契约**，与 `src/user-abi` 逐项比对：常量表的每个数值对应 crate 的整数 `pub const`（未知常量、未登记常量、冲突值都报错）；`syscalls.md` 总表的编号/名称/稳定性/签名/错误码与 `syscall.rs` 常量、`syscall_name()`、`syscall_stability()`（逐项 `match` 臂）一致；逐条契约的标题名称、`Stability`、`Errors` 与总表互查；`structs.md` 的每个结构体大小/对齐/字段偏移与 `size_of`/`align_of`/`offset_of!` 断言一致且字段连续（无隐式 padding）。**正文叙述性文字不在自动校验范围内**，因此正文不写易变计数（契约文档不写死易变事实，C-DOC-1）。
+> **权威划分**：编码（syscall 号、errno 值、结构体布局、标志位、常量、稳定性函数）以 `src/user-abi`（`snake-user-abi`）为准；逐条语义（契约、字符语义、错误条件、指针安全前提）以本目录（`syscalls.md`/`structs.md`/`arch/x86_64.md`）为准；`docs/DESIGN.md` §5.7 只保留边界级承诺（编号 `C-xxx`）、失败语义与强制方式。本目录同时是面向调用方与评审者的**审计视图 + 稳定性声明**。
+> **文档不脱节**：`scripts/check_abi_docs.py` 在每次 `scripts/check.ps1` 回归里解析本目录**表格与逐条契约**，与 `src/user-abi` 逐项比对：常量表的每个数值对应 crate 的整数 `pub const`（未知常量、未登记常量、冲突值都报错）；`syscalls.md` 总表的编号/名称/稳定性/签名/错误码与 `syscall.rs` 常量、`syscall_name()`、`syscall_stability()`（逐项 `match` 臂）一致，且 `SYS_*` 编号在 `1..=SYSCALL_MAX` 连续、无重复；逐条契约的标题名称、`Stability`、`Errors` 与总表互查；`structs.md` 的每个结构体大小/对齐/字段偏移与 `size_of`/`align_of`/`offset_of!` 断言一致且字段连续（无隐式 padding），每个 `pub struct` 必须存在 `align_of!` 断言且 `offset_of!` 覆盖全部字段（缺失直接报错，不再静默跳过）。**正文叙述性文字不在自动校验范围内**，因此正文不写易变计数（契约文档不写死易变事实，C-DOC-1）。
 
 ## 目录
 
@@ -67,6 +67,6 @@ Linux `Documentation/ABI/` 里的 `Date`/`KernelVersion`/`Contact` 字段本目�
 ## 与其它文档的关系
 
 - `docs/DESIGN.md` §5.7：**规范条文**（边界/承诺/失败语义/强制/状态），契约编号 C-MEM-5、C-PROC-1/2、C-SYS-1/2、C-USER-1、C-IO-1、C-IPC-1。
-- `docs/ABI-REVIEW.md`：当前阶段（7.0.3）的 ABI 评审条目、修复顺序与处理状态；每轮评审后整体更新。
-- `docs/ROADMAP.md`：阶段 7.0.3 的落地清单与 7a–7g 实现顺序。
+- `docs/ABI-REVIEW.md`：7.0.3 评审（13 条，已在 7.0.4 收口）与 7.0.4 复审（10 条，已在 7.0.5 收口）的条目、证据、修复建议与处理状态；每轮评审后更新。
+- `docs/ROADMAP.md`：阶段 7.0.3–7.0.5 的落地清单与 7a–7g 实现顺序。
 - `docs/HISTORY.md`：逐提交记录。

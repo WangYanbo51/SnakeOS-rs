@@ -156,8 +156,10 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
         raise ValueError(f"{label}: no PT_LOAD segments")
     if not entry_exec:
         raise ValueError(f"{label}: entry {e_entry:#x} is not in an executable PT_LOAD")
-    # Exactly one SnakeOS ABI note across all PT_NOTE segments.
-    found = []
+    # Exactly one SnakeOS ABI note across all PT_NOTE segments; any other
+    # notes (for example toolchain `.note.gnu.build-id`/`.note.gnu.property`)
+    # are ignored. All note headers/bodies are still bounds-checked.
+    abi_notes = []
     for i, blob in notes:
         pos = 0
         while pos < len(blob):
@@ -170,15 +172,15 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
             desc_end = desc_start + descsz
             if desc_start > len(blob) or desc_end > len(blob):
                 raise ValueError(f"{label}: PT_NOTE[{i}] note body out of bounds")
-            found.append((blob[pos:name_end], ntype, blob[desc_start:desc_end]))
+            if blob[pos:name_end] == ABI_NOTE_NAME and ntype == ABI_NOTE_TYPE:
+                abi_notes.append((i, blob[desc_start:desc_end]))
             pos = (desc_end + 3) & ~3
-    if len(found) != 1:
-        raise ValueError(f"{label}: expected exactly one PT_NOTE ABI note, found {len(found)}")
-    name, ntype, desc = found[0]
-    if name != ABI_NOTE_NAME:
-        raise ValueError(f"{label}: ABI note name {name!r} != {ABI_NOTE_NAME!r}")
-    if ntype != ABI_NOTE_TYPE:
-        raise ValueError(f"{label}: ABI note type {ntype} != {ABI_NOTE_TYPE}")
+    if len(abi_notes) != 1:
+        raise ValueError(
+            f"{label}: expected exactly one SnakeOS ABI note "
+            f"(name={ABI_NOTE_NAME!r}, type={ABI_NOTE_TYPE}), found {len(abi_notes)}"
+        )
+    _i, desc = abi_notes[0]
     if len(desc) != 4:
         raise ValueError(f"{label}: ABI note descriptor size {len(desc)} != 4")
     version = struct.unpack("<I", desc)[0]

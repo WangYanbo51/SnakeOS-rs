@@ -1,12 +1,12 @@
-# SnakeOS-rs 用户态 ABI 评审（阶段 7.0.3）
+# SnakeOS-rs 用户态 ABI 评审（阶段 7.0.3 评审 + 7.0.4 复审）
 
-> **处理状态**：本评审 13 条（P0-1/P0-2/P1-1..7/P2-1..4）已在 7.0.4 全部收口，处理方式见文末“处理状态”表。
+> **处理状态**：7.0.3 评审 13 条（P0-1/P0-2/P1-1..7/P2-1..4）已在 7.0.4 全部收口（见“处理状态（7.0.3 评审）”表）；7.0.4 复审 10 条（R-P1-1/R-P1-2、R-P2-1..6、R-P3-1/R-P3-2）已在 7.0.5 全部收口（见文末“处理状态（7.0.4 复审）”表）。
 
 > 评审基线：`HEAD 83872a4`（`docs(abi): auditable docs/abi contract set, Stability levels and check_abi_docs guard (7.0.3)`）
 > 评审范围：`src/user-abi`（`layout`/`syscall`/`errno`/`types`/`status`）、`docs/abi/`（`README.md`/`syscalls.md`/`structs.md`/`arch/x86_64.md`）、`scripts/check_abi_docs.py`、`docs/DESIGN.md` §5.7 与 §6、`docs/ROADMAP.md` 阶段 7（7.0.3–7g）、`src/user` 与 `tools/mkuser.py` 相关条目。
 > 方法：逐条对照 `docs/abi/` 表格与 `src/user-abi` 常量/测试；审读 `check_abi_docs.py` 的实际校验范围；对照 `DESIGN.md` §5.7、`syscall.rs`、`layout.rs`、`ROADMAP.md` 的重复表述；核对 7c–7f 计划中的用户程序（`sh`/`snake`/`init`）所需能力。
 > 级别：**P0** 进入 7c/7e 前必须定（缺语义会让 ABI 表或实现先写死错误假设）；**P1** 对应阶段（7c–7f）落地前必须修；**P2** 加固与文档一致性。
-> 说明：上一轮（阶段 7.0）的 A/B/C/D 条目已全部处理完毕，按“只保留当前有效条目”的原则从本文件移除；本文件只记录 7.0.3 基线上仍存在的问题。
+> 说明：上一轮（阶段 7.0）的 A/B/C/D 条目已全部处理完毕，按“只保留当前有效条目”的原则从本文件移除。本文件包含两轮：上半部分为 **7.0.3 评审**（13 条，已在 7.0.4 全部收口，正文保留作为历史证据）；文末“**7.0.4 复审**”为当前待处理条目（10 条）。
 
 ## 总评
 
@@ -330,3 +330,212 @@
 | P2-2 | P2 | 已修复（7.0.4） | `C-SYS-1.5` 与 `docs/abi/syscalls.md` 明确 `brk`/`mmap`/`munmap`/`fork` 内存语义：窗口与对齐、`addr == 0` 查询、`MAP_ANONYMOUS` + `MAP_PRIVATE`/`MAP_SHARED` 恰带其一、`PROT_NONE` 合法、W^X、`MAP_FIXED` 替换重叠、COW 与共享页、新页清零 |
 | P2-3 | P2 | 已修复（7.0.4） | `CLOCK_REALTIME` 把 RTC 按 UTC 解释（无时区、秒精度，毫秒 = 秒 × 1000，与 `Stat.mtime` 同一时钟源），RTC 不可用 `-ENOSYS`；`C-SYS-1.6` 与 `syscalls.md` 同步 |
 | P2-4 | P2 | 已修复（7.0.4） | 删除 `docs/abi/arch/x86_64.md` §6 状态表，改为指向 `ROADMAP`/`DESIGN.md` §6 |
+
+---
+
+## 7.0.4 复审（阶段 7.0.4）
+
+> 复审基线：`HEAD 1e31204`（`docs(abi): resolve 7.0.3 review findings (non-blocking/poll, console semantics, ABI note, guard hardening) (7.0.4)`）
+> 评审范围：7.0.4 全部 18 个改动文件；实测 `python scripts/check_abi_docs.py`（`26 syscalls (testing=26), 32 errno, 115 constants, 5 struct layouts`）与 `python scripts/check_fixtures.py`（14 项用户夹具）均 PASS。
+> 方法：逐条核对 7.0.3 的 13 条是否真实落地；重点评价 7.0.4 与评审建议不一致的自主取舍；检查新契约在 ABI 内是否可达、守卫是否有盲区、四份 `docs/abi/` 文档是否自洽。
+> 级别：**P1** 在 7a/7c 定实现前必须定（契约不可达或行为两可）；**P2** 守卫与文档一致性；**P3** 可顺手改。
+
+### 总评
+
+7.0.4 对 7.0.3 评审的处理是**真实落地**而非文档应付：13 条均有对应的 crate 常量/断言、`docs/abi/` 表格或守卫逻辑，两个守卫脚本实测通过；守卫的逐项稳定性、`errno::ALL`、`syscall_name`、逐条 `Errors`/`Stability` 互查、常量类型报错与结构体布局校验都是实打实加进去的。多数与评审建议不同的取舍（`SYS_POLL` 不报告子进程退出、`wait` 先写 `status` 再回收、`unlink` 目录一律 `EISDIR`、`int 0x80` 触发 `#GP`）贴合“无信号、无作业控制、单核”的现状，判断合理甚至优于原建议。
+
+本轮复审的主要发现不是“没做”，而是**新增契约的可达性与边界**：管道在 ABI 内拿不到 `O_NONBLOCK`，控制台“转义序列不拆开”与小缓冲区短读冲突；另有 6 条守卫/文档一致性问题和 2 条可顺手补的小缺口。
+
+### 7.0.4 未照搬评审、但判断合理的取舍
+
+- **`SYS_POLL` 不报告子进程退出**（`docs/abi/syscalls.md:331`）：评审建议列了“子进程退出”，7.0.4 明确不做，`sh` 前台命令用阻塞 `SYS_WAIT`。阶段 7 无作业控制/无信号/无后台并发回收，收缩合理；代价是将来 `sh` 若要同时等控制台与子进程则无法用 poll（若真有需要再扩展）。
+- **`wait` 先写 `status` 再回收**（`docs/abi/syscalls.md:228`）：评审原建议是“回收后返回 `EFAULT`”，7.0.4 反过来做——写失败时子进程保持僵尸、可用有效指针重试。比原建议好，不丢退出状态。
+- **`unlink` 目录一律 `EISDIR`、`ENOTEMPTY` 保留**：不提供 rmdir 就不做半套 rmdir 语义；保留编号避免将来重号，合理。
+- **`kill` 只唤醒可中断等待，不可中断路径置 pending**：与“无信号、无 `EINTR`”自洽。
+- **`/dev/console` 丢弃 F1–F12、读 Backspace 为 `0x7F`、写接受 `0x08`**：范围收得干净；读写非对称在文档中写明，`sh` 一次映射即可；`Ctrl+C=0x03` 作为数据字节交给 `sh` 自己调 `kill`，与无信号模型一致。
+- **ABI note 用 `PT_NOTE` 24 字节**（`docs/abi/arch/x86_64.md:38-56`、`src/user/user.ld`、`tools/mkuser.py`）：与建议一致，占位 ELF 与 `--build` 产物都过 `validate_user_elf()`。
+- **`int 0x80` 明确不提供 → `#GP` → `faulted(13)`**：干脆、可断言，优于“可选兼容入口”。
+- **P1-7 采用 P2-4 方案**（进度只留 `ROADMAP` + `DESIGN.md` §6，`x86_64.md` §6 删除，7a–7g 引用契约子项编号）：当前尚无任何实现，逐 syscall 实现状态列会全是“未实现”，暂缓可接受；但“`stable` ⇒ 已实现”仍无守卫，等 7d 第一次晋升时需要补。
+
+### 问题索引（7.0.4 复审）
+
+| 编号 | 问题 | 级别 | 影响阶段 |
+| --- | --- | --- | --- |
+| R-P1-1 | 管道在 ABI 内无法获得 `O_NONBLOCK`，契约中的管道非阻塞语义不可达 | P1 | 7c / 7f |
+| R-P1-2 | `/dev/console` 转义序列“不拆开”与短缓冲读冲突，行为两可 | P1 | 7c / 7e / 7f |
+| R-P2-1 | `validate_user_elf` 要求整个 ELF 恰好一条 `PT_NOTE` note（过严）；`p_align` 文档与实现不符 | P2 | 7d |
+| R-P2-2 | `user.ld` 的 note 数值无守卫，`USER_ABI_VERSION` 三处硬编码只查两处 | P2 | 7d |
+| R-P2-3 | 守卫在 `offset_of!`/`align_of!` 断言缺失时静默跳过；未校验 syscall 号连续；`CONST_RE` 只认大写常量 | P2 | 7.0.5 |
+| R-P2-4 | `SYS_POLL` 逐条契约 What 与 Users 自相矛盾（子进程回收） | P2 | 7f |
+| R-P2-5 | `/dev/input` 的 `len == 0` 与 `len < 24 → EINVAL` 优先级未定 | P2 | 7c / 7e |
+| R-P2-6 | errno 集合措辞“只包含实际会产生的错误”与保留项 `ENFILE`/`ENOTEMPTY` 冲突 | P2 | 7.0.5 |
+| R-P3-1 | P1-2 只部分达成：`DESIGN` §5.7 仍复述细节，权威表述两套 | P3 | 7.0.5 |
+| R-P3-2 | 小缺口：`MAP_FIXED` 失败原子性、`O_APPEND` 无写权限、`SYS_POLL` 超时精度未写 | P3 | 7c |
+
+### R-P1-1 管道在 ABI 内无法获得 `O_NONBLOCK`（P1）
+
+**证据**
+
+- `docs/abi/syscalls.md:12`：“`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若描述符带 `O_NONBLOCK`，这些调用返回 `-EAGAIN`”；`:143`（`SYS_READ`）、`:247`（`SYS_PIPE`）、`src/user-abi/src/syscall.rs:188-196` 同。
+- `O_NONBLOCK` 只能在 `SYS_OPEN` 设置并记在打开文件上（`docs/abi/syscalls.md:152-153`、`docs/abi/structs.md:124`）；`SYS_PIPE` 只有 `*mut [i32; 2]` 参数、无 flags（`docs/abi/syscalls.md:243-247`）；号表 1..=26 无 `fcntl`/`pipe2`；`SYS_DUP2` 只共享打开文件并清 `O_CLOEXEC`，不能改 `O_NONBLOCK`。
+
+**影响**
+
+- 管道端永远带不上 `O_NONBLOCK`：`O_NONBLOCK` 只对经 `open` 打开的 `/dev/console`、`/dev/input` 可达，契约中管道的非阻塞读写（`-EAGAIN`）、`C-SYS-1.4`/`C-IPC-1` 的对应承诺，以及 `sh` 管道可能的非阻塞用法全部不可达。实现者要么发明未登记入口，要么把管道写死为阻塞，回归锁定的将与文档不一致。
+
+**建议**
+
+二选一写入 `snake-user-abi`、`docs/abi/` 与 `DESIGN` §5.7：
+
+1. `SYS_PIPE` 增加 flags 参数（或新增 `SYS_PIPE2`），允许 `O_NONBLOCK` 设在管道端上；
+2. 明确阶段 7 管道恒阻塞，`O_NONBLOCK` 仅对 `/dev/console`、`/dev/input` 生效，删除管道相关的 `-EAGAIN` 表述（`syscalls.md`、`syscall.rs`、`C-SYS-1.4`、`C-IPC-1`、`structs.md:124`）。
+
+### R-P1-2 `/dev/console` 转义序列“不拆开”与短缓冲读冲突（P1）
+
+**证据**
+
+- `docs/abi/syscalls.md:65`：“每次按键产生的全部字节作为一个整体入队，读取不会拆开一条转义序列”；`src/user-abi/src/syscall.rs:88-102`（“each key's bytes are queued as one unit”）。
+- `docs/abi/syscalls.md:143`、`:10`、`:52` 同时规定 `SYS_READ` 允许短读、返回可用字节数。
+- 固定序列长度为 3 字节（`ESC [ A` 等方向键）或 4 字节（`ESC [ 2 ~`、`ESC [ 3 ~`、`ESC [ 5 ~`、`ESC [ 6 ~`）。
+
+**影响**
+
+- 调用方 `len < 3`（或 `< 4`）时，“不拆开”和“返回 `0..=len` 字节”不能同时成立；逐字节读的 `sh` 行编辑会直接撞上。行为未定义，实现只能各自发明（阻塞等大缓冲 / `EINVAL` / 拆开），回归锁定的仍是偶然行为。
+
+**建议**
+
+定一条规则并同步 `syscall.rs`、`syscalls.md`、`C-SYS-1.4`：
+
+- 推荐：允许短读、可拆开序列，由 `sh` 用状态机组包（与 POSIX 终端一致，去掉“不拆开”表述）；
+- 或：坚持不拆开，明确“`len` 小于下一条待读单元时返回 `-EINVAL` 且不消费该按键”。同时明确 `len == 0` 优先返回 0（见 R-P2-5）。
+
+### R-P2-1 `validate_user_elf` 的 note 校验过严且 `p_align` 与文档不一致（P2）
+
+**证据**
+
+- `tools/mkuser.py:160-176` 把每个 `PT_NOTE` 段里的每条 note 都加入 `found`，要求 `len(found) == 1`；而 `docs/abi/arch/x86_64.md:40-51` 与 `C-USER-1` 的意图是“恰好一条 SnakeOS ABI note”。
+- `tools/mkuser.py:119` 接受 `p_align ∈ {0, 1, 4, 8}`；`docs/abi/arch/x86_64.md:44` 写“note 按 4 字节对齐（`p_align` 为 4 或 1）”。
+
+**影响**
+
+- 将来工具链或链接脚本附带 `.note.gnu.build-id` / `.note.gnu.property` 等无关 note 时，合法映像会被判“expected exactly one PT_NOTE ABI note, found 2”拒绝；文档与实现对 `p_align` 的接受范围不一致。
+
+**建议**
+
+- 只把 `name == ABI_NOTE_NAME && type == ABI_NOTE_TYPE` 的 note 计入并要求恰好一条（其他 note 忽略，或在文档明确“不得含其他 note”并说明理由）；`p_align` 收窄到文档值或更新文档。
+
+### R-P2-2 `user.ld` 的 note 数值无守卫，`USER_ABI_VERSION` 三处硬编码（P2）
+
+**证据**
+
+- `src/user/user.ld:41-48` 直接写死 `LONG(8)`/`LONG(4)`/`LONG(1)`、两个 name `LONG`、`LONG(1)`（desc）；版本号 1 在 `src/user-abi/src/lib.rs`、`tools/mkuser.py:47`、`user.ld` 三处各写一份。
+- `scripts/check_fixtures.py:201-214` 只比对 crate 与 `mkuser.py` 的 `USER_ABI_VERSION`/`ABI_NOTE_*`；`:230` 只正则检查 `user.ld` 含 `note PT_NOTE` 与 `.note.snakeos.abi`，不核对任何 `LONG` 值。
+- `docs/DESIGN.md:465` 与 §6 `C-USER-1` 却称 `check_fixtures.py` 核对 `user.ld` 常量与 ABI note。
+
+**影响**
+
+- bump `USER_ABI_VERSION` 或改 note 名/类型时，`check_fixtures` 不会因 `user.ld` 漏改而失败；只有 `mkuser.py --build` 对构建产物跑 `validate_user_elf` 才能兜住（占位 ELF 由 `mkuser.py` 自己生成，不经过 `user.ld`）。文档对守卫覆盖面的描述偏乐观。
+
+**建议**
+
+- `check_fixtures.py` 解析 `user.ld` 的 `LONG(...)` 值并核对 namesz/descsz/type/name/desc 与 crate、`mkuser.py` 一致（或让 `user.ld` 引用生成值）；否则把 `DESIGN.md:465`/§6 的措辞收回到“`user.ld` 存在 `PT_NOTE` 段与 `.note.snakeos.abi`”。
+
+### R-P2-3 守卫在断言缺失时静默跳过、未校验编号连续、`CONST_RE` 只认大写（P2）
+
+**证据**
+
+- `scripts/check_abi_docs.py:362`：`if name in aligns and sec["align"] != aligns[name]`；`:376`：`if name in offsets:`。`aligns`/`offsets` 由 `:322-328` 的正则从 `types.rs` 抓取，断言被删或改写格式就变成空 dict，偏移核对静默不做；字段连续性（`:364-375`）只核对文档自身。
+- `:38-40` 的 `CONST_RE` 只匹配大写开头的 `pub const`；小写 `pub const`/`pub static` 不会报“未识别”，静默漏登记。
+- 未校验 `SYS_*` 号在 `1..=SYSCALL_MAX` 内连续、无重复。
+
+**影响**
+
+- 回归仍 PASS 但结构偏移已不受保护；新增常量命名不规范会漏登记；号表若留空洞，`syscalls.md:8` 的“连续、无空洞”无人核对。
+
+**建议**
+
+- 对每个有 `size_of` 断言的结构体，要求 `offset_of!` 覆盖全部字段且存在 `align_of!` 断言（`PipeFds` 别名除外）；补 `sorted(syscall_consts.values()) == list(range(1, SYSCALL_MAX + 1))`；`CONST_RE` 对任意 `pub const` 名字都匹配，类型不在白名单时统一报错。
+
+### R-P2-4 `SYS_POLL` 逐条契约 What 与 Users 自相矛盾（P2）
+
+**证据**
+
+- `docs/abi/syscalls.md:331`：“子进程退出不是可 poll 事件（前台命令用阻塞 `SYS_WAIT`）”。
+- `docs/abi/syscalls.md:337`：`Users` 写“`sh`（控制台输入与子进程回收，7f）”。
+
+**影响**
+
+- `sh` 实现者会以为能用 `SYS_POLL` 等子进程退出，与 `C-PROC-1.2`、`C-IPC-1` 的“前台命令用阻塞 `SYS_WAIT`”冲突。
+
+**建议**
+
+- `Users` 改为“`sh`（控制台输入，7f；子进程回收用阻塞 `SYS_WAIT`）”。
+
+### R-P2-5 `/dev/input` 的 `len == 0` 与 `len < 24 → EINVAL` 优先级未定（P2）
+
+**证据**
+
+- `docs/abi/syscalls.md:52` 同一行既写“`/dev/input` 只返回整条 `InputEvent`（`len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）”，又写“`len == 0` 返回 0”；`:143` 与 `docs/abi/structs.md:88` 同样并列。
+
+**影响**
+
+- `read(fd, buf, 0)` 返回 0 还是 `EINVAL` 两可；libc/`sh` 的零长度探测可能按 0 成功编写，而实现按 `< 24` 返回 `EINVAL`。
+
+**建议**
+
+- 明确“`len == 0` 一律返回 0（不触碰设备），其余 `len < 24` 返回 `-EINVAL`”，并同步 `syscall.rs`、`syscalls.md`、`structs.md`。
+
+### R-P2-6 errno 集合措辞与保留项冲突（P2）
+
+**证据**
+
+- `docs/abi/structs.md:220`：“集合只包含内核实际会产生的错误”；但 `:241` `ENFILE`、`:252` `ENOTEMPTY` 都在 `errno::ALL` 中且阶段 7 永不返回（标“保留”）。
+
+**影响**
+
+- 文档对 `ALL` 的语义描述与冻结测试/实际内容不一致；读者会误以为 `ALL` 中每个错误码都有触发路径。
+
+**建议**
+
+- 措辞改为“集合包含内核实际会产生或明确保留的错误码”，并同步 `src/user-abi/src/errno.rs` 的模块/`ALL` 注释。
+
+### R-P3-1 P1-2 只部分达成：`DESIGN` 仍复述细节、权威表述两套（P3）
+
+**证据**
+
+- `docs/DESIGN.md:374` 称 §5.7 “只保留边界级承诺……本节不复述”，但 `:433`（`C-SYS-1.4` 复述字符映射与控制字符）、`:440`（`C-SYS-1.5` 复述 `brk`/`mmap` 规则）、`:447`（`C-SYS-1.6` 复述 `unlink`/`lseek`/`open`/`CLOCK_REALTIME`）仍与 `docs/abi/syscalls.md` 重复。
+- `docs/abi/README.md:4` 说“唯一事实来源仍是 `src/user-abi` 与 `docs/DESIGN.md` §5.7；本目录是审计视图”，`docs/DESIGN.md:374` 又说 `docs/abi/` 是“唯一细节来源”。
+
+**影响**
+
+- 改语义仍需同步两处，漂移风险降低但未消除；读者不清楚语义以 `syscalls.md` 还是 `DESIGN` 为准。
+
+**建议**
+
+- 统一表述为“编码以 `snake-user-abi` 为准，语义细节以 `docs/abi/` 为准，`DESIGN` §5.7 只留边界承诺与失败语义”；把 `:433`/`:440`/`:447` 的细节句压成引用（保留边界承诺、失败语义与强制方式）。
+
+### R-P3-2 小缺口（P3）
+
+- `docs/abi/syscalls.md:191`：`MAP_FIXED` 替换多个既有映射时若中途 `ENOMEM`，是否回滚旧映射未定义。
+- `docs/abi/syscalls.md:154` / `docs/abi/structs.md:122`：`O_TRUNC` 无写权限已定 `EINVAL`，但 `O_APPEND` 与 `O_RDONLY` 组合未定义。
+- `docs/abi/syscalls.md:332`：`SYS_POLL` 正超时的计时精度未写（是否与 `SYS_SLEEP_MS` 一样为 `TICK_HZ` tick 精度）。
+
+**建议**：7c 前在对应条目各补一句即可。
+
+## 处理状态（7.0.4 复审）
+
+> 本表跟踪 7.0.4 复审条目；修复时同步 `docs/abi/`、`snake-user-abi` 与 `docs/DESIGN.md` 对应条目，并在备注中写明提交。
+> 处理结论：**全部 10 条已在 7.0.5 收口**（提交见 `git log --grep 7.0.5`）；下方正文保留复审时的证据与建议，作为历史记录，不再代表当前契约。当前契约以 `docs/abi/` 与 `docs/DESIGN.md` §5.7/§6 为准。
+
+| 编号 | 级别 | 状态 | 备注（7.0.5 处理方式） |
+| --- | --- | --- | --- |
+| R-P1-1 | P1 | 已修复（7.0.5） | 采用“`SYS_PIPE` 增加 flags 参数”：签名 `pipe(*mut [i32; 2], flags)`，允许 `O_NONBLOCK`（设在两端打开文件描述上）与 `O_CLOEXEC`（设在两个描述符上），未知位 `EINVAL`；`syscalls.md`/`structs.md`/`syscall.rs`/`C-IPC-1`/`C-SYS-1.4`/`ROADMAP` 同步；ABI 尚未实现，`USER_ABI_VERSION` 保持 1 |
+| R-P1-2 | P1 | 已修复（7.0.5） | 采用“允许短读、可拆开”：删除“按键字节整体入队、不拆开转义序列”，`/dev/console` 读为字节流（返回值可小于 `len`、可只含转义序列前缀，调用方用增量状态机拼装；`len == 0` 返回 0 且不消费；无行规程/规范模式/termios）；写方向无输出转义状态机（字节逐个按表处理，`0x1B` 忽略） |
+| R-P2-1 | P2 | 已修复（7.0.5） | `validate_user_elf()` 按 name+type 只统计 SnakeOS ABI note 并要求恰好一条（其他 note 忽略，头/体仍越界检查）；`arch/x86_64.md` 的 `p_align` 改为 `0/1/4/8` 之一（链接器产物 1，占位 ELF 4），与实现一致 |
+| R-P2-2 | P2 | 已修复（7.0.5） | `check_fixtures.py` 解析 `user.ld` 的 `.note.snakeos.abi` 中 `LONG(...)` 值并与 crate/`mkuser.py` 的 namesz/descsz/type/name/desc 逐项比对（用户夹具 14→15 项）；`DESIGN` 措辞与实现一致 |
+| R-P2-3 | P2 | 已修复（7.0.5） | `check_abi_docs.py` 强制每个 `pub struct` 具备 `size_of!`、`align_of!` 与覆盖全部文档字段的 `offset_of!` 断言（缺失报错；`PipeFds` 别名仅核对大小与字段连续性）；校验 `SYS_*` 编号在 `1..=SYSCALL_MAX` 连续无重复；`CONST_RE` 匹配任意拼写 `pub const`，非整数类型统一报错；负向测试（缺 `offset_of!`/缺 `align_of!`/号表留空洞/小写常量未登记/非整数常量类型/`user.ld` desc 改动）全部捕获 |
+| R-P2-4 | P2 | 已修复（7.0.5） | `SYS_POLL` 的 `Users` 行改为“`sh`（控制台输入，7f；子进程回收用阻塞 `SYS_WAIT`）”，与 What/C-PROC-1.2 一致 |
+| R-P2-5 | P2 | 已修复（7.0.5） | 明确 `len == 0` 一律返回 0（不消费、不触碰设备），其余 `/dev/input` 读 `len < 24` 返回 `EINVAL`；`syscall.rs`/`syscalls.md`/`structs.md`/`C-SYS-1.4` 同步 |
+| R-P2-6 | P2 | 已修复（7.0.5） | 措辞改为“集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）”，`structs.md` 与 `errno.rs` 模块/`ALL` 注释同步 |
+| R-P3-1 | P3 | 已修复（7.0.5） | 权威划分统一为：编码以 `snake-user-abi` 为准、逐条语义以 `docs/abi/` 为准、`DESIGN.md` §5.7 只留边界承诺/失败语义/强制方式（`DESIGN` 引言、`docs/abi/README.md`、`syscalls.md` 同步）；`C-SYS-1.4/1.5/1.6` 细节句压缩为引用 |
+| R-P3-2 | P3 | 已修复（7.0.5） | `MAP_FIXED` 替换原子化（中途 `ENOMEM` 时原有映射全部不变）；`O_APPEND` 未带写权限 `EINVAL`；`SYS_POLL` 正超时按 `TICK_HZ` tick 计时（与 `SYS_SLEEP_MS` 同粒度，可能多等至多一个 tick）；`syscalls.md`/`syscall.rs`/`structs.md`/`DESIGN` 同步 |

@@ -1,6 +1,6 @@
 # 系统调用契约（`snake-user-abi::syscall`）
 
-> 权威定义在 `src/user-abi/src/syscall.rs`；本文件是逐条可审计视图，表格中的编号、名称、稳定性与错误码由 `scripts/check_abi_docs.py` 与 crate 常量/`syscall_name`/`syscall_stability`/`errno::ALL` 逐项核对，逐条契约的 `Stability`/`Errors` 行与总表互查。
+> 编码（syscall 号、名称、稳定性函数、errno 集合）以 `src/user-abi/src/syscall.rs` 等为准；逐条语义（参数、返回、错误条件、字符语义、指针安全前提）以本文件为准；`docs/DESIGN.md` §5.7 只保留边界级承诺与失败语义。表格中的编号、名称、稳定性与错误码由 `scripts/check_abi_docs.py` 与 crate 常量/`syscall_name`/`syscall_stability`/`errno::ALL` 逐项核对，逐条契约的 `Stability`/`Errors` 行与总表互查。
 > 调用约定（寄存器、`SYSCALL`/`SYSRET` 语义、返回值编码）见 [`arch/x86_64.md`](arch/x86_64.md)，错误码数值见 [`structs.md`](structs.md)。
 
 ## 总览
@@ -9,7 +9,7 @@
 - **稳定性**：全部已定义调用当前为 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 逐项给出；提升规则见 [`README.md`](README.md)）。
 - **返回值**：`rax >= 0` 成功，`rax < 0` 为 `-(errno)`（`snake_user_abi::errno::neg`）；不使用全局 `errno` 变量。允许短读/短写，返回实际传输字节数。
 - **错误码列**：只列契约明确写出的 `-errno`；“—”表示该调用不定义错误（总是成功或永不返回）。所有列出的名字都属于 `snake_user_abi::errno::ALL`。
-- **阻塞与非阻塞**：`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若描述符带 `O_NONBLOCK`，这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
+- **阻塞与非阻塞**：`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若描述符带 `O_NONBLOCK`（`/dev/console`、`/dev/input` 经 `SYS_OPEN`，管道经 `SYS_PIPE` 的 `flags` 在创建时设在两端），这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
 
 ## 总表
 
@@ -31,7 +31,7 @@
 | 14 | `SYS_EXEC` | testing | `exec(path, path_len, argv, argc)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` |
 | 15 | `SYS_WAIT` | testing | `wait(pid, *mut i32)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
 | 16 | `SYS_KILL` | testing | `kill(pid)` | 0 | `EINVAL` `EPERM` `ESRCH` |
-| 17 | `SYS_PIPE` | testing | `pipe(*mut [i32; 2])` | 0 | `EFAULT` `EMFILE` `ENOMEM` |
+| 17 | `SYS_PIPE` | testing | `pipe(*mut [i32; 2], flags)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
 | 18 | `SYS_IOCTL` | testing | `ioctl(fd, request, arg)` | 0 | `EBADF` `EFAULT` `ENOTTY` |
 | 19 | `SYS_TIME_MS` | testing | `time_ms(clock_id)` | 毫秒数 | `EINVAL` `ENOSYS` |
 | 20 | `SYS_DUP2` | testing | `dup2(oldfd, newfd)` | `newfd` | `EBADF` |
@@ -49,12 +49,12 @@
 | 调用 | 指针参数 | 方向 | 校验与前提 | 失败 |
 | --- | --- | --- | --- | --- |
 | `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0 | `EFAULT` |
-| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 逐页拷贝；`/dev/input` 只返回整条 `InputEvent`（`len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`len == 0` 返回 0 | `EFAULT` |
+| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 逐页拷贝；`len == 0` 返回 0（不消费、不触碰设备）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
 | `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `E2BIG` |
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
-| `SYS_PIPE` | `*mut [i32; 2]` | 内核 → 用户 | 写入 `[read_end, write_end]` | `EFAULT` |
+| `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`，其他位 `EINVAL` | `EFAULT` `EINVAL` |
 | `SYS_IOCTL` | `arg`（按 `request` 解释） | 双向（按请求） | `IOCTL_TTY_GETSIZE` 时指向 `TtySize`（4 B）；未知请求或非 TTY fd 返回 `ENOTTY` | `EFAULT` `ENOTTY` |
 | `SYS_POLL` | `fds`（`nfds` 个 `PollFd`，每项 8 B） | 用户 → 内核读 `fd`/`events`；内核 → 用户只写 `revents` | `nfds <= MAX_FDS`；内核先整体拷入内核缓冲，等待结束后只把每项的 `revents` 写回（`fd`/`events` 保持原值）；`nfds == 0` 时 `fds` 可为 0 | `EFAULT` |
 
@@ -62,7 +62,7 @@
 
 `/dev/console` 是**翻译后的 ASCII 字符流**，不是原始 HID 键码（原始键码只经 `/dev/input`）。翻译归内核 console 层：`input` 层已持有修饰键与锁键状态，内核把按键事件翻译成字节后入队。
 
-**读（`SYS_READ`）**：只处理按键按下事件（`value == 1`；松开事件不产生字节；阶段 7 无键盘自动重复）；每次按键产生的全部字节作为一个整体入队，读取不会拆开一条转义序列。键盘布局仅 US（ASCII），未列出的键（F1–F12、小键盘、媒体键、修饰键本身）丢弃。
+**读（`SYS_READ`）**：只处理按键按下事件（`value == 1`；松开事件不产生字节；阶段 7 无键盘自动重复）。读方向是**字节流而非消息流**：`SYS_READ` 允许短读，返回值是实际复制的字节数，可能小于 `len`，也可能只包含一条转义序列的前缀；调用方（`sh`/libc）必须用增量解析状态机跨多次 `read` 拼装转义序列。`len == 0` 返回 0 且不消费输入。阶段 7 无行规程/规范模式（始终 raw）与 termios。键盘布局仅 US（ASCII），未列出的键（F1–F12、小键盘、媒体键、修饰键本身）丢弃。
 
 | 输入 | 输出字节 |
 | --- | --- |
@@ -77,7 +77,7 @@
 | Insert / Delete | `ESC [ 2 ~` / `ESC [ 3 ~` |
 | PageUp / PageDown | `ESC [ 5 ~` / `ESC [ 6 ~` |
 
-**写（`SYS_WRITE`）**：内核 console 是字符网格，只接受最小控制集合；阶段 7 **不支持 ANSI/CSI 转义序列**，也不支持 UTF-8（`>= 0x80` 的字节忽略）。`sh` 的行编辑用 `\r`（回到行首）+ `0x08`（退格擦除）+ 空格 + 重绘实现。
+**写（`SYS_WRITE`）**：内核 console 是字符网格，只接受最小控制集合；阶段 7 **不支持 ANSI/CSI 转义序列**，也不支持 UTF-8（`>= 0x80` 的字节忽略）；没有输出转义状态机，字节逐个按表处理（`0x1B` 本身被忽略），调用方无需也无法依赖跨 `write` 的序列拼接。`sh` 的行编辑用 `\r`（回到行首）+ `0x08`（退格擦除）+ 空格 + 重绘实现。
 
 | 写入字节 | 行为 |
 | --- | --- |
@@ -140,8 +140,8 @@
 
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`、`buf`、`len`。
-- **Returns**：`0..=len`；`len == 0` 返回 0；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（短读），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `len < 24`）。
+- **Returns**：`0..=len`；`len == 0` 返回 0（不消费、不触碰设备）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
+- **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_to_user`。
 - **Stability**：testing。
 - **Users**：`libc` 封装、`sh`（控制台读）、`snake`（`/dev/input`，7e）。
@@ -151,7 +151,7 @@
 - **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`（阶段 7 无目录枚举调用）。
 - **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
 - **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`。
-- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空/相对路径、嵌入 NUL、组件超 255 字节、未知 flags 位、`O_TRUNC` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`）、`ENAMETOOLONG`（总长超 `MAX_PATH`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
+- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空/相对路径、嵌入 NUL、组件超 255 字节、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`）、`ENAMETOOLONG`（总长超 `MAX_PATH`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：testing。
 - **Users**：`sh`（`/BIN/*.ELF`、文件重定向）、`snake`（`/SNAKE.HI` 迁移后路径，7e/7f）。
@@ -188,7 +188,7 @@
 
 - **What**：建立匿名映射。
 - **Args**：`addr`、`len`、`prot`（`PROT_READ|PROT_WRITE|PROT_EXEC` 子集，0 即 `PROT_NONE` 允许；`PROT_WRITE|PROT_EXEC` 同时出现返回 `EINVAL`，W^X）、`flags`（必须含 `MAP_ANONYMOUS`，且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一；可选 `MAP_FIXED`）。
-- **Returns**：映射基址；无 `MAP_FIXED` 时忽略 `addr`，从 `[USER_MMAP_BASE, USER_MMAP_TOP)` 选空闲区间；有 `MAP_FIXED` 时要求页对齐且在窗口内，并替换所有被重叠的既有映射（可跨多个映射）；`len` 向上取整到页；新页清零；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享同一物理页且一侧 `munmap` 不影响另一侧。
+- **Returns**：映射基址；无 `MAP_FIXED` 时忽略 `addr`，从 `[USER_MMAP_BASE, USER_MMAP_TOP)` 选空闲区间；有 `MAP_FIXED` 时要求页对齐且在窗口内，并替换所有被重叠的既有映射（可跨多个映射）；`len` 向上取整到页；新页清零；`MAP_FIXED` 替换是原子的（先分配全部新页再替换，中途 `ENOMEM` 时原有映射全部保持不变）；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享同一物理页且一侧 `munmap` 不影响另一侧。
 - **Errors**：`EINVAL`（`len == 0`、flags/prot 组合非法、`MAP_FIXED` 未对齐或越界）、`ENOMEM`（区间不足或物理页不足）。
 - **Stability**：testing。
 - **Users**：`libc` 分配器、`sh`（7d/7f）。
@@ -242,11 +242,11 @@
 
 ### 17. `SYS_PIPE` — pipe
 
-- **What**：创建匿名管道（容量 `PIPE_CAPACITY` 字节，内核环形缓冲，不落 ramfs）。
-- **Args**：`*mut [i32; 2]`。
+- **What**：创建匿名管道（容量 `PIPE_CAPACITY` 字节，内核环形缓冲，不落 ramfs）；`flags` 在创建时设置两端的标志。
+- **Args**：`*mut [i32; 2]`（输出）、`flags`（允许 `O_NONBLOCK` 与 `O_CLOEXEC` 的任意组合；其他位返回 `EINVAL`）。`O_NONBLOCK` 设在两端的打开文件描述上，`O_CLOEXEC` 设在两个描述符上。
 - **Returns**：0，并写入 `[read_end, write_end]`；读在空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、返回可用字节（短读）；写在满时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、至少 1 字节可写即写入并返回（允许短写）；写端全关后读端 EOF，读端全关后写返回 `EPIPE`。
-- **Errors**：`EFAULT`（指针非法）、`EMFILE`（FD 表满）、`ENOMEM`（环形缓冲分配失败）。
-- **Safety**：输出数组由内核写出（见上表）。
+- **Errors**：`EFAULT`（指针非法）、`EINVAL`（`flags` 含未知位）、`EMFILE`（FD 表满）、`ENOMEM`（环形缓冲分配失败）。
+- **Safety**：输出数组由内核写出（见上表）；`flags` 仅做位检查。
 - **Stability**：testing。
 - **Users**：`sh`（管道，7f）。
 
@@ -329,9 +329,9 @@
 ### 26. `SYS_POLL` — poll
 
 - **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`）；子进程退出不是可 poll 事件（前台命令用阻塞 `SYS_WAIT`）。
-- **Args**：`fds`（`*mut PollFd` 数组，每项 8 B）、`nfds`（`<= MAX_FDS`；`nfds == 0` 且 `timeout_ms >= 0` 时纯睡眠至多 `timeout_ms` 后返回 0）、`timeout_ms: i64`（`0` 立即轮询、`-1` 无限等待、正值最多等待该毫秒数；`< -1` 为 `EINVAL`）。
+- **Args**：`fds`（`*mut PollFd` 数组，每项 8 B）、`nfds`（`<= MAX_FDS`；`nfds == 0` 且 `timeout_ms >= 0` 时纯睡眠至多 `timeout_ms` 后返回 0）、`timeout_ms: i64`（`0` 立即轮询、`-1` 无限等待、正值最多等待该毫秒数；`< -1` 为 `EINVAL`；正超时按 `TICK_HZ` tick 计时，与 `SYS_SLEEP_MS` 同粒度，实际可能多等至多一个 tick）。
 - **Returns**：`revents != 0` 的条目数（超时为 0）；每项的 `fd`/`events` 保持调用方传入值，内核只写 `revents`。就绪规则：普通文件与 `/dev/null` 对请求的 `POLLIN`/`POLLOUT` 恒就绪；`/dev/console` 有输入字节时置 `POLLIN`、恒置 `POLLOUT`；`/dev/input` 有事件时置 `POLLIN`；管道读端有数据置 `POLLIN`、所有写端关闭后置 `POLLHUP`；管道写端有空间置 `POLLOUT`、无读端置 `POLLERR`。`fd < 0` 忽略（`revents = 0`）；非负但越界或未打开置 `POLLNVAL`；`POLLERR`/`POLLHUP`/`POLLNVAL` 与请求的 `events` 无关，未知 `events` 位忽略。等待可被 `SYS_KILL` 中断（阶段 7 无 `EINTR`）。
 - **Errors**：`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。
 - **Safety**：`fds` 数组先整体拷入内核缓冲，等待结束后只写回每项 `revents`（见上表）；`PollFd` 无 padding。
 - **Stability**：testing。
-- **Users**：`snake`（无输入时阻塞到下一帧或输入，7e）、`sh`（控制台输入与子进程回收，7f）。
+- **Users**：`snake`（无输入时阻塞到下一帧或输入，7e）、`sh`（控制台输入，7f；子进程回收用阻塞 `SYS_WAIT`）。

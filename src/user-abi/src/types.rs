@@ -15,16 +15,19 @@ pub const O_ACCMODE: u32 = 3;
 pub const O_CREATE: u32 = 1 << 8;
 /// Truncate the file to zero length when opening for writing.
 pub const O_TRUNC: u32 = 1 << 9;
-/// Writes append at end of file.
+/// Writes append at end of file (requires write access; `SYS_OPEN` returns
+/// `-EINVAL` with `O_RDONLY`).
 pub const O_APPEND: u32 = 1 << 10;
 /// Close this descriptor on a successful `SYS_EXEC` (the kernel closes
 /// `O_CLOEXEC` descriptors while replacing the image; there is no `fcntl` in
-/// stage 7, so the flag can only be set at `SYS_OPEN`).
+/// stage 7, so the flag can only be set at `SYS_OPEN` or in `SYS_PIPE`
+/// flags).
 pub const O_CLOEXEC: u32 = 1 << 11;
 /// Non-blocking mode: `SYS_READ`/`SYS_WRITE` on `/dev/console`, `/dev/input`
 /// and pipes return `-EAGAIN` instead of blocking when no data is available
-/// (read) or no space is available (write); `SYS_POLL` can be used to wait
-/// for readiness on several descriptors at once.
+/// (read) or no space is available (write); set at `SYS_OPEN` or (for both
+/// pipe ends) in `SYS_PIPE` flags; `SYS_POLL` can be used to wait for
+/// readiness on several descriptors at once.
 pub const O_NONBLOCK: u32 = 1 << 12;
 
 /// `SYS_LSEEK` whence: offset from the start of the file.

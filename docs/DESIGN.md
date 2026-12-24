@@ -371,7 +371,7 @@
 
 ### 5.7 进程、用户态与系统调用
 
-> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.3 起 `docs/abi/`（`README.md`/`syscalls.md`/`structs.md`/`arch/x86_64.md`）是面向调用方的可审计 ABI 视图与稳定性声明（每个接口标注 `stable`/`testing`/`deprecated`，当前全部 syscall 为 `testing`，提升规则见其 README），由 `scripts/check_abi_docs.py` 在每次回归中与 `snake-user-abi` 的常量、`syscall_name`/`syscall_stability`（逐项）及 `size_of`/`align_of`/`offset_of!` 断言逐项核对；7.0.4 起本节只保留**边界级承诺**（编号 `C-xxx` 及其子项 `C-xxx.n`），逐条 syscall 语义、错误码、`/dev/console` 字符语义、结构布局与 ELF ABI note 以 `docs/abi/` 为唯一细节来源，本节不复述。实现随 7a–7g 落地；在此之前实现类状态为“未强制”。
+> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.3 起 `docs/abi/`（`README.md`/`syscalls.md`/`structs.md`/`arch/x86_64.md`）是面向调用方的可审计 ABI 视图与稳定性声明（每个接口标注 `stable`/`testing`/`deprecated`，当前全部 syscall 为 `testing`，提升规则见其 README），由 `scripts/check_abi_docs.py` 在每次回归中与 `snake-user-abi` 的常量、`syscall_name`/`syscall_stability`（逐项）及 `size_of`/`align_of`/`offset_of!` 断言逐项核对；7.0.4 起本节只保留**边界级承诺**（编号 `C-xxx` 及其子项 `C-xxx.n`）、失败语义与强制方式；编码（syscall 号、errno 值、结构布局、标志位、常量）以 `snake-user-abi` 为准，逐条语义细节（参数/返回/错误条件、`/dev/console` 字符语义、指针安全前提、ELF ABI note）以 `docs/abi/` 为准，本节不复述。实现随 7a–7g 落地；在此之前实现类状态为“未强制”。
 
 #### C-MEM-5 用户/内核地址空间隔离
 
@@ -430,21 +430,21 @@
 
 **C-SYS-1.4 路径、短传输与非阻塞等待**
 - **边界**：syscall 分发 ↔ VFS/设备
-- **承诺**：路径参数为 `(ptr, path_len)`，不要求 NUL、`0 < path_len <= MAX_PATH`、绝对路径，规范化按 `snake-logic::path`；读写允许短读短写（`len == 0` 返回 0；跨非法页返回已传输字节数，首字节前即非法 `-EFAULT`）；描述符带 `O_NONBLOCK` 时无数据（读）或无空间（管道写）返回 `-EAGAIN`，不带时阻塞（管道阻塞写等到至少 1 字节可写即返回，不等待整块）；`SYS_POLL` 提供多路等待（`timeout_ms` `-1` 阻塞、`0` 轮询、正值超时；返回就绪条目数，0 为超时；支持 `/dev/console`、`/dev/input`、管道两端、普通文件与 `/dev/null`，不报告子进程退出）；`/dev/console` 读返回内核翻译的 ASCII 字符流（US 布局 + Shift/CapsLock + Ctrl 控制字符，方向键/Home/End/Insert/Delete/PageUp/PageDown 给固定转义序列，其余非字符键丢弃），写接受最小控制集合（`\n`→CR+LF、`\r`、`\t`、`0x08` 退格、可打印 ASCII，其余字节忽略，**不支持 ANSI/CSI**）；`/dev/input` 保留原始 HID 键码事件；阶段 7 无 `EINTR`。字符映射与控制序列表见 `docs/abi/syscalls.md`。
-- **失败语义**：路径规则到错误码的映射见 `docs/abi/structs.md`；非阻塞无数据 `-EAGAIN`；`/dev/input` 读 `len < 24` 为 `-EINVAL`。
+- **承诺**：路径参数为 `(ptr, path_len)`（不要求 NUL、`0 < path_len <= MAX_PATH`、绝对路径，规范化按 `snake-logic::path`）；读写允许短读短写；`O_NONBLOCK`（`/dev/console`、`/dev/input` 经 `SYS_OPEN`，管道经 `SYS_PIPE` 的 `flags` 设在两端）使会阻塞的调用返回 `-EAGAIN`；`SYS_POLL` 提供多路等待（`/dev/console`、`/dev/input`、管道两端、普通文件与 `/dev/null`，不报告子进程退出）；`/dev/console` 读为内核翻译的 ASCII 字节流（允许短读、可拆开转义序列，调用方用增量状态机拼装；无行规程/termios），写接受最小控制集合且**不支持 ANSI/CSI/UTF-8**；`/dev/input` 保留原始 HID 键码事件；阶段 7 无 `EINTR`。逐条规则、字符映射与控制序列表以 `docs/abi/syscalls.md` 为准。
+- **失败语义**：路径规则到错误码的映射见 `docs/abi/structs.md`；非阻塞无数据 `-EAGAIN`；`/dev/input` 读 `0 < len < 24` 为 `-EINVAL`（`len == 0` 返回 0）。
 - **强制**：阶段 7c/7e 分发器与 devfs selftest/链路 + `docs/abi/` 守卫；7e 链路断言“贪吃蛇无输入仍持续渲染、有输入即时响应”。
 - **状态**：未强制（阶段 7c/7e 实现）。
 
 **C-SYS-1.5 进程与内存调用语义（brk/mmap/munmap/fork 内存）**
 - **边界**：syscall 分发 ↔ `mm` / 进程管理
-- **承诺**：`brk`/`mmap`/`munmap` 与 `fork` 的内存语义以 `docs/abi/syscalls.md` 为准：`brk` 的非零 `addr` 必须页对齐且落在 `[initial_brk, USER_BRK_LIMIT]`（否则 `-EINVAL`），`addr == 0` 仅查询，分配失败 `-ENOMEM` 且 break 保持原值；`mmap` 仅匿名（`MAP_ANONYMOUS` 必需，`MAP_PRIVATE`/`MAP_SHARED` 恰带其一），`len` 向上取整、`prot == 0`（`PROT_NONE`）合法、`PROT_WRITE|PROT_EXEC` 拒绝（W^X），无 `MAP_FIXED` 时忽略 `addr`，`MAP_FIXED` 须页对齐且在窗口内并替换所有重叠的既有映射，新页清零；`munmap` 越出窗口 `-EINVAL`，未映射页空操作成功；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享同一物理页且一侧 `munmap` 不影响另一侧。
+- **承诺**：`brk`/`mmap`/`munmap` 与 `fork` 的内存语义以 `docs/abi/syscalls.md` 为准；边界级承诺：`brk` 只接受页对齐且在 `[initial_brk, USER_BRK_LIMIT]` 内的非零 `addr`（`addr == 0` 仅查询），失败保持原值；`mmap` 仅匿名且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一、强制 W^X（拒绝 `PROT_WRITE|PROT_EXEC`）、新页清零、`MAP_FIXED` 原子替换所有重叠映射（中途失败原有映射不变）；`MAP_PRIVATE` 在 `fork` 后 COW，`MAP_SHARED` 匿名页父子共享同一物理页且一侧 `munmap` 不影响另一侧。
 - **失败语义**：`-EINVAL`/`-ENOMEM` 见 `docs/abi/syscalls.md`；`fork` 资源不足 `-ENOMEM` 且原进程保持可运行。
 - **强制**：阶段 7b/7c selftest + `layout` 冻结断言 + `docs/abi/` 守卫。
 - **状态**：未强制（阶段 7b/7c 实现）。
 
 **C-SYS-1.6 文件、设备与时间调用语义**
 - **边界**：syscall 分发 ↔ VFS/设备/时钟
-- **承诺**：`open`/`read`/`write`/`close`/`lseek`/`stat`/`fstat`/`dup2`/`fsync`/`unlink`/`mkdir`/`ioctl`/`pipe`/`time_ms` 的逐条语义与错误码以 `docs/abi/syscalls.md` 为准；边界级承诺：`unlink` 对目录一律 `EISDIR`（不提供 rmdir）；`lseek` 越过 EOF 后的写入补零、不产生稀疏文件（受 `EFBIG`/`ENOSPC` 约束）；`open` 标志组合非法（未知位、`O_TRUNC` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件）返回 `EINVAL`；`dup2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 把 RTC 按 UTC 解释（不提供时区，秒精度故毫秒 = 秒 × 1000，与 `Stat.mtime` 同一时钟源），RTC 不可用 `-ENOSYS`；`fsync` 对 ramfs/devfs/管道为空操作成功。
+- **承诺**：`open`/`read`/`write`/`close`/`lseek`/`stat`/`fstat`/`dup2`/`fsync`/`unlink`/`mkdir`/`ioctl`/`pipe`/`time_ms` 的逐条语义与错误码以 `docs/abi/syscalls.md` 为准；边界级承诺：`unlink` 对目录一律 `EISDIR`（不提供 rmdir）；`lseek` 越过 EOF 的写入补零、不产生稀疏文件（受 `EFBIG`/`ENOSPC` 约束）；`open` 标志组合非法（未知位、`O_TRUNC`/`O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件）返回 `EINVAL`；`dup2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 把 RTC 按 UTC 解释（无时区、秒精度），RTC 不可用 `-ENOSYS`；`fsync` 对 ramfs/devfs/管道为空操作成功。
 - **失败语义**：见 `docs/abi/syscalls.md` 各条错误列。
 - **强制**：阶段 7e devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫。
 - **状态**：未强制（阶段 7e 实现）。
@@ -460,7 +460,7 @@
 #### C-USER-1 用户程序映像与加载
 
 - **边界**：`fs::elf` / 内核加载器 ↔ 进程
-- **承诺**：用户程序为静态非 PIE 的 ELF64 `ET_EXEC`，入口与段 VMA 落在 `[USER_BASE, USER_BRK_LIMIT)`（`0x40_0000..0x1000_0000`）；加载器校验 ELF 头/程序头/段范围（拒绝内核地址、W+X 段、页合并后 W+X 的段、越界或重叠、触及栈 guard 的段），按 `PT_LOAD` 的 `PF_W` 映射（可写段不置 `PF_X`，W^X），BSS（`p_memsz > p_filesz`）清零；映像必须带 `PT_NOTE` ABI note（`name = "SnakeOS\0"`、`type = ABI_NOTE_TYPE`（1）、`desc = u32` `USER_ABI_VERSION`，恰好一条），缺失、多条或值不符拒绝为 `ENOEXEC`（不按旧版本兼容）；路径为目录返回 `EISDIR`；用户栈 `[USER_STACK_BASE, USER_STACK_TOP)` 64 KiB + 下方 4 KiB guard 页不映射，初始 RSP 16 字节对齐并指向 `argc/argv/envp/auxv` 布局（`[rsp]=argc`、`argv[0..argc]`、`NULL` 由内核写入、`envp[0]=NULL`、auxv 对 `(AT_PAGESZ, PAGE_SIZE)`、`(AT_ENTRY, entry)`、`(AT_ABI_VERSION, USER_ABI_VERSION)`、`(AT_NULL, 0)`，详见 `snake-user-abi::layout` 模块文档）；磁盘上用户程序约定为 `/BIN/*.ELF`（FAT32 8.3 短名，如 `HELLO.ELF`）；构建侧由 `tools/mkuser.py` 的 `validate_user_elf()` 对占位与构建产物执行同一窗口/对齐/非 W+X/页不重叠/ABI note 校验，`src/user/user.ld` 以 `PT_NOTE` 输出 `.note.snakeos.abi`。ABI note 字节布局见 `docs/abi/arch/x86_64.md`。
+- **承诺**：用户程序为静态非 PIE 的 ELF64 `ET_EXEC`，入口与段 VMA 落在 `[USER_BASE, USER_BRK_LIMIT)`（`0x40_0000..0x1000_0000`）；加载器校验 ELF 头/程序头/段范围（拒绝内核地址、W+X 段、页合并后 W+X 的段、越界或重叠、触及栈 guard 的段），按 `PT_LOAD` 的 `PF_W` 映射（可写段不置 `PF_X`，W^X），BSS（`p_memsz > p_filesz`）清零；映像必须带 `PT_NOTE` ABI note（`name = "SnakeOS\0"`、`type = ABI_NOTE_TYPE`（1）、`desc = u32` `USER_ABI_VERSION`，恰好一条；其他 note 忽略），SnakeOS ABI note 缺失、多条或值不符拒绝为 `ENOEXEC`（不按旧版本兼容）；路径为目录返回 `EISDIR`；用户栈 `[USER_STACK_BASE, USER_STACK_TOP)` 64 KiB + 下方 4 KiB guard 页不映射，初始 RSP 16 字节对齐并指向 `argc/argv/envp/auxv` 布局（`[rsp]=argc`、`argv[0..argc]`、`NULL` 由内核写入、`envp[0]=NULL`、auxv 对 `(AT_PAGESZ, PAGE_SIZE)`、`(AT_ENTRY, entry)`、`(AT_ABI_VERSION, USER_ABI_VERSION)`、`(AT_NULL, 0)`，详见 `snake-user-abi::layout` 模块文档）；磁盘上用户程序约定为 `/BIN/*.ELF`（FAT32 8.3 短名，如 `HELLO.ELF`）；构建侧由 `tools/mkuser.py` 的 `validate_user_elf()` 对占位与构建产物执行同一窗口/对齐/非 W+X/页不重叠/ABI note 校验，`src/user/user.ld` 以 `PT_NOTE` 输出 `.note.snakeos.abi`。ABI note 字节布局见 `docs/abi/arch/x86_64.md`。
 - **失败语义**：格式错误或不支持（非 `ET_EXEC`、非 x86-64、段越界、W^X 冲突、重叠、触及 guard、ABI note 缺失/不符）返回 `ENOEXEC`，路径为目录返回 `EISDIR`，不留下半建成的地址空间。
 - **强制**：`snake-logic::elf` 宿主测试；`scripts/check_fixtures.py` 核对 `layout.rs`/`mkuser.py`/`user.ld` 的窗口、栈与 ABI note 常量并校验占位 ELF；阶段 7d 加载器 selftest（坏 ELF 拒绝、ABI note 拒绝、W^X、BSS 清零、栈布局）；`user.*` 报告键。
 - **状态**：部分强制（构建侧常量、ABI note 与占位/产物 ELF 校验已落地，内核加载器在阶段 7d 实现）。
@@ -491,7 +491,7 @@
 #### C-IPC-1 管道语义
 
 - **边界**：进程间 ↔ 内核
-- **承诺**：`pipe()` 返回读写两端 FD（容量 `PIPE_CAPACITY`，内核环形缓冲，不落 ramfs）；阻塞/非阻塞读写、短读短写、写端全关后读端 EOF、读端全关后写 `EPIPE` 的逐条语义以 `docs/abi/syscalls.md` 为准；`SYS_POLL` 支持管道读写端就绪（`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`）；`wait`/`kill` 语义见 C-PROC-1.2；不做进程组/会话/终端作业控制，不提供目录枚举调用。
+- **承诺**：`pipe(flags)` 返回读写两端 FD（容量 `PIPE_CAPACITY`，内核环形缓冲，不落 ramfs），`flags` 可设 `O_NONBLOCK`/`O_CLOEXEC`（设在两端，未知位 `EINVAL`）；阻塞/非阻塞读写、短读短写、写端全关后读端 EOF、读端全关后写 `EPIPE` 的逐条语义以 `docs/abi/syscalls.md` 为准；`SYS_POLL` 支持管道读写端就绪（`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`）；`wait`/`kill` 语义见 C-PROC-1.2；不做进程组/会话/终端作业控制，不提供目录枚举调用。
 - **失败语义**：`EMFILE`/`ENOMEM`/`EFAULT`/`EPIPE`/`EAGAIN` 见 `docs/abi/syscalls.md`。
 - **强制**：阶段 7f 的 pipe/shell 链路与 selftest + `docs/abi/` 守卫 + `sh.*` 报告键。
 - **状态**：未强制（阶段 7f 实现）。
@@ -563,9 +563,9 @@
 | 系统调用入口仅 `syscall` 指令；不提供 `int 0x80`（DPL=3 门不安装，执行触发 #GP → `faulted(13)`） | §5.7 C-SYS-1.2、`docs/abi/arch/x86_64.md` | 声明 |
 | 阻塞模型为 `O_NONBLOCK` + `SYS_POLL`；无 `EINTR`（`SYS_KILL` 唤醒并终止目标），`SYS_UNLINK` 不删目录（目录返回 `EISDIR`，`ENOTEMPTY` 保留） | §5.7 C-SYS-1.4、`docs/abi/syscalls.md` | 声明 |
 | `/dev/console` 仅内核翻译的最小 ASCII/控制序列（US 布局；不解释 ANSI/CSI/UTF-8，无行规程/回显/自动重复） | §5.7 C-IO-1.2、`docs/abi/syscalls.md` | 声明 |
-| 用户 ELF 必须携带 `PT_NOTE` ABI note（name `SnakeOS\0`、type 1、desc `u32` 版本）；`tools/mkuser.py --build` 与 `validate_user_elf()` 校验 | §5.7 C-USER-1、`docs/abi/arch/x86_64.md` | 声明 |
+| 用户 ELF 必须携带 `PT_NOTE` 段内的 SnakeOS ABI note（name `SnakeOS\0`、type 1、desc `u32` 版本，恰好一条；其他 note 忽略）；`tools/mkuser.py --build` 与 `validate_user_elf()` 校验 | §5.7 C-USER-1、`docs/abi/arch/x86_64.md` | 声明 |
 | `CLOCK_REALTIME` 按 RTC 原始值解释为 UTC（无时区、秒精度，`SYS_TIME_MS` 毫秒 = 秒 × 1000），RTC 不可用返回 `-ENOSYS` | §5.7 C-SYS-1.6、`docs/abi/syscalls.md` | 声明 |
-| `docs/abi/` 由 `scripts/check_abi_docs.py` 自动核对常量/errno/syscall 名与逐项稳定性/结构布局；正文叙述性语义不在自动校验范围 | `docs/abi/README.md`、C-DOC-1 | 声明 |
+| `docs/abi/` 由 `scripts/check_abi_docs.py` 自动核对常量/errno/syscall 名与逐项稳定性/编号连续/结构布局（要求 `align_of!` 与覆盖全部字段的 `offset_of!` 断言齐全）；正文叙述性语义不在自动校验范围 | `docs/abi/README.md`、C-DOC-1 | 声明 |
 | FAT32：512 B 扇区、8.3 短名、无 LFN 创建、单文件 ≤ 4 GiB−1 | `fs/fat32.rs` 模块文档、C-FS-5 | 声明 |
 | 只挂载首个 FAT32 卷、不卸载 | C-FS-5、`fs/runtime.rs` | 声明 |
 | MBR 扩展分区（EBR 链，类型 0x05/0x0F/0x85）最多 32 个逻辑分区，超出停止扫描 | `fs/partition.rs` 注释、C-FS-5 | 声明 |
@@ -589,6 +589,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.19（2026-12-24）**：阶段 7.0.5 ABI 复审收口（`docs/ABI-REVIEW.md` R-P1-1/R-P1-2/R-P2-1..6/R-P3-1/R-P3-2）：**管道 flags（R-P1-1）**——`SYS_PIPE(*mut [i32; 2], flags)` 新增 `flags`（允许 `O_NONBLOCK`/`O_CLOEXEC`，设在两端，未知位 `EINVAL`），管道非阻塞与 `CLOEXEC` 变为可达；**控制台读字节流（R-P1-2）**——`/dev/console` 读删除“按键字节整体入队、不拆开转义序列”，明确为字节流（允许短读、可拆开转义序列，调用方用增量状态机拼装；无行规程/termios），写方向无转义状态机（`0x1B` 忽略）；**守卫加固（R-P2-3）**——`check_abi_docs.py` 强制每个 `pub struct` 具备 `size_of`/`align_of!`/覆盖全部字段的 `offset_of!` 断言（缺失报错，不再静默跳过）、校验 `SYS_*` 编号 `1..=SYSCALL_MAX` 连续无重复、`CONST_RE` 识别任意拼写的 `pub const`；**夹具加固（R-P2-1/R-P2-2）**——`validate_user_elf()` 按 name+type 只统计 SnakeOS ABI note（其他 note 忽略），`p_align` 文档与实现统一为 `0/1/4/8`；`check_fixtures.py` 解析 `user.ld` 的 `.note.snakeos.abi` `LONG(...)` 值并与 crate/`mkuser.py` 逐项比对（14→15 项）；**文档自洽（R-P2-4/R-P2-5/R-P2-6/R-P3-1/R-P3-2）**——`SYS_POLL` 的 `Users` 行删“子进程回收”、`/dev/input` 明确 `len == 0` 优先返回 0、errno 集合措辞含“明确保留”、`DESIGN.md` §5.7 引言与 `docs/abi/README.md`/`syscalls.md` 统一权威划分并压缩 `C-SYS-1.4/1.5/1.6` 复述，补 `MAP_FIXED` 原子失败、`O_APPEND` 无写权限 `EINVAL`、`SYS_POLL` 超时 `TICK_HZ` 精度；`docs/ABI-REVIEW.md` 处理状态 10 行改为已修复。
 - **v0.2.18（2026-12-24）**：阶段 7.0.4 ABI 评审收口（`docs/ABI-REVIEW.md` P0-1/P0-2/P1-1..7/P2-1..4）：**阻塞模型（P0-1）**——`snake-user-abi` 新增 `O_NONBLOCK`、`SYS_POLL = 26`（`SYSCALL_MAX`）、`PollFd`（8 B，唯一用户传入结构体）与 `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`，`syscall_stability` 改为逐项 `match`（26 项全 `Testing`）；**控制台语义（P0-2）**——`/dev/console` 读为内核翻译的最小字符流（US 布局 + Shift/CapsLock/Ctrl、Enter/Backspace/Tab/Esc、方向/Home/End/Ins/Del/PgUp/PgDn 转义序列，其余丢弃，无行规程/回显/自动重复），写接受 `\n`/`\r`/`\t`/`0x08`/可打印 ASCII，其余忽略，不解释 ANSI/CSI/UTF-8；**单一来源与收缩（P1-2/P1-3/P1-7/P2-4）**——§5.7 只保留边界级承诺并拆为 `C-SYS-1.1..1.6`、`C-PROC-1.1/1.2`、`C-IO-1.1..1.3`，`C-IPC-1` 收缩为管道语义、`wait`/`kill` 归 `C-PROC-1.2`，逐条语义以 `docs/abi/` 为唯一来源、删除 `arch/x86_64.md` §6 状态表；**ELF ABI note（P1-4）**——`layout` 新增 `ABI_NOTE_NAME`/`ABI_NOTE_TYPE`，`user.ld` 生成 `PT_NOTE` 段（24 字节：头 12 + `SnakeOS\0` + `desc=1`），`mkuser.py` 占位 ELF 与 `validate_user_elf()` 强制校验，`check_fixtures.py` 增 4 项至 14 项；**守卫加固（P1-5）**——`check_abi_docs.py` 逐项解析稳定性/errno 集合/`syscall_name` 返回名/逐条 `Stability` 与 `Errors` 互查/常量类型与归属/重复行冲突/结构体布局存在性，汇总按稳定性计数；**语义补全（P1-6/P2-3）**——`SYS_WRITE`/`SYS_READ` 非阻塞 `EAGAIN`、`/dev/input` `len < 24` 为 `EINVAL`、`SYS_PIPE` `ENOMEM`、`SYS_UNLINK` 目录 `EISDIR`（`ENOTEMPTY` 保留）、`wait` 先写 status 再回收、`kill` 唤醒可中断阻塞、`lseek` 越 EOF 补零无稀疏、`CLOCK_REALTIME` 按 UTC 秒精度；`docs/abi/` 四份文档全量同步，`docs/ABI-REVIEW.md` 处理状态更新；`snake-user-abi` 宿主单测 22 项、`snake-logic` 32 项、fixtures 14 项用户夹具。
 - **v0.2.17（2026-12-24）**：阶段 7.0.3 可审计 ABI 文档：新增 `docs/abi/`（`README.md` 稳定性分级与维护流程、`syscalls.md` 25 个调用的总表/指针安全前提表/逐条契约、`structs.md` 4 个结构体偏移表与常量/状态编码/errno 表、`arch/x86_64.md` 寄存器 ABI/地址空间/初始栈/资源上限）；`snake-user-abi::syscall` 新增 `Stability`（`Stable`/`Testing`/`Deprecated`）与 `syscall_stability(nr)`（阶段 7 全部 `Testing`，undefined 为 `None`），宿主单测 20→22；新增 `scripts/check_abi_docs.py` 并接入 `check.ps1`（在 fixtures guard 之后），核对 `docs/abi/` 每个数字与 crate 常量、`syscall_name`/`syscall_stability`、`size_of`/`align_of`/`offset_of!` 断言一致；C-SYS-1/C-SYS-2 强制方式与 §5.7 引言同步；`README.md` 文档列表与 DESIGN 版本号同步。
 - **v0.2.16（2026-12-24）**：文档一致性修正（不改任何契约承诺与冻结值）：`C-USER-1` 正文状态由“未强制”改为“部分强制”，与 §6 状态表及 §5.7 引言（`snake-logic::elf` 单测 + `check_fixtures.py` 常量/占位 ELF 校验已落地，加载器在 7d）对齐；`ROADMAP.md` 头部补 7.0.2 并改日期为 2026-12-24，`README.md` 阶段 7 进度补 7.0.2，`docs/ABI-REVIEW.md` 处理状态与 `docs/HISTORY.md` 7.0.1 条目日期按实际提交时间（2026-12-24）修正；`snake-user-libc` 补重导出 `status`（用户程序侧取退出状态编码不再绕 `abi`）。

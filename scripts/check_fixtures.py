@@ -10,9 +10,9 @@ constants (`USER_BASE`, `PAGE_SIZE`, `USER_BRK_LIMIT`,
 `USER_STACK_GUARD_BASE`, `USER_STACK_TOP`) and `src/user/user.ld` must agree
 with `src/user-abi/src/layout.rs`, the ELF ABI note constants
 (`USER_ABI_VERSION`, `ABI_NOTE_TYPE`, `ABI_NOTE_NAME`) must agree with the
-crate and `user.ld` must emit the `PT_NOTE` note, the placeholder ELF must
-pass `mkuser.validate_user_elf`, and the data volume must contain
-`/BIN/HELLO.ELF` byte-for-byte.
+crate, `user.ld` must emit the `PT_NOTE` note with `LONG(...)` values matching
+those constants, the placeholder ELF must pass `mkuser.validate_user_elf`,
+and the data volume must contain `/BIN/HELLO.ELF` byte-for-byte.
 Run from `scripts/check.ps1` before the QEMU chains.
 """
 
@@ -229,6 +229,19 @@ def check_user_fixture(errors):
     checks += 1
     if not re.search(r"^\s*note\s+PT_NOTE\b", ld_text, re.MULTILINE) or ".note.snakeos.abi" not in ld_text:
         errors.append("src/user/user.ld: PT_NOTE phdr or .note.snakeos.abi section missing")
+    # The ABI note LONG(...) values in user.ld must match the crate/mkuser
+    # constants (namesz=8, descsz=4, type, two name words, desc=version).
+    checks += 1
+    note_m = re.search(r"\.note\.snakeos\.abi\s*:\s*\{(.*?)\}", ld_text, re.S)
+    note_body = re.sub(r"/\*.*?\*/", "", note_m.group(1), flags=re.S) if note_m else ""
+    longs = [int(tok, 0) for tok in re.findall(r"LONG\(\s*(0x[0-9A-Fa-f]+|\d+)\s*\)", note_body)]
+    padded = note_name + b"\x00" * ((4 - len(note_name) % 4) % 4)
+    expected_longs = [8, 4, note_type, *struct.unpack(f"<{len(padded) // 4}I", padded), abi_version]
+    if longs != expected_longs:
+        errors.append(
+            "src/user/user.ld: .note.snakeos.abi LONG values "
+            f"{[hex(v) for v in longs]} != expected {[hex(v) for v in expected_longs]}"
+        )
 
     elf = mkuser.stub_elf()
     checks += 1

@@ -4,11 +4,12 @@
 The auditable ABI document set must agree with the numbers frozen in the
 `snake-user-abi` crate. Checked here on every regression:
 
-* every integer `pub const` in `errno.rs`, `types.rs`, `layout.rs`,
-  `status.rs`, `lib.rs` and the non-`SYS_*` constants of `syscall.rs` is
-  documented in a `| `NAME` | value |` table row with the exact value, and no
-  documented constant is unknown to the crate; a `pub const` whose type is not
-  an integer type is reported instead of being silently skipped;
+* every integer `pub const` (any identifier spelling) in `errno.rs`,
+  `types.rs`, `layout.rs`, `status.rs`, `lib.rs` and the non-`SYS_*` constants
+  of `syscall.rs` is documented in a `| `NAME` | value |` table row with the
+  exact value, and no documented constant is unknown to the crate; a scalar
+  `pub const` whose type is not an integer type is reported instead of being
+  silently skipped;
 * `errno::ALL` lists exactly the errno constants defined in `errno.rs`;
 * every `SYS_*` number, name, per-syscall stability and error-code column in
   the `docs/abi/syscalls.md` table matches `syscall.rs` constants,
@@ -19,8 +20,12 @@ The auditable ABI document set must agree with the numbers frozen in the
   its `**Stability**` / `**Errors**` lines equal the table row;
 * every cross-boundary struct in `types.rs` has a layout section whose size,
   alignment and field offsets match the `size_of`/`align_of`/`offset_of!`
-  assertions, with contiguous fields (no implicit padding); a layout section
-  without a crate struct is an error.
+  assertions, with contiguous fields (no implicit padding); every `pub
+  struct` must have `size_of`, `align_of!` and `offset_of!` assertions and
+  the `offset_of!` set must cover every documented field (missing assertions
+  are errors, not silent skips; type aliases such as `PipeFds` only need
+  `size_of`); a layout section without a crate struct is an error;
+* `SYS_*` numbers form a contiguous, duplicate-free range `1..=SYSCALL_MAX`.
 
 Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
 """
@@ -36,7 +41,7 @@ ABI_DOC = ROOT / "docs" / "abi"
 IDENT = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_][A-Za-z0-9_]*")
 # `pub const NAME: TYPE = EXPR;` where TYPE may be `[T; N]` or a scalar type.
 CONST_RE = re.compile(
-    r"pub const ([A-Z][A-Z0-9_]*): ((?:\[[^\]]*\]|[^=;])+?) = (.*?);", re.S
+    r"pub const ([A-Za-z_][A-Za-z0-9_]*): ((?:\[[^\]]*\]|[^=;])+?) = (.*?);", re.S
 )
 INT_TYPES = {
     "u8", "u16", "u32", "u64", "usize",
@@ -152,6 +157,16 @@ def main() -> int:
             errors.append(f"src/user-abi: `{name}` has no `syscall_name()` arm")
         for name in sorted(set(syscall_names) - set(syscall_consts)):
             errors.append(f"src/user-abi: `syscall_name()` arm `{name}` is not a SYS_* constant")
+        max_nr = syscall_all.get("SYSCALL_MAX")
+        if max_nr is None:
+            errors.append("src/user-abi: `SYSCALL_MAX` constant not found")
+        else:
+            numbers = sorted(syscall_consts.values())
+            if numbers != list(range(1, max_nr + 1)):
+                errors.append(
+                    "src/user-abi: SYS_* numbers must be contiguous 1..=SYSCALL_MAX "
+                    f"({max_nr}) without duplicates, got {numbers}"
+                )
 
         layout_consts = rust_consts(ABI_SRC / "layout.rs")
         types_text = (ABI_SRC / "types.rs").read_text(encoding="utf-8")
@@ -326,6 +341,7 @@ def main() -> int:
     offsets = {}
     for m in re.finditer(r"offset_of!\((\w+), (\w+)\), (\d+)", types_text):
         offsets.setdefault(m.group(1), {})[m.group(2)] = int(m.group(3))
+    structs_defined = set(re.findall(r"pub struct (\w+)", types_text))
 
     structs_text = (ABI_DOC / "structs.md").read_text(encoding="utf-8")
     doc_structs = {}
@@ -352,16 +368,27 @@ def main() -> int:
     for name in sorted(doc_structs):
         if name not in sizes:
             errors.append(f"docs/abi: struct `{name}` has a layout section but no crate struct")
-    for name, size in sorted(sizes.items()):
+    for name in sorted(structs_defined):
+        if name not in sizes:
+            errors.append(f"src/user-abi: struct `{name}` has no size_of! assertion in types.rs")
         if name not in doc_structs:
             errors.append(f"docs/abi: struct `{name}` has no layout section")
+    for name, size in sorted(sizes.items()):
+        if name not in doc_structs:
+            if name not in structs_defined:
+                errors.append(f"docs/abi: struct `{name}` has no layout section")
             continue
         sec = doc_structs[name]
+        is_struct = name in structs_defined
         if sec["size"] != size:
             errors.append(f"docs/abi: `{name}` size {sec['size']} != crate {size}")
-        if name in aligns and sec["align"] != aligns[name]:
-            errors.append(f"docs/abi: `{name}` align {sec['align']} != crate {aligns[name]}")
+        if name in aligns:
+            if sec["align"] != aligns[name]:
+                errors.append(f"docs/abi: `{name}` align {sec['align']} != crate {aligns[name]}")
+        elif is_struct:
+            errors.append(f"src/user-abi: struct `{name}` has no align_of! assertion in types.rs")
         fields = sec["fields"]
+        field_names = [f for _, _, f in fields]
         running = 0
         for off, fsize, fname in fields:
             if off != running:
@@ -380,6 +407,13 @@ def main() -> int:
                 errors.append(
                     f"docs/abi: `{name}` offsets {got} != offset_of! assertions {want}"
                 )
+            if is_struct and set(want) != set(field_names):
+                errors.append(
+                    f"src/user-abi: struct `{name}` offset_of! assertions cover {sorted(want)} "
+                    f"but documented fields are {sorted(field_names)}"
+                )
+        elif is_struct:
+            errors.append(f"src/user-abi: struct `{name}` has no offset_of! assertions in types.rs")
 
     if errors:
         for e in errors:

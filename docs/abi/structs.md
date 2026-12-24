@@ -49,7 +49,7 @@ struct snake_tty_size {
 ### `PipeFds`
 
 - 大小: 8 B，对齐: 4
-- 类型别名 `[i32; 2]`：`SYS_PIPE` 写出 `[read_end, write_end]`。
+- 类型别名 `[i32; 2]`：`SYS_PIPE` 写出 `[read_end, write_end]`（`flags` 是独立参数，不在此结构体中）。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -85,7 +85,7 @@ struct snake_pollfd {
 ### `InputEvent`
 
 - 大小: 24 B，对齐: 4
-- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len < 24` 返回 `EINVAL`，否则 `len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。
+- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len == 0` 返回 0；其余 `len < 24` 返回 `EINVAL`，否则 `len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -119,9 +119,16 @@ struct snake_input_event {
 | `O_ACCMODE` | 3 | 访问模式掩码 |
 | `O_CREATE` | 0x100 | 不存在则创建 |
 | `O_TRUNC` | 0x200 | 写打开时截断为 0 |
-| `O_APPEND` | 0x400 | 写入追加到末尾 |
-| `O_CLOEXEC` | 0x800 | 描述符在 `SYS_EXEC` 成功时关闭（无 `fcntl`，只能在 `open` 时设置；`SYS_DUP2` 会清除） |
-| `O_NONBLOCK` | 0x1000 | 非阻塞模式：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响 |
+| `O_APPEND` | 0x400 | 写入追加到末尾（无写权限时 `SYS_OPEN` 返回 `EINVAL`） |
+| `O_CLOEXEC` | 0x800 | 描述符在 `SYS_EXEC` 成功时关闭（无 `fcntl`，只能在 `open` 或 `SYS_PIPE` 的 `flags` 时设置；`SYS_DUP2` 会清除） |
+| `O_NONBLOCK` | 0x1000 | 非阻塞模式：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响（`open` 或 `SYS_PIPE` 的 `flags` 设置） |
+
+### `SYS_PIPE` 的 `flags`
+
+| 常量 | 值 | 说明 |
+| --- | --- | --- |
+| `O_NONBLOCK` | 0x1000 | 设在两端的打开文件描述上：读空/写满时返回 `EAGAIN` 而不阻塞 |
+| `O_CLOEXEC` | 0x800 | 设在两个描述符上：`SYS_EXEC` 成功时关闭 |
 
 ### `SYS_LSEEK` 的 `whence`
 
@@ -217,7 +224,7 @@ struct snake_input_event {
 
 ## 错误码（`snake-user-abi::errno`）
 
-系统调用返回 `-(errno)` 作为负的 `i64`；`0` 或正数为成功。数值沿用传统 POSIX 编号，集合只包含内核实际会产生的错误；**新增错误码不算破坏性变更，改值算**。路径规则到错误码的映射：空/相对/嵌入 NUL/组件超 255 字节 → `EINVAL`；总长超 `MAX_PATH` → `ENAMETOOLONG`；不存在 → `ENOENT`；`SYS_OPEN` 打开目录 → `EISDIR`；只读 FAT32 挂载写/创建/删除 → `EROFS`；ramfs 单文件超限 → `EFBIG`、总容量或文件数超限 → `ENOSPC`。
+系统调用返回 `-(errno)` 作为负的 `i64`；`0` 或正数为成功。数值沿用传统 POSIX 编号，集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）；**新增错误码不算破坏性变更，改值算**。路径规则到错误码的映射：空/相对/嵌入 NUL/组件超 255 字节 → `EINVAL`；总长超 `MAX_PATH` → `ENAMETOOLONG`；不存在 → `ENOENT`；`SYS_OPEN` 打开目录 → `EISDIR`；只读 FAT32 挂载写/创建/删除 → `EROFS`；ramfs 单文件超限 → `EFBIG`、总容量或文件数超限 → `ENOSPC`。
 
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
@@ -256,7 +263,7 @@ struct snake_input_event {
 
 ## padding 与写出规则
 
-- 当前所有跨边界结构体都没有隐式 padding（偏移表连续，字段大小之和等于总大小），因此不存在“未初始化字节被拷给用户态”的窗口；`check_abi_docs.py` 核对的偏移与 `offset_of!` 断言保证这一点持续成立。
+- 当前所有跨边界结构体都没有隐式 padding（偏移表连续，字段大小之和等于总大小），因此不存在“未初始化字节被拷给用户态”的窗口；`check_abi_docs.py` 要求每个 `pub struct` 都有 `align_of!` 断言、`offset_of!` 覆盖全部字段，并与偏移表逐项核对，保证这一点持续成立（`PipeFds` 是类型别名，仅核对大小与字段连续性）。
 - `Stat`/`TtySize`/`PipeFds`/`InputEvent` 是内核写出（`SYS_STAT`/`SYS_FSTAT` 写 `Stat`、`SYS_IOCTL` 写 `TtySize`、`SYS_PIPE` 写 `PipeFds`、`/dev/input` 读写出 `InputEvent`）：内核整体写入全部字节，不读取调用方旧内容。
 - `PollFd` 是唯一的**用户传入**结构体：调用方填 `fd`/`events`，内核先整体拷入内核缓冲、只读取这两个字段，等待结束后只把 `revents`（2 B）写回用户；不读取用户未初始化的 `revents`，也不回写 `fd`/`events`。
 - 若未来引入带 padding 的结构体：内核写出前必须整体清零再填字段，用户传入结构体的 padding 不得被读取，padding 永不具有语义。

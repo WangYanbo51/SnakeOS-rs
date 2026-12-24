@@ -1,8 +1,9 @@
 //! Stable error numbers and the `-errno` return convention.
 //!
 //! Values follow the traditional POSIX numbering (so they are familiar and
-//! easy to look up), but the set is intentionally small: only errors the
-//! kernel can actually produce are defined. A syscall returns `-(errno)` as a
+//! easy to look up), but the set is intentionally small: it contains the
+//! errors the kernel can actually produce plus a few explicitly reserved
+//! codes (see [`ALL`]). A syscall returns `-(errno)` as a
 //! negative `i64` in `rax`; non-negative results are successes.
 //!
 //! Path arguments (see [`crate::syscall`]) map `snake-logic::path` rejections
@@ -156,7 +157,8 @@ pub const fn errno_name(e: Errno) -> &'static str {
     }
 }
 
-/// Every defined errno (used by the self-tests below).
+/// Every defined errno: produced by the kernel or explicitly reserved (used
+/// by the self-tests below).
 pub const ALL: [Errno; 32] = [
     EPERM,
     ENOENT,
