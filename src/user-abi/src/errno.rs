@@ -8,9 +8,10 @@
 //! Path arguments (see [`crate::syscall`]) map `snake-logic::path` rejections
 //! to: empty / relative / embedded NUL / component longer than 255 bytes ->
 //! `EINVAL`; total length above [`crate::layout::MAX_PATH`] ->
-//! `ENAMETOOLONG`; missing path -> `ENOENT`. Writing to a read-only mount
-//! returns `EROFS`; ramfs capacity limits return `ENOSPC` / `EFBIG` /
-//! `ENFILE`.
+//! `ENAMETOOLONG`; missing path -> `ENOENT`; opening a directory ->
+//! `EISDIR`. Writing to a read-only mount returns `EROFS`; ramfs single-file
+//! overflow returns `EFBIG`, and ramfs total capacity or entry-count overflow
+//! returns `ENOSPC`.
 
 /// Error number carried negated in a syscall result.
 pub type Errno = i32;
@@ -31,7 +32,8 @@ pub const ENOEXEC: Errno = 8;
 pub const EBADF: Errno = 9;
 /// No child processes.
 pub const ECHILD: Errno = 10;
-/// Try again (non-blocking / empty pipe would block).
+/// Try again (reserved: stage 7 has no `O_NONBLOCK`, blocking calls never
+/// return `EAGAIN`).
 pub const EAGAIN: Errno = 11;
 /// Out of memory.
 pub const ENOMEM: Errno = 12;
@@ -45,11 +47,12 @@ pub const EBUSY: Errno = 16;
 pub const EEXIST: Errno = 17;
 /// Not a directory.
 pub const ENOTDIR: Errno = 20;
-/// Is a directory.
+/// Is a directory (opening a directory with `SYS_OPEN`).
 pub const EISDIR: Errno = 21;
 /// Invalid argument.
 pub const EINVAL: Errno = 22;
-/// Too many open files in the system.
+/// Too many open files in the system (reserved: stage 7 has per-process fd
+/// tables only and reports `EMFILE` when one is full).
 pub const ENFILE: Errno = 23;
 /// Too many open files in this process.
 pub const EMFILE: Errno = 24;

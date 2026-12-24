@@ -283,6 +283,10 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 - [x] 构建守卫：`tools/mkuser.py` 的 `validate_user_elf()` 校验占位与构建产物；`scripts/check_fixtures.py` 核对 `layout.rs`/`mkuser.py`/`user.ld` 常量并校验占位 ELF（`7e79b55` 后调整，`src/user` 链接布局改由 `RUSTFLAGS` 注入）。
 - [x] 文档同步：DESIGN §5.7 语义补齐（新映射用户页清零、退出状态与孤儿重挂、调用约定/嵌套指针/路径/短读写、加载窗口与初始栈、只读范围与 ramfs 上限、单参 `kill`）、§6/§7/§9；ROADMAP 7a–7f；README 失真数字；`docs/ABI-REVIEW.md` 处理状态入库；HISTORY。
 
+#### 7.0.2 去矛盾修订（不改冻结值）
+- [x] 统一 4 处矛盾：`MAX_ARGS` 含尾 NULL 槽 → `argc < MAX_ARGS`；`/dev/console` 读为阻塞（无输入阻塞、至少 1 字节返回、短读、无行规程/回显）；删除“栈增长”（栈固定 64 KiB + guard）；`SYS_BRK` 越界 `-EINVAL` 与 `ABI-REVIEW` B-4 状态行对齐（`addr == 0` 仅查询、`-ENOMEM` 保持原值）。
+- [x] 补明确句子：ramfs 文件数超限 `ENOSPC`（`EFBIG` 仅单文件，`ENFILE`/`EAGAIN` 标保留）；`SYS_OPEN` 目录 `EISDIR`（使用已冻结的 `EISDIR`）；`SYS_MMAP` 的 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一及 `fork` 后共享语义；`SYS_WAIT`/`SYS_KILL` 边界（`0`/`< -1` `EINVAL`、`kill(1)` `EPERM`、僵尸空操作、`kill(self)`）；`AT_ABI_VERSION` 是键（`0x534E_0001`）值为 `USER_ABI_VERSION`（1）；管道阻塞写允许短写；`SYS_DUP2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` RTC 不可用返回 `-ENOSYS`。
+
 #### 7a ring 3 与地址空间
 - 目标：用户态可运行的最小闭环——GDT 用户段、TSS.RSP0、每进程 PML4、安全进出 ring 3；`snake-kernel` 依赖 `snake-user-abi`（ABI 常量唯一来源，内核中不得重复定义 `SYS_*`/errno 数字）。
 - [ ] GDT 增加用户代码/数据段（selector `0x1B`/`0x23`，DPL=3），`TSS.RSP0` 指向当前进程内核栈顶。
@@ -296,7 +300,7 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 - 目标：进程 = 独立地址空间 + 内核栈 + 用户上下文 + FD 表 + 父子关系 + 退出状态。
 - [ ] 进程表与 PID 分配（正数、单调递增、不复用）/槽位回收、父子关系、退出状态（`snake-user-abi::status`：正常 `exited(code)`、`killed()`、`faulted(vector)`）、父进程退出时子进程重挂 PID 1、PID 1 退出停机；进程创建/销毁与调度器对接。
 - [ ] `fork`（COW：`CR3` 只读共享 + 写缺页复制）、`exec`（新 ELF 替换地址空间、`CLOEXEC` 处理）、`exit`（关 FD、释放地址空间/页表/内核栈、唤醒 `wait`）、`wait`（阻塞回收，首参 `-1` 表示任一子进程）。
-- [ ] 用户态异常只杀当前进程并记录（`proc.fault` = 向量），内核态异常保持 `fatal`；合法 VMA 缺页（栈增长/COW/按需分页）修复后返回。
+- [ ] 用户态异常只杀当前进程并记录（`proc.fault` = 向量），内核态异常保持 `fatal`；合法 VMA 缺页（`MAP_PRIVATE` COW、`brk`/`mmap` 按需分页）修复后返回；用户栈固定 64 KiB + 4 KiB guard、不支持栈增长。
 - [ ] 自测：fork/exec/exit/wait 后物理页/内核栈/TCB 账目回零；退出状态编码往返；孤儿重挂；用户程序除零/空指针崩溃不影响父进程与内核。
 - 完成标准：多进程抢占并发运行，崩溃隔离成立（C-PROC-1/2）。
 
@@ -328,7 +332,7 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 #### 7f 管道与 shell
 - 目标：shell 可执行命令并连接进程。
 - [ ] `pipe()` 环形缓冲（`PIPE_CAPACITY`）、阻塞读写、写端全关后读端 EOF、读端全关后写 `EPIPE`。
-- [ ] `wait`/`kill(pid)` 简化终止语义（单参，目标不存在 `ESRCH`，退出状态按 `status::killed()`）；不提供 `getdents`（`open` 目录返回 `EINVAL`）；shell 支持内建命令、执行 `/BIN/*.ELF`、管道与前台进程终止。
+- [ ] `wait`/`kill(pid)` 简化终止语义（`wait` 的 `pid == -1` 任一子进程、`pid > 0` 直接子进程、`0`/`< -1` `EINVAL`；`kill` 单参、`pid <= 0` `EINVAL`、`kill(1)` `EPERM`、不存在 `ESRCH`、僵尸空操作、退出状态按 `status::killed()`）；不提供 `getdents`（`SYS_OPEN` 目录返回 `EISDIR`）；shell 支持内建命令、执行 `/BIN/*.ELF`、管道与前台进程终止。
 - [ ] 自测/链路：管道读写与进程回收、`sh.*` 报告键。
 - 完成标准：shell 执行命令、管道连接两个用户程序、崩溃进程被 shell 回收（C-IPC-1）。
 

@@ -307,19 +307,19 @@
 | A-1 | 已修复（`43d48c7`） | `errno` 新增 `ESRCH=3`/`E2BIG=7`/`ENOEXEC=8`/`ENOTTY=25`/`EFBIG=27`/`ESPIPE=29`/`EROFS=30`/`ENOTSUP=95`，`ALL` 列表与 `errno_name` 更新；路径规则→errno 映射写入 `errno` 模块文档；`C-IPC-1` 改为 `ESRCH`。 |
 | A-2 | 已修复（`43d48c7`、`d664097`） | `layout` 定义 `RAMFS_TOTAL_BYTES`=2 MiB、`RAMFS_MAX_FILE_BYTES`=512 KiB、`RAMFS_MAX_FILES`=64 并加编译期断言；syscall 补 `FSYNC`/`UNLINK`/`MKDIR`/`FSTAT`；`DESIGN` C-IO-1 写明上限与 `EFBIG`/`ENOSPC`。 |
 | A-3 | 已修复（选单参 `kill(pid)`） | 保持 `SYS_KILL(pid)` 单参（阶段 7 无信号机制），`DESIGN` C-IPC-1 与 `ROADMAP` 7f 改为 `kill(pid)`，退出状态 `status::killed()`，目标不存在 `-ESRCH`。未采纳评审推荐的 `(pid, sig)` 兼容位。 |
-| A-4 | 已修复（`43d48c7`），目录枚举明确不做 | 新增 syscall 19–25：`TIME_MS`/`DUP2`/`LSEEK`/`FSYNC`/`UNLINK`/`MKDIR`/`FSTAT`；时间查询用单调/墙钟时钟 id 的 `TIME_MS` 代替 `clock_gettime`。**不提供 `getdents`**：`DESIGN` C-IPC-1/§7、`ROADMAP` 7f 明确无目录枚举（`open` 目录返回 `EINVAL`）。 |
+| A-4 | 已修复（`43d48c7`，7.0.2 修正目录错误码），目录枚举明确不做 | 新增 syscall 19–25：`TIME_MS`/`DUP2`/`LSEEK`/`FSYNC`/`UNLINK`/`MKDIR`/`FSTAT`；时间查询用单调/墙钟时钟 id 的 `TIME_MS` 代替 `clock_gettime`。**不提供 `getdents`**：`DESIGN` C-IPC-1/§7、`ROADMAP` 7f 明确无目录枚举；`SYS_OPEN` 打开目录返回 `EISDIR`（7.0.2 由 `EINVAL` 改为使用已冻结的 `EISDIR`）。 |
 | A-5 | 已修复（`43d48c7`） | `types` 新增 `O_CLOEXEC = 1 << 11`，`C-PROC-1` 的 `CLOEXEC` 处理有对应位。 |
 | A-6 | 已修复（`43d48c7`） | `types` 定义 `MODE_FILE`=0o644/`MODE_DIR`=0o755/`MODE_CHARDEV`=0o600/`MODE_PIPE`=0o600，`Stat.mode` 按 `kind` 固定取值；新增 `SYS_FSTAT`。 |
 | A-7 | 已修复（`43d48c7`） | `types` 定义 `#[repr(C)] InputEvent { kind, code, value, min, max, source }`（24 B，align 4）与 `EV_*`/`BTN_*`/`REL_*`/`ABS_*`/`SRC_*`；`DESIGN` C-IO-1 规定 `/dev/input` 读返回整条 `InputEvent`。 |
-| A-8 | 已修复（`43d48c7`） | `layout` 新增 `AT_NULL`/`AT_PAGESZ`/`AT_ENTRY`/`AT_ABI_VERSION`/`MAX_ARG_BYTES`，模块文档写明初始栈布局（`argc`/`argv`/内核写 NULL/`envp` 单 NULL/auxv 四对）；`syscall` 写明 `argv` 为嵌套指针、`MAX_ARGS`、`MAX_ARG_BYTES` 超限 `-E2BIG`、内核写尾 NULL 并建栈；`DESIGN` C-SYS-1/C-USER-1 引用。 |
+| A-8 | 已修复（`43d48c7`，7.0.2 明确 `MAX_ARGS` 计数） | `layout` 新增 `AT_NULL`/`AT_PAGESZ`/`AT_ENTRY`/`AT_ABI_VERSION`/`MAX_ARG_BYTES`，模块文档写明初始栈布局（`argc`/`argv`/内核写 NULL/`envp` 单 NULL/auxv 四对）；`MAX_ARGS` 含内核写入的结尾 NULL 槽，故 `argc < MAX_ARGS`（`argc >= MAX_ARGS` → `-E2BIG`）；`syscall` 写明 `argv` 为嵌套指针、`MAX_ARG_BYTES` 超限 `-E2BIG`、内核写尾 NULL 并建栈；`DESIGN` C-SYS-1/C-USER-1 引用。 |
 | A-9 | 已修复（`43d48c7`） | `MAX_PATH` 统一为 1024，`snake-logic::path::MAX_PATH_LEN` 改为引用 `snake_user_abi::layout::MAX_PATH`（宿主测试 `max_path_matches_user_abi` 锁定）；`syscall` 写明路径为 `(ptr, path_len)` 不要求 NUL、`0 < path_len <= MAX_PATH`、绝对路径；路径规则→errno 映射写入 `errno` 文档。 |
 | A-10 | 已修复 | `DESIGN` C-USER-1 收紧为 `[USER_BASE, USER_BRK_LIMIT)`；`mkuser.validate_user_elf()` 按页区间检查不重叠（覆盖“两段共享一页绕过 W^X”），并拒绝 W+X 与触及栈 guard 的段；`DESIGN`/`ROADMAP` 7d 同步。 |
-| B-1 | 已修复（`43d48c7` + 文档） | 新增 `status` 模块（自定编码：低 8 位 `exited`、`0x100` `killed()`、`0x200 \| vector` `faulted(vector)`，含 `exit_code`/`is_exited`/`is_killed`/`is_faulted`/`fault_vector`），未采纳 POSIX `code<<8` 编码；`DESIGN` C-PROC-1/2 写明 `wait` 首参按 `i64`（`-1` 任一子进程）、孤儿重挂 PID 1、PID 1 退出停机。 |
+| B-1 | 已修复（`43d48c7` + 文档；7.0.2 补边界） | 新增 `status` 模块（自定编码：低 8 位 `exited`、`0x100` `killed()`、`0x200 \| vector` `faulted(vector)`，含 `exit_code`/`is_exited`/`is_killed`/`is_faulted`/`fault_vector`），未采纳 POSIX `code<<8` 编码；`DESIGN` C-PROC-1/2 写明 `wait` 首参按 `i64`（`-1` 任一子进程；`pid == 0` 或 `< -1` → `EINVAL`）、孤儿重挂 PID 1、PID 1 退出停机；`kill(pid)` 单参，`pid <= 0` → `EINVAL`、`kill(1)` → `EPERM`、僵尸空操作、`kill(self)` 允许（7.0.2）。 |
 | B-2 | 已修复（`43d48c7` + 文档） | `syscall` 文档规定 PID 为正数、单调递增、不复用；fd 为 `i32` 按符号扩展传入 `u64` 参数；`SYS_WAIT` 首参按 `i64` 解释。 |
-| B-3 | 已修复（文档） | `syscall` 文档写明读写允许短读短写、返回实际字节数，`len == 0` 返回 0；`DESIGN` C-SYS-1 同步。 |
-| B-4 | 已修复（`43d48c7` 文档） | `syscall` 的 `BRK`/`MMAP`/`MUNMAP` 注释写明边界与失败语义（`brk(0)` 查询、越界/低于初始 brk 返回当前 brk、`mmap` 仅匿名、`len==0` `EINVAL`、页对齐向上取整、`MAP_FIXED`/`munmap` 规则）；7c 实现按此执行。 |
+| B-3 | 已修复（文档；7.0.2 补管道规则） | `syscall` 文档写明读写允许短读短写、返回实际字节数，`len == 0` 返回 0；管道阻塞写在至少 1 字节可写时即返回已写字节数（允许短写，不等待整块），读在空且有写端时阻塞，无 `O_NONBLOCK`、阻塞调用不返回 `EAGAIN`；`DESIGN` C-SYS-1/C-IPC-1 同步。 |
+| B-4 | 已修复（`43d48c7` 文档；7.0.2 对齐本表） | `syscall` 的 `BRK`/`MMAP`/`MUNMAP` 注释写明边界与失败语义：`brk(0)` 仅查询；其余 `addr` 不在 `[initial_brk, USER_BRK_LIMIT]` 返回 `-EINVAL`；`-ENOMEM` 时 brk 保持原值；`mmap` 仅匿名且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一（否则 `EINVAL`），`len==0` `EINVAL`，页对齐向上取整，`MAP_FIXED`/`munmap` 规则；7c 实现按此执行。 |
 | B-5 | 已修复（文档） | `DESIGN` C-MEM-5 承诺“新映射用户页（BSS、`brk`、`mmap`、用户栈、COW 复制页）必须清零”，`C-USER-1` 补 BSS 清零，7a/7d 强制项加入清零 selftest。 |
-| B-6 | 已修复（文档） | `DESIGN` C-IO-1 写明 `/dev/console` 读返回原始输入字节（无行规程、无回显、无输入不阻塞），`/dev/input` 读整条 `InputEvent`（无事件阻塞），`/dev/null` 读 0 写丢弃，未知/非 TTY ioctl 返回 `ENOTTY`。 |
+| B-6 | 已修复（文档；7.0.2 统一为阻塞） | `DESIGN` C-IO-1 与 `syscall` 一致：`/dev/console` 读返回原始输入字节（无行规程、无回显），无输入时阻塞直到至少 1 字节可用后返回可用字节（短读，行编辑由 `sh` 处理）；`/dev/input` 读整条 `InputEvent`（无事件阻塞）；`/dev/null` 读 0 写丢弃；未知/非 TTY ioctl 返回 `ENOTTY`；无 `O_NONBLOCK`、不返回 `EAGAIN`。 |
 | B-7 | 已修复（文档） | `DESIGN` C-PROC-1 写明用户进程可被 timer tick 抢占，`SYS_YIELD` 仅主动让出，`SYS_SLEEP_MS` 以 tick 为精度。 |
 | B-8 | 已修复（`43d48c7` 文档） | `syscall` 与 `DESIGN` C-SYS-1 写明嵌套指针逐级 `copy_from_user` 校验、`argv` 总字节 `MAX_ARG_BYTES` 超限 `-E2BIG`。 |
 | B-9 | 已修复（文档） | `DESIGN` C-PROC-2 改用 `proc.fault` 报告键（异常向量）替代 `[proc]` 自由文本，C-PROC-1/2 报告键前缀沿用 `proc.*`。 |
@@ -328,11 +328,31 @@
 | C-3 | 已修复（`7e79b55`） | `scripts/check_fixtures.py` 解析 `src/user/user.ld` 的 `. = 0x...` 与 `ENTRY(_start)`，断言基址等于 `layout.rs::USER_BASE`。 |
 | C-4 | 已修复（`7e79b55`） | `tools/mkuser.py` 新增 `validate_user_elf()`（ELF64 LE/`ET_EXEC`/x86-64/头尺寸/程序头边界/入口在可执行段/`PT_LOAD` 对齐与同余/窗口内/非 W+X/页区间不重叠/不触及栈 guard），`stub_elf()` 与 `--build` 产物均校验。 |
 | C-5 | 不采纳（改由 `RUSTFLAGS` 方案解决） | 实测 cargo 会拼接父目录与子目录 `.cargo/config.toml` 的 rustflags，`src/user/.cargo/config.toml` 仍会继承内核 `-Tsrc/kernel/linker.ld`；把 `-T` 移入 `src/kernel/build.rs` 又因 clippy 包装下 build script 用宿主 GNU 工具链而失败（`link.exe not found`）。最终撤销 `src/kernel/build.rs` 与 `src/user/.cargo/config.toml`，`mkuser.py --build` 以 `RUSTFLAGS`（覆盖全部 config rustflags，含 `code-model=small`）注入用户链接布局；根 `.cargo/config.toml` 与 `DESIGN` §7 注明原因。 |
-| C-6 | 已修复（`43d48c7`） | `snake-user-abi` 新增 `USER_ABI_VERSION: u32 = 1`（宿主测试冻结），`layout` 新增 `AT_ABI_VERSION = 0x534E_0001` 并由 `lib.rs` 文档说明用于启动报告键与 auxv。 |
-| C-7 | 已修复（`43d48c7`） | `SYS_YIELD` 措辞统一为 process；`SYS_EXEC` 文档写明 `argv` 嵌套指针与尾 NULL 由内核写入；`SYS_IOCTL` 未知请求 `-ENOTTY`；`SYS_SLEEP_MS` 写明时钟 id/精度；`syscall` 模块文档写明调用约定（`DF=0`、返回 `IF=1`、`fs`/`gs` 保留零、保留号同样 `-ENOSYS` 计 `syscall.unknown`）；`DESIGN` C-SYS-1 的“7c 固定”改为“以 `snake-user-abi::syscall` 为准”。 |
+| C-6 | 已修复（`43d48c7`；7.0.2 澄清键/值） | `snake-user-abi` 新增 `USER_ABI_VERSION: u32 = 1`（宿主测试冻结），`layout` 新增 `AT_ABI_VERSION = 0x534E_0001` 并由 `lib.rs` 文档说明用于启动报告键与 auxv；7.0.2 明确 `AT_ABI_VERSION` 是 auxv **键**（`0x534E_0001`，OS 自定义 tag 空间），其配对**值**为 `USER_ABI_VERSION`（`1`）。 |
+| C-7 | 已修复（`43d48c7`；7.0.2 补小缺口） | `SYS_YIELD` 措辞统一为 process；`SYS_EXEC` 文档写明 `argv` 嵌套指针与尾 NULL 由内核写入；`SYS_IOCTL` 未知请求 `-ENOTTY`；`SYS_SLEEP_MS` 写明时钟 id/精度；`syscall` 模块文档写明调用约定（`DF=0`、返回 `IF=1`、`fs`/`gs` 保留零、保留号同样 `-ENOSYS` 计 `syscall.unknown`）；`DESIGN` C-SYS-1 的“7c 固定”改为“以 `snake-user-abi::syscall` 为准”；7.0.2 补 `SYS_DUP2` 清 `O_CLOEXEC`、`SYS_OPEN` 目录 `EISDIR`、`CLOCK_REALTIME` RTC 不可用返回 `-ENOSYS`。 |
 | C-8 | 已修复（文档） | `DESIGN` C-IO-1 写明只读策略只约束 FAT32 挂载点（`/`、`/BIN`），`/tmp` ramfs 与 `/dev` 所有构建可用；FAT32 8.3 大小写由 VFS 做 ASCII 大写归一。 |
 | D-1 | 已修复（`43d48c7`） | 新增字面值冻结测试：errno（含 `ALL`）、syscall 号（含 `SYSCALL_MAX`）、flags/kind、结构偏移（`offset_of!`，`Stat`/`TtySize`/`InputEvent`/`PipeFds`）、layout 常量（含栈字面量）、`status` 编码、`USER_ABI_VERSION`；`snake-user-abi` 宿主测试 11→20 项。 |
 | D-2 | 部分落地（7a 起） | `src/logic` 已引用 `snake_user_abi::layout::MAX_PATH`（A-9）；`snake-kernel` 依赖 `snake-user-abi` 与“内核不重复定义 `SYS_*`/errno 数字”的简单守卫按 `ROADMAP` 7a 落地（避免在 7a 前引入未使用的依赖）。 |
 | D-3 | 已修复 C-4 部分；clippy 范围维持声明 | 产物 ELF 校验已落地（C-4）；`src/user` 仍不在 clippy 范围（因 cargo 配置继承与 build.rs 问题，见 C-5），`DESIGN` §7 明确声明由 `mkuser.py --build` + `validate_user_elf()` 覆盖；7d 起再评估独立 clippy 调用。 |
 
 **结论**：评审的 P0 项（A-4、A-8、A-9、A-10、B-1、B-5）与全部 P1 项已在 7.0.1 修复或明确落地方案；未采纳/部分采纳的 3 项（A-3 单参 `kill`、C-2 README 仅改失真事实、C-5 改 `RUSTFLAGS` 方案）均记录理由。ABI 契约现可作为 7a–7f 的唯一依据。
+
+---
+
+## 7.0.2 去矛盾修订（2026-12-24）
+
+7.0.1 补齐过程中引入了 4 处互相矛盾的表述并留下若干语义小缺口；本轮只改 ABI 注释与 `DESIGN.md` §5.7 / `ROADMAP.md` 文字，**不改任何冻结数值、不改测试断言**。
+
+| # | 问题 | 结论与落点 |
+| --- | --- | --- |
+| 1 | `MAX_ARGS` 差一（`layout.rs` 注释说含尾 NULL 槽，多处按 `argc > MAX_ARGS` 判断） | 保留 `MAX_ARGS = 16` 为“含内核写入的结尾 NULL 槽”，统一为 `argc < MAX_ARGS`（`argc >= MAX_ARGS` → `-E2BIG`）；`layout.rs` 模块文档与常量注释、`syscall.rs::SYS_EXEC`、`DESIGN` C-SYS-1 同步。 |
+| 2 | `/dev/console` 读是否阻塞（`DESIGN` 写“无输入不阻塞”，`syscall.rs` 写“Blocking”） | 统一为**阻塞**：无输入时阻塞直到至少 1 字节可用，返回可用字节（短读）；原始字节、无行规程/无回显，行编辑由 `sh` 处理；阶段 7 无 `O_NONBLOCK`，阻塞调用不返回 `EAGAIN`；`DESIGN` C-IO-1/C-SYS-1、`syscall.rs::SYS_READ`、`errno.rs::EAGAIN` 注释同步。 |
+| 3 | 栈是否可增长（`C-PROC-2` 列“栈增长”为合法 VMA，`C-USER-1`/`layout.rs` 是固定 64 KiB + guard） | 删除“栈增长”：用户栈固定 `[USER_STACK_BASE, USER_STACK_TOP)` 64 KiB + 下方 4 KiB 不映射 guard，低于 `USER_STACK_BASE` 不属于合法 VMA；合法缺页仅 `MAP_PRIVATE` COW 与 `brk`/`mmap` 按需分页；`DESIGN` C-PROC-2、`ROADMAP` 7b 同步。 |
+| 4 | `SYS_BRK` 越界语义与本表 B-4 状态行不一致 | 以 `syscall.rs` 为准：`addr == 0` 仅查询；其余 `addr` 不在 `[initial_brk, USER_BRK_LIMIT]` 返回 `-EINVAL`；`-ENOMEM` 时 brk 保持原值；本表 B-4 行已改为一致表述。 |
+| 5 | ramfs 文件数超限 errno 不一致；`EISDIR` 已冻结但无人使用 | 统一为：单文件超 `RAMFS_MAX_FILE_BYTES` → `EFBIG`；总容量或条目数超 `RAMFS_MAX_FILES` → `ENOSPC`；`ENFILE` 标为保留（每进程 FD 表满用 `EMFILE`）；`SYS_OPEN` 打开目录改用已冻结的 `EISDIR`（`DESIGN` C-IO-1/C-IPC-1、`errno.rs` 模块文档、`syscall.rs::SYS_OPEN`、`ROADMAP` 7f 同步）。 |
+| 6 | `SYS_MMAP` 的 `MAP_PRIVATE`/`MAP_SHARED` 无行为语义 | 明确 `MAP_ANONYMOUS` 必需且 `MAP_PRIVATE`/`MAP_SHARED` **恰带其一**（都不带或都带 → `-EINVAL`）；`MAP_PRIVATE` 页在 `fork` 后 COW，`MAP_SHARED` 匿名页在父子间共享同一物理页、一侧 `munmap` 不影响另一侧；`syscall.rs::SYS_MMAP`、`types.rs` 注释、`DESIGN` C-PROC-1 同步。 |
+| 7 | `SYS_WAIT`/`SYS_KILL` 边界未定义；`kill(1)` 可绕过“PID 1 退出即停机” | `SYS_WAIT`：`pid == -1` 任一子进程，`pid > 0` 必须直接子进程（否则 `-ECHILD`，含非子进程的现存 PID），`pid == 0` 或 `pid < -1` → `-EINVAL`（无进程组）；`SYS_KILL`：`pid <= 0` → `-EINVAL`，`pid == 1` → `-EPERM`，不存在/已回收 → `-ESRCH`，僵尸为成功空操作，`kill(getpid())` 允许并终止调用者；`syscall.rs`、`DESIGN` C-IPC-1 同步。 |
+| 8 | `AT_ABI_VERSION` 的键/值歧义 | 明确 `AT_ABI_VERSION = 0x534E_0001` 是 auxv **键**（OS 自定义 tag 空间），配对**值**为 `USER_ABI_VERSION`（`1`）；`layout.rs` 常量注释、`DESIGN` C-USER-1 同步。 |
+| 9 | 管道阻塞写与短写、`dup2` 与 `O_CLOEXEC`、`CLOCK_REALTIME` 不可用 | 管道阻塞写在至少 1 字节可写时即写入 `1..=可用空间` 字节并返回该计数（允许短写，不等待整块），读空且有写端时阻塞；`SYS_DUP2` 新 FD 清 `O_CLOEXEC`（标志属于描述符，不属打开文件）；`CLOCK_REALTIME` 在 RTC 不可用时返回 `-ENOSYS`（不再与 1970 混淆）；`syscall.rs` 模块文档与 `SYS_PIPE`/`SYS_DUP2`/`SYS_TIME_MS`、`types.rs::CLOCK_REALTIME`、`DESIGN` C-SYS-1/C-IPC-1 同步。 |
+
+**说明**：`DESIGN.md` 升 v0.2.15；`snake-user-abi` 冻结测试未改（字面值、`ALL` 列表、结构偏移保持原样）。

@@ -31,8 +31,8 @@ pub const SEEK_END: u32 = 2;
 
 /// `SYS_TIME_MS` clock id: milliseconds since boot.
 pub const CLOCK_MONOTONIC: u32 = 0;
-/// `SYS_TIME_MS` clock id: milliseconds since the Unix epoch (0 if the RTC
-/// is unavailable).
+/// `SYS_TIME_MS` clock id: milliseconds since the Unix epoch (`SYS_TIME_MS`
+/// returns `-ENOSYS` for this clock when the RTC is unavailable).
 pub const CLOCK_REALTIME: u32 = 1;
 
 /// Page may be read.
@@ -42,9 +42,11 @@ pub const PROT_WRITE: u32 = 2;
 /// Page may be executed.
 pub const PROT_EXEC: u32 = 4;
 
-/// Mapping is private (copy-on-write on fork).
+/// Mapping is private (copy-on-write on fork); exactly one of `MAP_PRIVATE`
+/// and `MAP_SHARED` must be set for `SYS_MMAP`.
 pub const MAP_PRIVATE: u32 = 1;
-/// Mapping is shared between parent and child.
+/// Mapping is shared between parent and child (same physical pages after
+/// `SYS_FORK`; unmapping in one process leaves the other mapped).
 pub const MAP_SHARED: u32 = 2;
 /// Anonymous mapping (not backed by a file).
 pub const MAP_ANONYMOUS: u32 = 4;

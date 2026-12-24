@@ -43,9 +43,11 @@
 //! ```
 //!
 //! The argument strings and the argv array live higher on the same stack
-//! (the kernel copies them there before entering the image); `argc <= MAX_ARGS`
-//! and the total string bytes including NUL terminators must not exceed
-//! `MAX_ARG_BYTES` (otherwise `SYS_EXEC` returns `E2BIG`).
+//! (the kernel copies them there before entering the image). `MAX_ARGS`
+//! counts the trailing NULL slot the kernel writes, so the number of real
+//! arguments `argc` must satisfy `argc < MAX_ARGS` (`argc >= MAX_ARGS`
+//! returns `E2BIG`); the total string bytes including NUL terminators must
+//! not exceed `MAX_ARG_BYTES` (otherwise `SYS_EXEC` returns `E2BIG`).
 
 /// Architectural page size (global prerequisite G2).
 pub const PAGE_SIZE: u64 = 4096;
@@ -98,8 +100,10 @@ pub const AT_NULL: u64 = 0;
 pub const AT_PAGESZ: u64 = 6;
 /// Entry point of the program.
 pub const AT_ENTRY: u64 = 9;
-/// SnakeOS-specific: `USER_ABI_VERSION` of the kernel
-/// (`0x534E_0001`, "SN" + version tag space).
+/// SnakeOS-specific auxv key for the ABI version. The paired value is
+/// [`crate::USER_ABI_VERSION`] (currently `1`); `0x534E_0001` ("SN" + tag 1)
+/// is the key itself, chosen inside the OS-specific auxv tag space, not a
+/// standard `AT_*` type and not the version value.
 pub const AT_ABI_VERSION: u64 = 0x534E_0001;
 
 // ---------------------------------------------------------------------------
@@ -110,7 +114,10 @@ pub const AT_ABI_VERSION: u64 = 0x534E_0001;
 /// excludes any trailing NUL). Shared with `snake-logic::path::MAX_PATH_LEN`.
 pub const MAX_PATH: usize = 1024;
 
-/// Maximum `argv` entries (including the trailing NULL slot the kernel adds).
+/// Maximum `argv` entries **including** the trailing NULL slot the kernel
+/// adds. The `argc` passed to `SYS_EXEC` excludes that slot, so it must be
+/// `< MAX_ARGS`; `argc >= MAX_ARGS` returns `E2BIG`. The kernel therefore
+/// writes `argc + 1` pointer slots (`MAX_ARGS` at most).
 pub const MAX_ARGS: usize = 16;
 
 /// Maximum total bytes of `argv` strings including NUL terminators.
