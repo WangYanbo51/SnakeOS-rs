@@ -16,6 +16,18 @@
 
 生产镜像默认只读。回归开启 `selftest,disk-write`，会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
+## 从 FAT32 运行 Rust ELF
+
+运行 `.\scripts\check.ps1` 生成自测内核和示例程序后，执行
+
+```powershell
+python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console
+```
+
+脚本把指定文件写入临时 NVMe 盘的 `/BIN/HELLO.ELF`，退出后清理。加 `--bios --sata-disk` 可测试 BIOS 和 SATA。串口应输出 `[user] Hello from FAT32 on SnakeOS!` 和 `user.disk.status=0`。
+
+仅用于可信的 SnakeOS 静态 ELF，普通启动不会执行磁盘文件。修改[示例](src/user/smoke/src/disk.rs)后用 `python tools/mkuser.py --build` 重建用户程序即可。
+
 ## 验证与排错
 
 - `scripts/check.ps1` 先验证用户线程抢占，再运行故意触发非法指令的 ELF 和正常 Rust ELF。串口应出现 `Hello from Rust on SnakeOS!` 和 `[report] user.rust=ok`。运行 `python tools/mkuser.py --build` 可单独生成 `build/user/RUSTHEL.ELF` 与 `RUSTBAD.ELF`。

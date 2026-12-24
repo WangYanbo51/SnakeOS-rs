@@ -88,14 +88,13 @@ isr_common:
     jne 1f
     cmp qword ptr [rip + snake_runner_rsp], 0
     je 1f
-    cmp qword ptr [rsp + {vector}], 32
-    jae snake_user_trap
-    cmp qword ptr [rsp + {vector}], 14
-    je snake_user_trap
-    cmp qword ptr [rsp + {vector}], 6
-    je snake_user_trap
-    cmp qword ptr [rsp + {vector}], 13
-    je snake_user_trap
+    # NMI, double fault and machine check stay on the kernel fault path.
+    cmp qword ptr [rsp + {vector}], 2
+    je 1f
+    cmp qword ptr [rsp + {vector}], 8
+    je 1f
+    cmp qword ptr [rsp + {vector}], 18
+    jne snake_user_trap
 1:
     .endif
     mov rdi, rsp

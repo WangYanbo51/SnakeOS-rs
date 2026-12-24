@@ -12,7 +12,7 @@ Two responsibilities:
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
   ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``{RUSTHEL,RUSTBAD,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
+  ``{RUSTHEL,RUSTBAD,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
   segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
@@ -20,8 +20,8 @@ Two responsibilities:
   ``MAX_USER_IMAGE`` and page-rounded ``p_memsz`` sum within ``MAX_USER_VM_PAGES``,
   plus exactly one ``PT_NOTE`` SnakeOS ABI note
   (name ``"SnakeOS\\0"``, type ``ABI_NOTE_TYPE``, descriptor
-  ``USER_ABI_VERSION``). Stage 8 replaces the placeholder with these real
-  programs as the default disk contents.
+  ``USER_ABI_VERSION``). Use run-qemu.py --user-elf to supply a staged
+  program on a temporary disk without changing the default fixture.
 
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
@@ -63,6 +63,7 @@ STUB_CODE = b"\xEB\xFE"
 
 # (package, cargo output binary, staged /BIN name) for --build.
 USER_BINARIES = (
+    ("snake-smoke", "disk-hello", "DISK.ELF"),
     ("snake-smoke", "rust-hello", "RUSTHEL.ELF"),
     ("snake-smoke", "rust-fault", "RUSTBAD.ELF"),
     ("snake-init", "init", "INIT.ELF"),

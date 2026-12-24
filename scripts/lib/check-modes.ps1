@@ -202,6 +202,22 @@ function Get-CheckModes {
             RunArgs = @("--usb-iso", "--keys", "--timeout", $timeoutText, "--irq", "apic")
         }
     )
+    # Keep the existing persistent storage cases. Disk ELF runs use fresh
+    # volumes and exercise both firmware paths with the same external file.
+    $program = Join-Path $PSScriptRoot "..\..\build\user\DISK.ELF"
+    foreach ($storage in @($modes | Where-Object { $_.Nvme -or $_.Sata })) {
+        $mode = $storage.Clone()
+        $mode.DiskElf = $true
+        $mode.Name = if ($mode.Nvme) { "elf-nvme" } else { "elf-sata" }
+        if ($mode.Sata) {
+            $mode.Source = "BIOS"
+            $mode.Kind = "BIOS"
+            $mode.RunArgs += "--bios"
+        }
+        $mode.Label = "$($mode.Source) disk ELF from FAT32 ($($mode.Name))"
+        $mode.RunArgs += @("--user-elf", $program)
+        $modes += $mode
+    }
     return $modes
 }
 

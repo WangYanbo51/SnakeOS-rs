@@ -38,6 +38,8 @@ pub const POST_ACTION_NONE: u32 = 0;
 pub const POST_ACTION_POWEROFF: u32 = 1;
 /// [`BootConfig::post_action`] value: ACPI reset after init.
 pub const POST_ACTION_REBOOT: u32 = 2;
+/// Explicit QEMU request to run a trusted ELF from a disposable data disk.
+pub const POST_ACTION_USER_ELF: u32 = 3;
 
 /// [`BootConfig::ps2_mode`] value: initialise the 8042 PS/2 controller and
 /// route IRQ1/IRQ12 as usual.
@@ -157,7 +159,7 @@ pub struct BootConfig {
     /// One of [`IRQ_MODE_AUTO`] / [`IRQ_MODE_LEGACY`] / [`IRQ_MODE_APIC`].
     pub irq_mode: u32,
     /// One of [`POST_ACTION_NONE`] / [`POST_ACTION_POWEROFF`] /
-    /// [`POST_ACTION_REBOOT`].
+    /// [`POST_ACTION_REBOOT`] / [`POST_ACTION_USER_ELF`].
     pub post_action: u32,
     /// One of [`PS2_MODE_AUTO`] / [`PS2_MODE_NONE`].
     pub ps2_mode: u32,

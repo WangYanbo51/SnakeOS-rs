@@ -34,6 +34,7 @@ SECTIONS
      * Keep in sync with src/user-abi/src/layout.rs (ABI_NOTE_NAME /
      * ABI_NOTE_TYPE), lib.rs (USER_ABI_VERSION) and tools/mkuser.py
      * (checked by scripts/check_fixtures.py). */
+    . = ALIGN(4);
     .note.snakeos.abi : {
         LONG(8);                /* namesz */
         LONG(4);                /* descsz */
@@ -47,6 +48,7 @@ SECTIONS
 
     .data : {
         *(.data .data.*)
+        *(.got .got.*) /* Keep static GOT entries out of PT_NOTE. */
         *(.bss .bss.*)
         *(COMMON)
     } :data

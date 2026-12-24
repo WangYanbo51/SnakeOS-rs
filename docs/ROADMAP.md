@@ -34,10 +34,11 @@
   - [x] `ProcessTable::try_wait` 支持指定或任一子进程，写回失败保留僵尸，孤儿重挂 PID 1。`proc.table` 验证父进程跨页接收退出状态及失败重试。
   - [ ] 对接调度器、系统调用、阻塞唤醒和 PID 1 退出停机。
 - [ ] 8.4 ELF64。仅接受静态 ET_EXEC，校验 ABI note、段边界、配额、重叠和页合并后的 W^X，清零 BSS。
-  - [x] 内嵌 ELF 子集支持独立页对齐的装载段和单个版本 note。通用磁盘加载与额外 note 兼容待做。
+  - [x] 内嵌和 FAT32 自测程序共用加载器，支持独立页对齐的装载段和单个版本 note。额外 note 兼容待做。
 - [ ] 8.5 初始化用户栈。64 KiB 栈、4 KiB guard、入口 16 字节对齐，验证 argc、argv、envp 和 auxv。空参数栈已由 Rust 程序验证，非空参数待做。
 - [ ] 8.6 FD 表和 OpenFile。区分描述符标志与共享偏移、状态位。
 - [ ] 8.7 exec。先准备完整新映像再替换，成功后处理 CLOEXEC。磁盘加载 `/BIN/INIT.ELF`，失败保留旧进程。
+  - [x] 自测内核通过 `--user-elf` 从 FAT32 读取 `/BIN/HELLO.ELF`，启动 Ring 3 子进程并回收退出状态。覆盖 UEFI/NVMe 和 BIOS/SATA。
 - [ ] 8.8 fork 与内存调用。接入 brk、mmap、munmap，验证非固定地址选址与配额。独立页表根，私有数据页只读共享并按需复制，共享匿名页在首次物化前后均共享。用 `read` 写入未触碰页和 COW 页，验证只读页拒绝写入。
 - [ ] 8.9 kill、孤儿与 PID 1。验证等待中断、孤儿重挂和 init 退出停机策略。
 - [ ] 8.10 压测。循环 fork/exec/exit/wait，进程槽、物理页、TCB、FD 与内核栈回到基线。验证父进程回收崩溃子进程。

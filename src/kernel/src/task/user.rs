@@ -117,7 +117,7 @@ fn program() -> &'static [u8] {
 
 // Early ASCII stdout for trusted fixtures. Limit each transfer to a
 // single bounded kernel buffer until the FD and console layers arrive.
-fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64) -> i64 {
+fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64, disk: bool) -> i64 {
     if fd != 1 {
         return neg(EBADF);
     }
@@ -135,20 +135,30 @@ fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64) -> i64 {
             *b = b'?';
         }
     }
+    let text = core::str::from_utf8(&bytes[..n]).unwrap();
+    if disk {
+        // Do not interpret guest text as structured regression reports.
+        for line in text.lines() {
+            crate::kprintln!("[user] {}", line);
+        }
+        return n as i64;
+    }
     if &bytes[..n] == MESSAGE {
         OUTPUTS.fetch_add(1, SeqCst);
     }
     if &bytes[..n] == b"Hello from Rust on SnakeOS!\n" {
         RUST_OUTPUTS.fetch_add(1, SeqCst);
     }
-    crate::log::write_fmt(format_args!(
-        "{}",
-        core::str::from_utf8(&bytes[..n]).unwrap()
-    ));
+    crate::log::write_fmt(format_args!("{}", text));
     n as i64
 }
 
+type Prepared = (AddressSpace, Context);
+// One-shot handoff to the thread entry, whose signature takes no arguments.
+static DISK: IrqLock<Option<Prepared>> = IrqLock::new(None);
+
 enum Program {
+    Disk,
     Preempt(u64),
     Rust(&'static [u8]),
 }
@@ -160,15 +170,17 @@ fn worker(program_kind: Program) {
             space.install_fixture(program()).unwrap();
             (space, Context::new(USER_MMAP_BASE, USER_STACK_TOP))
         }
+        Program::Disk => DISK.lock().take().expect("prepared disk image"),
         Program::Rust(elf) => AddressSpace::from_elf(elf).unwrap(),
     };
     let pid = TABLE.lock().as_mut().unwrap().spawn(1, || Ok(())).unwrap();
     context.frame.rflags = 0x202;
     let kernel = cpu::read_cr3();
     let mut ticks = 0;
+    let mut remaining = 5 * interrupts::TICK_HZ;
     let was = cpu::irq_save();
     let status = loop {
-        // SAFETY: fixed program, IF disabled until IRET/SYSRET. All traps
+        // SAFETY: trusted test program, IF disabled until IRET/SYSRET. All traps
         // return on this thread's kernel stack before any scheduler call.
         unsafe {
             space.run_fixture(&mut context);
@@ -179,6 +191,12 @@ fn worker(program_kind: Program) {
             32..=63 => {
                 let Program::Preempt(bit) = program_kind else {
                     interrupts::irq_dispatch(&mut context.frame);
+                    if context.frame.vector == 32 {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break status::killed();
+                        }
+                    }
                     continue;
                 };
                 // Only count timer interrupts after GETPID has returned
@@ -219,7 +237,13 @@ fn worker(program_kind: Program) {
                         0
                     }
                     SYS_EXIT => break status::exited(f.rdi as i32),
-                    SYS_WRITE => write(&mut space, f.rdi as i32, f.rsi, f.rdx),
+                    SYS_WRITE => write(
+                        &mut space,
+                        f.rdi as i32,
+                        f.rsi,
+                        f.rdx,
+                        matches!(program_kind, Program::Disk),
+                    ),
                     _ => {
                         UNKNOWN.fetch_add(1, SeqCst);
                         neg(ENOSYS)
@@ -230,7 +254,7 @@ fn worker(program_kind: Program) {
                 }
                 f.rax = result as u64;
             }
-            vector @ (6 | 13) => break status::faulted(vector as u8),
+            vector @ 0..=31 => break status::faulted(vector as u8),
             other => panic!(
                 "unexpected user trap {} rip={:#x}",
                 other, context.frame.rip
@@ -291,4 +315,41 @@ pub fn selftest() -> Result<()> {
     crate::report!("user.preempt", "ok");
     crate::report!("user.syscall", "ok");
     Ok(())
+}
+
+/// # Safety
+/// Only run a trusted, explicitly selected QEMU test program. The early
+/// syscall gate and scheduler are single-CPU boot fixtures, not a sandbox.
+pub(crate) unsafe fn run_disk(bytes: &[u8]) -> Result<i32> {
+    let image = AddressSpace::from_elf(bytes).map_err(|e| {
+        if e == ENOMEM {
+            Error::exhausted("disk ELF mapping")
+        } else {
+            Error::invalid("unsupported disk ELF")
+        }
+    })?;
+    let table = ProcessTable::new(()).map_err(|_| Error::exhausted("disk process table"))?;
+    let before = thread::stats();
+    *TABLE.lock() = Some(table);
+    *DISK.lock() = Some(image);
+    let gate = SyscallGate::install();
+    let result = thread::spawn(|| worker(Program::Disk)).and_then(thread::join);
+    drop(gate);
+    let mut table = TABLE.lock().take().unwrap();
+    let pending = DISK.lock().take();
+    result?;
+    if pending.is_some()
+        || thread::stats().live != before.live
+        || thread::stats().stack_bytes_live != before.stack_bytes_live
+    {
+        return Err(Error::corrupt("disk worker did not release its stack"));
+    }
+    let mut status = None;
+    table
+        .try_wait(1, -1, |_, raw| {
+            status = Some(raw);
+            Ok(())
+        })
+        .map_err(|_| Error::missing("disk child"))?;
+    status.ok_or(Error::missing("disk exit status"))
 }

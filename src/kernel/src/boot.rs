@@ -326,6 +326,13 @@ impl BootContext {
         boot.init_devices_and_interrupts();
         boot.run_selftests();
         boot.start_storage();
+        #[cfg(feature = "selftest")]
+        if boot.boot.post_action == boot_abi::POST_ACTION_USER_ELF {
+            if let Err(e) = run_disk_elf() {
+                kprintln!("[user] disk ELF unavailable: {}", e);
+                report!("user.disk", "error");
+            }
+        }
         boot.enter_demo()
     }
 
@@ -485,4 +492,35 @@ impl BootContext {
 fn on_timer_tick() {
     let now = crate::task::time::advance_tick();
     thread::on_tick(now);
+}
+
+/// Only the explicit emulator action opts into running a trusted test disk.
+/// Finish all VFS operations before publishing the process or switching CR3.
+#[cfg(feature = "selftest")]
+fn run_disk_elf() -> error::Result<()> {
+    const PATH: &str = "/BIN/HELLO.ELF";
+    let stat = runtime::stat(PATH)?;
+    // Bound the whole file separately from the parser's PT_LOAD budget.
+    if stat.kind != vfs::FileKind::File
+        || stat.size == 0
+        || stat.size > snake_user_abi::layout::MAX_USER_IMAGE
+    {
+        return Err(error::Error::invalid("disk ELF file size or type"));
+    }
+    let mut bytes = Vec::new();
+    let size = stat.size as usize;
+    bytes
+        .try_reserve_exact(size + 1)
+        .map_err(|_| error::Error::exhausted("disk ELF buffer"))?;
+    bytes.resize(size + 1, 0);
+    if runtime::read_file(PATH, &mut bytes)? != size {
+        return Err(error::Error::corrupt("disk ELF size changed during read"));
+    }
+    bytes.truncate(size);
+    report!("user.disk.bytes", "{}", size);
+    // SAFETY: requested via the emulator's trusted test-image action.
+    let raw = unsafe { crate::task::user::run_disk(&bytes) }?;
+    report!("user.disk.status", "{}", raw);
+    report!("user.disk", "ok");
+    Ok(())
 }

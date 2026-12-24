@@ -79,7 +79,8 @@ param(
 #                     code + 512-byte stage 2 path), legacy PIC/PIT
 #  14. uefi-usb     : UEFI USB stick, hybrid ISO on xHCI usb-storage (GPT ESP +
 #                     512-byte BlockIO ISO-9660 path), APIC-only
-#  15. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  15. elf-nvme / elf-sata : external Rust ELF from disposable FAT32 disks
+#  16. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
@@ -93,7 +94,7 @@ param(
 #
 # Logs, screenshots and report.json copies are kept in build\baseline\.
 # Boot images are built once per run (reused when loader/kernel are unchanged)
-# and the 15 QEMU chains run in parallel (`-Parallel N`; default 0 = auto,
+# and the QEMU chains run in parallel (`-Parallel N`; default 0 = auto,
 # min(8, CPU count); 1 = one at a time). Each chain writes to its own
 # build\baseline\work\<mode>\ dir.
 # Timeout is not a tight fixed deadline: `-Timeout 0` (default) lets each

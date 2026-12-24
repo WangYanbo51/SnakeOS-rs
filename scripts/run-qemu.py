@@ -5,10 +5,11 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--stall-timeout SEC] [--no-capture] 
                    [--iso] [--usb-iso] [--hdd-iso] [--bios] [--keys] [--mouse]
                    [--interactive] [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
-                   [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]]
+                   [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]] [--user-elf PATH]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
 Storage disks (default images are 16 MiB; see tools/mkdisk.py):
+  --user-elf PATH     trusted SnakeOS ELF on a disposable NVMe or SATA disk
   --nvme              build/nvme.img, created as a GPT disk (one basic-data
                       partition named SNAKEOS) when missing/unformatted
   --nvme-disk PATH    custom raw image, created zero-filled only (never formatted)
@@ -54,11 +55,13 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import mkdisk  # noqa: E402
+import mkuser  # noqa: E402
 import mkfat  # noqa: E402
 import mkiso  # noqa: E402
 import ppm2png  # noqa: E402
@@ -311,6 +314,10 @@ def main():
              "check decoded input.mouse events and the cursor screen diff",
     )
     ap.add_argument(
+        "--user-elf", metavar="PATH",
+        help="run a trusted SnakeOS ELF from a temporary FAT32 disk (selftest kernel; NVMe by default or --sata-disk)",
+    )
+    ap.add_argument(
         "--nvme",
         action="store_true",
         help="attach a raw NVMe namespace (build/nvme.img, created as a 16 MiB GPT disk with a FAT32 data volume if missing/unformatted)",
@@ -352,6 +359,27 @@ def main():
         return
     RUN_DIR = os.path.abspath(args.run_dir) if args.run_dir else BUILD
     os.makedirs(RUN_DIR, exist_ok=True)
+    if args.user_elf:
+        if (args.action or args.nvme_disk or args.sata_disk not in (None, "@default")
+                or (args.nvme and args.sata_disk)):
+            ap.error("--user-elf needs one disposable disk and no ACPI action")
+        try:
+            with open(args.user_elf, "rb") as source:
+                program = source.read(mkuser.MAX_USER_IMAGE + 1)
+            if len(program) > mkuser.MAX_USER_IMAGE:
+                raise ValueError("user ELF exceeds the boot fixture file limit")
+            mkuser.validate_user_elf(program, args.user_elf)
+            # Keep the directory alive until QEMU has released the image.
+            program_dir = tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="elf-")
+            disk = os.path.join(program_dir.name, "program.img")
+            mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
+        if args.sata_disk:
+            args.sata_disk = disk
+        else:
+            args.nvme_disk = disk
+        print(f"[run] {args.user_elf} -> /BIN/HELLO.ELF ({len(program)} bytes)")
     if args.nvme_disk:
         args.nvme = True
     if sum(bool(x) for x in (args.iso, args.usb_iso, args.hdd_iso)) > 1:
@@ -422,8 +450,9 @@ def main():
     cmd += ["-cpu", cpu]
     if args.irq != "auto":
         cmd += ["-fw_cfg", f"name=opt/snakeos/mode,string={args.irq}"]
-    if args.action:
-        cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={args.action}"]
+    if args.action or args.user_elf:
+        action = "elf" if args.user_elf else args.action
+        cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={action}"]
     if args.no_ps2:
         cmd += ["-fw_cfg", "name=opt/snakeos/ps2,string=none"]
     if args.bios:
@@ -781,6 +810,15 @@ def main():
         else:
             print("[run] FAILED: kernel did not reach the demo loop")
         sys.exit(1)
+    if args.user_elf:
+        report = result["report"]
+        if (report.get("user.disk") != "ok"
+                or report.get("user.disk.bytes") != str(len(program))):
+            sys.exit("[run] disk ELF did not run; check the selftest kernel and ELF layout")
+        status = report.get("user.disk.status")
+        print(f"[run] disk ELF status={status}")
+        if status != "0":
+            sys.exit(1)
     if not keys_ok:
         print("[run] FAILED: keyboard events were not decoded by the kernel")
         sys.exit(1)

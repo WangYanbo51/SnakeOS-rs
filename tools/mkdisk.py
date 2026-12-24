@@ -192,11 +192,22 @@ def _partition_has_fat32(path: str, start: int) -> bool:
     return bytes_per_sector == SECTOR and fat32_sectors != 0
 
 
-def format_data_volume(path: str, start: int, count: int) -> int:
+def format_data_volume(path: str, start: int, count: int, *, bin_files=None) -> int:
     """Write the FAT32 test fixture into the partition [start, start+count)."""
-    vol, clusters = mkfat.build_fat32_volume_bytes(count, mkfat.FAT32_SPC, start)
+    vol, clusters = mkfat.build_fat32_volume_bytes(count, mkfat.FAT32_SPC, start, bin_files=bin_files)
     _write_at(path, start * SECTOR, vol)
     return clusters
+
+
+def create_program_disk(path: str, scheme: str, elf: bytes) -> None:
+    """Create a new, disposable FAT32 fixture. Never reuse an existing disk."""
+    partition = {"gpt": format_gpt, "mbr": format_mbr}[scheme]
+    # Allow room for the partition, FATs and fixtures even at the ELF limit.
+    size = DEFAULT_SIZE if len(elf) + 2 * 1024 * 1024 <= DEFAULT_SIZE else 2 * DEFAULT_SIZE
+    with open(path, "xb") as image:
+        image.truncate(size)
+    info = partition(path, size)
+    format_data_volume(path, info["start"], info["blocks"], bin_files={"HELLO.ELF": elf})
 
 
 def ensure_disk(path: str, scheme: str, size: int = DEFAULT_SIZE) -> str:

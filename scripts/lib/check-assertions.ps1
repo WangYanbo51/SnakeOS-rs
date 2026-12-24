@@ -20,7 +20,13 @@ function Add-ModeChecks {
     Add-Check $checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
     Add-Check $checks "boot ABI version 4" ((Rep $Rep "boot.abi") -eq "4")
     Add-Check $checks "boot irq_mode = $($Mode.IrqModeCode)" ((Rep $Rep "boot.irq_mode") -eq $Mode.IrqModeCode)
-    Add-Check $checks "boot post_action = 0 (no action requested)" ((Rep $Rep "boot.post_action") -eq "0")
+    if ($Mode.DiskElf) {
+        Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
+        Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+        Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
+    } else {
+        Add-Check $checks "boot: disk ELF not requested" ((Rep $Rep "boot.post_action") -eq "0" -and $null -eq (Rep $Rep "user.disk"))
+    }
     $ps2Code = "0"
     if ($Mode.NoPs2) { $ps2Code = "1" }
     Add-Check $checks "boot ps2_mode = $ps2Code" ((Rep $Rep "boot.ps2_mode") -eq $ps2Code)
