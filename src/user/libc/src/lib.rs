@@ -3,7 +3,7 @@
 //!
 //! Re-exports the shared ABI crate `snake-user-abi` so user programs and the
 //! kernel agree on syscall numbers, errno values, address-space layout and
-//! struct layouts. Stage 7d adds the `SYSCALL` wrappers on top of this crate.
+//! struct layouts. Stage 7.8 adds the `SYSCALL` wrappers on top of this crate.
 #![no_std]
 
 pub use snake_user_abi as abi;
@@ -38,5 +38,31 @@ macro_rules! entry {
             "jmp 2b",
             func = sym $entry,
         );
+    };
+}
+
+/// Stand-in for a user program until it can make syscalls. Keep the panic
+/// handler in the binary so real programs can choose their own policy.
+#[macro_export]
+macro_rules! placeholder {
+    () => {
+        const _: () = assert!($crate::layout::USER_BASE == 0x40_0000);
+
+        #[panic_handler]
+        fn panic(_: &core::panic::PanicInfo) -> ! {
+            park()
+        }
+
+        $crate::entry!(rust_main);
+
+        extern "C" fn rust_main(_initial_stack: *const u8) -> ! {
+            park()
+        }
+
+        fn park() -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
     };
 }

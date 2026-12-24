@@ -615,26 +615,35 @@ impl PhysAllocator {
     /// when deterministic zeroed memory is required). Prefers low regions and
     /// uses a rotating hint for single-page requests.
     pub fn allocate(&mut self, pages: usize) -> Option<u64> {
-        if pages == 0 {
-            return None;
-        }
-        for ri in 0..self.count {
-            let region = &mut self.regions[ri];
-            if pages > region.free_pages {
-                continue;
-            }
-            let idx = if pages == 1 {
+        self.allocate_with(pages, |region| {
+            if pages == 1 {
                 scan_single_rotating(region)
             } else {
                 scan_range(region, 0, region.total_pages, pages)
-            };
-            if let Some(idx) = idx {
+            }
+        })
+    }
+
+    // Each policy only finds a free run. Commit the bitmap, rotating hint
+    // and both free-page counters together, exactly once per allocation.
+    fn allocate_with(
+        &mut self,
+        pages: usize,
+        find: impl Fn(&Region) -> Option<usize>,
+    ) -> Option<u64> {
+        if pages == 0 {
+            return None;
+        }
+        for region in &mut self.regions[..self.count] {
+            if pages > region.free_pages {
+                continue;
+            }
+            if let Some(idx) = find(region) {
                 mark_bits(region, idx, pages, true);
                 region.free_pages -= pages;
                 region.next_word = (idx + pages) >> 6;
-                let addr = region.start + (idx as u64) * PAGE_SIZE;
                 self.free_pages -= pages;
-                return Some(addr);
+                return Some(region.start + idx as u64 * PAGE_SIZE);
             }
         }
         None
@@ -655,61 +664,20 @@ impl PhysAllocator {
 
     /// Allocate `pages` contiguous pages whose end stays below `max_end`.
     pub fn allocate_below(&mut self, pages: usize, max_end: u64) -> Option<u64> {
-        if pages == 0 {
-            return None;
-        }
-        for ri in 0..self.count {
-            let region = &mut self.regions[ri];
-            if pages > region.free_pages || region.start >= max_end {
-                continue;
-            }
-            let limit = max_end.min(region.end);
-            if limit <= region.start {
-                continue;
-            }
-            let hi = ((limit - region.start) / PAGE_SIZE) as usize;
-            if let Some(idx) = scan_range(region, 0, hi, pages) {
-                mark_bits(region, idx, pages, true);
-                region.free_pages -= pages;
-                region.next_word = (idx + pages) >> 6;
-                let addr = region.start + (idx as u64) * PAGE_SIZE;
-                self.free_pages -= pages;
-                return Some(addr);
-            }
-        }
-        None
+        self.allocate_with(pages, |region| {
+            let hi = region.end.min(max_end).saturating_sub(region.start) / PAGE_SIZE;
+            scan_range(region, 0, hi as usize, pages)
+        })
     }
 
     /// Allocate `pages` contiguous pages whose start is at or above
     /// `min_start`.
     #[cfg(feature = "selftest")]
     pub fn allocate_above(&mut self, pages: usize, min_start: u64) -> Option<u64> {
-        if pages == 0 {
-            return None;
-        }
-        for ri in 0..self.count {
-            let region = &mut self.regions[ri];
-            if pages > region.free_pages || region.end <= min_start {
-                continue;
-            }
-            let lo = if min_start <= region.start {
-                0
-            } else {
-                (min_start - region.start).div_ceil(PAGE_SIZE) as usize
-            };
-            if lo >= region.total_pages {
-                continue;
-            }
-            if let Some(idx) = scan_range(region, lo, region.total_pages, pages) {
-                mark_bits(region, idx, pages, true);
-                region.free_pages -= pages;
-                region.next_word = (idx + pages) >> 6;
-                let addr = region.start + (idx as u64) * PAGE_SIZE;
-                self.free_pages -= pages;
-                return Some(addr);
-            }
-        }
-        None
+        self.allocate_with(pages, |region| {
+            let lo = min_start.saturating_sub(region.start).div_ceil(PAGE_SIZE);
+            scan_range(region, lo as usize, region.total_pages, pages)
+        })
     }
 
     /// Allocate `pages` contiguous pages whose start address is aligned to
@@ -732,16 +700,8 @@ impl PhysAllocator {
             return None;
         }
         let align_pages = (align / PAGE_SIZE) as usize;
-        for ri in 0..self.count {
-            let region = &mut self.regions[ri];
-            if pages > region.free_pages || region.start >= max_end {
-                continue;
-            }
-            let limit = max_end.min(region.end);
-            if limit <= region.start {
-                continue;
-            }
-            let hi = ((limit - region.start) / PAGE_SIZE) as usize;
+        self.allocate_with(pages, |region| {
+            let hi = (region.end.min(max_end).saturating_sub(region.start) / PAGE_SIZE) as usize;
             let mut i = 0usize;
             while i + pages <= hi {
                 let addr = region.start + (i as u64) * PAGE_SIZE;
@@ -752,17 +712,12 @@ impl PhysAllocator {
                     continue;
                 }
                 if !is_used(region, i) && scan_range(region, i, hi, pages) == Some(i) {
-                    mark_bits(region, i, pages, true);
-                    region.free_pages -= pages;
-                    region.next_word = (i + pages) >> 6;
-                    let out = region.start + (i as u64) * PAGE_SIZE;
-                    self.free_pages -= pages;
-                    return Some(out);
+                    return Some(i);
                 }
-                i += align_pages.max(1);
+                i += align_pages;
             }
-        }
-        None
+            None
+        })
     }
 
     /// Free `pages` contiguous pages starting at `addr`. Returns `false` for

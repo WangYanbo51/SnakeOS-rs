@@ -662,42 +662,38 @@ impl AhciCtrl {
 }
 
 impl AhciCtrl {
-    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+    fn read_blocks(&mut self, mut lba: u64, buf: &mut [u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
-        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let remain = ((buf.len() - done) / self.lba_size) as u64;
-            let n = core::cmp::min(remain, chunk_blocks) as u32;
-            let bytes = (n as usize) * self.lba_size;
-            let cur_lba = lba + (done / self.lba_size) as u64;
-            self.issue(ATA_CMD_READ_DMA_EXT, 0x40, cur_lba, n as u16, false, bytes)?;
-            let src = self.io_data.virt_ptr();
-            for (i, b) in buf[done..done + bytes].iter_mut().enumerate() {
-                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
-                *b = unsafe { core::ptr::read_volatile(src.add(i)) };
-            }
-            done += bytes;
+        for chunk in buf.chunks_mut(BOUNCE_BYTES) {
+            let blocks = chunk.len() / self.lba_size;
+            self.issue(
+                ATA_CMD_READ_DMA_EXT,
+                0x40,
+                lba,
+                blocks as u16,
+                false,
+                chunk.len(),
+            )?;
+            self.io_data.copy_to(chunk);
+            lba += blocks as u64;
         }
         Ok(())
     }
 
-    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+    fn write_blocks(&mut self, mut lba: u64, buf: &[u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
-        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let remain = ((buf.len() - done) / self.lba_size) as u64;
-            let n = core::cmp::min(remain, chunk_blocks) as u32;
-            let bytes = (n as usize) * self.lba_size;
-            let cur_lba = lba + (done / self.lba_size) as u64;
-            let dst = self.io_data.virt_ptr();
-            for i in 0..bytes {
-                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
-                unsafe { core::ptr::write_volatile(dst.add(i), buf[done + i]) };
-            }
-            self.issue(ATA_CMD_WRITE_DMA_EXT, 0x40, cur_lba, n as u16, true, bytes)?;
-            done += bytes;
+        for chunk in buf.chunks(BOUNCE_BYTES) {
+            let blocks = chunk.len() / self.lba_size;
+            self.io_data.copy_from(chunk);
+            self.issue(
+                ATA_CMD_WRITE_DMA_EXT,
+                0x40,
+                lba,
+                blocks as u16,
+                true,
+                chunk.len(),
+            )?;
+            lba += blocks as u64;
         }
         Ok(())
     }

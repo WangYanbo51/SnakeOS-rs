@@ -95,8 +95,27 @@ impl DmaBuffer {
         self.region.virt()
     }
 
+    /// Copy after device completion, while the CPU owns the buffer.
+    pub fn copy_to(&self, dst: &mut [u8]) {
+        assert!(dst.len() <= self.len());
+        let src = self.virt_ptr();
+        for (i, b) in dst.iter_mut().enumerate() {
+            // SAFETY: the checked prefix is inside this direct-mapped buffer.
+            *b = unsafe { core::ptr::read_volatile(src.add(i)) };
+        }
+    }
+
+    /// Stage a write before handing the buffer to the device.
+    pub fn copy_from(&mut self, src: &[u8]) {
+        assert!(src.len() <= self.len());
+        let dst = self.virt_ptr();
+        for (i, &b) in src.iter().enumerate() {
+            // SAFETY: the checked prefix is inside this direct-mapped buffer.
+            unsafe { core::ptr::write_volatile(dst.add(i), b) };
+        }
+    }
+
     /// Usable size in bytes (whole pages).
-    #[cfg(feature = "selftest")]
     pub fn len(&self) -> usize {
         self.region.bytes()
     }
@@ -233,7 +252,13 @@ pub fn selftest() -> Result<()> {
 
     // ---- DmaBuffer: 1, 4 and 16 contiguous pages below 4 GiB -------------
     for pages in [1usize, 4, 16] {
-        let buf = DmaBuffer::alloc(pages)?;
+        let mut buf = DmaBuffer::alloc(pages)?;
+        let mut sample = [0; 3];
+        buf.copy_from(&[1, 2, 3]);
+        buf.copy_to(&mut sample);
+        if sample != [1, 2, 3] {
+            return Err(Error::corrupt("dma: prefix copy mismatch"));
+        }
         if buf.pages() != pages {
             return Err(Error::corrupt("dma: buffer page count mismatch"));
         }

@@ -738,72 +738,52 @@ impl NvmeCtrl {
 }
 
 impl NvmeCtrl {
-    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+    fn transfer(&mut self, opcode: u8, lba: u64, blocks: u32) -> Result<()> {
+        let cid = self.next_cid();
+        let sqe = make_sqe(
+            opcode,
+            cid,
+            self.nsid,
+            self.io_data.phys(),
+            0,
+            lba as u32,
+            (lba >> 32) as u32,
+            blocks - 1,
+        );
+        self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
+            let op = if opcode == IO_OP_READ {
+                "read"
+            } else {
+                "write"
+            };
+            e.context(core::format_args!(
+                "nvme {} lba {} blocks {}",
+                op,
+                lba,
+                blocks
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn read_blocks(&mut self, mut lba: u64, buf: &mut [u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
-        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let remain = ((buf.len() - done) / self.lba_size) as u64;
-            let n = core::cmp::min(remain, chunk_blocks) as u32;
-            let bytes = (n as usize) * self.lba_size;
-            let cur_lba = lba + (done / self.lba_size) as u64;
-            let cid = self.next_cid();
-            let sqe = make_sqe(
-                IO_OP_READ,
-                cid,
-                self.nsid,
-                self.io_data.phys(),
-                0,
-                cur_lba as u32,
-                (cur_lba >> 32) as u32,
-                n - 1,
-            );
-            self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
-                e.context(core::format_args!("nvme read lba {} blocks {}", cur_lba, n))
-            })?;
-            let src = self.io_data.virt_ptr();
-            for (i, b) in buf[done..done + bytes].iter_mut().enumerate() {
-                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
-                *b = unsafe { core::ptr::read_volatile(src.add(i)) };
-            }
-            done += bytes;
+        for chunk in buf.chunks_mut(BOUNCE_BYTES) {
+            let blocks = chunk.len() / self.lba_size;
+            self.transfer(IO_OP_READ, lba, blocks as u32)?;
+            self.io_data.copy_to(chunk);
+            lba += blocks as u64;
         }
         Ok(())
     }
 
-    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+    fn write_blocks(&mut self, mut lba: u64, buf: &[u8]) -> Result<()> {
         block::validate_range(self.lba_size, self.num_blocks, lba, buf.len())?;
-        let chunk_blocks = (BOUNCE_BYTES / self.lba_size) as u64;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let remain = ((buf.len() - done) / self.lba_size) as u64;
-            let n = core::cmp::min(remain, chunk_blocks) as u32;
-            let bytes = (n as usize) * self.lba_size;
-            let cur_lba = lba + (done / self.lba_size) as u64;
-            let dst = self.io_data.virt_ptr();
-            for i in 0..bytes {
-                // SAFETY: `io_data` is one page; `bytes <= BOUNCE_BYTES`.
-                unsafe { core::ptr::write_volatile(dst.add(i), buf[done + i]) };
-            }
-            let cid = self.next_cid();
-            let sqe = make_sqe(
-                IO_OP_WRITE,
-                cid,
-                self.nsid,
-                self.io_data.phys(),
-                0,
-                cur_lba as u32,
-                (cur_lba >> 32) as u32,
-                n - 1,
-            );
-            self.io_cmd(sqe, CMD_TIMEOUT_US).map_err(|e| {
-                e.context(core::format_args!(
-                    "nvme write lba {} blocks {}",
-                    cur_lba,
-                    n
-                ))
-            })?;
-            done += bytes;
+        for chunk in buf.chunks(BOUNCE_BYTES) {
+            let blocks = chunk.len() / self.lba_size;
+            self.io_data.copy_from(chunk);
+            self.transfer(IO_OP_WRITE, lba, blocks as u32)?;
+            lba += blocks as u64;
         }
         Ok(())
     }
