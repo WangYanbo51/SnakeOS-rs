@@ -49,9 +49,13 @@ struct IstStack([u8; 8192]);
 
 static IST1_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
 
-// Separate from IST1 so ordinary CPL changes never reuse the #PF stack.
+/// Caller keeps interrupts off and the owning kernel stack live until
+/// the user trap has returned. #PF and #DF continue to use IST1.
 #[cfg(feature = "selftest")]
-static RING0_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
+pub(super) unsafe fn set_rsp0(top: u64) {
+    let mut tss = TSS.lock();
+    ptr::write_unaligned(tss.as_mut_ptr().add(4).cast::<u64>(), top);
+}
 
 pub(super) unsafe fn init_tss() {
     let mut tss = TSS.lock();
@@ -62,12 +66,6 @@ pub(super) unsafe fn init_tss() {
         (ist.0.as_mut_ptr() as u64 + 8192) & !0xF
     };
     ptr::write_unaligned(tss.add(TSS_IST1_OFFSET).cast::<u64>(), ist1_top);
-    #[cfg(feature = "selftest")]
-    {
-        let mut stack = RING0_STACK.lock();
-        let top = stack.0.as_mut_ptr().add(stack.0.len()) as u64;
-        ptr::write_unaligned(tss.add(4).cast::<u64>(), top);
-    }
     // Point the I/O permission bitmap past the TSS end: no bitmap present.
     ptr::write_unaligned(tss.add(TSS_IOMAP_OFFSET).cast::<u16>(), TSS_SIZE as u16);
 }

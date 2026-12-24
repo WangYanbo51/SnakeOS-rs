@@ -414,6 +414,7 @@ impl BootContext {
         selftest!(interrupts::selftest());
         selftest!(thread::selftest());
         selftest!(thread::selftest_preempt());
+        selftest!(crate::task::user::selftest());
         selftest!(thread::selftest_stack_and_detach());
         selftest!(thread::selftest_churn_and_stress());
         selftest!(sync::selftest());

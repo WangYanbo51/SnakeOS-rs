@@ -63,6 +63,7 @@ global_asm!(
     ISR_ERR   30
     ISR_NOERR 31
 
+    .global isr_common
 isr_common:
     fxsave [rip + isr_fx_area]
     push rax
@@ -82,11 +83,13 @@ isr_common:
     push r15
     cld
     .if {ring3_probe}
-    # Only synchronous probe exceptions from CPL3 can unwind to the runner.
+    # User IRQs are dispatched after recovering the kernel root and stack.
     cmp word ptr [rsp + {cs}], 0x23
     jne 1f
     cmp qword ptr [rip + snake_runner_rsp], 0
     je 1f
+    cmp qword ptr [rsp + {vector}], 32
+    jae snake_user_trap
     cmp qword ptr [rsp + {vector}], 14
     je snake_user_trap
     cmp qword ptr [rsp + {vector}], 6
@@ -201,6 +204,11 @@ global_asm!(
     IRQ 63
 
 irq_common:
+    .if {ring3_probe}
+    # vector, error, RIP, CS. Avoid overwriting the thread's kernel FX area.
+    cmp word ptr [rsp + 24], 0x23
+    je isr_common
+    .endif
     push rax
     mov rax, [rip + CURRENT_FX_PTR]
     fxsave [rax]
@@ -244,7 +252,8 @@ irq_common:
     pop rax
     add rsp, 16
     iretq
-    "#
+    "#,
+    ring3_probe = const cfg!(feature="selftest") as usize,
 );
 extern "C" {
     fn isr0();

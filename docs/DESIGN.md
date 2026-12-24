@@ -222,16 +222,16 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + `snake-logic` 宿主单测 + report | 部分强制 |
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
-| C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` | 部分强制 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `snake_logic::process` 单测 + `proc.table` | 部分强制 |
+| C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` + `user.preempt` | 部分强制 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `snake_logic::process` 单测 + `proc.table` + `user.preempt` | 部分强制 |
 | C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。调度与 `proc.fault` 报告待接入 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
-| C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7.8 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 |
+| C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`，仅测试构建启用入口 | 部分强制 |
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7.8/9 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
-| C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，7.8 验证分发与计数 | 部分强制 |
+| C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `check_fixtures.py`、`validate_user_elf`，8.4–8.7 验证加载器 | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
 | C-IO-1.2 | FD 表与文件/设备调用 | 阶段 9 分发器/设备 selftest + 用户态链路 + `docs/abi/` 守卫 | 未强制 |

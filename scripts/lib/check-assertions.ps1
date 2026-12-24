@@ -36,6 +36,9 @@ function Add-ModeChecks {
     Add-Check $checks "vmem: checked user copies" ((Rep $Rep "vmem.user_copy") -eq "ok")
     Add-Check $checks "process: exit and reap" ((Rep $Rep "proc.table") -eq "ok")
     Add-Check $checks "user: ring 3 faults and retry" ((Rep $Rep "user.ring3") -eq "ok")
+    Add-Check $checks "user: timer preemption" ((Rep $Rep "user.preempt") -eq "ok")
+    Add-Check $checks "user: syscall and sysret" ((Rep $Rep "user.syscall") -eq "ok" -and (Rep $Rep "syscall.unknown") -eq "6")
+    Add-Check $checks "user: two complete stdout writes" ((Rep $Rep "user.stdout") -eq "2")
     Add-Check $checks "paging: 2MiB split/merge round trip" ((Rep $Rep "paging.splitmerge") -eq "ok")
     Add-Check $checks "mem: allocator self-test + DMA region ok" `
         ((Rep $Rep "mem.selftest") -eq "ok" -and (Rep $Rep "mem.dma") -eq "ok")

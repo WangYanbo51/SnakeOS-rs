@@ -1,7 +1,45 @@
-//! Single-CPU, interrupts-off runner for trusted Ring 3 boot fixtures.
+//! Single-CPU runner for trusted Ring 3 fixtures. User IRQs suspend the
+//! fixture and return to the kernel before invoking the scheduler.
 //! The exception stub saves the register prefix on IST1 (#PF) or RSP0
 //! (#UD/#GP). Switch back to the original stack before calling any Rust.
-use super::{interrupts_enabled, read_cr3, switch_cr3, ExceptionFrame};
+use super::{gdt, interrupts_enabled, rdmsr, read_cr3, switch_cr3, wrmsr, ExceptionFrame};
+use snake_user_abi::layout::{USER_BASE, USER_LIMIT};
+
+pub const SYSCALL_TRAP: u64 = 0x100;
+
+const EFER: u32 = 0xc0000080;
+const STAR: u32 = 0xc0000081;
+const LSTAR: u32 = 0xc0000082;
+const FMASK: u32 = 0xc0000084;
+
+/// Save the previous MSRs for the duration of the single-CPU test.
+pub struct SyscallGate([u64; 4]);
+
+impl SyscallGate {
+    /// # Safety
+    /// Only trusted fixtures may enter CPL3 while this gate is installed.
+    pub unsafe fn install() -> Self {
+        let saved = Self([rdmsr(EFER), rdmsr(STAR), rdmsr(LSTAR), rdmsr(FMASK)]);
+        wrmsr(STAR, (0x10 << 48) | (0x08 << 32));
+        wrmsr(LSTAR, snake_syscall_entry as *const () as u64);
+        // Mask TF, IF, DF, IOPL, NT and AC before touching the kernel stack.
+        wrmsr(FMASK, 0x47700);
+        wrmsr(EFER, saved.0[0] | 1);
+        saved
+    }
+}
+
+impl Drop for SyscallGate {
+    fn drop(&mut self) {
+        // SAFETY: all user threads have been joined before restoring the gate.
+        unsafe {
+            wrmsr(EFER, self.0[0]);
+            wrmsr(STAR, self.0[1]);
+            wrmsr(LSTAR, self.0[2]);
+            wrmsr(FMASK, self.0[3]);
+        }
+    }
+}
 use core::mem::{offset_of, size_of};
 
 #[repr(C, align(16))]
@@ -34,21 +72,47 @@ impl Context {
         }
     }
 
+    /// SYSRET with an invalid RCX can fault at CPL0. Only return to the
+    /// low user window. Preserve arithmetic flags, clear DF and force IF.
+    pub fn prepare_sysret(&mut self) -> bool {
+        if self.frame.vector != SYSCALL_TRAP
+            || !(USER_BASE..USER_LIMIT).contains(&self.frame.rip)
+            || !(USER_BASE..USER_LIMIT).contains(&self.rsp)
+            || (self.frame.cs, self.ss) != (0x23, 0x1b)
+        {
+            return false;
+        }
+        self.frame.rflags = (self.frame.rflags & 0x8d5) | 0x202;
+        true
+    }
+
     /// # Safety
     /// The root must map the kernel high half and only trusted test code
-    /// may run. No IRQ scheduling, nested entry or external user contexts.
+    /// may run. No nested entry. Dispatch IRQs only after returning.
     pub unsafe fn run(&mut self, root: u64) {
         assert!(!interrupts_enabled());
         assert_eq!((self.frame.cs, self.ss), (0x23, 0x1b));
-        assert_eq!(self.frame.rflags & 0x3200, 0);
+        assert_eq!(self.frame.rflags & 0x3000, 0);
+        if self.frame.vector == SYSCALL_TRAP {
+            // Only a sanitized frame may take the fast return path.
+            assert_eq!(self.frame.rflags & !0x8d5, 0x202);
+            assert!((USER_BASE..USER_LIMIT).contains(&self.frame.rip));
+            assert!((USER_BASE..USER_LIMIT).contains(&self.rsp));
+        }
+        // Reserve space in this thread's own kernel stack for the CPU frame
+        // and register pushes. The trap stub switches stacks before Rust.
+        let mut landing = [0u128; 32];
+        gdt::set_rsp0(landing.as_mut_ptr().add(landing.len()) as u64);
         let kernel = read_cr3();
         switch_cr3(root);
         snake_user_enter(self);
         switch_cr3(kernel);
+        gdt::set_rsp0(0);
     }
 }
 
 extern "C" {
+    fn snake_syscall_entry();
     fn snake_user_enter(context: *mut Context);
 }
 
@@ -58,7 +122,23 @@ core::arch::global_asm!(r#"
     .global snake_runner_rsp
 snake_runner_rsp:
     .quad 0
+snake_user_rsp:
+    .quad 0
     .section .text
+    .global snake_syscall_entry
+snake_syscall_entry:
+    # SYSCALL does not switch stacks. FMASK cleared IF before entry.
+    mov [rip + snake_user_rsp], rsp
+    mov rsp, [rip + snake_runner_rsp]
+    push 0x1b
+    push qword ptr [rip + snake_user_rsp]
+    push r11
+    push 0x23
+    push rcx
+    push 0
+    push {syscall}
+    jmp isr_common
+
     .global snake_user_enter
 snake_user_enter:
     push rbp
@@ -98,6 +178,13 @@ snake_user_enter:
     pop rdx
     pop rcx
     pop rax
+    cmp qword ptr [rsp], {syscall}
+    jne 2f
+    mov rcx, [rsp + 16]
+    mov r11, [rsp + 32]
+    mov rsp, [rsp + 40]
+    sysretq
+2:
     add rsp, 16
     iretq
 
@@ -127,4 +214,4 @@ snake_user_trap:
     pop rbx
     pop rbp
     ret
-"#,fx=const offset_of!(Context,fx),words=const offset_of!(Context,fx)/8,cr2=const offset_of!(Context,cr2));
+"#,syscall=const SYSCALL_TRAP,fx=const offset_of!(Context,fx),words=const offset_of!(Context,fx)/8,cr2=const offset_of!(Context,cr2));
