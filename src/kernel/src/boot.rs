@@ -294,6 +294,7 @@ impl BootContext {
         // Hand the physical allocator over to the kernel heap.
         heap::init(phys);
         selftest!(heap::selftest());
+        selftest!(crate::mm::address_space::selftest());
 
         // Kernel threads: register the boot thread as tid 1 and create the idle
         // thread (tid 2) with a vmem-mapped stack (guard page below it).

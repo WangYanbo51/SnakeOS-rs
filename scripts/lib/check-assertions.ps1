@@ -32,6 +32,7 @@ function Add-ModeChecks {
     Add-Check $checks "paging: protection self-test 5/5 faults" `
         ((Rep $Rep "paging.selftest") -eq "ok" -and (Rep $Rep "paging.faults") -eq "5/5")
     Add-Check $checks "vmem: user roots isolated and reclaimed" ((Rep $Rep "vmem.user_roots") -eq "ok")
+    Add-Check $checks "vmem: private anonymous pages" ((Rep $Rep "vmem.vma") -eq "ok")
     Add-Check $checks "paging: 2MiB split/merge round trip" ((Rep $Rep "paging.splitmerge") -eq "ok")
     Add-Check $checks "mem: allocator self-test + DMA region ok" `
         ((Rep $Rep "mem.selftest") -eq "ok" -and (Rep $Rep "mem.dma") -eq "ok")
