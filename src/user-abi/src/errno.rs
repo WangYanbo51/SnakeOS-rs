@@ -8,10 +8,11 @@
 //! Path arguments (see [`crate::syscall`]) map `snake-logic::path` rejections
 //! to: empty / relative / embedded NUL / component longer than 255 bytes ->
 //! `EINVAL`; total length above [`crate::layout::MAX_PATH`] ->
-//! `ENAMETOOLONG`; missing path -> `ENOENT`; opening a directory ->
-//! `EISDIR`. Writing to a read-only mount returns `EROFS`; ramfs single-file
-//! overflow returns `EFBIG`, and ramfs total capacity or entry-count overflow
-//! returns `ENOSPC`.
+//! `ENAMETOOLONG`; missing path -> `ENOENT`; opening or unlinking a directory
+//! -> `EISDIR`. Writing to a read-only mount returns `EROFS`; ramfs
+//! single-file overflow returns `EFBIG`, and ramfs total capacity or
+//! entry-count overflow returns `ENOSPC`. Non-blocking I/O (`O_NONBLOCK`)
+//! returns `EAGAIN` when it would otherwise block.
 
 /// Error number carried negated in a syscall result.
 pub type Errno = i32;
@@ -32,8 +33,8 @@ pub const ENOEXEC: Errno = 8;
 pub const EBADF: Errno = 9;
 /// No child processes.
 pub const ECHILD: Errno = 10;
-/// Try again (reserved: stage 7 has no `O_NONBLOCK`, blocking calls never
-/// return `EAGAIN`).
+/// Resource temporarily unavailable: a non-blocking (`O_NONBLOCK`) read or
+/// write on `/dev/console`, `/dev/input` or a pipe would block.
 pub const EAGAIN: Errno = 11;
 /// Out of memory.
 pub const ENOMEM: Errno = 12;
@@ -47,7 +48,7 @@ pub const EBUSY: Errno = 16;
 pub const EEXIST: Errno = 17;
 /// Not a directory.
 pub const ENOTDIR: Errno = 20;
-/// Is a directory (opening a directory with `SYS_OPEN`).
+/// Is a directory (opening, executing or unlinking a directory).
 pub const EISDIR: Errno = 21;
 /// Invalid argument.
 pub const EINVAL: Errno = 22;
@@ -74,7 +75,8 @@ pub const ERANGE: Errno = 34;
 pub const ENAMETOOLONG: Errno = 36;
 /// Function not implemented.
 pub const ENOSYS: Errno = 38;
-/// Directory not empty.
+/// Directory not empty (reserved: stage 7 `SYS_UNLINK` does not remove
+/// directories and returns `EISDIR` for any directory).
 pub const ENOTEMPTY: Errno = 39;
 /// Value too large for the data type.
 pub const EOVERFLOW: Errno = 75;

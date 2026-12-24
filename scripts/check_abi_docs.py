@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Guard `docs/abi/` against `src/user-abi` (stage 7.0.3).
+"""Guard `docs/abi/` against `src/user-abi` (stage 7.0.3, hardened in 7.0.4).
 
-Every number in the auditable ABI document set must be the number frozen in
-the `snake-user-abi` crate, and every ABI constant must be documented:
+The auditable ABI document set must agree with the numbers frozen in the
+`snake-user-abi` crate. Checked here on every regression:
 
-* every `SYS_*` number/name/stability in `docs/abi/syscalls.md` matches
-  `syscall.rs` constants, `syscall_name()` and `syscall_stability()`;
-* every errno named in the syscall table's error column exists in
-  `errno::ALL`;
-* every constant in `errno.rs` (`ALL`), `types.rs`, `layout.rs`, `status.rs`
-  and `USER_ABI_VERSION` appears in a `| `NAME` | value |` table row with the
-  exact value;
+* every integer `pub const` in `errno.rs`, `types.rs`, `layout.rs`,
+  `status.rs`, `lib.rs` and the non-`SYS_*` constants of `syscall.rs` is
+  documented in a `| `NAME` | value |` table row with the exact value, and no
+  documented constant is unknown to the crate; a `pub const` whose type is not
+  an integer type is reported instead of being silently skipped;
+* `errno::ALL` lists exactly the errno constants defined in `errno.rs`;
+* every `SYS_*` number, name, per-syscall stability and error-code column in
+  the `docs/abi/syscalls.md` table matches `syscall.rs` constants,
+  `syscall_name()` and `syscall_stability()` (one `match` arm per syscall, no
+  shared global level);
+* every per-syscall contract section (`### N. `SYS_X` — name`) exists exactly
+  once per documented syscall, its heading name equals `syscall_name()` and
+  its `**Stability**` / `**Errors**` lines equal the table row;
 * every cross-boundary struct in `types.rs` has a layout section whose size,
   alignment and field offsets match the `size_of`/`align_of`/`offset_of!`
-  assertions, with contiguous fields (no implicit padding).
+  assertions, with contiguous fields (no implicit padding); a layout section
+  without a crate struct is an error.
 
 Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
 """
@@ -27,10 +34,17 @@ ABI_SRC = ROOT / "src" / "user-abi" / "src"
 ABI_DOC = ROOT / "docs" / "abi"
 
 IDENT = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_][A-Za-z0-9_]*")
+# `pub const NAME: TYPE = EXPR;` where TYPE may be `[T; N]` or a scalar type.
 CONST_RE = re.compile(
-    r"pub const ([A-Z][A-Z0-9_]*): (?:u64|u32|usize|i32|Errno) = ([^;]+);"
+    r"pub const ([A-Z][A-Z0-9_]*): ((?:\[[^\]]*\]|[^=;])+?) = (.*?);", re.S
 )
+INT_TYPES = {
+    "u8", "u16", "u32", "u64", "usize",
+    "i8", "i16", "i32", "i64", "isize",
+    "Errno",
+}
 ALLOWED_EXPR = re.compile(r"[0-9a-fA-FxXoO+\-*/()<>|& ]+")
+STABILITIES = {"stable", "testing", "deprecated"}
 
 
 def parse_int(tok: str) -> int:
@@ -59,10 +73,14 @@ def eval_rust_int(expr: str, env: dict) -> int:
 
 
 def rust_consts(path: pathlib.Path) -> dict:
-    """Parse `pub const NAME: <int type> = expr;` in file order."""
+    """All integer `pub const` items in file order; other consts are errors."""
     env = {}
     for m in CONST_RE.finditer(path.read_text(encoding="utf-8")):
-        name, expr = m.group(1), m.group(2)
+        name, ty, expr = m.group(1), m.group(2).strip(), m.group(3)
+        if ty.startswith("["):
+            continue  # arrays such as errno::ALL are handled separately
+        if ty not in INT_TYPES:
+            raise ValueError(f"{path.name}: const `{name}` has unhandled type `{ty}`")
         env[name] = eval_rust_int(expr, env)
     return env
 
@@ -95,22 +113,45 @@ def load_docs() -> list:
     return [(p.relative_to(ROOT).as_posix(), p.read_text(encoding="utf-8")) for p in files]
 
 
+def errno_tokens(cell: str) -> set:
+    """Backticked errno names in a table cell or contract line."""
+    return {
+        tok
+        for tok in re.findall(r"`([^`]+)`", cell)
+        if re.fullmatch(r"E[A-Z0-9]+", tok)
+    }
+
+
 def main() -> int:
     errors = []
     try:
         errno_text = (ABI_SRC / "errno.rs").read_text(encoding="utf-8")
         errno_consts = rust_consts(ABI_SRC / "errno.rs")
         errno_names = rust_ident_list(errno_text, "ALL")
+        if set(errno_names) != set(errno_consts):
+            errors.append(
+                "src/user-abi: errno::ALL does not list exactly the defined errno constants "
+                f"(missing {sorted(set(errno_consts) - set(errno_names))}, "
+                f"extra {sorted(set(errno_names) - set(errno_consts))})"
+            )
 
         syscall_text = (ABI_SRC / "syscall.rs").read_text(encoding="utf-8")
-        syscall_consts = rust_consts(ABI_SRC / "syscall.rs")
+        syscall_all = rust_consts(ABI_SRC / "syscall.rs")
+        syscall_consts = {k: v for k, v in syscall_all.items() if k.startswith("SYS_")}
         syscall_names = dict(
-            re.findall(r"(SYS_[A-Z0-9_]+) => \"([a-z0-9_]+)\"", syscall_text)
+            re.findall(r'(SYS_[A-Z0-9_]+) => "([a-z0-9_]+)"', syscall_text)
         )
-        stab_m = re.search(r"Some\(Stability::(\w+)\)", syscall_text)
-        if not stab_m:
-            raise KeyError("syscall_stability level not found")
-        stability = stab_m.group(1).lower()
+        stabilities = dict(
+            re.findall(r"(SYS_[A-Z0-9_]+) => Some\(Stability::(\w+)\)", syscall_text)
+        )
+        for name in sorted(set(syscall_consts) - set(stabilities)):
+            errors.append(f"src/user-abi: `{name}` has no `syscall_stability()` arm")
+        for name in sorted(set(stabilities) - set(syscall_consts)):
+            errors.append(f"src/user-abi: `syscall_stability()` arm `{name}` is not a SYS_* constant")
+        for name in sorted(set(syscall_consts) - set(syscall_names)):
+            errors.append(f"src/user-abi: `{name}` has no `syscall_name()` arm")
+        for name in sorted(set(syscall_names) - set(syscall_consts)):
+            errors.append(f"src/user-abi: `syscall_name()` arm `{name}` is not a SYS_* constant")
 
         layout_consts = rust_consts(ABI_SRC / "layout.rs")
         types_text = (ABI_SRC / "types.rs").read_text(encoding="utf-8")
@@ -137,14 +178,21 @@ def main() -> int:
             val = cells[1].strip("`").strip()
             if not re.fullmatch(r"(0x[0-9A-Fa-f_]+|0o[0-7_]+|\d[\d_]*)", val):
                 continue
-            doc_consts[name] = (parse_int(val), rel)
+            parsed = parse_int(val)
+            if name in doc_consts and doc_consts[name][0] != parsed:
+                errors.append(
+                    f"docs/abi: `{name}` documented with conflicting values "
+                    f"{doc_consts[name][0]:#x} ({doc_consts[name][1]}) and {parsed:#x} ({rel})"
+                )
+            doc_consts[name] = (parsed, rel)
 
     required = {}
-    required.update({n: errno_consts[n] for n in errno_names})
+    required.update(errno_consts)
     required.update(types_consts)
     required.update(layout_consts)
     required.update(status_consts)
-    required["USER_ABI_VERSION"] = lib_consts["USER_ABI_VERSION"]
+    required.update(lib_consts)
+    required.update({k: v for k, v in syscall_all.items() if not k.startswith("SYS_")})
     for name, value in sorted(required.items()):
         if name not in doc_consts:
             errors.append(f"docs/abi: constant `{name}` ({value:#x}) is not documented")
@@ -153,14 +201,16 @@ def main() -> int:
                 f"docs/abi: `{name}` = {doc_consts[name][0]:#x} in "
                 f"{doc_consts[name][1]}, crate has {value:#x}"
             )
+    for name, (value, rel) in sorted(doc_consts.items()):
+        if name not in required:
+            errors.append(
+                f"docs/abi: `{name}` = {value:#x} in {rel} is not a constant of src/user-abi"
+            )
 
-    # ---- 2. syscall table (number, name, stability, errors) ----------------
-    syscall_by_nr = {}
-    for name, value in syscall_consts.items():
-        if name.startswith("SYS_"):
-            syscall_by_nr[value] = name
+    # ---- 2. syscall table (number, name, stability, signature, errors) -----
+    syscall_by_nr = {value: name for name, value in syscall_consts.items()}
     documented = {}
-    errno_set = {errno_consts[n] for n in errno_names}
+    errno_set = set(errno_consts.values())
     for rel, text in docs:
         for cells in table_rows(text):
             if len(cells) < 3 or not re.fullmatch(r"\d+", cells[0]):
@@ -171,7 +221,17 @@ def main() -> int:
             nr = int(cells[0])
             if nr in documented:
                 errors.append(f"docs/abi: syscall {nr} documented twice ({rel})")
-            documented[nr] = (name, cells[2].strip().strip("`").strip().lower(), rel)
+            stability_cell = cells[2].strip().strip("`").strip().lower()
+            if len(cells) < 6:
+                errors.append(f"docs/abi: `{name}` table row needs 6 columns (got {len(cells)})")
+            errs = errno_tokens(cells[5]) if len(cells) >= 6 else set()
+            documented[nr] = {
+                "name": name,
+                "stability": stability_cell,
+                "signature": cells[3].strip().strip("`").strip() if len(cells) >= 6 else "",
+                "errors": errs,
+                "rel": rel,
+            }
             if nr not in syscall_by_nr:
                 errors.append(f"docs/abi: syscall {nr} ({name}) is not defined in syscall.rs")
                 continue
@@ -179,23 +239,82 @@ def main() -> int:
                 errors.append(
                     f"docs/abi: syscall {nr} documented as `{name}`, crate has `{syscall_by_nr[nr]}`"
                 )
-            if syscall_names.get(name) is None:
-                errors.append(f"docs/abi: `{name}` has no `syscall_name()` arm")
-            if len(cells) >= 3 and cells[2].strip().strip("`").strip().lower() != stability:
+            crate_stability = stabilities.get(name, "").lower()
+            if stability_cell != crate_stability:
                 errors.append(
-                    f"docs/abi: `{name}` stability {cells[2]!r} != crate {stability!r}"
+                    f"docs/abi: `{name}` stability {stability_cell!r} != crate {crate_stability!r}"
                 )
-            if len(cells) >= 6:
-                for tok in re.findall(r"`([^`]+)`", cells[5]):
-                    if re.fullmatch(r"E[A-Z0-9]+", tok) and parse_int_errno(tok, errno_consts) not in errno_set:
-                        errors.append(f"docs/abi: `{name}` lists unknown errno `{tok}`")
+            if stability_cell not in STABILITIES:
+                errors.append(f"docs/abi: `{name}` has invalid stability {stability_cell!r}")
+            for tok in sorted(errs):
+                if errno_consts.get(tok, -1) not in errno_set:
+                    errors.append(f"docs/abi: `{name}` lists unknown errno `{tok}`")
     for nr in sorted(syscall_by_nr):
         if nr not in documented:
             errors.append(
                 f"docs/abi: syscall {nr} (`{syscall_by_nr[nr]}`) is missing from the syscall table"
             )
 
-    # ---- 3. struct layouts -------------------------------------------------
+    # ---- 3. per-syscall contract sections ----------------------------------
+    syscalls_text = (ABI_DOC / "syscalls.md").read_text(encoding="utf-8")
+    entries = {}
+    current = None
+    for line in syscalls_text.splitlines():
+        heading = re.match(r"^### (\d+)\. `(SYS_[A-Z0-9_]+)` — ([a-z0-9_]+)\s*$", line)
+        if heading:
+            nr, name, label = int(heading.group(1)), heading.group(2), heading.group(3)
+            if nr in entries:
+                errors.append(f"docs/abi: syscall {nr} has two contract sections")
+            current = {"nr": nr, "name": name, "label": label, "stability": None, "errors": None}
+            entries[nr] = current
+            continue
+        if line.startswith("### "):
+            current = None
+            continue
+        if current is None:
+            continue
+        stab = re.match(r"^- \*\*Stability\*\*：(\w+)", line)
+        if stab:
+            current["stability"] = stab.group(1).lower()
+        err = re.match(r"^- \*\*Errors\*\*：(.*)$", line)
+        if err:
+            current["errors"] = errno_tokens(err.group(1))
+    for nr, entry in sorted(entries.items()):
+        name = entry["name"]
+        if nr not in documented:
+            errors.append(f"docs/abi: contract section {nr} (`{name}`) has no table row")
+            continue
+        row = documented[nr]
+        if row["name"] != name:
+            errors.append(
+                f"docs/abi: contract section {nr} is `{name}`, table row is `{row['name']}`"
+            )
+        if entry["label"] != syscall_names.get(name, ""):
+            errors.append(
+                f"docs/abi: `{name}` heading name {entry['label']!r} != "
+                f"`syscall_name()` {syscall_names.get(name, '')!r}"
+            )
+        if not row["signature"].startswith(entry["label"] + "("):
+            errors.append(
+                f"docs/abi: `{name}` signature {row['signature']!r} does not start with "
+                f"`{entry['label']}(`"
+            )
+        if entry["stability"] != row["stability"]:
+            errors.append(
+                f"docs/abi: `{name}` contract Stability {entry['stability']!r} != table {row['stability']!r}"
+            )
+        if entry["errors"] != row["errors"]:
+            errors.append(
+                f"docs/abi: `{name}` contract Errors {sorted(entry['errors'] or [])} != "
+                f"table {sorted(row['errors'])}"
+            )
+    for nr in sorted(documented):
+        if nr not in entries:
+            errors.append(
+                f"docs/abi: syscall {nr} (`{documented[nr]['name']}`) has no per-syscall contract section"
+            )
+
+    # ---- 4. struct layouts -------------------------------------------------
     sizes = {
         m.group(1): int(m.group(2))
         for m in re.finditer(r"size_of::<(\w+)>\(\) == (\d+)", types_text)
@@ -230,6 +349,9 @@ def main() -> int:
             "fields": fields,
         }
 
+    for name in sorted(doc_structs):
+        if name not in sizes:
+            errors.append(f"docs/abi: struct `{name}` has a layout section but no crate struct")
     for name, size in sorted(sizes.items()):
         if name not in doc_structs:
             errors.append(f"docs/abi: struct `{name}` has no layout section")
@@ -263,17 +385,16 @@ def main() -> int:
         for e in errors:
             print(f"[abi-docs] mismatch: {e}")
         return 1
+    by_stab = {}
+    for info in documented.values():
+        by_stab[info["stability"]] = by_stab.get(info["stability"], 0) + 1
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(by_stab.items()))
     print(
-        f"[abi-docs] ok: {len(syscall_by_nr)} syscalls (all {stability}), "
+        f"[abi-docs] ok: {len(syscall_by_nr)} syscalls ({summary}), "
         f"{len(errno_names)} errno, {len(required)} constants and "
         f"{len(sizes)} struct layouts match src/user-abi"
     )
     return 0
-
-
-def parse_int_errno(tok: str, errno_consts: dict) -> int:
-    """Value of an errno name; a typo returns -1 so the caller reports it."""
-    return errno_consts.get(tok, -1)
 
 
 if __name__ == "__main__":

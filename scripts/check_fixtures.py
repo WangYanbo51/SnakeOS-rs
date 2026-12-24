@@ -8,8 +8,10 @@ holds the same label/file contents for the in-memory and disk self-tests.
 Also covers the stage 7 user-program fixture: `tools/mkuser.py`'s layout
 constants (`USER_BASE`, `PAGE_SIZE`, `USER_BRK_LIMIT`,
 `USER_STACK_GUARD_BASE`, `USER_STACK_TOP`) and `src/user/user.ld` must agree
-with `src/user-abi/src/layout.rs`, the placeholder ELF must pass
-`mkuser.validate_user_elf`, and the data volume must contain
+with `src/user-abi/src/layout.rs`, the ELF ABI note constants
+(`USER_ABI_VERSION`, `ABI_NOTE_TYPE`, `ABI_NOTE_NAME`) must agree with the
+crate and `user.ld` must emit the `PT_NOTE` note, the placeholder ELF must
+pass `mkuser.validate_user_elf`, and the data volume must contain
 `/BIN/HELLO.ELF` byte-for-byte.
 Run from `scripts/check.ps1` before the QEMU chains.
 """
@@ -24,6 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MKFAT = ROOT / "tools" / "mkfat.py"
 FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
 USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
+USER_ABI_LIB = ROOT / "src" / "user-abi" / "src" / "lib.rs"
 USER_LD = ROOT / "src" / "user" / "user.ld"
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -86,6 +89,38 @@ def rust_u64_const(path, name):
     if not m:
         raise KeyError(f"Rust const {name} not found in {path}")
     return int(m.group(1).replace("_", ""), 0)
+
+
+def rust_int_const(path, name):
+    text = path.read_text(encoding="utf-8")
+    m = re.search(rf"pub const {name}: (?:u8|u16|u32|u64|usize) = (0x[0-9A-Fa-f_]+|[0-9_]+);", text)
+    if not m:
+        raise KeyError(f"Rust const {name} not found in {path}")
+    return int(m.group(1).replace("_", ""), 0)
+
+
+def rust_byte_array_const(path, name):
+    text = path.read_text(encoding="utf-8")
+    m = re.search(rf'pub const {name}: \[u8; \d+\] = \*b"((?:[^"\\]|\\.)*)";', text)
+    if not m:
+        raise KeyError(f"Rust const {name} not found in {path}")
+    raw = m.group(1)
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        esc = raw[i + 1]
+        table = {"n": 0x0A, "r": 0x0D, "t": 0x09, "0": 0x00, "\\": 0x5C, '"': 0x22}
+        if esc in table:
+            out.append(table[esc])
+            i += 2
+        else:
+            raise ValueError(f"unsupported escape \\{esc} in {name}")
+    return bytes(out)
 
 
 def fat32_read_file(img, parts):
@@ -163,6 +198,23 @@ def check_user_fixture(errors):
         if rust_val != py_val:
             errors.append(f"{name}: layout.rs={rust_val:#x} tools/mkuser.py={py_val:#x}")
 
+    # ELF ABI note constants: crate (layout.rs/lib.rs) vs tools/mkuser.py.
+    try:
+        abi_version = rust_int_const(USER_ABI_LIB, "USER_ABI_VERSION")
+        note_type = rust_int_const(USER_ABI_LAYOUT, "ABI_NOTE_TYPE")
+        note_name = rust_byte_array_const(USER_ABI_LAYOUT, "ABI_NOTE_NAME")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"user fixture: {exc}")
+        return checks
+    for name, rust_val, py_val in (
+        ("USER_ABI_VERSION", abi_version, mkuser.USER_ABI_VERSION),
+        ("ABI_NOTE_TYPE", note_type, mkuser.ABI_NOTE_TYPE),
+        ("ABI_NOTE_NAME", note_name, mkuser.ABI_NOTE_NAME),
+    ):
+        checks += 1
+        if rust_val != py_val:
+            errors.append(f"{name}: crate={rust_val!r} tools/mkuser.py={py_val!r}")
+
     # user.ld must link the real user programs at the same base as the ABI
     # (the stub and the built ELFs are both validated against USER_BASE).
     ld_text = USER_LD.read_text(encoding="utf-8")
@@ -174,6 +226,9 @@ def check_user_fixture(errors):
     checks += 1
     if not re.search(r"^\s*ENTRY\s*\(\s*_start\s*\)", ld_text, re.MULTILINE):
         errors.append("src/user/user.ld: ENTRY(_start) missing")
+    checks += 1
+    if not re.search(r"^\s*note\s+PT_NOTE\b", ld_text, re.MULTILINE) or ".note.snakeos.abi" not in ld_text:
+        errors.append("src/user/user.ld: PT_NOTE phdr or .note.snakeos.abi section missing")
 
     elf = mkuser.stub_elf()
     checks += 1

@@ -107,6 +107,19 @@ pub const AT_ENTRY: u64 = 9;
 pub const AT_ABI_VERSION: u64 = 0x534E_0001;
 
 // ---------------------------------------------------------------------------
+// ELF ABI note (PT_NOTE segment of every user image)
+// ---------------------------------------------------------------------------
+
+/// Owner name of the SnakeOS ELF ABI note: `"SnakeOS\0"` (8 bytes including
+/// the terminating NUL). The note is carried in a `PT_NOTE` segment of every
+/// user image (the linker script emits it and `tools/mkuser.py` validates it).
+pub const ABI_NOTE_NAME: [u8; 8] = *b"SnakeOS\0";
+/// Type of the SnakeOS ELF ABI note (`NT_SNAKEOS_ABI`). The note descriptor
+/// is the little-endian `u32` [`crate::USER_ABI_VERSION`]; `SYS_EXEC`
+/// rejects images whose note is missing or differs with `-ENOEXEC`.
+pub const ABI_NOTE_TYPE: u32 = 1;
+
+// ---------------------------------------------------------------------------
 // Hard resource limits
 // ---------------------------------------------------------------------------
 
@@ -230,6 +243,8 @@ mod tests {
             (AT_NULL, AT_PAGESZ, AT_ENTRY, AT_ABI_VERSION),
             (0, 6, 9, 0x534E_0001)
         );
+        assert_eq!(ABI_NOTE_NAME, *b"SnakeOS\0");
+        assert_eq!(ABI_NOTE_TYPE, 1);
         assert_eq!(
             (MAX_PATH, MAX_ARGS, MAX_ARG_BYTES, MAX_FDS, MAX_PROCS),
             (1024, 16, 4096, 32, 32)

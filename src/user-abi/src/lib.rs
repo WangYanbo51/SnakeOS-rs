@@ -5,14 +5,14 @@
 //! same constants and layouts:
 //!
 //! - [`layout`]: the user address-space map (code base, brk ceiling, mmap
-//!   window, stack window with guard page, initial stack/auxv layout, hard
-//!   resource limits and ramfs limits);
+//!   window, stack window with guard page, initial stack/auxv layout, the ELF
+//!   ABI note, hard resource limits and ramfs limits);
 //! - [`syscall`]: syscall numbers, the x86-64 register convention, argument
 //!   rules, stability levels and the syscall-name table used in diagnostics;
 //! - [`errno`]: the stable error numbers and the `-errno` return convention;
 //! - [`types`]: `#[repr(C)]` argument/result structs and flag constants
-//!   (`Stat`, `TtySize`, `InputEvent`, open/mmap flags, file kinds, ioctl
-//!   requests);
+//!   (`Stat`, `TtySize`, `PollFd`, `InputEvent`, open/mmap/poll flags, file
+//!   kinds, ioctl requests);
 //! - [`status`]: the `SYS_WAIT` exit-status encoding and its helpers.
 //!
 //! Changing any value in this crate is an ABI break: the kernel and every

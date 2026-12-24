@@ -21,6 +21,11 @@ pub const O_APPEND: u32 = 1 << 10;
 /// `O_CLOEXEC` descriptors while replacing the image; there is no `fcntl` in
 /// stage 7, so the flag can only be set at `SYS_OPEN`).
 pub const O_CLOEXEC: u32 = 1 << 11;
+/// Non-blocking mode: `SYS_READ`/`SYS_WRITE` on `/dev/console`, `/dev/input`
+/// and pipes return `-EAGAIN` instead of blocking when no data is available
+/// (read) or no space is available (write); `SYS_POLL` can be used to wait
+/// for readiness on several descriptors at once.
+pub const O_NONBLOCK: u32 = 1 << 12;
 
 /// `SYS_LSEEK` whence: offset from the start of the file.
 pub const SEEK_SET: u32 = 0;
@@ -158,9 +163,10 @@ pub const SRC_PS2: u32 = 1;
 pub const SRC_USB: u32 = 2;
 
 /// One `/dev/input` record (24 bytes). `SYS_READ` on `/dev/input` blocks until
-/// at least one record is available and returns whole records only (`len` is
-/// rounded down to a multiple of the record size); `min`/`max` are zero for
-/// kinds that do not use them.
+/// at least one record is available and returns whole records only (`len`
+/// must be at least 24, otherwise `-EINVAL`; `len` is rounded down to a
+/// multiple of the record size); `min`/`max` are zero for kinds that do not
+/// use them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputEvent {
@@ -177,6 +183,42 @@ const _: () = {
     assert!(align_of::<InputEvent>() == 4);
 };
 
+// ---------------------------------------------------------------------------
+// SYS_POLL: readiness on several descriptors at once
+// ---------------------------------------------------------------------------
+
+/// `SYS_POLL` event: data is available to read (for a pipe read end this
+/// includes data still buffered after the writers closed).
+pub const POLLIN: u16 = 0x001;
+/// `SYS_POLL` event: space is available to write.
+pub const POLLOUT: u16 = 0x004;
+/// `SYS_POLL` result bit: error condition (e.g. a pipe write end with no
+/// readers).
+pub const POLLERR: u16 = 0x008;
+/// `SYS_POLL` result bit: hang-up (a pipe read end after all write ends were
+/// closed); reported regardless of the requested `events`.
+pub const POLLHUP: u16 = 0x010;
+/// `SYS_POLL` result bit: the descriptor is not open (or out of range);
+/// reported regardless of the requested `events`.
+pub const POLLNVAL: u16 = 0x020;
+
+/// One `SYS_POLL` entry (8 bytes, no padding). The caller fills `fd`
+/// (negative means "ignore this entry") and `events` (a mask of `POLLIN` /
+/// `POLLOUT`; unknown bits are ignored); the kernel only writes `revents`
+/// with the ready/error bits and preserves `fd`/`events`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u16,
+    pub revents: u16,
+}
+
+const _: () = {
+    assert!(size_of::<PollFd>() == 8);
+    assert!(align_of::<PollFd>() == 4);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +232,8 @@ mod tests {
         assert_eq!(size_of::<PipeFds>(), 8);
         assert_eq!(size_of::<InputEvent>(), 24);
         assert_eq!(align_of::<InputEvent>(), 4);
+        assert_eq!(size_of::<PollFd>(), 8);
+        assert_eq!(align_of::<PollFd>(), 4);
     }
 
     #[test]
@@ -206,6 +250,9 @@ mod tests {
         assert_eq!(offset_of!(InputEvent, min), 12);
         assert_eq!(offset_of!(InputEvent, max), 16);
         assert_eq!(offset_of!(InputEvent, source), 20);
+        assert_eq!(offset_of!(PollFd, fd), 0);
+        assert_eq!(offset_of!(PollFd, events), 4);
+        assert_eq!(offset_of!(PollFd, revents), 6);
     }
 
     #[test]
@@ -217,17 +264,32 @@ mod tests {
         assert_eq!(O_TRUNC & O_ACCMODE, 0);
         assert_eq!(O_APPEND & O_ACCMODE, 0);
         assert_eq!(O_CLOEXEC & O_ACCMODE, 0);
+        assert_eq!(O_NONBLOCK & O_ACCMODE, 0);
         assert_eq!(O_CREATE & O_TRUNC, 0);
         assert_eq!(O_CREATE & O_APPEND, 0);
         assert_eq!(O_CREATE & O_CLOEXEC, 0);
+        assert_eq!(O_CREATE & O_NONBLOCK, 0);
         assert_eq!(O_TRUNC & O_APPEND, 0);
         assert_eq!(O_TRUNC & O_CLOEXEC, 0);
+        assert_eq!(O_TRUNC & O_NONBLOCK, 0);
         assert_eq!(O_APPEND & O_CLOEXEC, 0);
+        assert_eq!(O_APPEND & O_NONBLOCK, 0);
+        assert_eq!(O_CLOEXEC & O_NONBLOCK, 0);
         assert_eq!(PROT_READ & PROT_WRITE, 0);
         assert_eq!(PROT_READ & PROT_EXEC, 0);
         assert_eq!(PROT_WRITE & PROT_EXEC, 0);
         assert_eq!(MAP_PRIVATE & MAP_SHARED, 0);
         assert_eq!(MAP_ANONYMOUS & MAP_FIXED, 0);
+        assert_eq!(POLLIN & POLLOUT, 0);
+        assert_eq!(POLLIN & POLLERR, 0);
+        assert_eq!(POLLIN & POLLHUP, 0);
+        assert_eq!(POLLIN & POLLNVAL, 0);
+        assert_eq!(POLLOUT & POLLERR, 0);
+        assert_eq!(POLLOUT & POLLHUP, 0);
+        assert_eq!(POLLOUT & POLLNVAL, 0);
+        assert_eq!(POLLERR & POLLHUP, 0);
+        assert_eq!(POLLERR & POLLNVAL, 0);
+        assert_eq!(POLLHUP & POLLNVAL, 0);
         assert_eq!(IOCTL_TTY_GETSIZE, 1);
     }
 
@@ -235,8 +297,11 @@ mod tests {
     #[test]
     fn flag_and_kind_values_are_frozen() {
         assert_eq!(
-            (O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE, O_CREATE, O_TRUNC, O_APPEND, O_CLOEXEC),
-            (0, 1, 2, 3, 1 << 8, 1 << 9, 1 << 10, 1 << 11),
+            (
+                O_RDONLY, O_WRONLY, O_RDWR, O_ACCMODE, O_CREATE, O_TRUNC, O_APPEND, O_CLOEXEC,
+                O_NONBLOCK
+            ),
+            (0, 1, 2, 3, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12),
         );
         assert_eq!((SEEK_SET, SEEK_CUR, SEEK_END), (0, 1, 2));
         assert_eq!((CLOCK_MONOTONIC, CLOCK_REALTIME), (0, 1));
@@ -258,5 +323,9 @@ mod tests {
         assert_eq!((BTN_LEFT, BTN_RIGHT, BTN_MIDDLE), (1, 2, 3));
         assert_eq!((REL_X, REL_Y, ABS_X, ABS_Y), (1, 2, 1, 2));
         assert_eq!((SRC_PS2, SRC_USB), (1, 2));
+        assert_eq!(
+            (POLLIN, POLLOUT, POLLERR, POLLHUP, POLLNVAL),
+            (0x001, 0x004, 0x008, 0x010, 0x020),
+        );
     }
 }

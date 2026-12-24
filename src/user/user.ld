@@ -12,6 +12,7 @@ PHDRS
 {
     text PT_LOAD FLAGS(5); /* PF_R | PF_X */
     data PT_LOAD FLAGS(6); /* PF_R | PF_W */
+    note PT_NOTE FLAGS(4); /* PF_R: SnakeOS ELF ABI note */
 }
 
 SECTIONS
@@ -31,6 +32,20 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    /* SnakeOS ELF ABI note (PT_NOTE): namesz=8 "SnakeOS\0", descsz=4, type=1,
+     * desc = USER_ABI_VERSION (little-endian u32) -> 24 bytes, 4-byte aligned.
+     * Keep in sync with src/user-abi/src/layout.rs (ABI_NOTE_NAME /
+     * ABI_NOTE_TYPE), lib.rs (USER_ABI_VERSION) and tools/mkuser.py
+     * (checked by scripts/check_fixtures.py). */
+    .note.snakeos.abi : {
+        LONG(8);                /* namesz */
+        LONG(4);                /* descsz */
+        LONG(1);                /* type: NT_SNAKEOS_ABI */
+        LONG(0x6B616E53);       /* "Snak" */
+        LONG(0x00534F65);       /* "eOS\0" */
+        LONG(1);                /* desc: USER_ABI_VERSION */
+    } :note
 
     /DISCARD/ : {
         *(.eh_frame*)

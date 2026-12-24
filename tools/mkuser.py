@@ -16,8 +16,10 @@ Stage 7.0 skeleton. Two responsibilities:
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
   segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
-  overlapping another segment. Stage 7d replaces the placeholder with these
-  real programs as the default disk contents.
+  overlapping another segment, plus exactly one ``PT_NOTE`` SnakeOS ABI note
+  (name ``"SnakeOS\\0"``, type ``ABI_NOTE_TYPE``, descriptor
+  ``USER_ABI_VERSION``). Stage 7d replaces the placeholder with these real
+  programs as the default disk contents.
 
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
@@ -42,6 +44,12 @@ USER_BRK_LIMIT = 0x1000_0000
 USER_STACK_GUARD_BASE = 0x7FFE_E000
 USER_STACK_TOP = 0x7FFF_F000
 
+# ELF ABI note (layout.rs ABI_NOTE_NAME/ABI_NOTE_TYPE, lib.rs USER_ABI_VERSION;
+# checked by scripts/check_fixtures.py).
+USER_ABI_VERSION = 1
+ABI_NOTE_NAME = b"SnakeOS\x00"
+ABI_NOTE_TYPE = 1
+
 PLACEHOLDER_NAME = "HELLO.ELF"
 BIN_DIR_NAME = "BIN"
 
@@ -57,14 +65,25 @@ USER_BINARIES = (
 )
 
 
+def abi_note() -> bytes:
+    """The 24-byte SnakeOS ELF ABI note (see docs/abi/arch/x86_64.md)."""
+    return (
+        struct.pack("<III", len(ABI_NOTE_NAME), 4, ABI_NOTE_TYPE)
+        + ABI_NOTE_NAME
+        + struct.pack("<I", USER_ABI_VERSION)
+    )
+
+
 def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
     """Validate a user image against the ABI layout (C-USER-1).
 
     Checks ELF64 little-endian `ET_EXEC` for x86-64, an entry point inside
     `[USER_BASE, USER_BRK_LIMIT)` that lies in an executable `PT_LOAD`, every
     `PT_LOAD` page-aligned, page-congruent, inside the image window, never
-    writable and executable at once, and no two segments sharing a page.
-    Raises ``ValueError`` on the first violation.
+    writable and executable at once, no two segments sharing a page, and
+    exactly one `PT_NOTE` SnakeOS ABI note whose name/type match and whose
+    descriptor equals `USER_ABI_VERSION`. Raises ``ValueError`` on the first
+    violation.
     """
     if len(data) < 64:
         raise ValueError(f"{label}: too small for an ELF64 header")
@@ -88,11 +107,19 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
             f"{label}: entry {e_entry:#x} outside [USER_BASE, USER_BRK_LIMIT)"
         )
     segments = []
+    notes = []
     entry_exec = False
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
         (p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz,
          p_align) = struct.unpack_from("<IIQQQQQQ", data, off)
+        if p_type == 4:  # PT_NOTE
+            if p_filesz == 0 or p_offset + p_filesz > len(data):
+                raise ValueError(f"{label}: PT_NOTE[{i}] file range out of bounds")
+            if p_align not in (0, 1, 4, 8):
+                raise ValueError(f"{label}: PT_NOTE[{i}] p_align {p_align:#x} invalid")
+            notes.append((i, data[p_offset:p_offset + p_filesz]))
+            continue
         if p_type != 1:  # PT_LOAD
             continue
         if p_flags & ~7:
@@ -129,6 +156,36 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
         raise ValueError(f"{label}: no PT_LOAD segments")
     if not entry_exec:
         raise ValueError(f"{label}: entry {e_entry:#x} is not in an executable PT_LOAD")
+    # Exactly one SnakeOS ABI note across all PT_NOTE segments.
+    found = []
+    for i, blob in notes:
+        pos = 0
+        while pos < len(blob):
+            if pos + 12 > len(blob):
+                raise ValueError(f"{label}: PT_NOTE[{i}] truncated note header")
+            namesz, descsz, ntype = struct.unpack_from("<III", blob, pos)
+            pos += 12
+            name_end = pos + namesz
+            desc_start = (name_end + 3) & ~3
+            desc_end = desc_start + descsz
+            if desc_start > len(blob) or desc_end > len(blob):
+                raise ValueError(f"{label}: PT_NOTE[{i}] note body out of bounds")
+            found.append((blob[pos:name_end], ntype, blob[desc_start:desc_end]))
+            pos = (desc_end + 3) & ~3
+    if len(found) != 1:
+        raise ValueError(f"{label}: expected exactly one PT_NOTE ABI note, found {len(found)}")
+    name, ntype, desc = found[0]
+    if name != ABI_NOTE_NAME:
+        raise ValueError(f"{label}: ABI note name {name!r} != {ABI_NOTE_NAME!r}")
+    if ntype != ABI_NOTE_TYPE:
+        raise ValueError(f"{label}: ABI note type {ntype} != {ABI_NOTE_TYPE}")
+    if len(desc) != 4:
+        raise ValueError(f"{label}: ABI note descriptor size {len(desc)} != 4")
+    version = struct.unpack("<I", desc)[0]
+    if version != USER_ABI_VERSION:
+        raise ValueError(
+            f"{label}: ABI note version {version} != USER_ABI_VERSION {USER_ABI_VERSION}"
+        )
 
 
 def stub_elf(code: bytes = STUB_CODE) -> bytes:
@@ -137,7 +194,10 @@ def stub_elf(code: bytes = STUB_CODE) -> bytes:
         raise ValueError("stub code must not be empty")
     ehdr_size = 64
     phdr_size = 56
-    code_off = PAGE_SIZE  # first page holds the ELF header + program header
+    phnum = 2  # PT_LOAD + PT_NOTE (SnakeOS ABI note)
+    note = abi_note()
+    note_off = ehdr_size + phnum * phdr_size
+    code_off = PAGE_SIZE  # first page holds the ELF header, program headers and note
     # The segment maps file offset `code_off` at `USER_BASE`, so the entry
     # point is USER_BASE itself (not USER_BASE + code_off).
     entry = USER_BASE
@@ -154,12 +214,12 @@ def stub_elf(code: bytes = STUB_CODE) -> bytes:
         0,              # e_flags
         ehdr_size,
         phdr_size,
-        1,              # e_phnum
+        phnum,          # e_phnum
         0,
         0,
         0,
     )
-    phdr = struct.pack(
+    load_phdr = struct.pack(
         "<IIQQQQQQ",
         1,              # PT_LOAD
         5,              # PF_R | PF_X (never W+X)
@@ -170,9 +230,22 @@ def stub_elf(code: bytes = STUB_CODE) -> bytes:
         len(code),
         PAGE_SIZE,
     )
+    note_phdr = struct.pack(
+        "<IIQQQQQQ",
+        4,              # PT_NOTE
+        4,              # PF_R
+        note_off,
+        0,
+        0,
+        len(note),
+        len(note),
+        4,
+    )
     img = bytearray(code_off + len(code))
     img[:ehdr_size] = ehdr
-    img[ehdr_size:ehdr_size + phdr_size] = phdr
+    img[ehdr_size:ehdr_size + phdr_size] = load_phdr
+    img[ehdr_size + phdr_size:note_off] = note_phdr
+    img[note_off:note_off + len(note)] = note
     img[code_off:code_off + len(code)] = code
     data = bytes(img)
     validate_user_elf(data, "mkuser stub")

@@ -1,7 +1,7 @@
 # 跨边界结构体、常量与错误码（`snake-user-abi::types` / `errno` / `status`）
 
 > 权威定义在 `src/user-abi/src/{types,errno,status}.rs`；本文件是审计视图。`scripts/check_abi_docs.py` 核对：
-> 每个结构体的总大小/对齐/字段偏移与 `types.rs` 的 `size_of`/`align_of`/`offset_of!` 断言一致；每个常量的数值与 crate 常量一致；errno 表覆盖 `errno::ALL` 的全部 32 项。
+> 每个结构体的总大小/对齐/字段偏移与 `types.rs` 的 `size_of`/`align_of`/`offset_of!` 断言一致；每个常量的数值与 crate 常量一致；errno 表覆盖 `errno::ALL` 的全部条目。
 > 所有结构体都是 `#[repr(C)]`、只含定宽整数；当前没有隐式 padding（字段偏移连续，偏移 + 大小之和等于结构体大小）。
 
 ## 结构体布局
@@ -21,7 +21,7 @@
 ```c
 struct snake_stat {
     uint64_t size;   /* 文件字节数；目录/字符设备为 0 */
-    uint64_t mtime;  /* Unix 纪元秒；未知为 0 */
+    uint64_t mtime;  /* Unix 纪元秒（RTC 按 UTC 解释）；未知为 0 */
     uint32_t kind;   /* FT_* */
     uint32_t mode;   /* 由 kind 固定（MODE_*），无 uid/权限模型 */
 };
@@ -63,10 +63,29 @@ struct snake_pipe_fds {
 };
 ```
 
+### `PollFd`
+
+- 大小: 8 B，对齐: 4
+- `SYS_POLL` 的输入/输出条目：调用方填 `fd`/`events`，内核只写 `revents`；`fd < 0` 表示忽略该项。
+
+| 偏移 | 大小 | 字段 | 类型 |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `fd` | `i32` |
+| 4 | 2 | `events` | `u16` |
+| 6 | 2 | `revents` | `u16` |
+
+```c
+struct snake_pollfd {
+    int32_t fd;       /* < 0: ignored (revents stays 0) */
+    uint16_t events;  /* POLLIN | POLLOUT requested by the caller */
+    uint16_t revents; /* ready/error bits written by the kernel */
+};
+```
+
 ### `InputEvent`
 
 - 大小: 24 B，对齐: 4
-- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。
+- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len < 24` 返回 `EINVAL`，否则 `len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -102,6 +121,7 @@ struct snake_input_event {
 | `O_TRUNC` | 0x200 | 写打开时截断为 0 |
 | `O_APPEND` | 0x400 | 写入追加到末尾 |
 | `O_CLOEXEC` | 0x800 | 描述符在 `SYS_EXEC` 成功时关闭（无 `fcntl`，只能在 `open` 时设置；`SYS_DUP2` 会清除） |
+| `O_NONBLOCK` | 0x1000 | 非阻塞模式：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响 |
 
 ### `SYS_LSEEK` 的 `whence`
 
@@ -149,6 +169,16 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
+
+### `SYS_POLL` 事件位（`PollFd.events` / `PollFd.revents`）
+
+| 常量 | 值 | 说明 |
+| --- | --- | --- |
+| `POLLIN` | 0x001 | 可读（有数据） |
+| `POLLOUT` | 0x004 | 可写（有空间） |
+| `POLLERR` | 0x008 | 仅结果位：错误（如管道写端无读端） |
+| `POLLHUP` | 0x010 | 仅结果位：挂断/EOF（管道读端的所有写端已关闭） |
+| `POLLNVAL` | 0x020 | 仅结果位：fd 未打开或越界 |
 
 ### `InputEvent` 的 `kind` / `code` / `source`
 
@@ -199,14 +229,14 @@ struct snake_input_event {
 | `ENOEXEC` | 8 | 坏的或不支持的 ELF 映像 |
 | `EBADF` | 9 | 无效文件描述符 |
 | `ECHILD` | 10 | 无子进程或目标不是直接子进程 |
-| `EAGAIN` | 11 | 保留：阶段 7 无 `O_NONBLOCK`，阻塞调用不返回它 |
+| `EAGAIN` | 11 | 非阻塞（`O_NONBLOCK`）读/写会阻塞（`/dev/console`、`/dev/input`、管道） |
 | `ENOMEM` | 12 | 内存不足 |
 | `EACCES` | 13 | 权限拒绝 |
 | `EFAULT` | 14 | 用户指针校验失败 |
 | `EBUSY` | 16 | 资源忙 |
 | `EEXIST` | 17 | 已存在 |
 | `ENOTDIR` | 20 | 不是目录 |
-| `EISDIR` | 21 | 是目录（`SYS_OPEN` 打开目录） |
+| `EISDIR` | 21 | 是目录（`SYS_OPEN`/`SYS_EXEC`/`SYS_UNLINK` 作用于目录） |
 | `EINVAL` | 22 | 参数非法 |
 | `ENFILE` | 23 | 保留：阶段 7 用每进程 FD 表，满时返回 `EMFILE` |
 | `EMFILE` | 24 | 本进程打开文件过多 |
@@ -219,13 +249,14 @@ struct snake_input_event {
 | `ERANGE` | 34 | 结果超出范围 |
 | `ENAMETOOLONG` | 36 | 文件名过长 |
 | `ENOSYS` | 38 | 未实现/未知系统调用；RTC 不可用的 `CLOCK_REALTIME` |
-| `ENOTEMPTY` | 39 | 目录非空 |
+| `ENOTEMPTY` | 39 | 保留：阶段 7 `SYS_UNLINK` 不删除目录（一律返回 `EISDIR`） |
 | `EOVERFLOW` | 75 | 值超出数据类型范围 |
 | `ENOTSUP` | 95 | 操作不支持 |
 | `ETIMEDOUT` | 110 | 操作超时 |
 
 ## padding 与写出规则
 
-- 当前 4 个跨边界结构体都没有隐式 padding（偏移表连续，字段大小之和等于总大小），因此不存在“未初始化字节被拷给用户态”的窗口；`check_abi_docs.py` 核对的偏移与 `offset_of!` 断言保证这一点持续成立。
-- 所有结构体都是内核写出（`SYS_STAT`/`SYS_FSTAT` 写 `Stat`、`SYS_IOCTL` 写 `TtySize`、`SYS_PIPE` 写 `PipeFds`、`/dev/input` 读写出 `InputEvent`）；内核整体写入全部字节，不读取调用方旧内容。当前没有“用户传入结构体”的 syscall。
+- 当前所有跨边界结构体都没有隐式 padding（偏移表连续，字段大小之和等于总大小），因此不存在“未初始化字节被拷给用户态”的窗口；`check_abi_docs.py` 核对的偏移与 `offset_of!` 断言保证这一点持续成立。
+- `Stat`/`TtySize`/`PipeFds`/`InputEvent` 是内核写出（`SYS_STAT`/`SYS_FSTAT` 写 `Stat`、`SYS_IOCTL` 写 `TtySize`、`SYS_PIPE` 写 `PipeFds`、`/dev/input` 读写出 `InputEvent`）：内核整体写入全部字节，不读取调用方旧内容。
+- `PollFd` 是唯一的**用户传入**结构体：调用方填 `fd`/`events`，内核先整体拷入内核缓冲、只读取这两个字段，等待结束后只把 `revents`（2 B）写回用户；不读取用户未初始化的 `revents`，也不回写 `fd`/`events`。
 - 若未来引入带 padding 的结构体：内核写出前必须整体清零再填字段，用户传入结构体的 padding 不得被读取，padding 永不具有语义。

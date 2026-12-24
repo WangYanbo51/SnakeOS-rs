@@ -36,8 +36,23 @@
 //! one byte fits, then writes `1..=available` bytes and returns that count
 //! (it never waits for the whole buffer); a blocking read returns up to
 //! `len` available bytes and blocks only when the pipe is empty and a writer
-//! exists. Stage 7 has no `O_NONBLOCK`, so blocking calls never return
-//! `-EAGAIN`.
+//! exists. With `O_NONBLOCK` set on the descriptor, a read with no data
+//! available or a write with no space available returns `-EAGAIN` instead of
+//! blocking (regular files and `/dev/null` never return `-EAGAIN`); the
+//! blocking form is used when the flag is clear.
+//!
+//! `/dev/console` is a translated ASCII character stream, not raw HID key
+//! codes: the kernel maps key presses (US layout, Shift/CapsLock/Ctrl) to
+//! bytes and special keys to fixed escape sequences, and accepts a minimal
+//! control set on write (no ANSI). Raw key codes are only available from
+//! `/dev/input`. The exact mapping is specified in `docs/abi/syscalls.md`.
+//!
+//! `SYS_POLL` waits for readiness on several descriptors at once
+//! (`/dev/console`, `/dev/input`, pipes, regular files, `/dev/null`):
+//! `timeout_ms == 0` polls, `-1` waits indefinitely, a positive value waits
+//! up to that many milliseconds; the call returns the number of entries with
+//! non-zero `revents` (0 on timeout). Child exit is not a pollable event in
+//! stage 7 (a shell uses blocking `SYS_WAIT` for its foreground command).
 //!
 //! Numbers are SnakeOS-specific (not Linux). Defined but unimplemented
 //! numbers and every number above [`SYSCALL_MAX`] return `-ENOSYS` and are
@@ -62,19 +77,40 @@ pub const SYS_GETPID: u64 = 3;
 /// `0 <= ms <= 600_000`; negative or larger values return `-EINVAL`.
 pub const SYS_SLEEP_MS: u64 = 4;
 /// Write bytes to a file descriptor (`SYS_WRITE(fd, buf, len) -> written`).
+/// On `/dev/console` the bytes are drawn on the text console with a minimal
+/// control set: `\n` moves to column 0 of the next line, `\r` returns to
+/// column 0, `\t` advances to the next multiple of 8 columns, `0x08`
+/// (backspace) moves left one column and clears that cell, printable ASCII
+/// `0x20..=0x7E` is written, and every other byte is ignored (no ANSI/CSI
+/// parsing, no UTF-8). With `O_NONBLOCK` a full pipe returns `-EAGAIN`
+/// instead of blocking; writing a pipe with no readers returns `-EPIPE`.
 pub const SYS_WRITE: u64 = 5;
 /// Read bytes from a file descriptor (`SYS_READ(fd, buf, len) -> read`).
-/// `/dev/console` returns raw input bytes without line discipline or echo and
-/// blocks until at least one byte is available, then returns the bytes
-/// available (short read); `/dev/input` blocks until a record is available
-/// and returns whole [`crate::types::InputEvent`] records; pipes block while
-/// empty and a writer exists; regular files return 0 at end of file;
-/// `/dev/null` reads 0.
+/// `/dev/console` returns a translated ASCII character stream: the kernel
+/// maps key presses (US layout with Shift/CapsLock, Ctrl+letter to `0x01..=
+/// 0x1A`) to bytes and special keys to fixed escape sequences (arrows
+/// `ESC [ A/B/C/D`, Home `ESC [ H`, End `ESC [ F`, Insert `ESC [ 2 ~`,
+/// Delete `ESC [ 3 ~`, PageUp `ESC [ 5 ~`, PageDown `ESC [ 6 ~`); modifier
+/// keys alone and all other non-character keys are dropped, there is no line
+/// discipline, no echo and no auto-repeat, and each key's bytes are queued
+/// as one unit. `/dev/input` returns whole [`crate::types::InputEvent`]
+/// records (raw HID key codes; `len < 24` -> `-EINVAL`, otherwise `len` is
+/// rounded down to a multiple of 24). `/dev/console`, `/dev/input` and pipes
+/// block until at least one byte/record is available (console/input) or
+/// while the pipe is empty with a writer, unless `O_NONBLOCK` is set, in
+/// which case they return `-EAGAIN` when they would block. Regular files
+/// return 0 at end of file; `/dev/null` reads 0.
 pub const SYS_READ: u64 = 6;
 /// Open a path (`SYS_OPEN(path, path_len, flags) -> fd`); `flags` are the
-/// `O_*` constants from [`crate::types`] (`O_CLOEXEC` marks the new
-/// descriptor close-on-exec). Opening a directory returns `-EISDIR` (there is
-/// no directory-enumeration syscall in stage 7).
+/// `O_*` constants from [`crate::types`]: access mode `O_RDONLY` (default) /
+/// `O_WRONLY` / `O_RDWR`, optionally `O_CREATE`, `O_TRUNC`, `O_APPEND`,
+/// `O_CLOEXEC` and `O_NONBLOCK`. Unknown flag bits and `O_TRUNC` without
+/// write access return `-EINVAL`; `O_CREATE` on an existing regular file is
+/// a success no-op; `O_CREATE`/`O_TRUNC` targeting an existing non-regular
+/// file (`/dev/*`, a directory) return `-EINVAL` (`-EISDIR` for a directory
+/// before the flag checks). `O_CREATE`/`O_TRUNC`/`O_WRONLY`/`O_RDWR` on a
+/// read-only FAT32 mount return `-EROFS`. Opening a directory returns
+/// `-EISDIR` (there is no directory-enumeration syscall in stage 7).
 pub const SYS_OPEN: u64 = 7;
 /// Close a file descriptor (`SYS_CLOSE(fd) -> 0`).
 pub const SYS_CLOSE: u64 = 8;
@@ -83,27 +119,31 @@ pub const SYS_STAT: u64 = 9;
 /// Set/inspect the program break (`SYS_BRK(addr) -> new_brk`). `addr == 0`
 /// queries the current break and is always allowed. The initial break is the
 /// end of the loaded image rounded up to a page; shrinking frees pages
-/// immediately, growth maps zeroed pages. Any non-zero `addr` outside
-/// `[initial_brk, USER_BRK_LIMIT]` returns `-EINVAL`; allocation failure
-/// returns `-ENOMEM` and leaves the break unchanged.
+/// immediately, growth maps zeroed pages. Any non-zero `addr` must be
+/// page-aligned and inside `[initial_brk, USER_BRK_LIMIT]` (`-EINVAL`
+/// otherwise, including any growth when `initial_brk == USER_BRK_LIMIT`);
+/// the returned break is always page-aligned. Allocation failure returns
+/// `-ENOMEM` and leaves the break unchanged.
 pub const SYS_BRK: u64 = 10;
 /// Map anonymous memory (`SYS_MMAP(addr, len, prot, flags) -> addr`).
 /// Only anonymous mappings are supported (`MAP_ANONYMOUS` is required,
 /// otherwise `-EINVAL`) and exactly one of `MAP_PRIVATE` / `MAP_SHARED` must
 /// be set (neither or both -> `-EINVAL`); `len == 0` -> `-EINVAL`; `len` is
 /// rounded up to a page; `prot` is a subset of `PROT_READ|PROT_WRITE|PROT_EXEC`
-/// and `PROT_WRITE|PROT_EXEC` together returns `-EINVAL` (W^X). `MAP_PRIVATE`
-/// pages are copy-on-write after `SYS_FORK`; `MAP_SHARED` anonymous pages are
-/// the same physical pages in parent and child after `SYS_FORK` and stay
-/// mapped in the other process when one side unmaps them. Without `MAP_FIXED`
-/// the kernel picks a free range in `[USER_MMAP_BASE, USER_MMAP_TOP)`; with
-/// `MAP_FIXED` the range must be page-aligned and inside that window and
-/// replaces existing mappings. New pages are zeroed. Failure returns
-/// `-ENOMEM`.
+/// (0, i.e. `PROT_NONE`, is allowed) and `PROT_WRITE|PROT_EXEC` together
+/// returns `-EINVAL` (W^X). `MAP_PRIVATE` pages are copy-on-write after
+/// `SYS_FORK`; `MAP_SHARED` anonymous pages are the same physical pages in
+/// parent and child after `SYS_FORK` and stay mapped in the other process
+/// when one side unmaps them. Without `MAP_FIXED` the `addr` argument is
+/// ignored and the kernel picks a free range in `[USER_MMAP_BASE,
+/// USER_MMAP_TOP)`; with `MAP_FIXED` the range must be page-aligned and
+/// inside that window and replaces every existing mapping it overlaps (across
+/// any number of mappings). New pages are zeroed. Failure returns `-ENOMEM`.
 pub const SYS_MMAP: u64 = 11;
 /// Unmap memory (`SYS_MUNMAP(addr, len) -> 0`). `addr` must be page-aligned
-/// and inside the mmap window (`-EINVAL` otherwise); `len` is rounded up;
-/// unmapped pages are a no-op success.
+/// and inside the mmap window and `addr + len` (with `len` rounded up) must
+/// not exceed `USER_MMAP_TOP` (`-EINVAL` otherwise); unmapped pages are a
+/// no-op success.
 pub const SYS_MUNMAP: u64 = 12;
 /// Clone the current process (`SYS_FORK() -> child pid in parent, 0 in
 /// child`). The address space is shared copy-on-write; open descriptors are
@@ -114,32 +154,45 @@ pub const SYS_FORK: u64 = 13;
 /// NUL-terminated strings (`argv == 0` allowed when `argc == 0`);
 /// `argc >= MAX_ARGS` (`MAX_ARGS` includes the trailing NULL slot) or total
 /// string bytes (including NULs) above `MAX_ARG_BYTES` returns `-E2BIG`; bad
-/// nested pointers return `-EFAULT`. The kernel writes the trailing NULL and
-/// builds the new stack (`argc/argv/NULL/envp NULL/auxv`, see
-/// [`crate::layout`]). On success the call never returns; on failure the old
-/// image stays intact.
+/// nested pointers return `-EFAULT`; a directory path returns `-EISDIR`; a
+/// missing path returns `-ENOENT`. The ELF image must be a static non-PIE
+/// ELF64 `ET_EXEC` for x86-64 whose `PT_NOTE` segment carries exactly one
+/// SnakeOS ABI note with descriptor `USER_ABI_VERSION` (see
+/// [`crate::layout::ABI_NOTE_TYPE`]); a missing or mismatched note, or any
+/// other format/layout violation, returns `-ENOEXEC`. The kernel writes the
+/// trailing NULL and builds the new stack (`argc/argv/NULL/envp NULL/auxv`,
+/// see [`crate::layout`]). On success the call never returns; on failure the
+/// old image stays intact.
 pub const SYS_EXEC: u64 = 14;
 /// Wait for a child (`SYS_WAIT(pid, *mut i32) -> pid`). `pid == -1` waits
 /// for any child; a positive `pid` must be a direct child (`-ECHILD`
 /// otherwise, including for an existing process that is not a child);
 /// `pid == 0` or `pid < -1` returns `-EINVAL` (stage 7 has no process
-/// groups). Blocks while the child runs, reaps it, and writes the
-/// [`crate::status`] encoding to `*status` (`status` may be NULL). Orphans
-/// are reparented to PID 1.
+/// groups). A child that already exited is reaped immediately without
+/// blocking. The status is written to `*status` (`status` may be NULL) and
+/// the child is released only after the write succeeds; if the copy fails
+/// the child stays a zombie and the call returns `-EFAULT`, so the caller can
+/// retry with a valid pointer. Orphans are reparented to PID 1.
 pub const SYS_WAIT: u64 = 15;
 /// Terminate another process (`SYS_KILL(pid) -> 0`). `pid` must be positive
 /// (`-EINVAL` for `pid <= 0`; there are no process groups); `pid == 1` (init)
 /// cannot be killed (`-EPERM`); an unknown or already-reaped pid returns
 /// `-ESRCH`; killing a zombie is a no-op success; `pid == getpid()` is
 /// allowed and terminates the caller. Stage 7 has no signals, so this simply
-/// terminates the target with [`crate::status::killed`] status.
+/// terminates the target with [`crate::status::killed`] status: a target
+/// blocked in an interruptible wait (`SYS_READ` on console/input/pipe,
+/// `SYS_WAIT`, `SYS_SLEEP_MS`, `SYS_POLL`) is woken and exits without
+/// returning to user mode; a target inside an uninterruptible kernel path is
+/// terminated before it next returns to user mode.
 pub const SYS_KILL: u64 = 16;
 /// Create a pipe (`SYS_PIPE(*mut [i32; 2]) -> 0`), writing
 /// `[read_end, write_end]`. Capacity is `PIPE_CAPACITY` bytes; reads block
-/// when empty and a writer exists, writes block when full; a blocked write
-/// returns as soon as at least one byte fits (short write allowed, never
-/// waits for the whole buffer); EOF is reported once all write ends are
-/// closed, and writing with no readers returns `-EPIPE`.
+/// when empty and a writer exists (or return `-EAGAIN` with `O_NONBLOCK`),
+/// writes block when full (or return `-EAGAIN` with `O_NONBLOCK`); a blocked
+/// write returns as soon as at least one byte fits (short write allowed,
+/// never waits for the whole buffer); EOF is reported once all write ends are
+/// closed, and writing with no readers returns `-EPIPE`. The kernel ring
+/// buffer allocation can fail with `-ENOMEM`.
 pub const SYS_PIPE: u64 = 17;
 /// Device-specific control (`SYS_IOCTL(fd, request, arg) -> 0`). Stage 7
 /// defines `IOCTL_TTY_GETSIZE` (`arg` points to [`crate::types::TtySize`]);
@@ -148,8 +201,10 @@ pub const SYS_IOCTL: u64 = 18;
 /// Query a clock (`SYS_TIME_MS(clock_id) -> i64 ms`). `CLOCK_MONOTONIC`
 /// returns milliseconds since boot; `CLOCK_REALTIME` returns milliseconds
 /// since the Unix epoch and `-ENOSYS` when the RTC is unavailable (so an
-/// unavailable clock is never confused with the epoch); unknown ids return
-/// `-EINVAL`.
+/// unavailable clock is never confused with the epoch). The RTC value is
+/// interpreted as UTC (no time zone support; `Stat.mtime` uses the same
+/// source and convention) and has second precision, so the millisecond part
+/// is always 0. Unknown ids return `-EINVAL`.
 pub const SYS_TIME_MS: u64 = 19;
 /// Duplicate a descriptor onto a specific number (`SYS_DUP2(oldfd, newfd) ->
 /// newfd`). `oldfd` must be open (`-EBADF`); `newfd` must be in
@@ -162,24 +217,51 @@ pub const SYS_DUP2: u64 = 20;
 /// `whence` is `SEEK_SET`/`SEEK_CUR`/`SEEK_END`; a negative resulting offset
 /// returns `-EINVAL`; pipes, consoles and other non-seekable descriptors
 /// return `-ESPIPE`; seeking past end of file is allowed (reads then return
-/// 0).
+/// 0). A subsequent `SYS_WRITE` at an offset past end of file zero-fills the
+/// gap on both ramfs and FAT32 (no sparse files) and is bounded by the same
+/// limits as any write (`-EFBIG` single-file limit, `-ENOSPC` ramfs
+/// capacity/entry limit).
 pub const SYS_LSEEK: u64 = 21;
 /// Flush a descriptor (`SYS_FSYNC(fd) -> 0`). ramfs, `/dev/*` and pipes are
 /// no-ops that succeed; FAT32 flushes the device in `disk-write` builds and
 /// succeeds without I/O on read-only builds (nothing can be dirty).
 pub const SYS_FSYNC: u64 = 22;
-/// Remove a file (`SYS_UNLINK(path, path_len) -> 0`). Non-empty directory ->
-/// `-ENOTEMPTY`; missing -> `-ENOENT`; read-only mount -> `-EROFS`. Open
-/// files stay readable/writable until the last `close` releases them.
+/// Remove a file (`SYS_UNLINK(path, path_len) -> 0`). Any directory
+/// (empty or not) -> `-EISDIR` (stage 7 has no `SYS_RMDIR`); missing ->
+/// `-ENOENT`; read-only mount -> `-EROFS`. Open files stay
+/// readable/writable until the last `close` releases them.
 pub const SYS_UNLINK: u64 = 23;
 /// Create a directory (`SYS_MKDIR(path, path_len) -> 0`). Existing ->
 /// `-EEXIST`; missing parent -> `-ENOENT`; read-only mount -> `-EROFS`.
 pub const SYS_MKDIR: u64 = 24;
 /// Stat an open descriptor (`SYS_FSTAT(fd, *mut Stat) -> 0`).
 pub const SYS_FSTAT: u64 = 25;
+/// Wait for readiness on several descriptors
+/// (`SYS_POLL(fds: *mut PollFd, nfds, timeout_ms: i64) -> ready`). `fds`
+/// points to `nfds` user [`crate::types::PollFd`] entries (`nfds <=
+/// MAX_FDS`, otherwise `-EINVAL`); the kernel reads `fd`/`events`, writes
+/// `revents` only, and leaves `fd`/`events` untouched. `timeout_ms == 0`
+/// polls without waiting, `-1` waits indefinitely, a positive value waits up
+/// to that many milliseconds (`timeout_ms < -1` -> `-EINVAL`); with `nfds ==
+/// 0` and a non-negative timeout the call sleeps up to `timeout_ms` and
+/// returns 0 (`nfds == 0` with `-1` -> `-EINVAL`). Supported descriptors are
+/// `/dev/console`, `/dev/input`, both pipe ends, regular files and
+/// `/dev/null`: regular files and `/dev/null` are always ready for the
+/// requested `POLLIN`/`POLLOUT`; `/dev/console` reports `POLLIN` when input
+/// bytes are queued and `POLLOUT` always; `/dev/input` reports `POLLIN` when
+/// an event is queued; a pipe read end reports `POLLIN` when data is
+/// available and `POLLHUP` once all write ends are closed; a pipe write end
+/// reports `POLLOUT` when space is available and `POLLERR` when there are no
+/// readers. A negative `fd` is ignored (`revents = 0`); a non-negative `fd`
+/// that is out of range or not open gets `POLLNVAL`. Unknown `events` bits
+/// are ignored; `POLLERR`/`POLLHUP`/`POLLNVAL` are reported regardless of
+/// `events`. Returns the number of entries with non-zero `revents` (0 on
+/// timeout). Blocking in `SYS_POLL` is interruptible by `SYS_KILL`; stage 7
+/// has no `EINTR`. Child exit is not a pollable event (use `SYS_WAIT`).
+pub const SYS_POLL: u64 = 26;
 
 /// Highest defined syscall number.
-pub const SYSCALL_MAX: u64 = SYS_FSTAT;
+pub const SYSCALL_MAX: u64 = SYS_POLL;
 
 /// Number of arguments the calling convention carries in registers.
 pub const SYSCALL_ARG_COUNT: usize = 6;
@@ -218,14 +300,38 @@ impl Stability {
 ///
 /// Stage 7 has no real user-space load yet, so every defined syscall is
 /// [`Stability::Testing`]. A syscall is promoted to [`Stability::Stable`]
-/// once a real user program depends on it (stage 7d onwards); the promotion
-/// is recorded in `docs/abi/syscalls.md` and guarded by
-/// `scripts/check_abi_docs.py`.
+/// once a real user program depends on it (stage 7d onwards) by changing its
+/// arm below and the matching row in `docs/abi/syscalls.md` in the same
+/// commit; `scripts/check_abi_docs.py` compares the two per syscall.
 pub const fn syscall_stability(nr: u64) -> Option<Stability> {
-    if matches!(nr, 1..=SYSCALL_MAX) {
-        Some(Stability::Testing)
-    } else {
-        None
+    match nr {
+        SYS_YIELD => Some(Stability::Testing),
+        SYS_EXIT => Some(Stability::Testing),
+        SYS_GETPID => Some(Stability::Testing),
+        SYS_SLEEP_MS => Some(Stability::Testing),
+        SYS_WRITE => Some(Stability::Testing),
+        SYS_READ => Some(Stability::Testing),
+        SYS_OPEN => Some(Stability::Testing),
+        SYS_CLOSE => Some(Stability::Testing),
+        SYS_STAT => Some(Stability::Testing),
+        SYS_BRK => Some(Stability::Testing),
+        SYS_MMAP => Some(Stability::Testing),
+        SYS_MUNMAP => Some(Stability::Testing),
+        SYS_FORK => Some(Stability::Testing),
+        SYS_EXEC => Some(Stability::Testing),
+        SYS_WAIT => Some(Stability::Testing),
+        SYS_KILL => Some(Stability::Testing),
+        SYS_PIPE => Some(Stability::Testing),
+        SYS_IOCTL => Some(Stability::Testing),
+        SYS_TIME_MS => Some(Stability::Testing),
+        SYS_DUP2 => Some(Stability::Testing),
+        SYS_LSEEK => Some(Stability::Testing),
+        SYS_FSYNC => Some(Stability::Testing),
+        SYS_UNLINK => Some(Stability::Testing),
+        SYS_MKDIR => Some(Stability::Testing),
+        SYS_FSTAT => Some(Stability::Testing),
+        SYS_POLL => Some(Stability::Testing),
+        _ => None,
     }
 }
 
@@ -257,6 +363,7 @@ pub const fn syscall_name(nr: u64) -> &'static str {
         SYS_UNLINK => "unlink",
         SYS_MKDIR => "mkdir",
         SYS_FSTAT => "fstat",
+        SYS_POLL => "poll",
         _ => "unknown",
     }
 }
@@ -391,6 +498,7 @@ mod tests {
             ),
             (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
         );
-        assert_eq!((SYS_FSTAT, SYSCALL_MAX, SYSCALL_ARG_COUNT), (25, 25, 6));
+        assert_eq!((SYS_FSTAT, SYS_POLL), (25, 26));
+        assert_eq!((SYSCALL_MAX, SYSCALL_ARG_COUNT), (26, 6));
     }
 }
