@@ -103,10 +103,13 @@ def rust_str_const(path, name):
 
 def rust_u64_const(path, name):
     text = path.read_text(encoding="utf-8")
-    m = re.search(rf"pub const {name}: u64 = (0x[0-9A-Fa-f_]+|[0-9_]+);", text)
+    m = re.search(rf"pub const {name}: u64 = ([^;]+);", text)
     if not m:
         raise KeyError(f"Rust const {name} not found in {path}")
-    return int(m.group(1).replace("_", ""), 0)
+    expr = m.group(1).strip()
+    if not re.fullmatch(r"[0-9A-Fa-fxXoObB_+\-*/()<>|&\s]+", expr):
+        raise ValueError(f"unsupported u64 expression for {name}: {expr!r}")
+    return int(eval(expr, {"__builtins__": {}}, {}))
 
 
 def rust_int_const(path, name):
@@ -201,6 +204,8 @@ def check_user_fixture(errors):
         brk_limit = rust_u64_const(USER_ABI_LAYOUT, "USER_BRK_LIMIT")
         guard_base = rust_u64_const(USER_ABI_LAYOUT, "USER_STACK_GUARD_BASE")
         stack_top = rust_u64_const(USER_ABI_LAYOUT, "USER_STACK_TOP")
+        max_image = rust_u64_const(USER_ABI_LAYOUT, "MAX_USER_IMAGE")
+        max_vm_pages = rust_u64_const(USER_ABI_LAYOUT, "MAX_USER_VM_PAGES")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"user fixture: {exc}")
         return 0
@@ -211,6 +216,8 @@ def check_user_fixture(errors):
         ("USER_BRK_LIMIT", brk_limit, mkuser.USER_BRK_LIMIT),
         ("USER_STACK_GUARD_BASE", guard_base, mkuser.USER_STACK_GUARD_BASE),
         ("USER_STACK_TOP", stack_top, mkuser.USER_STACK_TOP),
+        ("MAX_USER_IMAGE", max_image, mkuser.MAX_USER_IMAGE),
+        ("MAX_USER_VM_PAGES", max_vm_pages, mkuser.MAX_USER_VM_PAGES),
     ):
         checks += 1
         if rust_val != py_val:

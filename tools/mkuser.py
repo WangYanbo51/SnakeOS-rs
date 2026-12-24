@@ -16,7 +16,9 @@ Stage 7.0 skeleton. Two responsibilities:
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
   segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
-  overlapping another segment, plus exactly one ``PT_NOTE`` SnakeOS ABI note
+  overlapping another segment, total ``PT_LOAD`` ``p_filesz`` within
+  ``MAX_USER_IMAGE`` and page-rounded ``p_memsz`` sum within ``MAX_USER_VM_PAGES``,
+  plus exactly one ``PT_NOTE`` SnakeOS ABI note
   (name ``"SnakeOS\\0"``, type ``ABI_NOTE_TYPE``, descriptor
   ``USER_ABI_VERSION``). Stage 7d replaces the placeholder with these real
   programs as the default disk contents.
@@ -43,6 +45,8 @@ PAGE_SIZE = 4096
 USER_BRK_LIMIT = 0x1000_0000
 USER_STACK_GUARD_BASE = 0x7FFE_E000
 USER_STACK_TOP = 0x7FFF_F000
+MAX_USER_IMAGE = 16 * 1024 * 1024
+MAX_USER_VM_PAGES = 2048
 
 # ELF ABI note (layout.rs ABI_NOTE_NAME/ABI_NOTE_TYPE, lib.rs USER_ABI_VERSION;
 # checked by scripts/check_fixtures.py).
@@ -81,8 +85,10 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
     `[USER_BASE, USER_BRK_LIMIT)` that lies in an executable `PT_LOAD`, every
     `PT_LOAD` page-aligned, page-congruent, inside the image window, never
     writable and executable at once, no two segments sharing a page, and
-    exactly one `PT_NOTE` SnakeOS ABI note whose name/type match and whose
-    descriptor equals `USER_ABI_VERSION`. Raises ``ValueError`` on the first
+    within `MAX_USER_IMAGE` (file bytes) and `MAX_USER_VM_PAGES` (mapped memory
+    pages), and carries exactly one `PT_NOTE` SnakeOS ABI note whose name/type
+    match and whose descriptor equals `USER_ABI_VERSION`. Raises ``ValueError``
+    on the first
     violation.
     """
     if len(data) < 64:
@@ -107,6 +113,8 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
             f"{label}: entry {e_entry:#x} outside [USER_BASE, USER_BRK_LIMIT)"
         )
     segments = []
+    total_filesz = 0
+    total_mem_pages = 0
     notes = []
     entry_exec = False
     for i in range(e_phnum):
@@ -150,10 +158,22 @@ def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
             if lo < hi2 and lo2 < hi:
                 raise ValueError(f"{label}: PT_LOAD[{i}] pages overlap PT_LOAD[{j}]")
         segments.append((lo, hi, i))
+        total_filesz += p_filesz
+        total_mem_pages += (p_memsz + PAGE_SIZE - 1) // PAGE_SIZE
         if p_vaddr <= e_entry < end and (p_flags & 1):  # PF_X
             entry_exec = True
     if not segments:
         raise ValueError(f"{label}: no PT_LOAD segments")
+    if total_filesz > MAX_USER_IMAGE:
+        raise ValueError(
+            f"{label}: PT_LOAD p_filesz sum {total_filesz:#x} exceeds "
+            f"MAX_USER_IMAGE {MAX_USER_IMAGE:#x}"
+        )
+    if total_mem_pages > MAX_USER_VM_PAGES:
+        raise ValueError(
+            f"{label}: PT_LOAD p_memsz page sum {total_mem_pages} pages exceeds "
+            f"MAX_USER_VM_PAGES {MAX_USER_VM_PAGES}"
+        )
     if not entry_exec:
         raise ValueError(f"{label}: entry {e_entry:#x} is not in an executable PT_LOAD")
     # Exactly one SnakeOS ABI note across all PT_NOTE segments; any other

@@ -6,17 +6,16 @@
 //! codes (see [`ALL`]). A syscall returns `-(errno)` as a
 //! negative `i64` in `rax`; non-negative results are successes.
 //!
-//! Path arguments (see [`crate::syscall`]) map `snake-logic::path` rejections
-//! to: empty / relative / embedded NUL / component longer than 255 bytes ->
-//! `EINVAL`; total length above [`crate::layout::MAX_PATH`] ->
-//! `ENAMETOOLONG`; missing path -> `ENOENT`; opening or unlinking a directory
-//! -> `EISDIR`. Writing to a read-only mount returns `EROFS`; ramfs
-//! single-file overflow returns `EFBIG`, and ramfs total capacity or
-//! entry-count overflow returns `ENOSPC`. Non-blocking I/O (`O_NONBLOCK`)
-//! returns `EAGAIN` when it would otherwise block.
-
+//! Per-syscall error conditions (including path rules, `O_NONBLOCK` scope
+//! and mount write policy) are specified in `docs/abi/syscalls.md`; error
+//! codes are the ABI, and unknown errors are never invented by this crate
+//! (see [`MAX_ERRNO`] for the `errno` numeric bound).
 /// Error number carried negated in a syscall result.
 pub type Errno = i32;
+
+/// Exclusive upper bound on kernel-returned positive errno values (`-raw`
+/// range accepted by [`error_of`] is `1..=MAX_ERRNO`).
+const MAX_ERRNO: i32 = 4095;
 
 /// Operation not permitted.
 pub const EPERM: Errno = 1;
@@ -34,8 +33,9 @@ pub const ENOEXEC: Errno = 8;
 pub const EBADF: Errno = 9;
 /// No child processes.
 pub const ECHILD: Errno = 10;
-/// Resource temporarily unavailable: a non-blocking (`O_NONBLOCK`) read or
-/// write on `/dev/console`, `/dev/input` or a pipe would block.
+/// Resource temporarily unavailable: non-blocking (`O_NONBLOCK`) read with
+/// no data on `/dev/console`/`/dev/input`/pipe, or non-blocking pipe write on
+/// a full pipe (see `docs/abi/syscalls.md`).
 pub const EAGAIN: Errno = 11;
 /// Out of memory.
 pub const ENOMEM: Errno = 12;
@@ -92,29 +92,35 @@ pub const fn neg(e: Errno) -> i64 {
     -(e as i64)
 }
 
-/// True when a raw syscall result is an error (`-errno`).
+/// True when a raw syscall result is a valid error return (`-MAX_ERRNO..=-1`).
 #[inline]
 pub const fn is_error(raw: i64) -> bool {
-    raw < 0
+    raw < 0 && raw >= -MAX_ERRNO as i64
 }
 
-/// Extract the errno from a raw syscall result, if it is an error.
+/// Extract the errno from a raw syscall result, `None` for successes or
+/// negative values outside `-MAX_ERRNO..=-1` (never panics or truncates).
 #[inline]
 pub const fn error_of(raw: i64) -> Option<Errno> {
-    if raw < 0 {
-        Some(-raw as Errno)
+    if is_error(raw) {
+        Some((-raw) as Errno)
     } else {
         None
     }
 }
 
-/// Convert a raw syscall result into `Result<u64, Errno>`.
+/// Convert a raw syscall result into `Result<u64, Errno>`: non-negative
+/// values become `Ok(value)`, `-MAX_ERRNO..=-1` become `Err(errno)`, and any
+/// other negative value becomes `Err(EIO)` (never panics on `i64::MIN`).
 #[inline]
 pub const fn check(raw: i64) -> Result<u64, Errno> {
-    if raw < 0 {
-        Err(-raw as Errno)
-    } else {
+    if raw >= 0 {
         Ok(raw as u64)
+    } else {
+        match error_of(raw) {
+            Some(e) => Err(e),
+            None => Err(EIO),
+        }
     }
 }
 
@@ -217,6 +223,19 @@ mod tests {
         assert_eq!(error_of(0), None);
         assert_eq!(check(0), Ok(0));
         assert_eq!(check(12345), Ok(12345));
+    }
+
+    #[test]
+    fn out_of_range_negative_raw_values_do_not_overflow_or_truncate() {
+        assert!(!is_error(i64::MIN));
+        assert_eq!(error_of(i64::MIN), None);
+        assert_eq!(check(i64::MIN), Err(EIO));
+        assert_eq!(error_of(-0x1_0000_0001), None);
+        assert_eq!(check(-0x1_0000_0001), Err(EIO));
+        assert_eq!(error_of(-4095), Some(4095));
+        assert_eq!(error_of(-4096), None);
+        assert_eq!(error_of(-1), Some(1));
+        assert_eq!(check(0), Ok(0));
     }
 
     #[test]

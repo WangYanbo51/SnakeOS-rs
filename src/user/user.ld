@@ -3,7 +3,9 @@
  * Static non-PIE ELF64 ET_EXEC loaded at USER_BASE (0x40_0000, see
  * src/user-abi/src/layout.rs). Code/rodata are one R-X PT_LOAD segment and
  * data/bss a separate RW- segment (W^X: never W+X; the loader in stage 7d
- * rejects writable+executable segments).
+ * rejects writable+executable segments). Entry point e_entry is entered with
+ * rsp % 16 == 0 and must point to an assembly _start trampoline (see
+ * snake_user_libc::entry!) rather than a plain Rust function body.
  */
 OUTPUT_FORMAT("elf64-x86-64")
 ENTRY(_start)
@@ -25,16 +27,10 @@ SECTIONS
         *(.rodata .rodata.*)
     } :text
 
-    . = ALIGN(4096);
-
-    .data : {
-        *(.data .data.*)
-        *(.bss .bss.*)
-        *(COMMON)
-    } :data
-
     /* SnakeOS ELF ABI note (PT_NOTE): namesz=8 "SnakeOS\0", descsz=4, type=1,
      * desc = USER_ABI_VERSION (little-endian u32) -> 24 bytes, 4-byte aligned.
+     * Only read at file offsets p_offset/p_filesz; p_vaddr is NOT mapped.
+     * Placed right after .text so its address stays below initial_brk.
      * Keep in sync with src/user-abi/src/layout.rs (ABI_NOTE_NAME /
      * ABI_NOTE_TYPE), lib.rs (USER_ABI_VERSION) and tools/mkuser.py
      * (checked by scripts/check_fixtures.py). */
@@ -46,6 +42,15 @@ SECTIONS
         LONG(0x00534F65);       /* "eOS\0" */
         LONG(1);                /* desc: USER_ABI_VERSION */
     } :note
+
+    . = ALIGN(4096);
+
+    .data : {
+        *(.data .data.*)
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
 
     /DISCARD/ : {
         *(.eh_frame*)

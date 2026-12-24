@@ -85,7 +85,7 @@ struct snake_pollfd {
 ### `InputEvent`
 
 - 大小: 24 B，对齐: 4
-- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len == 0` 返回 0；其余 `len < 24` 返回 `EINVAL`，否则 `len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。
+- `SYS_READ` 在 `/dev/input` 上每次返回整条记录（`len == 0` 返回 0；其余 `len < 24` 返回 `EINVAL`，否则 `len` 向下取整到 24 的倍数）；`min`/`max` 仅 `EV_ABS` 使用，其余事件为 0。`/dev/input` 只能以 `O_RDONLY` 打开；多个 fd 共享全局设备输入队列，不每 fd 复制事件。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -99,7 +99,7 @@ struct snake_pollfd {
 ```c
 struct snake_input_event {
     uint32_t kind;    /* EV_KEY / EV_BUTTON / EV_REL / EV_ABS */
-    uint32_t code;    /* 键码、BTN_*、REL_* 或 ABS_* */
+    uint32_t code;    /* EV_KEY 时为 KEY_*（HID page 0x07），其余为 BTN_* / REL_* / ABS_* */
     int32_t  value;   /* 按键 1/0、相对位移或绝对位置 */
     int32_t  min;     /* EV_ABS 逻辑最小值，其余为 0 */
     int32_t  max;     /* EV_ABS 逻辑最大值，其余为 0 */
@@ -109,7 +109,7 @@ struct snake_input_event {
 
 ## 标志与常量
 
-> 本节的标志位常量语义类型均为 `u32`；寄存器传入的 `flags`/`prot`/`request`/`whence`/`clock_id` 参数只取低 32 位，高 32 位不参与检查（见 [`syscalls.md`](syscalls.md) 总览“参数位宽”）。
+> 本节的标志位常量语义类型均为 `u32`；寄存器传入的 `flags`/`prot`/`request`/`whence`/`clock_id`/`cmd`/`arg` 参数只取低 32 位，高 32 位不参与检查（见 [`syscalls.md`](syscalls.md) 总览“参数位宽”）。
 
 ### open 标志（`SYS_OPEN` 的 `flags`）
 
@@ -122,8 +122,8 @@ struct snake_input_event {
 | `O_CREATE` | 0x100 | 不存在则创建 |
 | `O_TRUNC` | 0x200 | 写打开时截断为 0 |
 | `O_APPEND` | 0x400 | 写入追加到末尾（无写权限时 `SYS_OPEN` 返回 `EINVAL`） |
-| `O_CLOEXEC` | 0x800 | 描述符在 `SYS_EXEC` 成功时关闭（无 `fcntl`，只能在 `open` 或 `SYS_PIPE` 的 `flags` 时设置；`SYS_DUP2` 会清除） |
-| `O_NONBLOCK` | 0x1000 | 非阻塞模式：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响（`open` 或 `SYS_PIPE` 的 `flags` 设置） |
+| `O_CLOEXEC` | 0x800 | 描述符标志：在 `SYS_EXEC` 成功时关闭；可在 `open`/`SYS_PIPE` 的 `flags` 设置，或用 `SYS_FCNTL` 的 `F_SETFD` 修改（`SYS_DUP2` 会清除） |
+| `O_NONBLOCK` | 0x1000 | 非阻塞模式（属打开文件描述）：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响；可在 `open`/`SYS_PIPE` 的 `flags` 设置或用 `SYS_FCNTL` 的 `F_SETFL` 修改 |
 
 ### `SYS_PIPE` 的 `flags`
 
@@ -131,6 +131,17 @@ struct snake_input_event {
 | --- | --- | --- |
 | `O_NONBLOCK` | 0x1000 | 设在两端的打开文件描述上：读空/写满时返回 `EAGAIN` 而不阻塞 |
 | `O_CLOEXEC` | 0x800 | 设在两个描述符上：`SYS_EXEC` 成功时关闭 |
+
+### `SYS_FCNTL` 的 `cmd`
+
+`cmd` 与 `arg` 均按 `u32` 取低 32 位；`F_SETFD`/`F_GETFD` 作用于 FD 表项（描述符标志），`F_SETFL`/`F_GETFL` 作用于底层打开文件描述（`dup2`/`fork` 后共享）。
+
+| 常量 | 值 | 说明 |
+| --- | --- | --- |
+| `F_GETFD` | 1 | 返回描述符标志（当前仅 `O_CLOEXEC` 位有意义，其余位为 0）；`arg` 忽略 |
+| `F_SETFD` | 2 | 设置描述符标志：仅取 `arg` 的 `O_CLOEXEC` 位，其余位忽略；返回 0 |
+| `F_GETFL` | 3 | 返回打开文件状态：访问模式（`O_RDONLY`/`O_WRONLY`/`O_RDWR`，见 `O_ACCMODE`）与状态位（`O_APPEND`/`O_NONBLOCK` 等，不含 `O_CREATE`/`O_TRUNC`/`O_CLOEXEC`）；`arg` 忽略 |
+| `F_SETFL` | 4 | 修改打开文件状态位：仅取 `arg` 的 `O_NONBLOCK` 位更新（其余状态位与访问模式不变，`O_NONBLOCK` 以外的 `arg` 位忽略）；返回 0 |
 
 ### `SYS_LSEEK` 的 `whence`
 
@@ -193,7 +204,7 @@ struct snake_input_event {
 
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
-| `EV_KEY` | 1 | 键盘按键：`code` 为 USB HID usage page 0x07，`value` 1 按下 / 0 松开 |
+| `EV_KEY` | 1 | 键盘按键：`code` 为下表 `KEY_*`（USB HID usage page 0x07），`value` 1 按下 / 0 松开 |
 | `EV_BUTTON` | 2 | 鼠标按钮：`code` 为 `BTN_*`，`value` 1/0 |
 | `EV_REL` | 3 | 相对指针移动：`code` 为 `REL_*`，`value` 为有符号增量 |
 | `EV_ABS` | 4 | 绝对指针轴：`code` 为 `ABS_*`，`value` 在 `min..=max` |
@@ -207,9 +218,136 @@ struct snake_input_event {
 | `SRC_PS2` | 1 | 事件来自 PS/2 控制器 |
 | `SRC_USB` | 2 | 事件来自 USB HID 设备 |
 
+### `EV_KEY` 键码（`KEY_*`，USB HID usage page 0x07）
+
+`InputEvent.code` 在 `kind == EV_KEY` 时取下列 `KEY_*` 之一（`u32`）。数值与内核 `input::Key`（`#[repr(u8)]`）的显式判别值逐一相等，由 `scripts/check_abi_docs.py` 交叉核对；修饰键使用 E0–E7 段（`KEY_LEFT_CONTROL`..`KEY_RIGHT_META`）。下表说明列中的英文为键名助记。
+
+| 常量 | 值 | 说明 |
+| --- | --- | --- |
+| `KEY_A` | 0x04 | `A`（HID page 0x07 usage `0x04`） |
+| `KEY_B` | 0x05 | `B`（HID page 0x07 usage `0x05`） |
+| `KEY_C` | 0x06 | `C`（HID page 0x07 usage `0x06`） |
+| `KEY_D` | 0x07 | `D`（HID page 0x07 usage `0x07`） |
+| `KEY_E` | 0x08 | `E`（HID page 0x07 usage `0x08`） |
+| `KEY_F` | 0x09 | `F`（HID page 0x07 usage `0x09`） |
+| `KEY_G` | 0x0A | `G`（HID page 0x07 usage `0x0A`） |
+| `KEY_H` | 0x0B | `H`（HID page 0x07 usage `0x0B`） |
+| `KEY_I` | 0x0C | `I`（HID page 0x07 usage `0x0C`） |
+| `KEY_J` | 0x0D | `J`（HID page 0x07 usage `0x0D`） |
+| `KEY_K` | 0x0E | `K`（HID page 0x07 usage `0x0E`） |
+| `KEY_L` | 0x0F | `L`（HID page 0x07 usage `0x0F`） |
+| `KEY_M` | 0x10 | `M`（HID page 0x07 usage `0x10`） |
+| `KEY_N` | 0x11 | `N`（HID page 0x07 usage `0x11`） |
+| `KEY_O` | 0x12 | `O`（HID page 0x07 usage `0x12`） |
+| `KEY_P` | 0x13 | `P`（HID page 0x07 usage `0x13`） |
+| `KEY_Q` | 0x14 | `Q`（HID page 0x07 usage `0x14`） |
+| `KEY_R` | 0x15 | `R`（HID page 0x07 usage `0x15`） |
+| `KEY_S` | 0x16 | `S`（HID page 0x07 usage `0x16`） |
+| `KEY_T` | 0x17 | `T`（HID page 0x07 usage `0x17`） |
+| `KEY_U` | 0x18 | `U`（HID page 0x07 usage `0x18`） |
+| `KEY_V` | 0x19 | `V`（HID page 0x07 usage `0x19`） |
+| `KEY_W` | 0x1A | `W`（HID page 0x07 usage `0x1A`） |
+| `KEY_X` | 0x1B | `X`（HID page 0x07 usage `0x1B`） |
+| `KEY_Y` | 0x1C | `Y`（HID page 0x07 usage `0x1C`） |
+| `KEY_Z` | 0x1D | `Z`（HID page 0x07 usage `0x1D`） |
+| `KEY_DIGIT1` | 0x1E | `DIGIT1`（HID page 0x07 usage `0x1E`） |
+| `KEY_DIGIT2` | 0x1F | `DIGIT2`（HID page 0x07 usage `0x1F`） |
+| `KEY_DIGIT3` | 0x20 | `DIGIT3`（HID page 0x07 usage `0x20`） |
+| `KEY_DIGIT4` | 0x21 | `DIGIT4`（HID page 0x07 usage `0x21`） |
+| `KEY_DIGIT5` | 0x22 | `DIGIT5`（HID page 0x07 usage `0x22`） |
+| `KEY_DIGIT6` | 0x23 | `DIGIT6`（HID page 0x07 usage `0x23`） |
+| `KEY_DIGIT7` | 0x24 | `DIGIT7`（HID page 0x07 usage `0x24`） |
+| `KEY_DIGIT8` | 0x25 | `DIGIT8`（HID page 0x07 usage `0x25`） |
+| `KEY_DIGIT9` | 0x26 | `DIGIT9`（HID page 0x07 usage `0x26`） |
+| `KEY_DIGIT0` | 0x27 | `DIGIT0`（HID page 0x07 usage `0x27`） |
+| `KEY_ENTER` | 0x28 | `ENTER`（HID page 0x07 usage `0x28`） |
+| `KEY_ESC` | 0x29 | `ESC`（HID page 0x07 usage `0x29`） |
+| `KEY_BACKSPACE` | 0x2A | `BACKSPACE`（HID page 0x07 usage `0x2A`） |
+| `KEY_TAB` | 0x2B | `TAB`（HID page 0x07 usage `0x2B`） |
+| `KEY_SPACE` | 0x2C | `SPACE`（HID page 0x07 usage `0x2C`） |
+| `KEY_MINUS` | 0x2D | `MINUS`（HID page 0x07 usage `0x2D`） |
+| `KEY_EQUAL` | 0x2E | `EQUAL`（HID page 0x07 usage `0x2E`） |
+| `KEY_LEFT_BRACKET` | 0x2F | `LEFT BRACKET`（HID page 0x07 usage `0x2F`） |
+| `KEY_RIGHT_BRACKET` | 0x30 | `RIGHT BRACKET`（HID page 0x07 usage `0x30`） |
+| `KEY_BACKSLASH` | 0x31 | `BACKSLASH`（HID page 0x07 usage `0x31`） |
+| `KEY_NON_US_HASH` | 0x32 | `NON US HASH`（HID page 0x07 usage `0x32`） |
+| `KEY_SEMICOLON` | 0x33 | `SEMICOLON`（HID page 0x07 usage `0x33`） |
+| `KEY_APOSTROPHE` | 0x34 | `APOSTROPHE`（HID page 0x07 usage `0x34`） |
+| `KEY_GRAVE` | 0x35 | `GRAVE`（HID page 0x07 usage `0x35`） |
+| `KEY_COMMA` | 0x36 | `COMMA`（HID page 0x07 usage `0x36`） |
+| `KEY_PERIOD` | 0x37 | `PERIOD`（HID page 0x07 usage `0x37`） |
+| `KEY_SLASH` | 0x38 | `SLASH`（HID page 0x07 usage `0x38`） |
+| `KEY_CAPS_LOCK` | 0x39 | `CAPS LOCK`（HID page 0x07 usage `0x39`） |
+| `KEY_F1` | 0x3A | `F1`（HID page 0x07 usage `0x3A`） |
+| `KEY_F2` | 0x3B | `F2`（HID page 0x07 usage `0x3B`） |
+| `KEY_F3` | 0x3C | `F3`（HID page 0x07 usage `0x3C`） |
+| `KEY_F4` | 0x3D | `F4`（HID page 0x07 usage `0x3D`） |
+| `KEY_F5` | 0x3E | `F5`（HID page 0x07 usage `0x3E`） |
+| `KEY_F6` | 0x3F | `F6`（HID page 0x07 usage `0x3F`） |
+| `KEY_F7` | 0x40 | `F7`（HID page 0x07 usage `0x40`） |
+| `KEY_F8` | 0x41 | `F8`（HID page 0x07 usage `0x41`） |
+| `KEY_F9` | 0x42 | `F9`（HID page 0x07 usage `0x42`） |
+| `KEY_F10` | 0x43 | `F10`（HID page 0x07 usage `0x43`） |
+| `KEY_F11` | 0x44 | `F11`（HID page 0x07 usage `0x44`） |
+| `KEY_F12` | 0x45 | `F12`（HID page 0x07 usage `0x45`） |
+| `KEY_PRINT_SCREEN` | 0x46 | `PRINT SCREEN`（HID page 0x07 usage `0x46`） |
+| `KEY_SCROLL_LOCK` | 0x47 | `SCROLL LOCK`（HID page 0x07 usage `0x47`） |
+| `KEY_PAUSE` | 0x48 | `PAUSE`（HID page 0x07 usage `0x48`） |
+| `KEY_INSERT` | 0x49 | `INSERT`（HID page 0x07 usage `0x49`） |
+| `KEY_HOME` | 0x4A | `HOME`（HID page 0x07 usage `0x4A`） |
+| `KEY_PAGE_UP` | 0x4B | `PAGE UP`（HID page 0x07 usage `0x4B`） |
+| `KEY_DELETE` | 0x4C | `DELETE`（HID page 0x07 usage `0x4C`） |
+| `KEY_END` | 0x4D | `END`（HID page 0x07 usage `0x4D`） |
+| `KEY_PAGE_DOWN` | 0x4E | `PAGE DOWN`（HID page 0x07 usage `0x4E`） |
+| `KEY_RIGHT` | 0x4F | `RIGHT`（HID page 0x07 usage `0x4F`） |
+| `KEY_LEFT` | 0x50 | `LEFT`（HID page 0x07 usage `0x50`） |
+| `KEY_DOWN` | 0x51 | `DOWN`（HID page 0x07 usage `0x51`） |
+| `KEY_UP` | 0x52 | `UP`（HID page 0x07 usage `0x52`） |
+| `KEY_NUM_LOCK` | 0x53 | `NUM LOCK`（HID page 0x07 usage `0x53`） |
+| `KEY_NUM_PAD_DIVIDE` | 0x54 | `NUM PAD DIVIDE`（HID page 0x07 usage `0x54`） |
+| `KEY_NUM_PAD_MULTIPLY` | 0x55 | `NUM PAD MULTIPLY`（HID page 0x07 usage `0x55`） |
+| `KEY_NUM_PAD_MINUS` | 0x56 | `NUM PAD MINUS`（HID page 0x07 usage `0x56`） |
+| `KEY_NUM_PAD_PLUS` | 0x57 | `NUM PAD PLUS`（HID page 0x07 usage `0x57`） |
+| `KEY_NUM_PAD_ENTER` | 0x58 | `NUM PAD ENTER`（HID page 0x07 usage `0x58`） |
+| `KEY_NUM_PAD1` | 0x59 | `NUM PAD1`（HID page 0x07 usage `0x59`） |
+| `KEY_NUM_PAD2` | 0x5A | `NUM PAD2`（HID page 0x07 usage `0x5A`） |
+| `KEY_NUM_PAD3` | 0x5B | `NUM PAD3`（HID page 0x07 usage `0x5B`） |
+| `KEY_NUM_PAD4` | 0x5C | `NUM PAD4`（HID page 0x07 usage `0x5C`） |
+| `KEY_NUM_PAD5` | 0x5D | `NUM PAD5`（HID page 0x07 usage `0x5D`） |
+| `KEY_NUM_PAD6` | 0x5E | `NUM PAD6`（HID page 0x07 usage `0x5E`） |
+| `KEY_NUM_PAD7` | 0x5F | `NUM PAD7`（HID page 0x07 usage `0x5F`） |
+| `KEY_NUM_PAD8` | 0x60 | `NUM PAD8`（HID page 0x07 usage `0x60`） |
+| `KEY_NUM_PAD9` | 0x61 | `NUM PAD9`（HID page 0x07 usage `0x61`） |
+| `KEY_NUM_PAD0` | 0x62 | `NUM PAD0`（HID page 0x07 usage `0x62`） |
+| `KEY_NUM_PAD_DECIMAL` | 0x63 | `NUM PAD DECIMAL`（HID page 0x07 usage `0x63`） |
+| `KEY_INTL_BACKSLASH` | 0x64 | `INTL BACKSLASH`（HID page 0x07 usage `0x64`） |
+| `KEY_MENU` | 0x65 | `MENU`（HID page 0x07 usage `0x65`） |
+| `KEY_POWER` | 0x66 | `POWER`（HID page 0x07 usage `0x66`） |
+| `KEY_NUM_PAD_EQUAL` | 0x67 | `NUM PAD EQUAL`（HID page 0x07 usage `0x67`） |
+| `KEY_F13` | 0x68 | `F13`（HID page 0x07 usage `0x68`） |
+| `KEY_F14` | 0x69 | `F14`（HID page 0x07 usage `0x69`） |
+| `KEY_F15` | 0x6A | `F15`（HID page 0x07 usage `0x6A`） |
+| `KEY_F16` | 0x6B | `F16`（HID page 0x07 usage `0x6B`） |
+| `KEY_F17` | 0x6C | `F17`（HID page 0x07 usage `0x6C`） |
+| `KEY_F18` | 0x6D | `F18`（HID page 0x07 usage `0x6D`） |
+| `KEY_F19` | 0x6E | `F19`（HID page 0x07 usage `0x6E`） |
+| `KEY_F20` | 0x6F | `F20`（HID page 0x07 usage `0x6F`） |
+| `KEY_F21` | 0x70 | `F21`（HID page 0x07 usage `0x70`） |
+| `KEY_F22` | 0x71 | `F22`（HID page 0x07 usage `0x71`） |
+| `KEY_F23` | 0x72 | `F23`（HID page 0x07 usage `0x72`） |
+| `KEY_F24` | 0x73 | `F24`（HID page 0x07 usage `0x73`） |
+| `KEY_LEFT_CTRL` | 0xE0 | `LEFT CTRL`（HID page 0x07 usage `0xE0`） |
+| `KEY_LEFT_SHIFT` | 0xE1 | `LEFT SHIFT`（HID page 0x07 usage `0xE1`） |
+| `KEY_LEFT_ALT` | 0xE2 | `LEFT ALT`（HID page 0x07 usage `0xE2`） |
+| `KEY_LEFT_META` | 0xE3 | `LEFT META`（HID page 0x07 usage `0xE3`） |
+| `KEY_RIGHT_CTRL` | 0xE4 | `RIGHT CTRL`（HID page 0x07 usage `0xE4`） |
+| `KEY_RIGHT_SHIFT` | 0xE5 | `RIGHT SHIFT`（HID page 0x07 usage `0xE5`） |
+| `KEY_RIGHT_ALT` | 0xE6 | `RIGHT ALT`（HID page 0x07 usage `0xE6`） |
+| `KEY_RIGHT_META` | 0xE7 | `RIGHT META`（HID page 0x07 usage `0xE7`） |
+
 ## 退出状态编码（`snake-user-abi::status`）
 
-`SYS_WAIT` 写出 `i32` 状态；不使用 POSIX 的 `WIFEXITED` 位打包，而是按高字节分三类：
+`SYS_WAIT` 写出 `i32` 状态；不使用 POSIX 的 `WIFEXITED` 位打包，而按严格数值区间分类（不用掩码模糊匹配）：`decode(status)` 返回 `status::ExitStatus` 枚举（`Exited(u8)` / `Killed` / `Faulted(u8)` / `Other(i32)`），所有 `is_*` 与 `*_code`/`fault_vector` 辅助函数都基于 `decode`，三类互不重叠：
 
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
@@ -218,15 +356,24 @@ struct snake_input_event {
 | `EXIT_KIND_MASK` | 0x300 | 选择状态种类的位 |
 | `EXIT_CODE_MASK` | 0xFF | 低字节：退出码或异常向量 |
 
-| 状态范围 | 含义 | 构造/查询辅助 |
-| --- | --- | --- |
-| `0x00..=0xFF` | 正常退出，低 8 位为退出码 | `status::exited(code)` / `is_exited` / `exit_code` |
-| `0x100` | 被 `SYS_KILL` 终止 | `status::killed()` / `is_killed` |
-| `0x200..=0x21F` | CPU 异常终止，低字节为向量（如 0=#DE、6=#UD、13=#GP、14=#PF） | `status::faulted(vector)` / `is_faulted` / `fault_vector` |
+| 状态范围 | `decode` 结果 | 含义 | 构造/查询辅助 |
+| --- | --- | --- | --- |
+| `0x00..=0xFF` | `Exited(code)` | 正常退出，低 8 位为退出码 | `status::exited(code)` / `is_exited` / `exit_code` |
+| `0x100`（仅此值） | `Killed` | 被 `SYS_KILL` 终止（`0x101` 等为 `Other`） | `status::killed()` / `is_killed` |
+| `0x200..=0x21F` | `Faulted(vector)` | CPU 异常终止，向量 `0..=31`（如 0=#DE、6=#UD、13=#GP、14=#PF） | `status::faulted(vector)` / `is_faulted` / `fault_vector` |
+| 其它（含负数、`0x101..=0x1FF`、`>= 0x220`） | `Other(raw)` | 非标准/保留状态，`is_exited`/`is_killed`/`is_faulted` 均为 `false` | `decode` |
+
+`status::faulted(vector)` 要求 `vector <= 31`，否则 panic（宿主测试与内核编码处保证）；它只会产生 `0x200..=0x21F`。`EXIT_KIND_MASK`/`EXIT_CODE_MASK` 仅供位操作参考，不用于分类判定。
 
 ## 错误码（`snake-user-abi::errno`）
 
 系统调用返回 `-(errno)` 作为负的 `i64`；`0` 或正数为成功。数值沿用传统 POSIX 编号，集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）；**新增错误码不算破坏性变更，改值算**。路径规则到错误码的映射：空/相对/嵌入 NUL/组件超 255 字节 → `EINVAL`；总长超 `MAX_PATH` → `ENAMETOOLONG`；不存在 → `ENOENT`；`SYS_OPEN` 打开目录 → `EISDIR`；只读 FAT32 挂载写/创建/删除 → `EROFS`；ramfs 单文件超限 → `EFBIG`、总容量或文件数超限 → `ENOSPC`。
+
+原始返回值转换规则（`errno.rs`，Linux 风格 `-MAX_ERRNO` 约定，私有上限 `4095`）：
+
+- `is_error(raw)` 仅在 `-4095 <= raw <= -1` 时为 `true`；`0` 与正数为成功，`raw < -4095`（含 `i64::MIN`）不算合法内核 errno 返回。
+- `error_of(raw)` 仅在 `-4095..=-1` 区间返回 `Some(-raw)`，其余返回 `None`；内部先做区间判定再取负，不会溢出或在 `i32` 截断（如 `-0x1_0000_0001` 返回 `None` 而不是截断成 1）。
+- `check(raw)`：`raw >= 0` 返回 `Ok(raw as u64)`；`-4095..=-1` 返回 `Err(error_of(raw))`；其余负值（越界负数或 `i64::MIN`）统一兜底为 `Err(EIO)`，不 panic。
 
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
@@ -238,8 +385,8 @@ struct snake_input_event {
 | `ENOEXEC` | 8 | 坏的或不支持的 ELF 映像 |
 | `EBADF` | 9 | 无效文件描述符 |
 | `ECHILD` | 10 | 无子进程或目标不是直接子进程 |
-| `EAGAIN` | 11 | 非阻塞（`O_NONBLOCK`）读/写会阻塞（`/dev/console`、`/dev/input`、管道） |
-| `ENOMEM` | 12 | 内存不足 |
+| `EAGAIN` | 11 | 非阻塞（`O_NONBLOCK`）操作会阻塞：`/dev/console`、`/dev/input`、管道空读，或管道写满时的写 |
+| `ENOMEM` | 12 | 内存不足（如 VMA/页表/进程槽/内核缓冲元数据分配失败；`brk`/`mmap` 缺页物理内存耗尽见 `syscalls.md` 的终止语义） |
 | `EACCES` | 13 | 权限拒绝 |
 | `EFAULT` | 14 | 用户指针校验失败 |
 | `EBUSY` | 16 | 资源忙 |

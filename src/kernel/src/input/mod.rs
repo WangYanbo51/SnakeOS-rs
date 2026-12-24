@@ -74,139 +74,269 @@ pub use selftest::selftest;
 // Complete HID usage-page key model: every decoded key is represented even
 // when the demo only reacts to a subset.
 #[allow(dead_code)]
+#[repr(u8)]
 pub enum Key {
     // Letters (HID 0x04..=0x1D).
-    A,
-    B,
-    C,
-    D,
-    E,
-    F,
-    G,
-    H,
-    I,
-    J,
-    K,
-    L,
-    M,
-    N,
-    O,
-    P,
-    Q,
-    R,
-    S,
-    T,
-    U,
-    V,
-    W,
-    X,
-    Y,
-    Z,
+    A = 0x04,
+
+    B = 0x05,
+
+    C = 0x06,
+
+    D = 0x07,
+
+    E = 0x08,
+
+    F = 0x09,
+
+    G = 0x0A,
+
+    H = 0x0B,
+
+    I = 0x0C,
+
+    J = 0x0D,
+
+    K = 0x0E,
+
+    L = 0x0F,
+
+    M = 0x10,
+
+    N = 0x11,
+
+    O = 0x12,
+
+    P = 0x13,
+
+    Q = 0x14,
+
+    R = 0x15,
+
+    S = 0x16,
+
+    T = 0x17,
+
+    U = 0x18,
+
+    V = 0x19,
+
+    W = 0x1A,
+
+    X = 0x1B,
+
+    Y = 0x1C,
+
+    Z = 0x1D,
+
     // Top-row digits (HID 0x1E..=0x27: 1..9, 0).
-    Digit0,
-    Digit1,
-    Digit2,
-    Digit3,
-    Digit4,
-    Digit5,
-    Digit6,
-    Digit7,
-    Digit8,
-    Digit9,
+    Digit0 = 0x27,
+
+    Digit1 = 0x1E,
+
+    Digit2 = 0x1F,
+
+    Digit3 = 0x20,
+
+    Digit4 = 0x21,
+
+    Digit5 = 0x22,
+
+    Digit6 = 0x23,
+
+    Digit7 = 0x24,
+
+    Digit8 = 0x25,
+
+    Digit9 = 0x26,
+
     // Main-block punctuation and symbols (HID 0x2D..=0x38).
-    Minus,
-    Equal,
-    LeftBracket,
-    RightBracket,
-    Backslash,
-    NonUsHash,
-    Semicolon,
-    Apostrophe,
-    Grave,
-    Comma,
-    Period,
-    Slash,
+    Minus = 0x2D,
+
+    Equal = 0x2E,
+
+    LeftBracket = 0x2F,
+
+    RightBracket = 0x30,
+
+    Backslash = 0x31,
+
+    NonUsHash = 0x32,
+
+    Semicolon = 0x33,
+
+    Apostrophe = 0x34,
+
+    Grave = 0x35,
+
+    Comma = 0x36,
+
+    Period = 0x37,
+
+    Slash = 0x38,
+
     // Editing / whitespace (HID 0x28..=0x2C).
     /// Enter/Return: starts the demo from the boot console.
-    Enter,
-    Esc,
-    Backspace,
-    Tab,
-    Space,
+    Enter = 0x28,
+
+    Esc = 0x29,
+
+    Backspace = 0x2A,
+
+    Tab = 0x2B,
+
+    Space = 0x2C,
+
     // Lock keys (HID 0x39, 0x47, 0x53): toggle the LED state in `LedState`.
-    CapsLock,
-    NumLock,
-    ScrollLock,
+    CapsLock = 0x39,
+
+    NumLock = 0x53,
+
+    ScrollLock = 0x47,
+
     // Function keys (HID 0x3A..=0x45, 0x68..=0x73).
     /// F1: toggles the boot console in the demo.
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-    F13,
-    F14,
-    F15,
-    F16,
-    F17,
-    F18,
-    F19,
-    F20,
-    F21,
-    F22,
-    F23,
-    F24,
+    F1 = 0x3A,
+
+    F2 = 0x3B,
+
+    F3 = 0x3C,
+
+    F4 = 0x3D,
+
+    F5 = 0x3E,
+
+    F6 = 0x3F,
+
+    F7 = 0x40,
+
+    F8 = 0x41,
+
+    F9 = 0x42,
+
+    F10 = 0x43,
+
+    F11 = 0x44,
+
+    F12 = 0x45,
+
+    F13 = 0x68,
+
+    F14 = 0x69,
+
+    F15 = 0x6A,
+
+    F16 = 0x6B,
+
+    F17 = 0x6C,
+
+    F18 = 0x6D,
+
+    F19 = 0x6E,
+
+    F20 = 0x6F,
+
+    F21 = 0x70,
+
+    F22 = 0x71,
+
+    F23 = 0x72,
+
+    F24 = 0x73,
+
     // System keys (HID 0x46, 0x48, 0x65, 0x66).
-    PrintScreen,
-    Pause,
-    Menu,
-    Power,
+    PrintScreen = 0x46,
+
+    Pause = 0x48,
+
+    Menu = 0x65,
+
+    Power = 0x66,
+
     // Navigation cluster (HID 0x49..=0x52).
-    Up,
-    Down,
-    Left,
-    Right,
-    Insert,
-    Delete,
-    Home,
-    End,
-    PageUp,
-    PageDown,
+    Up = 0x52,
+
+    Down = 0x51,
+
+    Left = 0x50,
+
+    Right = 0x4F,
+
+    Insert = 0x49,
+
+    Delete = 0x4C,
+
+    Home = 0x4A,
+
+    End = 0x4D,
+
+    PageUp = 0x4B,
+
+    PageDown = 0x4E,
+
     // Keypad (HID 0x54..=0x63, 0x67, 0x64).
-    NumPadDivide,
-    NumPadMultiply,
-    NumPadMinus,
-    NumPadPlus,
-    NumPadEnter,
-    NumPadEqual,
-    NumPadDecimal,
-    NumPad0,
-    NumPad1,
-    NumPad2,
-    NumPad3,
-    NumPad4,
-    NumPad5,
-    NumPad6,
-    NumPad7,
-    NumPad8,
-    NumPad9,
-    IntlBackslash,
+    NumPadDivide = 0x54,
+
+    NumPadMultiply = 0x55,
+
+    NumPadMinus = 0x56,
+
+    NumPadPlus = 0x57,
+
+    NumPadEnter = 0x58,
+
+    NumPadEqual = 0x67,
+
+    NumPadDecimal = 0x63,
+
+    NumPad0 = 0x62,
+
+    NumPad1 = 0x59,
+
+    NumPad2 = 0x5A,
+
+    NumPad3 = 0x5B,
+
+    NumPad4 = 0x5C,
+
+    NumPad5 = 0x5D,
+
+    NumPad6 = 0x5E,
+
+    NumPad7 = 0x5F,
+
+    NumPad8 = 0x60,
+
+    NumPad9 = 0x61,
+
+    IntlBackslash = 0x64,
+
     // Modifier keys (HID 0xE0..=0xE7).
-    LeftCtrl,
-    LeftShift,
-    LeftAlt,
-    LeftMeta,
-    RightCtrl,
-    RightShift,
-    RightAlt,
-    RightMeta,
+    LeftCtrl = 0xE0,
+
+    LeftShift = 0xE1,
+
+    LeftAlt = 0xE2,
+
+    LeftMeta = 0xE3,
+
+    RightCtrl = 0xE4,
+
+    RightShift = 0xE5,
+
+    RightAlt = 0xE6,
+
+    RightMeta = 0xE7,
+}
+
+/// HID keyboard/keypad usage (page 0x07) of `key`; equals its discriminant
+/// and the matching `KEY_*` constant in `snake-user-abi` (checked by
+/// `scripts/check_abi_docs.py`).
+// Canonical bridge to the user ABI `EV_KEY.code` (`KEY_*`) values; consumed
+// by the `/dev/input` syscall path in stage 7e.
+#[allow(dead_code)]
+pub const fn key_hid_usage(key: Key) -> u8 {
+    key as u8
 }
 
 /// LED / lock state bits tracked by the input layer.

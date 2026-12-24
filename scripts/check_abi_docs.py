@@ -25,7 +25,9 @@ The auditable ABI document set must agree with the numbers frozen in the
   the `offset_of!` set must cover every documented field (missing assertions
   are errors, not silent skips; type aliases such as `PipeFds` only need
   `size_of`); a layout section without a crate struct is an error;
-* `SYS_*` numbers form a contiguous, duplicate-free range `1..=SYSCALL_MAX`.
+* `SYS_*` numbers form a contiguous, duplicate-free range `1..=SYSCALL_MAX`;
+* every `KEY_*` constant in `types.rs` matches the discriminant of the kernel
+  `input::Key` enum (``KEY_<SNAKE>`` for ``Variant``) and vice versa.
 
 Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
 
@@ -150,6 +152,7 @@ SELFTEST_CASES = (
     "SYS_* number hole",
     "undocumented lower-case constant",
     "non-integer constant type",
+    "kernel Key discriminant drift from KEY_*",
 )
 
 
@@ -163,7 +166,7 @@ def selftest() -> int:
     ] + [
         p.relative_to(repo)
         for p in sorted((repo / "docs" / "abi").rglob("*.md"))
-    ]
+    ] + [pathlib.Path("src/kernel/src/input/mod.rs")]
 
     def copy_inputs(dst: pathlib.Path) -> None:
         for rel in rel_files:
@@ -212,12 +215,16 @@ def selftest() -> int:
         path = case / types_rs
         path.write_text(path.read_text(encoding="utf-8") + '\npub const BAD_TYPE: &str = "x";\n', encoding="utf-8")
 
+    def mutate_kernel_key_drift():
+        edit("src/kernel/src/input/mod.rs", "    A = 0x04,", "    A = 0x05,")
+
     cases = (
         (mutate_missing_offset_of, "has no offset_of! assertions"),
         (mutate_missing_align_of, "has no align_of! assertion"),
         (mutate_number_hole, "must be contiguous"),
         (mutate_lowercase_const, "is not documented"),
         (mutate_bad_const_type, "unhandled type"),
+        (mutate_kernel_key_drift, "KEY_A"),
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -548,6 +555,43 @@ def main(argv=None) -> int:
                 )
         elif is_struct:
             errors.append(f"src/user-abi: struct `{name}` has no offset_of! assertions in types.rs")
+
+    # ---- 3b. KEY_* constants vs kernel input::Key discriminants -------------
+    kernel_mod_path = ROOT / "src" / "kernel" / "src" / "input" / "mod.rs"
+    try:
+        kernel_mod_text = kernel_mod_path.read_text(encoding="utf-8")
+        enum_m = re.search(r"pub enum Key \{(.*?)\n\}", kernel_mod_text, re.S)
+        if not enum_m:
+            raise ValueError("input::Key enum not found")
+        disc = {
+            m.group(1): parse_int(m.group(2))
+            for m in re.finditer(
+                r"^\s*(\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*,\s*$",
+                enum_m.group(1),
+                re.M,
+            )
+        }
+        expected_keys = {}
+        for variant, usage in sorted(disc.items()):
+            cname = "KEY_" + re.sub(r"([a-z])([A-Z])", r"\1_\2", variant).upper()
+            expected_keys[cname] = (usage, variant)
+        crate_keys = {k: v for k, v in types_consts.items() if k.startswith("KEY_")}
+        for cname, (usage, variant) in sorted(expected_keys.items()):
+            if cname not in crate_keys:
+                errors.append(
+                    f"key codes: types.rs is missing `{cname}` for kernel `Key::{variant}`"
+                )
+            elif crate_keys[cname] != usage:
+                errors.append(
+                    f"key codes: `{cname}` = {crate_keys[cname]:#x} in types.rs != kernel "
+                    f"`input::Key::{variant}` discriminant {usage:#x}"
+                )
+        for cname in sorted(set(crate_keys) - set(expected_keys)):
+            errors.append(
+                f"key codes: `{cname}` in types.rs has no matching kernel `input::Key` variant"
+            )
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"key codes: cannot parse kernel input::Key ({exc})")
 
     if errors:
         for e in errors:

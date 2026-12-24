@@ -18,8 +18,9 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+snake_user_libc::entry!(rust_main);
+
+extern "C" fn rust_main(_initial_stack: *const u8) -> ! {
     // No syscall layer yet (stage 7c); park the CPU in user mode.
     loop {
         core::hint::spin_loop();

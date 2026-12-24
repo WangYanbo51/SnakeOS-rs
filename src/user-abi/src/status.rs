@@ -7,13 +7,16 @@
 //! |-----------------|-------------------------------------------------|
 //! | `0x00..=0xFF`   | normal exit, code = value (`SYS_EXIT(code)`)    |
 //! | `0x100`         | terminated by `SYS_KILL`                        |
-//! | `0x200..=0x21F` | terminated by a CPU exception, low byte = vector |
+//! | `0x200..=0x21F` | terminated by a CPU exception, vector = low byte (0..=31) |
 //!
 //! `SYS_EXIT` uses the low 8 bits of its argument. A process terminated by a
 //! ring-3 fault is reported as faulted with the x86-64 exception vector
 //! (e.g. 0 = #DE, 6 = #UD, 13 = #GP, 14 = #PF). The helpers are `const fn` so
 //! the kernel and user programs share one interpretation.
-
+//!
+//! Use [`decode`] for exhaustive classification ([`ExitStatus::Other`] covers
+//! every value outside the three ranges above, including negatives); the
+//! `is_*` predicates are exact aliases of `decode` so they never overlap.
 /// Status written for a process terminated by `SYS_KILL`.
 pub const EXIT_KILLED: i32 = 0x100;
 /// Base status for a process terminated by a CPU exception.
@@ -33,41 +36,69 @@ pub const fn killed() -> i32 {
     EXIT_KILLED
 }
 
+/// Maximum exception vector encoded by [`faulted`] (x86-64 vectors 0..=31).
+const MAX_FAULT_VECTOR: u8 = 31;
+
 /// Status for a process terminated by exception `vector` (0..=31).
+///
+/// Panics if `vector > 31` (so no value outside `0x200..=0x21F` is ever
+/// produced by this constructor).
 pub const fn faulted(vector: u8) -> i32 {
-    EXIT_FAULTED | (vector as i32 & EXIT_CODE_MASK)
+    assert!(vector <= MAX_FAULT_VECTOR);
+    EXIT_FAULTED | (vector as i32)
 }
 
-/// True when the status is a normal exit (`SYS_EXIT`).
-pub const fn is_exited(status: i32) -> bool {
-    (status & !EXIT_CODE_MASK) == 0
+/// Exhaustive classification of an exit status (see `docs/abi/structs.md`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitStatus {
+    /// Normal exit with the given 8-bit code.
+    Exited(u8),
+    /// Terminated by `SYS_KILL`.
+    Killed,
+    /// Terminated by exception vector (0..=31).
+    Faulted(u8),
+    /// Any other (non-standard) raw status value.
+    Other(i32),
 }
 
-/// Exit code of a normal exit, `None` for killed/faulted statuses.
-pub const fn exit_code(status: i32) -> Option<i32> {
-    if is_exited(status) {
-        Some(status & EXIT_CODE_MASK)
-    } else {
-        None
+/// Decode an exit status without overlap between categories.
+pub const fn decode(status: i32) -> ExitStatus {
+    match status {
+        0x00..=0xFF => ExitStatus::Exited(status as u8),
+        EXIT_KILLED => ExitStatus::Killed,
+        0x200..=0x21F => ExitStatus::Faulted((status & EXIT_CODE_MASK) as u8),
+        _ => ExitStatus::Other(status),
     }
 }
 
-/// True when the process was terminated by `SYS_KILL`.
+/// True when the status is a normal exit (`SYS_EXIT`, `0x00..=0xFF`).
+pub const fn is_exited(status: i32) -> bool {
+    matches!(decode(status), ExitStatus::Exited(_))
+}
+
+/// Exit code of a normal exit, `None` for killed/faulted/other statuses.
+pub const fn exit_code(status: i32) -> Option<i32> {
+    match decode(status) {
+        ExitStatus::Exited(code) => Some(code as i32),
+        _ => None,
+    }
+}
+
+/// True when the process was terminated by `SYS_KILL` (`0x100` only).
 pub const fn is_killed(status: i32) -> bool {
-    (status & EXIT_KIND_MASK) == EXIT_KILLED
+    matches!(decode(status), ExitStatus::Killed)
 }
 
-/// True when the process was terminated by a CPU exception.
+/// True when the process was terminated by an exception (`0x200..=0x21F`).
 pub const fn is_faulted(status: i32) -> bool {
-    (status & EXIT_KIND_MASK) == EXIT_FAULTED
+    matches!(decode(status), ExitStatus::Faulted(_))
 }
 
-/// Exception vector of a faulted status, `None` for other statuses.
+/// Exception vector (0..=31) of a faulted status, `None` otherwise.
 pub const fn fault_vector(status: i32) -> Option<u8> {
-    if is_faulted(status) {
-        Some((status & EXIT_CODE_MASK) as u8)
-    } else {
-        None
+    match decode(status) {
+        ExitStatus::Faulted(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -118,5 +149,28 @@ mod tests {
         assert_eq!(killed(), 0x100);
         assert_eq!(faulted(14), 0x20E);
         assert_eq!(faulted(0), 0x200);
+    }
+
+    #[test]
+    fn decode_is_exhaustive_and_non_overlapping() {
+        assert_eq!(decode(0x00), ExitStatus::Exited(0));
+        assert_eq!(decode(0xFF), ExitStatus::Exited(255));
+        assert_eq!(decode(0x100), ExitStatus::Killed);
+        assert_eq!(decode(0x101), ExitStatus::Other(0x101));
+        assert!(!is_killed(0x101));
+        assert!(!is_exited(0x101));
+        assert!(!is_faulted(0x101));
+        assert_eq!(decode(0x21F), ExitStatus::Faulted(31));
+        assert_eq!(decode(0x220), ExitStatus::Other(0x220));
+        assert!(!is_faulted(0x220));
+        assert_eq!(decode(0x300), ExitStatus::Other(0x300));
+        assert_eq!(decode(-1), ExitStatus::Other(-1));
+        assert!(!is_exited(-1));
+    }
+
+    #[test]
+    #[should_panic]
+    fn faulted_rejects_vector_above_31() {
+        let _ = faulted(32);
     }
 }

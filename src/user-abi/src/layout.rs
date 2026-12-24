@@ -48,6 +48,12 @@
 //! arguments `argc` must satisfy `argc < MAX_ARGS` (`argc >= MAX_ARGS`
 //! returns `E2BIG`); the total string bytes including NUL terminators must
 //! not exceed `MAX_ARG_BYTES` (otherwise `SYS_EXEC` returns `E2BIG`).
+//!
+//! Entry alignment note: `rsp` is 16-byte aligned (`rsp % 16 == 0`) for the
+//! psABI `_start` entry contract, which is not the SysV `rsp % 16 == 8` seen by
+//! a normal Rust function after `call`. `e_entry` must point to a short
+//! assembly trampoline (such as `snake_user_libc::entry!`) rather than a plain
+//! `extern "C"` Rust function body (see `docs/abi/arch/x86_64.md`).
 
 /// Architectural page size (global prerequisite G2).
 pub const PAGE_SIZE: u64 = 4096;
@@ -145,8 +151,14 @@ pub const MAX_PROCS: usize = 32;
 /// Capacity of one anonymous pipe in bytes.
 pub const PIPE_CAPACITY: usize = 4096;
 
-/// Largest user image (sum of `PT_LOAD` file sizes) the loader accepts.
+/// Largest user image file footprint (sum of `PT_LOAD` `p_filesz` bytes).
+/// See `docs/abi/arch/x86_64.md`.
 pub const MAX_USER_IMAGE: u64 = 16 * 1024 * 1024;
+
+/// Largest sum of page-rounded `PT_LOAD` `p_memsz` sizes (in pages), bounding
+/// mapped image pages including BSS (2048 pages = 8 MiB).
+/// See `docs/abi/arch/x86_64.md`.
+pub const MAX_USER_VM_PAGES: u64 = 2048;
 
 // ---------------------------------------------------------------------------
 // ramfs (/tmp) limits — enforced by the kernel ramfs backend (stage 7e)
@@ -183,6 +195,7 @@ const _: () = {
     assert!(MAX_PROCS >= 8);
     assert!(PIPE_CAPACITY >= PAGE_SIZE as usize);
     assert!(MAX_USER_IMAGE >= 64 * 1024);
+    assert!(MAX_USER_VM_PAGES >= 64 && MAX_USER_VM_PAGES <= 65_536);
     // ramfs limits: positive, self-consistent and small enough that a full
     // /tmp cannot exhaust the kernel heap.
     assert!(RAMFS_TOTAL_BYTES >= 64 * 1024 && RAMFS_TOTAL_BYTES <= 16 * 1024 * 1024);
@@ -250,6 +263,7 @@ mod tests {
             (1024, 16, 4096, 32, 32)
         );
         assert_eq!((PIPE_CAPACITY, MAX_USER_IMAGE), (4096, 16 * 1024 * 1024));
+        assert_eq!(MAX_USER_VM_PAGES, 2048);
         assert_eq!(
             (RAMFS_TOTAL_BYTES, RAMFS_MAX_FILE_BYTES, RAMFS_MAX_FILES),
             (2 * 1024 * 1024, 512 * 1024, 64)
