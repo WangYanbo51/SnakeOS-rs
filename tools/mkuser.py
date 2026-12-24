@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build SnakeOS user-space program images and stage them for the data disk.
 
-Stage 7.0 skeleton. Two responsibilities:
+Two responsibilities:
 
 * ``stub_elf()`` builds a deterministic placeholder ELF64 ``ET_EXEC`` image
   (static, non-PIE, one R-X ``PT_LOAD`` segment at ``USER_BASE``) and
@@ -10,9 +10,9 @@ Stage 7.0 skeleton. Two responsibilities:
   8.3 short name; ``scripts/check_fixtures.py`` verifies the volume and the
   ELF header/layout against ``src/user-abi/src/layout.rs``.
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
-  ``src/user`` (``libc``, ``init``, ``sh``, ``snake``) for
+  ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
   ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``/BIN/{INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
+  ``{RUSTHEL,RUSTBAD,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
   segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
@@ -63,6 +63,8 @@ STUB_CODE = b"\xEB\xFE"
 
 # (package, cargo output binary, staged /BIN name) for --build.
 USER_BINARIES = (
+    ("snake-smoke", "rust-hello", "RUSTHEL.ELF"),
+    ("snake-smoke", "rust-fault", "RUSTBAD.ELF"),
     ("snake-init", "init", "INIT.ELF"),
     ("snake-sh", "sh", "SH.ELF"),
     ("snake-game", "snake", "SNAKE.ELF"),
@@ -298,7 +300,7 @@ def _toolchain_env() -> dict:
 
 
 def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
-    """Compile src/user crates and stage INIT/SH/SNAKE.ELF; returns staged paths."""
+    """Compile and validate all user programs; returns staged paths."""
     exe = ".exe" if os.name == "nt" else ""
     cargo = os.path.join(ROOT, ".tools", "toolchain", "cargo", "bin", "cargo" + exe)
     if not os.path.isfile(cargo):
@@ -313,12 +315,13 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
     # `validate_user_elf` below).
     ld = os.path.abspath(USER_LD).replace("\\", "/")
     env = _toolchain_env()
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["RUSTFLAGS"] = (
         "-C relocation-model=static -C code-model=small -C panic=abort "
         f"-C link-arg=-T{ld} -C link-arg=-z -C link-arg=max-page-size=4096"
     )
     r = subprocess.run(
-        [cargo, "build", "--release", "--target", "x86_64-unknown-none",
+        [cargo, "build", "--release", "--locked", "--offline", "--target", "x86_64-unknown-none",
          "--target-dir", TARGET_DIR],
         cwd=USER_DIR, env=env, capture_output=True, text=True,
     )

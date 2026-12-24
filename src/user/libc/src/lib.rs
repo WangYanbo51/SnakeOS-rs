@@ -1,13 +1,48 @@
-//! Minimal user-space C library for SnakeOS user programs (stage 7.0
-//! skeleton).
-//!
-//! Re-exports the shared ABI crate `snake-user-abi` so user programs and the
-//! kernel agree on syscall numbers, errno values, address-space layout and
-//! struct layouts. Stage 7.8 adds the `SYSCALL` wrappers on top of this crate.
+//! Minimal SnakeOS user runtime and typed syscall wrappers.
 #![no_std]
 
 pub use snake_user_abi as abi;
 pub use snake_user_abi::{errno, layout, status, syscall, types, Errno};
+
+// Only the first three arguments are needed by the initial calls.
+// SAFETY: callers must validate any pointer and its lifetime for the call.
+unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Result<u64, Errno> {
+    let result: i64;
+    core::arch::asm!("syscall", inlateout("rax") nr=>result,
+        in("rdi") a,in("rsi") b,in("rdx") c,
+        lateout("rcx") _,lateout("r11") _,options(nostack));
+    errno::check(result)
+}
+
+pub fn getpid() -> Result<u64, Errno> {
+    // SAFETY: scalar return, no arguments.
+    unsafe { call(syscall::SYS_GETPID, 0, 0, 0) }
+}
+
+pub fn yield_now() -> Result<(), Errno> {
+    // SAFETY: no arguments or user buffers.
+    unsafe { call(syscall::SYS_YIELD, 0, 0, 0) }.map(|_| ())
+}
+
+pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, Errno> {
+    // SAFETY: the kernel reads at most this slice during the call.
+    unsafe {
+        call(
+            syscall::SYS_WRITE,
+            fd as u64,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+        )
+    }
+    .map(|n| n as usize)
+}
+
+pub fn exit(code: u8) -> ! {
+    // SAFETY: scalar argument. Trap if the kernel unexpectedly returns.
+    unsafe {
+        core::arch::asm!("syscall","ud2",in("rax") syscall::SYS_EXIT,in("rdi") code as u64,options(noreturn,nostack));
+    }
+}
 
 /// Emit the ELF `_start` assembly trampoline for a Rust entry function.
 ///

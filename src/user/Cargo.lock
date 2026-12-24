@@ -24,6 +24,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "snake-smoke"
+version = "0.1.0"
+dependencies = [
+ "snake-user-libc",
+]
+
+[[package]]
 name = "snake-user-abi"
 version = "0.1.0"
 

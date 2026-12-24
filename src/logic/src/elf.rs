@@ -138,8 +138,9 @@ fn align_up(value: u64, align: u64) -> Option<u64> {
     }
 }
 
-/// Parse and validate `data`, producing load instructions.
-pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
+pub mod user;
+
+fn header(data: &[u8]) -> Result<(u64, usize, usize), ElfError> {
     if data.len() < EHDR_SIZE {
         return Err(ElfError::TooSmall);
     }
@@ -195,6 +196,12 @@ pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
         return Err(ElfError::BadProgramHeaders);
     }
 
+    Ok((e_entry, phoff, phnum))
+}
+
+/// Parse and validate `data`, producing load instructions.
+pub fn parse<'a>(data: &'a [u8]) -> Result<KernelImage<'a>, ElfError> {
+    let (e_entry, phoff, phnum) = header(data)?;
     let limit = KERNEL_BASE
         .checked_add(KERNEL_MAX_SIZE)
         .ok_or(ElfError::TooLarge)?;
@@ -453,5 +460,67 @@ mod tests {
         le64(&mut img, ph2 + 40, 64);
         le64(&mut img, ph2 + 48, PAGE_SIZE);
         assert_eq!(parse(&img).unwrap_err(), ElfError::OverlappingSegments);
+    }
+
+    fn user_image() -> Vec<u8> {
+        use snake_user_abi::{
+            layout::{ABI_NOTE_NAME, ABI_NOTE_TYPE, USER_BASE},
+            USER_ABI_VERSION,
+        };
+        let mut img = minimal_elf();
+        img.resize(4097, 0);
+        le64(&mut img, 24, USER_BASE);
+        le16(&mut img, 56, 2);
+        le32(&mut img, 68, 5);
+        le64(&mut img, 72, 4096);
+        le64(&mut img, 80, USER_BASE);
+        le64(&mut img, 96, 1);
+        le64(&mut img, 104, 4096);
+        le64(&mut img, 112, 4096);
+        img[120..176].fill(0);
+        le32(&mut img, 120, 4);
+        le64(&mut img, 128, 256);
+        le64(&mut img, 152, 24);
+        le32(&mut img, 256, 8);
+        le32(&mut img, 260, 4);
+        le32(&mut img, 264, ABI_NOTE_TYPE);
+        img[268..276].copy_from_slice(&ABI_NOTE_NAME);
+        le32(&mut img, 276, USER_ABI_VERSION);
+        img
+    }
+
+    #[test]
+    fn user_entry_note_and_load_bounds() {
+        let img = user_image();
+        let parsed = user::parse(&img).unwrap();
+        assert_eq!(parsed.loads[0].data.len(), 1);
+        assert_eq!(parsed.loads[0].memsz, 4096);
+        for (offset, value) in [(68, 7), (68, 6), (120, 2), (276, 99), (268, 0)] {
+            let mut bad = img.clone();
+            le32(&mut bad, offset, value);
+            assert!(user::parse(&bad).is_err());
+        }
+        for (offset, value) in [
+            (24, parsed.entry + 1),
+            (72, u64::MAX),
+            (104, u64::MAX),
+            (104, 4096 * 2049),
+            (80, 0),
+        ] {
+            let mut bad = img.clone();
+            le64(&mut bad, offset, value);
+            assert!(user::parse(&bad).is_err());
+        }
+        assert!(user::parse(&img[..4096]).is_err());
+    }
+
+    #[test]
+    fn user_rejects_duplicate_notes_and_overlapping_loads() {
+        for source in [64, 120] {
+            let mut img = user_image();
+            le16(&mut img, 56, 3);
+            img.copy_within(source..source + 56, 176);
+            assert!(user::parse(&img).is_err());
+        }
     }
 }

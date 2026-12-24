@@ -1,4 +1,4 @@
-//! Two trusted, independently mapped CPL3 programs. Each kernel thread
+//! Trusted, independently mapped CPL3 programs. Each kernel thread
 //! owns its stopped context and address space. Never schedule under TABLE.
 use super::thread;
 use crate::{
@@ -22,6 +22,15 @@ use snake_user_abi::{
     syscall::{SYS_EXIT, SYS_GETPID, SYS_WRITE, SYS_YIELD},
 };
 
+const HELLO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/user/x86_64-unknown-none/release/rust-hello"
+));
+const FAULT: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/user/x86_64-unknown-none/release/rust-fault"
+));
+static RUST_OUTPUTS: AtomicU64 = AtomicU64::new(0);
 static TABLE: IrqLock<Option<ProcessTable<()>>> = IrqLock::new(None);
 static TIMER_MASK: AtomicU64 = AtomicU64::new(0);
 static SWITCHED: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +138,9 @@ fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64) -> i64 {
     if &bytes[..n] == MESSAGE {
         OUTPUTS.fetch_add(1, SeqCst);
     }
+    if &bytes[..n] == b"Hello from Rust on SnakeOS!\n" {
+        RUST_OUTPUTS.fetch_add(1, SeqCst);
+    }
     crate::log::write_fmt(format_args!(
         "{}",
         core::str::from_utf8(&bytes[..n]).unwrap()
@@ -136,11 +148,21 @@ fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64) -> i64 {
     n as i64
 }
 
-fn worker(bit: u64) {
-    let mut space = AddressSpace::new().unwrap();
-    space.install_fixture(program()).unwrap();
+enum Program {
+    Preempt(u64),
+    Rust(&'static [u8]),
+}
+
+fn worker(program_kind: Program) {
+    let (mut space, mut context) = match program_kind {
+        Program::Preempt(_) => {
+            let mut space = AddressSpace::new().unwrap();
+            space.install_fixture(program()).unwrap();
+            (space, Context::new(USER_MMAP_BASE, USER_STACK_TOP))
+        }
+        Program::Rust(elf) => AddressSpace::from_elf(elf).unwrap(),
+    };
     let pid = TABLE.lock().as_mut().unwrap().spawn(1, || Ok(())).unwrap();
-    let mut context = Context::new(USER_MMAP_BASE, USER_STACK_TOP);
     context.frame.rflags = 0x202;
     let kernel = cpu::read_cr3();
     let mut ticks = 0;
@@ -155,6 +177,10 @@ fn worker(bit: u64) {
         assert!(!cpu::interrupts_enabled());
         match context.frame.vector {
             32..=63 => {
+                let Program::Preempt(bit) = program_kind else {
+                    interrupts::irq_dispatch(&mut context.frame);
+                    continue;
+                };
                 // Only count timer interrupts after GETPID has returned
                 // via SYSRET and the program has saved its result.
                 let timer = context.frame.vector == 32 && context.frame.r12 == pid as u64;
@@ -204,6 +230,7 @@ fn worker(bit: u64) {
                 }
                 f.rax = result as u64;
             }
+            vector @ (6 | 13) => break status::faulted(vector as u8),
             other => panic!(
                 "unexpected user trap {} rip={:#x}",
                 other, context.frame.rip
@@ -211,7 +238,7 @@ fn worker(bit: u64) {
         }
     };
     cpu::irq_restore(was);
-    assert_eq!(status, status::exited(pid as i32));
+
     drop(space);
     TABLE.lock().as_mut().unwrap().exit(pid, status).unwrap();
 }
@@ -225,18 +252,27 @@ pub fn selftest() -> Result<()> {
     assert!(!invalid.prepare_sysret());
     let baseline = thread::stats();
     *TABLE.lock() = Some(ProcessTable::new(()).map_err(|_| Error::exhausted("user table"))?);
-    // SAFETY: only the two fixed programs can enter user mode in this test.
+    // SAFETY: only the fixed programs can enter user mode in this test.
     let gate = unsafe { SyscallGate::install() };
-    let a = thread::spawn(|| worker(1))?;
-    let b = thread::spawn(|| worker(2))?;
+    let a = thread::spawn(|| worker(Program::Preempt(1)))?;
+    let b = thread::spawn(|| worker(Program::Preempt(2)))?;
     thread::join(a)?;
     thread::join(b)?;
+    // A faulting user ELF must not prevent the next program from running.
+    thread::join(thread::spawn(|| worker(Program::Rust(FAULT)))?)?;
+    assert_eq!(RUST_OUTPUTS.load(SeqCst), 0);
+    thread::join(thread::spawn(|| worker(Program::Rust(HELLO)))?)?;
     drop(gate);
     let mut table = TABLE.lock().take().unwrap();
-    for pid in [2, 3] {
+    for (pid, expected) in [
+        (2, status::exited(2)),
+        (3, status::exited(3)),
+        (4, status::faulted(6)),
+        (5, status::exited(0)),
+    ] {
         assert_eq!(
             table.try_wait(1, pid, |_, raw| {
-                assert_eq!(raw, status::exited(pid as i32));
+                assert_eq!(raw, expected);
                 Ok(())
             }),
             Ok(Some(pid))
@@ -250,6 +286,8 @@ pub fn selftest() -> Result<()> {
     assert_eq!(OUTPUTS.load(SeqCst), 2);
     crate::report!("user.stdout", "{}", OUTPUTS.load(SeqCst));
     crate::report!("syscall.unknown", "{}", UNKNOWN.load(SeqCst));
+    assert_eq!(RUST_OUTPUTS.load(SeqCst), 1);
+    crate::report!("user.rust", "ok");
     crate::report!("user.preempt", "ok");
     crate::report!("user.syscall", "ok");
     Ok(())

@@ -232,7 +232,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
-| C-USER-1 | 用户程序映像与加载 | `check_fixtures.py`、`validate_user_elf`，8.4–8.7 验证加载器 | 部分强制 |
+| C-USER-1 | 用户程序映像与加载 | `elf::user` 单测、`validate_user_elf`、`user.rust`。磁盘加载待接入 | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
 | C-IO-1.2 | FD 表与文件/设备调用 | 阶段 9 分发器/设备 selftest + 用户态链路 + `docs/abi/` 守卫 | 未强制 |
 | C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |
@@ -244,6 +244,6 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **存储**　运行时只挂载首个 FAT32 卷。扇区 512 B，8.3 短名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，控制台只处理最小 ASCII 字符集。
 - **用户态**　单核，无 KPTI、swap、动态链接、ASLR、完整信号或作业控制。演示通过 `host.rs` 接入内核，迁移计划见[路线图](ROADMAP.md)。
-- **构建**　Clippy 不覆盖 UEFI loader 和用户程序。用户程序由 `mkuser.py --build` 单独构建和验证。文档守卫核对编码和布局，无法证明运行时行为。
+- **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。自测内核的 `build.rs` 在独立目标目录离线编译 `snake-smoke`，仅嵌入这两个测试 ELF。文档守卫核对编码和布局，无法证明运行时行为。
 
 变更记录见[里程碑](HISTORY.md)。完整旧版可用 `git show 915e560:docs/DESIGN.md` 查阅。

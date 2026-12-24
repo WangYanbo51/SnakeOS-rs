@@ -1,6 +1,6 @@
 # SnakeOS-rs
 
-[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。图形演示仍运行在内核地址空间。自测构建会运行两个可抢占的 Ring 3 汇编程序，串口各输出一行 `hello from user`。生产镜像尚未启动磁盘上的用户 ELF。
+[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。图形演示仍运行在内核地址空间。自测构建会在 Ring 3 运行[独立编译的 Rust 程序](src/user/smoke/src/hello.rs)。生产镜像尚未启动磁盘上的用户 ELF。
 
 ## 在 Windows 上运行
 
@@ -18,6 +18,7 @@
 
 ## 验证与排错
 
+- `scripts/check.ps1` 先验证用户线程抢占，再运行故意触发非法指令的 ELF 和正常 Rust ELF。串口应出现 `Hello from Rust on SnakeOS!` 和 `[report] user.rust=ok`。运行 `python tools/mkuser.py --build` 可单独生成 `build/user/RUSTHEL.ELF` 与 `RUSTBAD.ELF`。
 - 快速检查可运行 `cargo test -p snake-logic -p snake-user-abi`。完整回归还检查模块依赖、夹具、ABI 文档、格式、Clippy 和用户 ELF。
 - QEMU 覆盖 UEFI/BIOS、PIC/PIT 和 APIC、5 GiB 内存、PS/2 与 USB Hub、NVMe/GPT 与 AHCI/MBR、FAT32 持久化，以及 ACPI 关机和重启。具体组合见 [测试配置](scripts/lib/check-modes.ps1)。
 - 单次启动查看 `build/serial.log`、`report.json` 和 `screen-*.png`。批量回归先看 `build/baseline/summary.txt`，再查对应链路的串口、报告和截图。`-SkipBuild` 复用构建产物，改过源码后请重新构建。

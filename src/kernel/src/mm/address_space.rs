@@ -49,17 +49,66 @@ impl AddressSpace {
         use snake_user_abi::layout::USER_MMAP_BASE;
         assert!(code.len() <= PAGE_SIZE as usize);
         self.replace(USER_MMAP_BASE, PAGE_SIZE, Some(PROT_EXEC))?;
-        let frame = self.resolve(USER_MMAP_BASE, Access::Execute)?;
-        // SAFETY: private, inactive frame, bounded to one page and disjoint
-        // from the boot fixture stored in kernel rodata.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                code.as_ptr(),
-                crate::arch::paging::phys_to_virt(frame) as *mut u8,
-                code.len(),
-            );
+        self.populate(USER_MMAP_BASE, code)
+    }
+
+    // Only called on a fresh segment while its address space is inactive.
+    // Frames start zeroed, including the file tail and demand-zero BSS.
+    #[cfg(feature = "selftest")]
+    fn populate(&mut self, start: u64, data: &[u8]) -> Result<(), Errno> {
+        for (index, part) in data.chunks(PAGE_SIZE as usize).enumerate() {
+            let frame = self.resolve(start + index as u64 * PAGE_SIZE, Access::Read)?;
+            // SAFETY: owned frame, bounded to one page, disjoint from the
+            // embedded image in kernel rodata. User permissions never change.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    part.as_ptr(),
+                    crate::arch::paging::phys_to_virt(frame) as *mut u8,
+                    part.len(),
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Prepare an entirely new root. Any failure drops the partial image.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn from_elf(data: &[u8]) -> Result<(Self, crate::arch::cpu::user::Context), Errno> {
+        use snake_user_abi::{
+            layout::{
+                AT_ABI_VERSION, AT_ENTRY, AT_NULL, AT_PAGESZ, USER_STACK_ALIGN, USER_STACK_TOP,
+            },
+            USER_ABI_VERSION,
+        };
+        let image = snake_logic::elf::user::parse(data)?;
+        let mut space = Self::new()?;
+        for load in image.loads {
+            space.areas = space.areas.image(load.start, load.memsz, load.prot)?;
+            space.populate(load.start, load.data)?;
+        }
+        // argc=0, argv terminator, envp terminator, then auxv.
+        let words = [
+            0,
+            0,
+            0,
+            AT_PAGESZ,
+            PAGE_SIZE,
+            AT_ENTRY,
+            image.entry,
+            AT_ABI_VERSION,
+            USER_ABI_VERSION as u64,
+            AT_NULL,
+            0,
+        ];
+        let rsp =
+            (USER_STACK_TOP - core::mem::size_of_val(&words) as u64) & !(USER_STACK_ALIGN - 1);
+        for (i, word) in words.into_iter().enumerate() {
+            space.write_record(rsp + i as u64 * 8, &word.to_le_bytes())?;
+        }
+        Ok((
+            space,
+            crate::arch::cpu::user::Context::new(image.entry, rsp),
+        ))
     }
 
     #[cfg(feature = "selftest")]

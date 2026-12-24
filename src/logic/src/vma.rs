@@ -1,4 +1,4 @@
-//! Private anonymous VMAs. Mutations build a complete replacement before
+//! Private image and anonymous VMAs. Mutations build a complete replacement before
 //! the caller invalidates resident pages. The fixed stack is outside mmap.
 use alloc::vec::Vec;
 use snake_user_abi::{
@@ -31,8 +31,29 @@ impl Vmas {
             .map(|a| a.prot)
     }
 
+    /// Install an image segment below the anonymous mapping window.
+    pub fn image(&self, start: u64, len: u64, prot: u32) -> Result<Self, Errno> {
+        use snake_user_abi::{
+            errno::EINVAL,
+            layout::{PAGE_SIZE, USER_BASE, USER_BRK_LIMIT},
+        };
+        if !(USER_BASE..USER_BRK_LIMIT).contains(&start)
+            || !start.is_multiple_of(PAGE_SIZE)
+            || len == 0
+            || len > USER_BRK_LIMIT - start
+        {
+            return Err(EINVAL);
+        }
+        let end = start + len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        self.insert(start, end, prot, false)
+    }
+
     pub fn map(&self, start: u64, len: u64, prot: u32, replace: bool) -> Result<Self, Errno> {
         let end = checked_mmap_end(start, len)?;
+        self.insert(start, end, prot, replace)
+    }
+
+    fn insert(&self, start: u64, end: u64, prot: u32, replace: bool) -> Result<Self, Errno> {
         let prot = effective_prot(prot)?;
         if !replace && self.0.iter().any(|a| a.start < end && start < a.end) {
             return Err(EEXIST);
@@ -132,5 +153,21 @@ mod tests {
             assert_eq!(v.map(addr, len, 0, true), Err(EINVAL));
             assert_eq!(v.unmap(addr, len), Err(EINVAL));
         }
+    }
+
+    #[test]
+    fn image_window_and_mmap_are_separate() {
+        use snake_user_abi::layout::{USER_BASE, USER_BRK_LIMIT};
+        let v = Vmas::default().image(USER_BASE, P + 1, PROT_EXEC).unwrap();
+        assert_eq!(
+            v.protection(USER_BASE + 2 * P - 1),
+            Some(PROT_READ | PROT_EXEC)
+        );
+        assert_eq!(v.image(USER_BASE + P, P, PROT_WRITE), Err(EEXIST));
+        assert_eq!(v.image(USER_BASE + 1, P, PROT_READ), Err(EINVAL));
+        assert_eq!(v.image(USER_BRK_LIMIT - P, P + 1, PROT_READ), Err(EINVAL));
+        assert_eq!(v.unmap(USER_BASE, P), Err(EINVAL));
+        let v = v.map(B, P, PROT_WRITE, false).unwrap();
+        assert_eq!(v.protection(USER_BASE), Some(PROT_READ | PROT_EXEC));
     }
 }

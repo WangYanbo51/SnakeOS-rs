@@ -1,0 +1,16 @@
+[package]
+name = "snake-smoke"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rust-hello"
+path = "src/hello.rs"
+
+[[bin]]
+name = "rust-fault"
+path = "src/fault.rs"
+
+[dependencies]
+snake-user-libc = { path = "../libc" }
