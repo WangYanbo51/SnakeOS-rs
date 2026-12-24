@@ -11,8 +11,7 @@ Stage 7.0 skeleton. Two responsibilities:
   ELF header/layout against ``src/user-abi/src/layout.rs``.
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``init``, ``sh``, ``snake``) for
-  ``x86_64-unknown-none`` with ``src/user/user.ld`` (link flags come from
-  ``src/user/.cargo/config.toml``) and stages them as
+  ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
   ``/BIN/{INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
@@ -209,9 +208,18 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
     cargo = os.path.join(ROOT, ".tools", "toolchain", "cargo", "bin", "cargo" + exe)
     if not os.path.isfile(cargo):
         raise RuntimeError(f"cargo not found in project toolchain: {cargo}")
-    # Link flags come from src/user/.cargo/config.toml (same as a direct
-    # `cargo build` in src/user); no RUSTFLAGS override is injected here.
+    # The user workspace targets the same triple as the kernel and sits under
+    # the repository's `.cargo/config.toml`; cargo would concatenate that
+    # config's target rustflags (including `-Tsrc/kernel/linker.ld` and
+    # `code-model=large`). RUSTFLAGS takes precedence over all config
+    # rustflags, so the user link layout is pinned here (and checked by
+    # `validate_user_elf` below).
+    ld = os.path.abspath(USER_LD).replace("\\", "/")
     env = _toolchain_env()
+    env["RUSTFLAGS"] = (
+        "-C relocation-model=static -C code-model=small -C panic=abort "
+        f"-C link-arg=-T{ld} -C link-arg=-z -C link-arg=max-page-size=4096"
+    )
     r = subprocess.run(
         [cargo, "build", "--release", "--target", "x86_64-unknown-none",
          "--target-dir", TARGET_DIR],

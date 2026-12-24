@@ -27,17 +27,21 @@ param(
 #     macro bodies checked against docs/DESIGN.md (C-LAYER-1): allowed edges
 #     only, drivers -> fs limited to fs::block, macros only expand to
 #     $crate::log, graph acyclic.
-#   - `scripts/check_fixtures.py`: test-volume constants shared with tools/.
-#   - `cargo test -p snake-logic`: host unit tests for the pure logic crate
-#     (path normalization, FAT 8.3 names, HID report map, MBR/GPT parsing,
-#     ISO-9660 records, ELF64 validation).
-#   - clippy over kernel/demo/logic/user-abi/bios (x86_64-unknown-none) and
-#     `rustfmt --check` over kernel + user-abi + logic + boot-abi + demo +
+#   - `scripts/check_fixtures.py`: test-volume constants shared with tools/
+#     and the user image window/linker script (`src/user-abi` layout vs
+#     `tools/mkuser.py`/`src/user/user.ld`, placeholder ELF validation).
+#   - `cargo test -p snake-logic` / `-p snake-user-abi`: host unit tests for
+#     the pure logic crate (path normalization, FAT 8.3 names, HID report map,
+#     MBR/GPT parsing, ISO-9660 records, ELF64 validation) and the frozen ABI
+#     values (errno, syscall numbers, flags, struct layout, status encoding).
+#   - clippy over kernel/demo/logic/user-abi/bios/bios-mbr (x86_64-unknown-none)
+#     and `rustfmt --check` over kernel + user-abi + logic + boot-abi + demo +
 #     loader + bios + src/user; see `scripts/lib/check-lint.ps1`.
 #   - `tools/mkuser.py --build`: compiles the src/user skeleton crates
 #     (libc/init/sh/snake) for x86_64-unknown-none and stages /BIN/*.ELF in
 #     build/user (stage 7.0; the FAT32 data-disk fixture uses the placeholder
-#     HELLO.ELF from the same tool).
+#     HELLO.ELF from the same tool). Every built image is validated against
+#     the C-USER-1 window (ELF64 ET_EXEC, non-W+X PT_LOADs) before staging.
 #
 # Script layout: `scripts/lib/check-helpers.ps1` (capture/report helpers),
 # `check-modes.ps1` (QEMU chain table), `check-runner.ps1` (parallel runner),
