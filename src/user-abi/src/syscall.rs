@@ -42,6 +42,13 @@
 //! Numbers are SnakeOS-specific (not Linux). Defined but unimplemented
 //! numbers and every number above [`SYSCALL_MAX`] return `-ENOSYS` and are
 //! counted in the `syscall.unknown` report key.
+//!
+//! Stability: every defined syscall is [`Stability::Testing`] in stage 7
+//! (pre-1.0, no real user-space load yet); see [`syscall_stability`] and
+//! `docs/abi/README.md` for the promotion rule. The auditable per-syscall
+//! contract (arguments, returns, error codes, pointer safety) lives in
+//! `docs/abi/syscalls.md` and is checked against this crate by
+//! `scripts/check_abi_docs.py` on every regression.
 
 /// Cooperative yield of the current process (`SYS_YIELD()`); the timer also
 /// preempts ring-3 code, so yielding is only a scheduling hint.
@@ -177,6 +184,51 @@ pub const SYSCALL_MAX: u64 = SYS_FSTAT;
 /// Number of arguments the calling convention carries in registers.
 pub const SYSCALL_ARG_COUNT: usize = 6;
 
+/// Stability level of an ABI interface (`docs/abi/README.md`).
+///
+/// * [`Stability::Stable`] — backwards compatible; user programs may depend
+///   on it and changes require a new interface plus a `USER_ABI_VERSION`
+///   bump.
+/// * [`Stability::Testing`] — present and implemented, but may still change;
+///   callers use it at their own risk.
+/// * [`Stability::Deprecated`] — still works, scheduled for removal; the
+///   entry in `docs/abi/` names the replacement and the removal condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stability {
+    /// Frozen: changes require a new interface and a version bump.
+    Stable,
+    /// Usable, may still change.
+    Testing,
+    /// Scheduled for removal.
+    Deprecated,
+}
+
+impl Stability {
+    /// Lower-case name used in the `docs/abi/` tables and diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Stability::Stable => "stable",
+            Stability::Testing => "testing",
+            Stability::Deprecated => "deprecated",
+        }
+    }
+}
+
+/// Stability of syscall number `nr`; `None` for undefined numbers.
+///
+/// Stage 7 has no real user-space load yet, so every defined syscall is
+/// [`Stability::Testing`]. A syscall is promoted to [`Stability::Stable`]
+/// once a real user program depends on it (stage 7d onwards); the promotion
+/// is recorded in `docs/abi/syscalls.md` and guarded by
+/// `scripts/check_abi_docs.py`.
+pub const fn syscall_stability(nr: u64) -> Option<Stability> {
+    if matches!(nr, 1..=SYSCALL_MAX) {
+        Some(Stability::Testing)
+    } else {
+        None
+    }
+}
+
 /// Symbolic name of a syscall number (for kernel logs and tracing).
 pub const fn syscall_name(nr: u64) -> &'static str {
     match nr {
@@ -279,6 +331,26 @@ mod tests {
         let a = SyscallArgs::new(SYS_WRITE, [1, 2, 3, 4, 5, 6]);
         assert_eq!(a.nr, SYS_WRITE);
         assert_eq!(a.args(), [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// Stability names are part of the `docs/abi/` vocabulary.
+    #[test]
+    fn stability_names_are_frozen() {
+        assert_eq!(Stability::Stable.name(), "stable");
+        assert_eq!(Stability::Testing.name(), "testing");
+        assert_eq!(Stability::Deprecated.name(), "deprecated");
+    }
+
+    /// Stage 7 policy: every defined syscall is `Testing`, undefined numbers
+    /// have no stability. Promoting a syscall must update `docs/abi/` in the
+    /// same change (guarded by `scripts/check_abi_docs.py`).
+    #[test]
+    fn every_defined_syscall_has_a_stability() {
+        for nr in 1..=SYSCALL_MAX {
+            assert_eq!(syscall_stability(nr), Some(Stability::Testing));
+        }
+        assert_eq!(syscall_stability(0), None);
+        assert_eq!(syscall_stability(SYSCALL_MAX + 1), None);
     }
 
     /// Frozen ABI values: changing any number is an ABI break (bump

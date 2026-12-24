@@ -5,9 +5,10 @@
 这是对原 [SnakeOS](https://github.com/WangYanbo51/SnakeOS)（EDK2 C 引导器 + C 内核）按评审意见重写的版本：修掉了 `ExitBootServices` 内存映射交接、ELF 加载契约、借用的固件栈、没有自己的 GDT/IDT、没有自己的页表与保护等问题，并把整个工程放进一个 Cargo workspace。
 
 > 文档：
-> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.11，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
+> - [docs/DESIGN.md](docs/DESIGN.md)：设计契约（v0.2.17，编号契约 C-*、全局前提 G1–G5、契约状态汇总与范围声明）
 > - [docs/REVIEW.md](docs/REVIEW.md)：代码评审与债务清单（P0–P3，基线 `f4e41cf`）
 > - [docs/ROADMAP.md](docs/ROADMAP.md)：路线图、能力对照与逐提交记录
+> - [docs/abi/](docs/abi/README.md)：用户态 ABI 可审计文档（系统调用表、结构体布局、寄存器/地址空间约定与稳定性分级；由 `scripts/check_abi_docs.py` 与 `src/user-abi` 逐项核对）
 
 ```
 SnakeOS-rs
@@ -26,7 +27,7 @@ SnakeOS-rs
 │  └─ logic/     纯逻辑宿主可测 crate（snake-logic：elf / fat / hid / iso9660 / partition / path，`cargo test -p snake-logic` 秒级回归）
 ├─ scripts/      run.ps1（构建 + 运行）、make-iso.ps1（生产构建 + 生成 ISO）、check.ps1（一键回归基线，拆分模块在 scripts/lib/：helpers/modes/runner/assertions/lint）、check_layers.py（模块依赖图守卫）、check_fixtures.py（FAT32 夹具常量守卫）、run-qemu.py（打包 + 启动 + 截图 + 断言）
 ├─ tools/        mkfat.py（纯 Python FAT12/FAT16/FAT32 镜像生成）、mkdisk.py（GPT/MBR 数据盘）、mkbios.py（组装 BIOS stage2 镜像）、mkiso.py（纯 Python ISO-9660 + El Torito + hybrid MBR/GPT）、ppm2png.py、gen_font.py、fetch_qemu.py、fonts/
-├─ docs/         DESIGN.md、REVIEW.md、ROADMAP.md
+├─ docs/         DESIGN.md、REVIEW.md、ROADMAP.md、HISTORY.md、ABI-REVIEW.md、abi/（用户态 ABI 文档）
 ├─ build/        构建产物（gitignore）：target/、esp.img、SnakeOS.iso、数据盘、报告、截图、日志
 ├─ .tools/       项目内工具环境（gitignore）：toolchain/（Rust 工具链）、qemu/、ovmf/
 └─ README.md
@@ -184,7 +185,7 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 
 ## 已验证
 
-- `scripts\check.ps1`：layering guard（`check_layers.py`：69 文件、14 模块、44 边、无环）与 fixtures guard（4 项 FAT32 夹具常量 + 10 项用户夹具检查）通过；`cargo test -p snake-logic` 32 个、`cargo test -p snake-user-abi` 20 个宿主单测通过；clippy（`kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`）0 警告、`rustfmt --check` 94 个文件通过；`tools/mkuser.py --build` 构建 `src/user` 骨架并校验产物 ELF；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`，局部 `allow(dead_code)` 27 处逐项注明）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
+- `scripts\check.ps1`：layering guard（`check_layers.py`：69 文件、14 模块、44 边、无环）、fixtures guard（4 项 FAT32 夹具常量 + 10 项用户夹具检查）与 ABI 文档守卫（`check_abi_docs.py`：25 个 syscall、32 个 errno、106 个常量、4 个结构体布局与 `src/user-abi` 一致）通过；`cargo test -p snake-logic` 32 个、`cargo test -p snake-user-abi` 22 个宿主单测通过；clippy（`kernel`/`demo`/`logic`/`user-abi`/`bios`/`bios-mbr`）0 警告、`rustfmt --check` 94 个文件通过；`tools/mkuser.py --build` 构建 `src/user` 骨架并校验产物 ELF；四种特性组合（`selftest,disk-write`、`selftest`、`disk-write`、生产）kernel 0 警告（crate 级 `allow(dead_code)` 已移除，仅自测代码全部 `cfg(feature = "selftest")`，局部 `allow(dead_code)` 27 处逐项注明）；**15 条 QEMU 链路 + 2 条 ACPI 关机/重启动作全部 PASS**（含 PS/2 与 USB 键鼠、USB Hub 下游鼠标、NVMe/AHCI 数据盘 FAT32 挂载/读写/持久化、hybrid ISO 光盘/硬盘/U 盘三种介质、5 GiB 高内存、PIC/PIT 与 APIC/x2APIC 双后端）；
 - `scripts\make-iso.ps1`：生成生产 ISO `build/SnakeOS.iso`（无 `selftest` 特性，严格只读挂载 FAT32，不写盘、不 flush；ISO 内不含自测报告）；
 - 真机验证：UEFI 路径已在实机上启动并进入 demo（PS/2 与 USB 键盘；USB Hub 下游鼠标枚举已在 QEMU 回归覆盖，实机复测待确认，日志线索见 `docs/ROADMAP.md`）；`docs/REVIEW.md` 记录了当前代码评审的遗留债务与修复顺序。
 
@@ -199,4 +200,4 @@ Loader、BIOS stage2 与内核共用同一个 crate，结构体只定义一次�
 - 内存：`PhysAllocator` 最多 64 个区域，相邻/重叠区间先合并，超限区间计入 `dropped_regions`/`dropped_bytes`（P1-8 已修复）；`heap::grow` 连续物理页分配失败时按 `pages/2` 降级；页清零责任按调用方写入契约（P2-3 已修复）；`heap::with_phys` 使用独立物理分配器状态（P1-1 已修复）。
 - 构建与验证：`src/bios`（`snake-bios`）与 `src/bios/mbr`（`snake-bios-mbr`）已入 workspace，纯逻辑在宿主可测 crate `snake-logic`（P1-9 已修复），ABI 契约在 `snake-user-abi`（字面值与结构布局由宿主单测冻结）；声明限制：BIOS stage2 的 ISO-9660/ELF 加载与 `BootConfig` 偏移断言仍与 `boot-abi`/loader 各一份实现、`tools/mkbios.py` 仍直接调 rustc 编译同一源码、`loader` 因 `uefi` crate 不在 clippy 范围、`src/user` 由 `tools/mkuser.py --build` 构建校验而不在 clippy 范围、ACPI 失败注入未做（见 `docs/DESIGN.md` §7）。
 - 设备与错误信号：`Device` 以类型化 driver data 归属实例状态，`device::init` 按值接管设备表，NVMe/AHCI/xHCI 统一按实例持有控制器（AHCI 每槽独立 MSI 向量，xHCI 最多 4 个控制器），`edu` 单实例（P2-1 已修复）；`Error` 带 64 字节内联动态上下文并提供 `best_effort()`，`let _ =`/`unwrap_or` 已逐类审计（P2-4 已修复）。
-- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6、范围声明 §7）、`docs/REVIEW.md`（P0–P3）与 `docs/ABI-REVIEW.md`（阶段 7 ABI 评审及处理状态）；P0–P3 共 29 条已全部收口；阶段 7 正在推进（7.0/7.0.1/7.0.2 准备完成，下一步 7a ring 3 与地址空间）。
+- 文档与债务全貌见 `docs/DESIGN.md`（契约状态汇总 §6、范围声明 §7）、`docs/REVIEW.md`（P0–P3）与 `docs/ABI-REVIEW.md`（阶段 7 ABI 评审及处理状态）；P0–P3 共 29 条已全部收口；阶段 7 正在推进（7.0/7.0.1/7.0.2/7.0.3 准备完成，下一步 7a ring 3 与地址空间）。

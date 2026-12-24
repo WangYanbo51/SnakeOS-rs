@@ -30,6 +30,11 @@ param(
 #   - `scripts/check_fixtures.py`: test-volume constants shared with tools/
 #     and the user image window/linker script (`src/user-abi` layout vs
 #     `tools/mkuser.py`/`src/user/user.ld`, placeholder ELF validation).
+#   - `scripts/check_abi_docs.py`: the auditable ABI document set under
+#     `docs/abi/` (syscall table numbers/names/stability/error codes, struct
+#     size/alignment/offset tables, errno and layout constants) must match
+#     `src/user-abi` constants, `syscall_name`/`syscall_stability` and the
+#     `size_of`/`align_of`/`offset_of!` assertions.
 #   - `cargo test -p snake-logic` / `-p snake-user-abi`: host unit tests for
 #     the pure logic crate (path normalization, FAT 8.3 names, HID report map,
 #     MBR/GPT parsing, ISO-9660 records, ELF64 validation) and the frozen ABI
@@ -166,6 +171,17 @@ try {
     $fixOut | ForEach-Object { Write-Host $_ }
     if ($fixCode -ne 0) {
         Write-Host "[baseline] FAIL: fixture constant mismatch (see above)"
+        exit 1
+    }
+
+    # ABI docs guard: every number in docs/abi/ must match src/user-abi
+    # (syscall table, struct layouts, errno/layout/status constants).
+    $abiScript = Join-Path $root "scripts\check_abi_docs.py"
+    $abiOut = & $pyExe @($abiScript) 2>&1 | ForEach-Object { "$_" }
+    $abiCode = $LASTEXITCODE
+    $abiOut | ForEach-Object { Write-Host $_ }
+    if ($abiCode -ne 0) {
+        Write-Host "[baseline] FAIL: ABI docs drift from src/user-abi (see above)"
         exit 1
     }
 

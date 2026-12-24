@@ -8,7 +8,7 @@
 //!   window, stack window with guard page, initial stack/auxv layout, hard
 //!   resource limits and ramfs limits);
 //! - [`syscall`]: syscall numbers, the x86-64 register convention, argument
-//!   rules and the syscall-name table used in diagnostics;
+//!   rules, stability levels and the syscall-name table used in diagnostics;
 //! - [`errno`]: the stable error numbers and the `-errno` return convention;
 //! - [`types`]: `#[repr(C)]` argument/result structs and flag constants
 //!   (`Stat`, `TtySize`, `InputEvent`, open/mmap flags, file kinds, ioctl
@@ -30,7 +30,7 @@ pub mod syscall;
 pub mod types;
 
 pub use errno::Errno;
-pub use syscall::{SyscallArgs, SYSCALL_MAX};
+pub use syscall::{Stability, SyscallArgs, SYSCALL_MAX};
 
 /// Version of the user/kernel ABI implemented by this crate. The kernel
 /// reports it in the boot log (`user.abi`) and passes it to user programs in

@@ -371,7 +371,7 @@
 
 ### 5.7 进程、用户态与系统调用
 
-> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.1 按 `docs/ABI-REVIEW.md` 补齐契约语义（初始栈布局、退出状态编码、路径/短读写/嵌套指针规则、ramfs 上限与只读策略范围），实现随 7a–7g 落地；在此之前状态为“未强制”（C-SYS-1/C-SYS-2/C-USER-1 为“部分强制”）。
+> 阶段 7 引入用户态后新增的契约。阶段 7.0 以 ABI crate `snake-user-abi`（`layout`/`syscall`/`errno`/`types`/`status`，字面值与结构布局由宿主单测冻结）与本节规范占位；7.0.1 按 `docs/ABI-REVIEW.md` 补齐契约语义（初始栈布局、退出状态编码、路径/短读写/嵌套指针规则、ramfs 上限与只读策略范围），实现随 7a–7g 落地；在此之前状态为“未强制”（C-SYS-1/C-SYS-2/C-USER-1 为“部分强制”）。7.0.3 起 `docs/abi/`（`README.md`/`syscalls.md`/`structs.md`/`arch/x86_64.md`）是面向调用方的可审计 ABI 视图与稳定性声明：每个接口标注 `stable`/`testing`/`deprecated`（当前全部 syscall 为 `testing`，提升规则见其 README），由 `scripts/check_abi_docs.py` 在每次回归中与 `snake-user-abi` 的常量、`syscall_name`/`syscall_stability` 及 `size_of`/`align_of`/`offset_of!` 断言逐项核对。
 
 #### C-MEM-5 用户/内核地址空间隔离
 
@@ -402,7 +402,7 @@
 - **边界**：`snake-user-abi` ↔ 内核 syscall 分发 ↔ 用户程序
 - **承诺**：系统调用号、errno、`Stat`/`TtySize`/`InputEvent` 等结构布局与退出状态编码以 `snake-user-abi` 为唯一来源（内核与用户库共同依赖，不各写一份；内核侧禁止重复定义 `SYS_*`/errno 数字）；调用约定以 `snake-user-abi::syscall` 模块文档为准：`SYSCALL` 进入、`rax`=号、`rdi/rsi/rdx/r10/r8/r9`=参数、`rax` 返回 `0/正数` 或负 errno，用户态 `DF=0`、`fs`/`gs` 保留零，返回用户态时 `IF=1`，fd 参数按 `i32` 符号扩展，`SYS_WAIT` 首参按 `i64` 解释（`-1` 表示任一子进程）；路径参数为 `(ptr, path_len)` 不要求 NUL 结尾，`0 < path_len <= MAX_PATH` 且为绝对路径；读写允许短读短写（管道阻塞写等到至少 1 字节可写即返回已写字节数，不等待整块；无 `O_NONBLOCK`，阻塞调用不返回 `EAGAIN`）；`argv` 为嵌套指针数组，内核逐级经 `copy_from_user` 校验，参数个数 `< MAX_ARGS`（`MAX_ARGS` 含内核写入的结尾 NULL 槽）、总字节 ≤ `MAX_ARG_BYTES`（超限 `-E2BIG`），并由内核写入结尾 NULL 与初始栈；`SYS_BRK` 的 `addr == 0` 仅查询，其余 `addr` 不在 `[initial_brk, USER_BRK_LIMIT]` 返回 `-EINVAL`，`-ENOMEM` 时 brk 保持原值；`SYS_MMAP` 必须带 `MAP_ANONYMOUS` 且 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一（否则 `-EINVAL`）；`SYS_TIME_MS` 的 `CLOCK_REALTIME` 在 RTC 不可用时返回 `-ENOSYS`；所有用户指针参数经 `copy_from_user`/`copy_to_user` 校验；未知号与保留号返回 `-ENOSYS` 并计入 `syscall.unknown`。
 - **失败语义**：非法号/参数/指针返回负 errno，不 panic；内核内部错误映射到最接近的 errno 并记录。
-- **强制**：`snake-user-abi` 宿主单测（号唯一/连续、字面值与结构布局冻结、errno 编解码、`status` 编码）；阶段 7c 分发器 selftest；`syscall.*` 报告键。
+- **强制**：`snake-user-abi` 宿主单测（号唯一/连续、字面值与结构布局冻结、errno 编解码、`status` 编码、稳定性等级）；`scripts/check_abi_docs.py` 核对 `docs/abi/` 表格与 crate 一致（号/名称/稳定性/错误码/常量/结构体偏移）；阶段 7c 分发器 selftest；`syscall.*` 报告键。
 - **状态**：部分强制（ABI crate 与宿主单测已落地，分发器在阶段 7c 实现）。
 
 #### C-SYS-2 错误码与未知调用语义
@@ -410,7 +410,7 @@
 - **边界**：syscall 分发器 → 用户程序
 - **承诺**：返回值 0/正数为成功，负值为 `-Errno`（`snake-user-abi::errno` 定义）；不使用全局 errno 变量；未知 syscall 号返回 `-ENOSYS` 并计数（`syscall.unknown`）；阶段 7 不引入 `EINTR`（信号语义见 C-IPC-1）。
 - **失败语义**：错误码与 `snake-user-abi::errno` 常量一致；新增错误码须先入 ABI crate 再在内核使用。
-- **强制**：`snake-user-abi::errno` 的 `check`/`error_of`/`errno_name` 与 `ALL` 列表冻结宿主单测；阶段 7c selftest。
+- **强制**：`snake-user-abi::errno` 的 `check`/`error_of`/`errno_name` 与 `ALL` 列表冻结宿主单测；`scripts/check_abi_docs.py` 核对 `docs/abi/structs.md` 的 errno 表覆盖 `ALL` 且每个 syscall 列出的错误码都在 `ALL` 内；阶段 7c selftest。
 - **状态**：部分强制（常量与编解码已落地）。
 
 #### C-USER-1 用户程序映像与加载
@@ -477,13 +477,13 @@
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 | — |
 | C-PROC-1 | 进程与地址空间生命周期 | 阶段 7b `process` selftest（含退出状态编码、孤儿重挂）+ `proc.*` 报告键 | 未强制 | 阶段 7b |
 | C-PROC-2 | 进程崩溃隔离 | 阶段 7b 异常注入链路 + `proc.fault` 报告键 | 未强制 | 阶段 7b |
-| C-SYS-1 | 系统调用 ABI 与用户指针校验 | `snake-user-abi` 宿主单测（字面值/结构布局冻结）+ 阶段 7c 分发器 selftest | 部分强制 | 阶段 7c |
-| C-SYS-2 | 错误码与未知调用语义 | `snake-user-abi::errno` 宿主单测（`ALL` 冻结）+ 阶段 7c selftest | 部分强制 | 阶段 7c |
+| C-SYS-1 | 系统调用 ABI 与用户指针校验 | `snake-user-abi` 宿主单测（字面值/结构布局/稳定性冻结）+ `check_abi_docs.py`（`docs/abi/` 与 crate 一致）+ 阶段 7c 分发器 selftest | 部分强制 | 阶段 7c |
+| C-SYS-2 | 错误码与未知调用语义 | `snake-user-abi::errno` 宿主单测（`ALL` 冻结）+ `check_abi_docs.py`（errno 表与 syscall 错误码列）+ 阶段 7c selftest | 部分强制 | 阶段 7c |
 | C-USER-1 | 用户程序映像与加载 | `snake-logic::elf` 单测 + `check_fixtures.py`（`layout.rs`/`mkuser.py`/`user.ld` 常量 + `validate_user_elf`）+ 阶段 7d 加载器 selftest | 部分强制 | 阶段 7d |
 | C-IO-1 | 用户态 I/O 与设备访问 | 阶段 7e devfs/ramfs selftest + 用户态链路 + `layout`/`types` 冻结测试 | 未强制 | 阶段 7e |
 | C-IPC-1 | 管道、等待与终止语义 | 阶段 7f pipe/shell 链路 + selftest + `status` 宿主单测 | 未强制 | 阶段 7f |
 
-未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/`、`arch/cpu/` 与 `drivers/xhci/` 已拆分：`xhci/{mod,regs,ctrl,xfer,enumerate,hub,hid,diag,selftest}.rs`，其余中型文件未再拆）。P1-9/P2-1/P2-4 已收口：`src/bios` 与 `src/bios/mbr` 入 workspace，纯逻辑抽为 `snake-logic`（宿主单测 32 个），`snake-user-abi` 宿主单测 20 个（字面值冻结），`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1` 并接入 `cargo test -p snake-logic`/clippy/`rustfmt --check`；`Device` 以类型化 driver data 归属实例状态、`device::init` 按值接管设备表；`Error` 带 64 字节内联上下文、`best_effort()` 与吞错审计完成。
+未映射到单一契约的结构债：P0-3（自造 `XxxCell` 模板已清零：共享 `arch::sync::IrqLock` 覆盖 `console`/`input`/`gfx`/`heap`/`arch::cpu` 与调度器 `SCHED`，调度器跨切换用 `lock_irq_off`/`release_irq_off` 且 IF 全程为 0；剩余全局单例均为 `SpinLock`/`Mutex`/原子量；仅 `entry.rs` 启动栈 `static mut` 由汇编专用、`Mutex`/`Semaphore`/`Completion` 保留阻塞原语内部 `UnsafeCell` 状态；统一 `Kernel` 上下文对象已建立（`kernel.rs`：`Kernel::boot` 校验 `BootConfig`、持有 `mem`/`paging`/`acpi`/`pci_devices`/帧缓冲与 `ps2` 等启动资源，并按固定顺序调用 `init_devices_and_interrupts`→`run_selftests`→`start_storage`→`enter_demo`；全局单例仍由各模块 `IrqLock`/`SpinLock`/`Mutex`/原子量持有，中断上下文与热路径经模块级静态访问））、P0-4（巨型文件与职责混杂，`input/`、`arch/cpu/` 与 `drivers/xhci/` 已拆分：`xhci/{mod,regs,ctrl,xfer,enumerate,hub,hid,diag,selftest}.rs`，其余中型文件未再拆）。P1-9/P2-1/P2-4 已收口：`src/bios` 与 `src/bios/mbr` 入 workspace，纯逻辑抽为 `snake-logic`（宿主单测 32 个），`snake-user-abi` 宿主单测 22 个（字面值/结构布局/稳定性冻结），`scripts/check.ps1` 拆为入口 + `scripts/lib/{check-helpers,check-modes,check-runner,check-assertions,check-lint}.ps1` 并接入 `cargo test -p snake-logic`/clippy/`rustfmt --check`；`Device` 以类型化 driver data 归属实例状态、`device::init` 按值接管设备表；`Error` 带 64 字节内联上下文、`best_effort()` 与吞错审计完成。
 
 ## 7. 范围与限制
 
@@ -516,6 +516,7 @@
 
 ## 9. 变更记录
 
+- **v0.2.17（2026-12-24）**：阶段 7.0.3 可审计 ABI 文档：新增 `docs/abi/`（`README.md` 稳定性分级与维护流程、`syscalls.md` 25 个调用的总表/指针安全前提表/逐条契约、`structs.md` 4 个结构体偏移表与常量/状态编码/errno 表、`arch/x86_64.md` 寄存器 ABI/地址空间/初始栈/资源上限）；`snake-user-abi::syscall` 新增 `Stability`（`Stable`/`Testing`/`Deprecated`）与 `syscall_stability(nr)`（阶段 7 全部 `Testing`，undefined 为 `None`），宿主单测 20→22；新增 `scripts/check_abi_docs.py` 并接入 `check.ps1`（在 fixtures guard 之后），核对 `docs/abi/` 每个数字与 crate 常量、`syscall_name`/`syscall_stability`、`size_of`/`align_of`/`offset_of!` 断言一致；C-SYS-1/C-SYS-2 强制方式与 §5.7 引言同步；`README.md` 文档列表与 DESIGN 版本号同步。
 - **v0.2.16（2026-12-24）**：文档一致性修正（不改任何契约承诺与冻结值）：`C-USER-1` 正文状态由“未强制”改为“部分强制”，与 §6 状态表及 §5.7 引言（`snake-logic::elf` 单测 + `check_fixtures.py` 常量/占位 ELF 校验已落地，加载器在 7d）对齐；`ROADMAP.md` 头部补 7.0.2 并改日期为 2026-12-24，`README.md` 阶段 7 进度补 7.0.2，`docs/ABI-REVIEW.md` 处理状态与 `docs/HISTORY.md` 7.0.1 条目日期按实际提交时间（2026-12-24）修正；`snake-user-libc` 补重导出 `status`（用户程序侧取退出状态编码不再绕 `abi`）。
 - **v0.2.15（2026-12-24）**：7.0.1 后的“去矛盾”修订（不改任何冻结数值，只改 ABI 注释与 §5.7 表述）：`MAX_ARGS` 明确为含内核写入的结尾 NULL 槽，故 `argc < MAX_ARGS`（`argc >= MAX_ARGS` → `E2BIG`）；`/dev/console` 读统一为**阻塞**直到至少 1 字节可用后返回可用字节（原始字节、无行规程/无回显，行编辑由 `sh` 处理），无 `O_NONBLOCK`、阻塞调用不返回 `EAGAIN`；删除“栈增长”合法 VMA 说法（用户栈固定 64 KiB + 4 KiB guard，不可增长）；`SYS_BRK` 明确 `addr == 0` 仅查询、其余越界 `-EINVAL`、`-ENOMEM` 保持原值；ramfs 文件数超限统一为 `ENOSPC`（`EFBIG` 仅单文件），`ENFILE`/`EAGAIN` 标为保留；`SYS_OPEN` 打开目录改用已冻结的 `EISDIR`；`SYS_MMAP` 明确 `MAP_PRIVATE`/`MAP_SHARED` 恰带其一及 `fork` 后共享语义（`C-PROC-1` 同步）；`SYS_WAIT`/`SYS_KILL` 补边界（`pid == 0`/`< -1` → `EINVAL`，`kill(1)` → `EPERM`，僵尸空操作，`kill(self)` 允许）；`AT_ABI_VERSION` 明确是 auxv 键 `0x534E_0001`、其值为 `USER_ABI_VERSION`（1）；管道阻塞写允许短写（≥1 字节可写即返回）；`SYS_DUP2` 清 `O_CLOEXEC`；`CLOCK_REALTIME` 在 RTC 不可用时返回 `-ENOSYS`。
 - **v0.2.14（2026-12-23）**：阶段 7.0.1 契约补齐（按 `docs/ABI-REVIEW.md`）：`snake-user-abi` 补齐为五模块（新增 `status` 退出状态编码、syscall 19–25 `TIME_MS`/`DUP2`/`LSEEK`/`FSYNC`/`UNLINK`/`MKDIR`/`FSTAT`、errno `ESRCH`/`E2BIG`/`ENOEXEC`/`ENOTTY`/`EFBIG`/`ESPIPE`/`EROFS`/`ENOTSUP`、`O_CLOEXEC`/`SEEK_*`/`CLOCK_*`/`MODE_*`/`EV_*`/`BTN_*`/`REL_*`/`ABS_*`/`SRC_*`、`InputEvent`、`MAX_PATH`=1024、`MAX_ARG_BYTES`、`RAMFS_*`、初始栈 auxv `AT_*`），所有字面值与结构偏移由宿主单测冻结（`snake-user-abi` 20 项、`snake-logic` 32 项）；`tools/mkuser.py` 新增 `validate_user_elf()` 校验占位与构建产物，`scripts/check_fixtures.py` 扩展为 10 项用户夹具检查（`layout.rs`/`mkuser.py`/`user.ld` 常量一致、占位 ELF 通过校验）；§5.7 各契约补齐语义（新映射用户页清零、PID 单调递增/孤儿重挂/PID 1 退出停机、`proc.fault` 报告键、调用约定与嵌套指针/路径/短读写规则、`[USER_BASE, USER_BRK_LIMIT)` 窗口与初始栈布局、只读仅限 FAT32/ramfs 上限与 `EROFS`/`EFBIG`/`ENOTTY`、单参 `kill(pid)`/`-ESRCH`、无 `getdents`），§6/§7 同步；`d664097` 先定 ramfs `/tmp` 布局与持久化回落。
