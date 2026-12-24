@@ -1,7 +1,7 @@
 # SnakeOS-rs 总体路线图（兼容线 → 现代线）
 
 > 本文档是项目的长期路线基准。上下文压缩后先读本文件。
-> 最近更新：2026-12-24。当前在 7a，已接入用户 ABI 和独立页表测试，下一步是 VMA 与按需物化。长期目标见 [Rust 原生开发与自举](BOOTSTRAP.md)。
+> 最近更新：2026-12-24。阶段 7–19 使用下文的新编号。当前推进 7.4–7.5 与 8.1。长期目标见 [Rust 原生开发与自举](BOOTSTRAP.md)。
 >
 > 目录约定（2026-12-22 整理，提交 `fa7334b`、`3ac6ef3`）：Rust 源码统一在 `src/` 下——`src/boot-abi/`、`src/bios/`（含 `mbr/`）、`src/demo/`、`src/kernel/`、`src/loader/`、`src/logic/`（`snake-logic` 纯逻辑宿主可测 crate：`elf`/`fat`/`hid`/`iso9660`/`partition`/`path`）；`scripts/lib/` 存放 `check.ps1` 拆出的 helpers/modes/runner/assertions/lint；`src/kernel/src/` 内部按 `arch/`（cpu/interrupts/paging/vmem/acpi/apic/hpet）、`mm/`（mem/heap/dma）、`task/`（thread/sync/time）、`drivers/`（mod/pci/device/ahci/edu/nvme/xhci）、`fs/`（block_cache/partition/vfs/fat32/runtime）、`input/`（mod/hid/ps2/ring，统一输入核心）、`ui/`（gfx/font_data/console）分组，根目录保留 `main.rs`/`boot.rs`（`BootContext` 启动编排）/`host.rs`（demo 内核适配层）/`block.rs`（中立块设备接口）/`entry.rs`/`error.rs`/`serial.rs`；工具链与 QEMU/OVMF 在 `.tools/`（`.tools/toolchain/`、`.tools/qemu/`、`.tools/ovmf/`）；所有构建产物（含 `target/`）在 `build/`（`build/target/`）；文档在 `docs/`。本文件历史条目中的旧路径（`kernel/src/...`、`bios/...`、`.toolchain/` 等）请按此对应到新位置。
 
@@ -266,9 +266,9 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 - [x] 生产/真机构建只读策略（`c0fca5f`）：`fs/runtime.rs` 新增 `WRITE_ENABLED = cfg!(feature = "selftest")`、`writable()`、`mode_name()`——无 `selftest` 的生产构建（`scripts\make-iso.ps1` 产物，真机用）严格只读：`mount()` 不调用 `flush()`、`write_file/mkdir/remove` 在碰盘前返回 `Error::unsupported("fs: runtime volume is read-only")`，挂载日志带 `(read-only)`/`(read-write)`，新增报告键 `fs.runtime.mode`；`snake-demo` 的 `Host` 新增 `fs_writable()`（默认 `false`，`KernelHost` 返回 `runtime::is_mounted() && runtime::writable()`）：只读或无文件系统宿主下启动只读 `/SNAKE.HI`、`/SNAKE.LOG`（`boots` 取读到的值、`saved=false`），按键只更新内存最高分、不再尝试写盘（同时消除 VMware 空盘时每次按键 4 行日志刷屏）；`check.ps1` 通用区新增 `fs.runtime.mode=read-write` 断言（selftest 构建），无文件系统链路断言改为 `best=0`、`bootlog=0`、`saved=failed`；`check.ps1`/`make-iso.ps1` 头注释说明只读策略。验证：生产 kernel+loader 0 警告；QEMU 生产内核 + NVMe 盘：`[fs] runtime mounted nvme0 ... (read-only)`、`fs.hiscore.loaded=4 best=4 saved=none`、`fs.bootlog=5 saved=failed`、无写盘日志，`build/nvme.img` 启动前后 SHA-256 完全一致（零写盘）；`check.ps1` 14 链路 + 2 ACPI 全 PASS（每链路 84–94 项：uefi-disk 85 / uefi-iso 88 / bios-iso 85 / bios-apic 88 / uefi-highmem 85 / bios-highmem 85 / usb-apic 93 / usb-legacy 90 / storage-apic 94 / storage-sata 94 / bios-hdd 85 / uefi-hdd 88 / bios-usb 84 / uefi-usb 87 / acpi 5+5；像素差 7697/7595/7846/7943/7522/7874/7612/7771/7657/7559/7796/7606/7817/7363，USB 鼠标差 8172/8342）；`scripts\make-iso.ps1` 生成真机 ISO `build/SnakeOS.iso`（生产内核 431568 B，hybrid BIOS/UEFI），QEMU 以 CD-ROM 启动该 ISO + NVMe 盘再次验证只读挂载且磁盘哈希不变。
 - 完成标准（已满足）：状态屏显示 `blk`/`fs` 两行；存储链路运行期常驻挂载 FAT32 并通过路径 API 读写；演示程序 `/SNAKE.HI`、`/SNAKE.LOG` 跨启动持久化；无数据盘链路优雅降级（未挂载、未持久化、无报错）；生产/真机构建严格只读（挂载+读盘，不写盘不 flush）；14 链路 + 2 ACPI 全 PASS。
 
-### 阶段 7：用户态、系统调用与进程
+### 阶段 7：虚拟内存与用户态基础
 
-> 契约见 `docs/DESIGN.md` §5.7（C-MEM-5、C-PROC-1.1/1.2/2、C-SYS-1.1..1.6/2、C-USER-1、C-IO-1.1..1.3、C-IPC-1）；共享 ABI crate 为 `src/user-abi`（`snake-user-abi`）；7.0.4 起逐条 syscall 语义、错误码、`/dev/console` 字符语义、结构布局与 ELF ABI note 以 `docs/abi/` 为唯一细节来源，`DESIGN.md` §5.7 只保留边界级承诺。7.0 是进入 7a 前的准备，7a–7g 按依赖顺序推进，每步单独提交并跑完整回归。
+> 契约见 `docs/DESIGN.md` §5.7（C-MEM-5、C-PROC-1.1/1.2/2、C-SYS-1.1..1.6/2、C-USER-1、C-IO-1.1..1.3、C-IPC-1）；共享 ABI crate 为 `src/user-abi`（`snake-user-abi`）；7.0.4 起逐条 syscall 语义、错误码、`/dev/console` 字符语义、结构布局与 ELF ABI note 以 `docs/abi/` 为唯一细节来源，`DESIGN.md` §5.7 只保留边界级承诺。7.0–7.1 是准备工作，后续按下方阶段 7–19 的依赖顺序推进，分批提交并跑完整回归。
 
 #### 7.0 阶段 7 准备
 - [x] 共享 ABI crate `snake-user-abi`：`layout`/`syscall`/`errno`/`types` 四模块，编译期断言 + 宿主单测，接入 `check.ps1`（`cargo test -p snake-user-abi`）、clippy 与 `rustfmt --check`（`cafed7e`）。
@@ -367,115 +367,65 @@ UEFI/BIOS 双引导 ISO + 磁盘；自有 GDT/TSS/IDT；4 级页表 W^X、guard 
 
 - [x] 保留 ABI v1 编码，统一声明 27 个调用的编号、稳定性和参数签名。按领域拆分 `types/` 并保留原导入路径。
 - [x] 补齐按需分页、COW、共享匿名页首次访问、整条事件交付与偏移失败规则。宿主测试验证可独立计算的规则，文档守卫交叉验证签名和布局。
-- [ ] 7a/7c 集成测试：核对首次 `iretq` 和 `SYSRET` 的 CS/SS。将未触碰的匿名缓冲区直接传给 `read`，验证 COW 写入、只读页拒绝及父子首次访问共享页。
+- [ ] 7.7–8.8 集成测试：核对首次 `iretq` 和 `SYSRET` 的 CS/SS。将未触碰的匿名缓冲区直接传给 `read`，验证 COW 写入、只读页拒绝及父子首次访问共享页。
 - [ ] 7e 集成测试：跨页读失败不丢管道数据和输入事件，检查短读后的共享偏移及 `lseek` 溢出后偏移不变。
 
-#### 7a ring 3 与地址空间
+#### 阶段编号与验收规则
 
-**7a.1 独立页表基础**（对应地址范围和页表接口工作）
+以下为今后的执行顺序，旧提交和评审记录保留原编号。原 7a 对应 7.2–7.7，7b 对应阶段 8，7c 拆到 7.8、8、9，7d 并入 8，7e 拆到 9 和 10，7f 并入 9，7g 的压力测试随各阶段验收。原 SMP 和真机阶段移到 14 和 19。详细语义以 [设计契约](DESIGN.md) 和 [ABI](abi/README.md) 为准。
 
-- [x] `UserPages` 检查 ABI 用户窗口、对齐、长度与溢出。`UserRoot` 提供独立低半区、共享内核高半区、4 KiB 新映射、单页权限调整、解除映射和非活动页表销毁。
-- [x] `vmem.user_roots=ok` 验证两个 CR3 的同址异页、上级权限约束、写保护、解除映射隔离和页表回收。测试在关中断的 Ring 0 执行。
-- [x] 内核直接依赖 `snake-user-abi`。分层守卫拒绝内核源码中的同名 `SYS_*` 与 errno 常量定义。
+- 每项先定接口、失败语义和可复现验收，再同步 README 和实现证据。纯逻辑跑宿主测试，内核行为加入双后端 QEMU 断言。持续进行真机冒烟、资源回收和生产镜像检查。
+- 允许提前实现独立的后续数据结构。宿主测试、内核态探针和真实用户程序分别记录，前两项不能替代 Ring 3 验收。
 
-**7a.2–7a.4 余下工作**
+#### 7.2–7.9 从页表到第一个 Rust 用户程序
 
-- [ ] 7a.2 实现 `AddressSpace` 和 VMA。登记栈保护页与匿名区间，覆盖冲突、拆分、合并、页帧所有权和失败回滚。进程切换前处理高半区新增映射的同步，消除对低地址固件指针的运行期依赖。
-- [ ] 7a.3 共用用户缺页和用户复制的页面解析路径，测试按需零页、只读拒绝、跨页短传输、资源耗尽。COW 和共享页的父子验证随 7b 完成。
-- [ ] 7a.4 完成以下用户段、异常帧与 Ring 3 进入测试。
+- [x] 7.2 地址边界与页表权限。`UserPages` 检查窗口、对齐、溢出，守卫检查 ABI 数字重复定义。
+- [x] 7.3 独立页表基础（原 7a.1，`8983ae8`）。`vmem.user_roots` 验证两个 CR3 同址异页、只读保护、上级权限和页表回收。
+- [ ] 7.4 私有匿名 VMA 管理。按地址排序，检查越界与重叠，拆分、合并、解除映射及栈保护区。
+- [ ] 7.5 按需分页。管理私有匿名页归属、首次清零和失败回滚，接入用户缺页处理。
+- [ ] 7.6 用户复制。共用 VMA 权限解析与物化，验证跨页短传输和非法指针。仅在启用 SMAP 时使用 `stac/clac`。
+- [ ] 7.7 Ring 3。用户 SS/CS 为 `0x1B/0x23`，TSS 移至 `0x28`。处理新增高半区映射同步和低地址固件指针，验证 `iretq`、异常隔离与抢占返回。
+- [ ] 7.8 最小系统调用。配置 STAR/LSTAR/FMASK/EFER，校验返回上下文，接入 yield、exit、getpid 和最小标准输出。未知或尚未实现的号返回 `-ENOSYS`。
+- [ ] 7.9 双后端验收。内嵌的 Rust 用户程序输出一行文字后退出，错误程序单独终止，内核继续运行。
 
-- 目标：用户态可运行的最小闭环——GDT 用户段、TSS.RSP0、每进程 PML4、安全进出 ring 3；`snake-kernel` 依赖 `snake-user-abi`（ABI 常量唯一来源，内核中不得重复定义 `SYS_*`/errno 数字）。
-- [ ] GDT 增加用户数据/代码段（SS `0x1B`、CS `0x23`，DPL=3），TSS 移至 `0x28` 并占两项，`TSS.RSP0` 指向当前进程内核栈顶。
-- [ ] 进程地址空间抽象（每进程独立 PML4）：用户区间 `[USER_BASE, USER_LIMIT)`（`0x40_0000..0x8000_0000`），内核高半区共享且不置 `PTE_USER`；交付给用户的页（BSS/物化后的按需分页零页/栈/COW）清零或填入文件初值，按需分页在首次合法访问（含内核用户复制）时解析，首次分配时清零。
-- [ ] 进 ring 3 的 `iretq` 路径与异常/中断返回路径区分 ring0/ring3（异常帧按特权级补齐 `rsp`/`ss`）。
-- [ ] `copy_from_user`/`copy_to_user` 逐页校验 + `stac`/`clac`，启用 SMEP/SMAP；非法指针返回 `EFAULT`。
-- [ ] 自测：用户页与内核页隔离、新映射用户页清零、非法用户指针 `EFAULT`、ring 3 测试程序进入并安全返回。
-- 完成标准：内核能进入 ring 3 用户测试程序并安全返回/终止，内核页不可被用户态读写执行（C-MEM-5、C-SYS-1.1/1.3）。
+### 阶段 8：进程与 ELF 执行
 
-#### 7b 进程模型
+- [ ] 8.1 进程表与 PID。分离进程槽和不可复用的正 PID，验证容量、父子关系、失败回滚。
+- [ ] 8.2 用户线程和调度。保存通用寄存器与 FPU，切换 CR3、内核栈、TSS.RSP0，验证抢占隔离。
+- [ ] 8.3 exit/wait。先交付状态再回收僵尸，阻塞唤醒不丢失，切走后释放当前栈和地址空间。
+- [ ] 8.4 ELF64。仅接受静态 ET_EXEC，校验 ABI note、段边界、配额、重叠和页合并后的 W^X，清零 BSS。
+- [ ] 8.5 初始化用户栈。64 KiB 栈、4 KiB guard、入口 16 字节对齐，验证 argc、argv、envp 和 auxv。
+- [ ] 8.6 FD 表和 OpenFile。区分描述符标志与共享偏移、状态位。
+- [ ] 8.7 exec。先准备完整新映像再替换，成功后处理 CLOEXEC。磁盘加载 `/BIN/INIT.ELF`，失败保留旧进程。
+- [ ] 8.8 fork 与内存调用。接入 brk、mmap、munmap，验证非固定地址选址与配额。独立页表根，私有数据页只读共享并按需复制，共享匿名页在首次物化前后均共享。
+- [ ] 8.9 kill、孤儿与 PID 1。验证等待中断、孤儿重挂和 init 退出停机策略。
+- [ ] 8.10 压测。循环 fork/exec/exit/wait，进程槽、物理页、TCB、FD 与内核栈回到基线。验证父进程回收崩溃子进程。
 
-先以测试映像验证调度、退出、等待和资源回收。FD 表与打开文件对象在此建立，具体后端随 7e 接入。以下 `exec` 的磁盘加载和完整父子程序测试在 7d 验收。
+### 阶段 9：用户态 I/O 与 Shell
 
-- 目标：进程 = 独立地址空间 + 内核栈 + 用户上下文 + FD 表 + 父子关系 + 退出状态（`C-PROC-1.1/1.2`、`C-PROC-2`）。
-- [ ] 进程表与 PID 分配（正数、单调递增、不复用）/槽位回收、父子关系、退出状态（`snake-user-abi::status`：正常 `exited(code)`、`killed()`、`faulted(vector)`）、父进程退出时子进程重挂 PID 1、PID 1 退出停机；进程创建/销毁与调度器对接。
-- [ ] `fork`（COW：独立页表根、共享只读数据页，写缺页时复制或恢复独占写权限；`MAP_SHARED` 匿名页共享）、`exec`（新 ELF 替换地址空间、`CLOEXEC` 处理、ABI note 校验）、`exit`（关 FD、释放地址空间/页表/内核栈、唤醒 `wait`）、`wait`（阻塞回收，首参 `-1` 表示任一子进程，先写 status 再回收）、`kill`（单参终止，唤醒可中断阻塞目标；语义以 `docs/abi/syscalls.md` 为准，`C-PROC-1.2`）。
-- [ ] 用户态异常只杀当前进程并记录（`proc.fault` = 向量），内核态异常保持 `fatal`；合法 VMA 缺页（`MAP_PRIVATE` COW、`brk`/`mmap` 按需分页零页）修复后返回（物化时物理 OOM 无法分配零页则以 `faulted(14)` 杀当前进程）；退出状态判定基于 `status::decode` 严格区间（`faulted` 向量限 0..=31）；用户栈固定 64 KiB + 4 KiB guard、不支持栈增长。
-- [ ] 自测：fork/exec/exit/wait 后物理页/内核栈/TCB 账目回零；退出状态编码往返；孤儿重挂；用户程序除零/空指针崩溃不影响父进程与内核。
-- 完成标准：多进程抢占并发运行，崩溃隔离成立（C-PROC-1.1/1.2、C-PROC-2、C-SYS-1.5）。
+- 9.1–9.3：VFS 接入 OpenFile，FAT32 根、ramfs `/tmp`、devfs `/dev` 共用挂载表。实现 console、input、null 和标准 FD。
+- 9.4–9.7：实现文件调用、dup2、fcntl、管道和 poll。覆盖共享偏移、非阻塞、短传输、EOF、EPIPE 与就绪竞争。
+- 9.8–9.10：完善 libc 和 shell。验收磁盘程序、管道、前台终止、进程回收，覆盖 ABI v1 的全部 27 项调用与错误路径。
 
-#### 7c 系统调用
+### 阶段 10：用户态图形与 Snake
 
-先接入 `yield/exit/getpid/write` 和最小标准输出，用户测试程序输出一行文字后正常退出。其余调用按后续阶段所属子系统接入，预留号先返回 `-ENOSYS`。完整 27 项在 7g 验收。
+10.1–10.3 定义受控 framebuffer 接口、libgfx 与文字绘图。10.4–10.7 接入键鼠、帧同步和存档，迁移 Snake，移除临时 `host.rs` 适配。验收两套输入后端下画面更新、空闲帧率和持久化。
 
-- 目标：`SYSCALL`/`SYSRET` 分发，ABI 以 `snake-user-abi` 为唯一来源，逐条语义以 `docs/abi/` 为准（`C-SYS-1.2..1.6`、`C-SYS-2`、`C-PROC-1.2`）。
-- [ ] MSR 配置（`STAR`/`LSTAR`/`FMASK`/`EFER.SCE`）与 `SYSCALL`/`SYSRET` 入口（内核栈切换、用户寄存器保存/恢复；用户态 `DF=0`、`fs`/`gs` 为零、返回时 `IF=1`）；不提供 `int 0x80`（不安装 DPL=3 门，执行触发 `#GP` 终止进程）。
-- [ ] 分发器实现号表：yield/exit/getpid/sleep_ms/write/read/open/close/stat/brk/mmap/munmap/fork/exec/wait/kill/pipe/ioctl 以及 19–27（`time_ms`/`dup2`/`lseek`/`fsync`/`unlink`/`mkdir`/`fstat`/`poll`/`fcntl`）；`fd` 取低 32 位按 `i32` 解释；`u32` 语义参数（`flags`/`prot`/`request`/`whence`/`clock_id`/`cmd`/`fcntl.arg`）取低 32 位，`ioctl.arg` 保留完整指针宽度；`argc`/`nfds`/`len` 按完整 `u64` 解释；`SYS_FCNTL` 实现 `F_GETFD`/`F_SETFD`（仅 `O_CLOEXEC`）与 `F_GETFL`/`F_SETFL`（仅改 `O_NONBLOCK`），`F_GETFL` 返回访问模式与状态位；路径为 `(ptr, path_len)`（不要求 NUL、`0 < len <= MAX_PATH`、绝对路径）；允许短读短写；`O_NONBLOCK` 与 `SYS_POLL` 按 `docs/abi/syscalls.md`；未知号/未实现号 `-ENOSYS` 并计数（`syscall.unknown`）。
-- [ ] 所有用户指针参数经 `copy_from_user`/`copy_to_user`；嵌套指针（`argv`、`PollFd` 数组等）逐级校验，`argv` 个数 `< MAX_ARGS`（含结尾 NULL 槽）、总字节 ≤ `MAX_ARG_BYTES`（超限 `-E2BIG`）；`brk`/`mmap`/`munmap` 按按需分页 VMA 模型管理（建 VMA 不预分配物理页，`#PF` 分配清零页，`-ENOMEM` 限 VMA/页表元数据失败，`MAP_FIXED` 为区间 VMA 替换原子化，遵守 W^X）。
-- [ ] 自测：号表全覆盖、错误码往返、非法指针/越界 `brk`/超限 `argv` 不泄内核数据。
-- 完成标准：用户程序能输出、退出，验证未知号和非法指针。7g 联合验收时仅通过系统调用即可完成控制台 I/O、文件读写、进程管理、睡眠与多路等待（`C-SYS-1.2..1.6`、`C-SYS-2`）。
+### 阶段 11–19：Rust 原生开发、自举与长期扩展
 
-#### 7d ELF 加载与用户程序
-- 目标：从磁盘 `/BIN/*.ELF` 加载并运行首个用户程序（`C-USER-1`、`C-SYS-1.3`）。
-- [ ] 内核 ELF64 加载器：仅静态非 PIE `ET_EXEC`，入口与段在 `[USER_BASE, USER_BRK_LIMIT)`，`PT_LOAD` 按 `PF_W` 映射（W^X，页合并后不得 W+X），拒绝内核地址/越界/W+X/重叠/触及栈 guard，BSS 清零；配额 `p_filesz` 之和 `<= MAX_USER_IMAGE`、`p_memsz` 页对齐之和 `<= MAX_USER_VM_PAGES` 页（超限 `ENOEXEC`）；校验 `PT_NOTE` ABI note（只按 `p_offset`/`p_filesz` 文件偏移读取，`p_vaddr` 不映射；`SnakeOS\0`、type 1、desc `u32 USER_ABI_VERSION`，恰好一条，缺失/多条/不符 `ENOEXEC`）；用户栈 64 KiB + 4 KiB guard，初始 RSP 16 字节对齐（`rsp % 16 == 0`，psABI `_start` 约定）并按 `snake-user-abi::layout` 布置 `argc/argv/NULL/envp/auxv`（`AT_PAGESZ`/`AT_ENTRY`/`AT_ABI_VERSION`/`AT_NULL`）；`e_entry` 必须为汇编 `_start` 蹦床（用户 crate 统一用 `snake_user_libc::entry!`），不直接跳进普通 `extern "C"` 函数。
-- [ ] 用户 crate 布局与链接脚本：`src/user/libc`（最小 libc，syscall 封装，基于 `snake-user-abi`）、`src/user/init`、`src/user/sh`、`src/user/snake`；`tools/mkuser.py` 构建并用 `validate_user_elf()` 校验后产 `/BIN/*.ELF`（8.3 短名）。
-- [ ] FAT32 写入支持 `/BIN` 目录与 `.ELF` 文件（不改 LFN 约束），数据盘镜像默认包含占位用户程序。
-- [ ] 自测：坏 ELF 拒绝（非 ET_EXEC/非 x86-64/段越界/W+X/页合并 W+X/重叠/触及 guard/ABI note 缺失或多条或版本不符）、BSS 清零、加载运行 `init` 并回收退出状态（`user.*`）。
-- 完成标准：从真实磁盘加载 `/BIN/INIT.ELF` 运行，`exec`/`wait` 可用（C-USER-1）。
+| 阶段 | 交付和验收 |
+| --- | --- |
+| 11 开发文件系统 | 保留 FAT32，评估 ext2，支持长文件名、多挂载、链接、目录枚举、原子重命名、文件锁和文件映射。完整保存 Rust 源码树。 |
+| 12 用户运行环境 | 用户线程、TLS、同步等待、环境变量、工作目录、随机源和可扩展资源限制。运行多线程文件处理程序。 |
+| 13 Rust 目标与标准库 | 早期可先用 `no_std + alloc`，再移植 `x86_64-unknown-snakeos`、libc 和 std。通过文件、线程和子进程测试。 |
+| 14 SMP 与大内存 | 审计单核锁假设，启动 AP，建立每核 GDT/TSS、IPI、TLB shootdown 与多核调度。在四核和超过 4 GiB 内存下压测。 |
+| 15 原生编译 | 交叉构建可运行于 SnakeOS 的 rustc、链接器与后端。在系统内编译并执行 hello。 |
+| 16 离线工程构建 | 移植 Cargo 和构建工具，支持 vendor、build.rs、过程宏，包括裸机与 UEFI 交叉目标。 |
+| 17 系统自举 | 在系统 A 编译内核、用户程序与双引导镜像 B，从 B 启动并再次构建 C。 |
+| 18 编译器自举 | 固定种子和依赖，在 SnakeOS 内完成 stage1、stage2 构建，运行编译器测试并记录差异。 |
+| 19+ 真机与桌面 | 持续推进现代硬件兼容、窗口与合成器、中文字体、网络和音频。无需等待自举完成再开展真机验证。 |
 
-#### 7e 用户态 I/O、ramfs/devfs 与 demo 迁移
-- 目标：用户态获得受控的设备与文件访问，`snake-demo` 迁到 ring 3。
-- [ ] devfs：`/dev/console`（TTY 读写 + `IOCTL_TTY_GETSIZE`；读为内核翻译的最小 ASCII 字符流/字节流——允许短读、可拆开转义序列，调用方用增量状态机拼装；无输入时阻塞、`O_NONBLOCK` 下 `-EAGAIN`；无行规程/回显/自动重复；字符与控制序列见 `docs/abi/syscalls.md`；写时 `0x08` 与 `0x7F` 均退格擦除；console 输入队列为全局共享、多读者竞争消费）、`/dev/input`（仅 `O_RDONLY` 可打开，其余访问模式 `EINVAL`、不可写；读返回整条 `InputEvent`，`EV_KEY` 的 `code` 取 `KEY_*`，`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，无事件阻塞/`-EAGAIN`；输入队列为全局共享、多读者竞争消费）、`/dev/null`（读 0、写丢弃；`/dev/fb0` 视需要）；`/dev/console`/`/dev/input`/管道支持 `SYS_POLL`；未知 ioctl/非 TTY ioctl 返回 `ENOTTY`；ramfs 独立挂载于 `/tmp`（可写内存文件系统，掉电清空，上限 `RAMFS_TOTAL_BYTES`/`RAMFS_MAX_FILE_BYTES`/`RAMFS_MAX_FILES`，单文件超限 `EFBIG`、容量/文件数超限 `ENOSPC`，`unlink` 打开文件延迟释放，`fsync`/`flush` 空操作成功）；`/` 保持 FAT32（只读策略仅约束 FAT32：生产只读、`disk-write` 构建可写，只读写返回 `EROFS`），`/BIN` 为 FAT32 子目录（路径大小写由 VFS 做 ASCII 大写归一），用户程序镜像不放入 ramfs；`unlink` 目录一律 `EISDIR`（不提供 rmdir）；`CLOCK_REALTIME` 按 RTC 原始值解释为 UTC（无时区、秒精度）；细节以 `docs/abi/` 为准（`C-IO-1.1..1.3`、`C-SYS-1.4`、`C-SYS-1.6`）。
-- [ ] 每进程 FD 表，0/1/2 默认指向 `/dev/console`；`open/read/write/close/stat/ioctl`（及 `dup2`/`lseek`/`fsync`/`unlink`/`mkdir`/`fstat`/`poll`）与 VFS 对接，`O_NONBLOCK` 透传。
-- [ ] 持久化回落：demo 高分/启动计数在只读构建下写 `/tmp`（会话内有效）或跳过，`disk-write` 构建仍写 FAT32 根。
-- [ ] 先确定受控图形输出接口，定义分辨率、像素格式、行跨度、提交边界与权限，禁止将内核缓冲指针交给用户程序。
-- [ ] `snake-demo` 迁移为 ring 3 用户程序（`src/user/snake` 或独立 crate），`src/kernel/src/host.rs` 改为 syscall 封装后收缩/删除。
-- [ ] 回归：用户态 demo 链路进入 `check.ps1`（`user.*` 报告键与截图差基线更新）。
-- 完成标准：贪吃蛇在 ring 3 运行（shell 在 7f 验收），贪吃蛇无输入时仍持续渲染、有输入时即时响应，双后端链路保持 PASS（`C-IO-1.1..1.3`、`C-SYS-1.4`）。
-
-#### 7f 管道与 shell
-- 目标：shell 可执行命令并连接进程（`C-IPC-1`、`C-PROC-1.2`）。
-- [ ] `pipe(*mut [i32; 2], flags)` 环形缓冲（`PIPE_CAPACITY`）、`flags` 设 `O_NONBLOCK`/`O_CLOEXEC`（设在两端，未知位 `EINVAL`；校验顺序 `flags`→`EMFILE`→`ENOMEM`→`EFAULT`，失败不安装任何 fd）、阻塞/非阻塞读写（`O_NONBLOCK` 下 `-EAGAIN`）、短读短写、写端全关后读端 EOF、读端全关后写 `EPIPE`、`SYS_POLL` 就绪位（`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLERR`）。
-- [ ] `wait`/`kill(pid)` 简化终止语义（`wait` 的 `pid == -1` 任一子进程、`pid > 0` 直接子进程、`0`/`< -1` `EINVAL`，先写 status 再回收；`kill` 单参、`pid <= 0` `EINVAL`、`kill(1)` `EPERM`、不存在 `ESRCH`、僵尸空操作、唤醒可中断阻塞目标、退出状态按 `status::killed()`）；不提供 `getdents`（`SYS_OPEN` 目录返回 `EISDIR`）；shell 支持内建命令、执行 `/BIN/*.ELF`、管道与前台进程终止。
-- [ ] 自测/链路：管道读写与进程回收、`sh.*` 报告键。
-- 完成标准：shell 执行命令、管道连接两个用户程序、崩溃进程被 shell 回收（`C-IPC-1`、`C-PROC-1.2`）。
-
-#### 7g 收尾与压测
-- [ ] 双后端（PIC/PIT/PS2 与 APIC/IOAPIC/HPET/USB HID）下用户态链路均通过，`check.ps1` 新增对应链路与断言。
-- [ ] 压测：多进程 fork/exec/exit 循环、内存回收（页账目回零）、pipe 吞吐、长跑无泄漏。
-- [ ] 文档同步（DESIGN/REVIEW/ROADMAP/README/HISTORY）与生产 ISO 重建冒烟。
-- 完成标准：真实磁盘加载运行用户程序、多进程并发抢占、shell 执行命令、崩溃隔离（阶段 7 总完成标准）。
-
-#### 持续治理项（贯穿阶段 7–8，非一次性门禁）
-- [ ] BIOS stage2 ELF/ISO 规则对照说明（批次 D 交付文档对照表）：stage2 为精简无标准库汇编 `#![no_std]` 链，不重写为 `snake-logic::{elf,iso9660}` 那样的完整解析器，但逐条写明 stage2 实际接受的 ELF 段范围/对齐/p_paddr 与 ISO 目录项规则、与 `snake-logic` 校验规则的差异与理由，避免“两套实现静默漂移”。
-- [ ] `selftest` cfg 长期收敛（不重做一次性的数百处机械清洗）：新增自测优先放入 `snake-logic` 等宿主可测 crate 或统一 `selftest` 子模块；对既有 `cfg(feature = "selftest")` 按子系统逐步归拢到自测模块边界，确保生产构建严格不含自测代码与诊断字符串（`make-iso.ps1` 后核对 ISO 内 `selftest` 字符串为 0）。
-
-### 阶段 8：SMP 多核
-- ACPI MADT 枚举 AP；AP trampoline（实模式/保护模式进入长模式）；INIT-SIPI-SIPI；每核 GDT/TSS/IDT/栈/LAPIC、per-CPU（GS）数据。
-- 多核调度（每核 runqueue、负载均衡、CPU 亲和）、IPI（resched / TLB shootdown）、多核自旋锁。
-- 完成标准：QEMU `-smp 4` 全部核上线、任务迁移、TLB shootdown 测试通过、长跑无竞态。
-
-### 阶段 9：现代真机适配、图形与质量收口
-- 真机 UEFI-only 笔记本/台机启动（关 Secure Boot，暂不做签名）；GOP 多分辨率/像素格式；CPUID 探测 NX/SMEP/SMAP/x2APIC/PCID/5-level；ACPI 关机/重启；确认 > 4 GiB 与多核；NVMe/AHCI/U 盘；USB 键鼠。
-- 图形：用户态窗口/合成器、中文（点阵或矢量）、鼠标指针；保留现有信息面板与演示程序，加可玩游戏。
-- 质量：syscall 与驱动边界 fuzz、长跑压测、回归矩阵（i440fx+SeaBIOS、q35+OVMF legacy 与 APIC-only 现代模式、`-smp 1/4`、usb+nvme、真机清单）；`check.ps1` 覆盖新断言；同步 README。
-- 可选项（远期，非现代可用必需）：网络（e1000/virtio-net + TCP/IP、DHCP）、音频、原生 GPU 驱动。
-
-## 依赖与节奏
-
-```
-0 基线(完成) → 1a 兼容中断(完成) → 1b APIC/ACPI 现代中断与时钟(完成)
-→ 2 内存管理 II(完成) → 3 线程/调度(3a/3b/3c 完成) → 4 总线与 DMA(4a/4b/4c/4d/4e 完成)
-→ 5 USB 输入(5a/5b/5c/5d/5e 完成) ─┐
-→ 6 存储/VFS(6a/6b/6c/6d/6e 完成) ─┴→ 7 用户态与系统调用 → 8 SMP → 9 真机收口与 GUI
-```
-
-每阶段要求：**接口先定、两套后端都能回归、`check.ps1` 有新断言、README 同步**。现代机可用的第一个硬节点是**阶段 7 完成**（APIC + NVMe + USB 键盘 + FAT32 上起 shell 跑用户程序），SMP 与真机打磨在阶段 8–9。
-
-## 下一步
-
-1. 当前先做 7a.2 的 VMA 与页帧所有权，保持两个页表隔离和资源回收回归通过。
-2. 沿 7a–7g 实现受保护 Rust 程序、磁盘 ELF、进程和 Shell。各阶段先验收独立子集，跨阶段功能由最后一个依赖落地时验收。
-3. 继续保留阶段 8、9 的硬件和图形编号。[自举里程碑 B1–B5](BOOTSTRAP.md) 按实际依赖推进，完整桌面和网络不作为离线构建前提。
+[自举验收细则](BOOTSTRAP.md) 的 B1 对应 7–8，B2 对应 9–13，B3 对应 15–16，B4 对应 17，B5 对应 18。保留外部交叉构建和恢复镜像。
 
 ## 开发记录
 

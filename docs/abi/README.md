@@ -22,9 +22,9 @@
 | `testing` | 已定义、可实现，但仍可能调整 | 用户态使用需自担风险；任何调整必须在同一提交更新本目录与 `snake-user-abi` |
 | `deprecated` | 仍可用，已计划移除 | 条目必须写明**替代路径**与**移除条件**；不得新增调用方 |
 
-**当前策略（阶段 7.1.8，`USER_ABI_VERSION = 1`）**：所有已定义的系统调用都是 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 为每个编号单独给出 `Some(Testing)`，未定义号为 `None`），因为尚无真实用户态负载。**提升规则**：阶段 7d 起，一旦某个常驻用户程序（`init`/`sh`/`snake` 或 `libc` 封装）真实依赖某个 syscall，就在同一提交里把它在 `syscalls.md` 标为 `stable` 并把 `define_syscalls!` 的对应条目改为 `Stable`（守卫逐行核对两者）；此后对该调用的破坏性变更必须走 `USER_ABI_VERSION` 升级。
+**当前策略（阶段 7.1.8，`USER_ABI_VERSION = 1`）**：所有已定义的系统调用都是 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 为每个编号单独给出 `Some(Testing)`，未定义号为 `None`），因为尚无真实用户态负载。**提升规则**：阶段 8.7 起，一旦某个常驻用户程序（`init`/`sh`/`snake` 或 `libc` 封装）真实依赖某个 syscall，就在同一提交里把它在 `syscalls.md` 标为 `stable` 并把 `define_syscalls!` 的对应条目改为 `Stable`（守卫逐行核对两者）；此后对该调用的破坏性变更必须走 `USER_ABI_VERSION` 升级。
 
-错误码（`errno`）、结构体布局、标志位与地址空间常量属于**编码层契约**：它们与 `USER_ABI_VERSION` 绑定，任何改动都是 ABI 破坏（bump 版本 + 重建全部用户二进制），不按 syscall 单独分级；本目录把它们统一登记为 `testing`（数值已冻结、集合仍可能随 7b–7f 增补新错误码——**新增**错误码不算破坏，**改值**才算）。
+错误码（`errno`）、结构体布局、标志位与地址空间常量属于**编码层契约**：它们与 `USER_ABI_VERSION` 绑定，任何改动都是 ABI 破坏（bump 版本 + 重建全部用户二进制），不按 syscall 单独分级；本目录把它们统一登记为 `testing`（数值已冻结、集合仍可能随 8–9.9 增补新错误码——**新增**错误码不算破坏，**改值**才算）。
 
 ### 7.1.8 修订标准
 
@@ -76,5 +76,5 @@ Linux `Documentation/ABI/` 里的 `Date`/`KernelVersion`/`Contact` 字段本目�
 - `docs/DESIGN.md` §5.7：**规范条文**（边界/承诺/失败语义/强制/状态），契约编号 C-MEM-5、C-PROC-1/2、C-SYS-1/2、C-USER-1、C-IO-1、C-IPC-1。
 - `docs/ABI-REVIEW.md`：7.0.3 评审（13 条，已在 7.0.4 收口）、7.0.4 复审（10 条，已在 7.0.5 收口）与 7.0.5 复审（6 条 P3，已在 7.0.6 收口）的条目、证据、修复建议与处理状态；每轮评审后更新。
 - `docs/REVIEW-2026-12-24.md`：结构专题（S-1..S-7）与用户态 ABI 专题（U-1..U-8）评审；U-1..U-8 与 `_start` 对齐补充已在阶段 7.1.0 收口（用户选定 `brk`/`mmap` 改为按需分页承诺），S 各项分 7.1.1–7.1.3 批次处理，状态表见该文件。
-- `docs/ROADMAP.md`：阶段 7.0.3–7.1.0 的落地清单与 7a–7g 实现顺序。
+- `docs/ROADMAP.md`：阶段 7.0.3–7.1.0 的落地清单与 7.2–10 实现顺序。
 - `docs/HISTORY.md`：逐提交记录。
