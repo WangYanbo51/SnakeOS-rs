@@ -170,7 +170,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 本节规定目标行为，覆盖程度见 §6。寄存器、地址范围、常量和逐调用错误以 [ABI 规范](abi/README.md) 为准。
 
-- **C-MEM-5**　每进程独立低半区页表，高半区共享内核映射并禁止用户访问。`UserRoot` 释放页表，`AddressSpace` 释放私有数据页。切离当前 CR3 后才能销毁。新增高半区根项同步和 Ring 3 缺页入口待接入。
+- **C-MEM-5**　每进程独立低半区页表，高半区共享内核映射并禁止用户访问。`UserRoot` 释放页表，`AddressSpace` 释放私有数据页。切离当前 CR3 后才能销毁。启动自测在进入 Ring 3 前同步高半区根项，切回内核页表后再分配或回收。
 - **C-PROC-1.1**　PID 为单调正数，不复用。进程持有地址空间、FD、内核栈、通用寄存器和 FPU 状态。创建失败不发布进程。定时抢占，睡眠按 tick 计且不提前返回。
 - **C-PROC-1.2**　`fork` 复制 FD 表并保留共享关系。`exec` 成功才替换映像和关闭 CLOEXEC 描述符。退出释放资源并唤醒等待者，`wait` 写回成功才回收槽位。孤儿交 PID 1，init 退出停机。`kill` 唤醒并终止目标。
 - **C-PROC-2**　用户异常只终止当前进程，记录 `proc.fault` 和 `faulted(vector)`。内核异常走独立故障路径。
@@ -199,7 +199,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-MEM-2 | 堆与物理分配器不共享可变借用 | `HEAP → PHYS`、`try_lock`，在 `with_phys` 内禁止堆分配 | 已强制 |
 | C-MEM-3 | 页清零责任明确 | 接口注释 + `allocate_zeroed`（堆/后缓冲）+ `alloc_stack` 清零 | 已强制 |
 | C-MEM-4 | 地址空间保护与 MMIO 隔离 | `paging`/`vmem` selftest（含冲突回滚、地址范围） | 已强制 |
-| C-MEM-5 | 用户/内核地址空间隔离 | `vmem.user_roots` + `vmem.vma` + `snake-user-abi::layout` | 部分强制 |
+| C-MEM-5 | 用户/内核地址空间隔离 | `vmem.user_roots`、`vmem.vma`、`user.ring3`、`snake-user-abi::layout` | 部分强制 |
 | C-OWN-1 | 渲染目标唯一所有权 | `ui::gfx::install(gfx, init)`/`with_gfx` + `console::attach(g)` + `GfxProxy` | 已强制 |
 | C-OWN-2 | 挂载生命周期不泄漏 | 共享 `MountTable` + `BlockCache<D>` 按值持有 | 已强制 |
 | C-IRQ-1 | 中断/异常上下文不做慢操作 | ISR 计数 + `interrupts::selftest` + COM1 `crash_*` | 已强制 |
@@ -224,7 +224,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
 | C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` | 部分强制 |
 | C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `snake_logic::process` 单测 + `proc.table` | 部分强制 |
-| C-PROC-2 | 进程崩溃隔离 | 阶段 8 异常注入链路 + `proc.fault` 报告键 | 未强制 |
+| C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。调度与 `proc.fault` 报告待接入 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `docs/abi/` 守卫 + 阶段 7.8 入口/分发器 selftest + `syscall.*` 报告键 | 未强制 |
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |

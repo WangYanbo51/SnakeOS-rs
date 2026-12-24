@@ -25,6 +25,23 @@ pub fn page_fault(
     }
 }
 
+/// Dispatch synchronous traps after the kernel stack and CR3 are restored.
+/// Only exceptions captured by the Ring 3 runner may reach this path.
+#[cfg(feature = "selftest")]
+fn dispatch(
+    table: &mut ProcessTable<AddressSpace>,
+    pid: i64,
+    ctx: &crate::arch::cpu::user::Context,
+) -> Result<FaultAction, Errno> {
+    match ctx.frame.vector {
+        14 => page_fault(table, pid, ctx.cr2, ctx.frame.error_code),
+        6 | 13 => table
+            .exit(pid, status::faulted(ctx.frame.vector as u8))
+            .map(FaultAction::Exited),
+        _ => unreachable!("unexpected fixture exception"),
+    }
+}
+
 #[cfg(feature = "selftest")]
 fn exercise() -> Result<(), Errno> {
     use snake_user_abi::{
@@ -77,5 +94,101 @@ pub fn selftest() -> crate::error::Result<()> {
     exercise().map_err(|_| crate::error::Error::corrupt("process table exercise"))?;
     assert_eq!(free(), before);
     crate::report!("proc.table", "ok");
+    ring3().map_err(|_| crate::error::Error::corrupt("ring3 fixture"))?;
+    assert_eq!(free(), before);
+    crate::report!("user.ring3", "ok");
+    Ok(())
+}
+
+#[cfg(feature = "selftest")]
+fn ring3() -> Result<(), Errno> {
+    use crate::arch::cpu::{read_cr3, user::Context};
+    use snake_user_abi::layout::{USER_MMAP_BASE as CODE, USER_STACK_TOP as TOP};
+    // mov eax,42; movd xmm1,eax; push rax; pop rbx; movd ecx,xmm1; ud2
+    const STACK: &[u8] = &[
+        0xb8, 42, 0, 0, 0, 0x66, 0x0f, 0x6e, 0xc8, 0x50, 0x5b, 0x66, 0x0f, 0x7e, 0xc9, 0x0f, 0x0b,
+    ];
+    // mov byte ptr [rip],0; ud2. Write to RX must fault before UD2.
+    const READ_ONLY: &[u8] = &[0xc6, 0x05, 0, 0, 0, 0, 0, 0x0f, 0x0b];
+    let kernel = read_cr3();
+    let mut table = ProcessTable::new(AddressSpace::new()?)?;
+    let pid = table.spawn(1, AddressSpace::new)?;
+    let mut ctx = Context::new(CODE, TOP);
+    let space = table.live_mut(pid)?;
+    space.install_fixture(STACK)?;
+    // SAFETY: only these fixed straight-line instructions run with IF=0.
+    unsafe {
+        space.run_fixture(&mut ctx);
+    }
+    assert_eq!(read_cr3(), kernel);
+    assert_eq!((ctx.frame.cs, ctx.ss, ctx.rsp), (0x23, 0x1b, TOP));
+    assert_eq!(
+        (ctx.frame.vector, ctx.frame.error_code, ctx.cr2),
+        (14, 6, TOP - 8)
+    );
+    assert_eq!(ctx.frame.rip, CODE + 9);
+    assert!(matches!(
+        dispatch(&mut table, pid, &ctx)?,
+        FaultAction::Retry
+    ));
+    let space = table.live_mut(pid)?;
+    // SAFETY: retry the verified PUSH in the same fixture.
+    unsafe {
+        space.run_fixture(&mut ctx);
+    }
+    assert_eq!(read_cr3(), kernel);
+    assert_eq!(
+        (ctx.frame.vector, ctx.frame.rip, ctx.rsp),
+        (6, CODE + 15, TOP)
+    );
+    assert_eq!((ctx.frame.rbx, ctx.frame.rcx), (42, 42));
+    let mut word = [0; 8];
+    assert_eq!(space.copy_from_user(TOP - 8, &mut word)?, 8);
+    assert_eq!(u64::from_le_bytes(word), 42);
+    finish(&mut table, pid, &ctx, 6)?;
+
+    // STD; CLI; UD2. CLI must raise #GP at CPL3, and the entry stub
+    // must clear DF before copying the saved register frame.
+    const PRIVILEGED: &[u8] = &[0xfd, 0xfa, 0x0f, 0x0b];
+    for (code, vector) in [(READ_ONLY, 14), (PRIVILEGED, 13), (STACK, 14)] {
+        let pid = table.spawn(1, AddressSpace::new)?;
+        let space = table.live_mut(pid)?;
+        space.install_fixture(code)?;
+        let mut ctx = Context::new(CODE, TOP);
+        // SAFETY: all three fixtures are bounded and end in a synchronous trap.
+        unsafe {
+            space.run_fixture(&mut ctx);
+        }
+        assert_eq!(read_cr3(), kernel);
+        assert_eq!(ctx.frame.vector, vector);
+        if code == READ_ONLY {
+            assert_eq!((ctx.frame.error_code, ctx.cr2), (7, CODE + 7));
+        } else if code == PRIVILEGED {
+            assert_eq!((ctx.frame.error_code, ctx.frame.rip), (0, CODE + 1));
+            assert_ne!(ctx.frame.rflags & (1 << 10), 0);
+        } else {
+            assert_eq!((ctx.frame.error_code, ctx.cr2), (6, TOP - 8));
+            space.fail_next_frame = true;
+        }
+        finish(&mut table, pid, &ctx, vector as u8)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "selftest")]
+fn finish(
+    table: &mut ProcessTable<AddressSpace>,
+    pid: i64,
+    ctx: &crate::arch::cpu::user::Context,
+    vector: u8,
+) -> Result<(), Errno> {
+    assert!(matches!(dispatch(table, pid, ctx)?, FaultAction::Exited(_)));
+    assert_eq!(
+        table.try_wait(1, pid, |_, raw| {
+            assert_eq!(raw, status::faulted(vector));
+            Ok(())
+        })?,
+        Some(pid)
+    );
     Ok(())
 }

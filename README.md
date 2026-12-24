@@ -1,6 +1,6 @@
 # SnakeOS-rs
 
-[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。当前可以用键鼠操作 Snake，演示程序仍运行在内核地址空间。用户程序目前是静态 ELF 骨架。
+[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。当前可以用键鼠操作 Snake，演示程序仍运行在内核地址空间。启动自测用内嵌指令验证 Ring 3 缺页和异常隔离（`user.ring3=ok`）。磁盘上的用户程序仍是静态 ELF 骨架。
 
 ## 在 Windows 上运行
 

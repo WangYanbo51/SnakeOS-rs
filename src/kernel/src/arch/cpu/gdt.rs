@@ -6,7 +6,7 @@ use core::ptr;
 use crate::arch::sync::IrqLock;
 
 // ---------------------------------------------------------------------------
-// GDT: kernel code (0x08), kernel data (0x10) and a 64-bit TSS (0x18)
+// GDT: kernel code (0x08), kernel data (0x10), user SS/CS and TSS (0x28)
 // ---------------------------------------------------------------------------
 
 #[repr(C, packed)]
@@ -15,7 +15,7 @@ pub(super) struct DescriptorTablePointer {
     pub(super) base: u64,
 }
 
-const GDT_LEN: usize = 5;
+const GDT_LEN: usize = 7;
 
 /// Kernel GDT, written once during early init (IF=0) and read by the CPU.
 static GDT: IrqLock<[u64; GDT_LEN]> = IrqLock::new([
@@ -25,6 +25,9 @@ static GDT: IrqLock<[u64; GDT_LEN]> = IrqLock::new([
     0x00AF_9A00_0000_FFFF,
     // access=0x92 (present, ring0, data, writable), flags=0xC (4K, 32-bit)
     0x00CF_9200_0000_FFFF,
+    // STAR high half 0x10 gives SYSRET SS=0x1b and CS=0x23.
+    0x00CF_F200_0000_FFFF,
+    0x00AF_FA00_0000_FFFF,
     0,
     0,
 ]);
@@ -46,6 +49,10 @@ struct IstStack([u8; 8192]);
 
 static IST1_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
 
+// Separate from IST1 so ordinary CPL changes never reuse the #PF stack.
+#[cfg(feature = "selftest")]
+static RING0_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
+
 pub(super) unsafe fn init_tss() {
     let mut tss = TSS.lock();
     let tss = tss.as_mut_ptr();
@@ -55,6 +62,12 @@ pub(super) unsafe fn init_tss() {
         (ist.0.as_mut_ptr() as u64 + 8192) & !0xF
     };
     ptr::write_unaligned(tss.add(TSS_IST1_OFFSET).cast::<u64>(), ist1_top);
+    #[cfg(feature = "selftest")]
+    {
+        let mut stack = RING0_STACK.lock();
+        let top = stack.0.as_mut_ptr().add(stack.0.len()) as u64;
+        ptr::write_unaligned(tss.add(4).cast::<u64>(), top);
+    }
     // Point the I/O permission bitmap past the TSS end: no bitmap present.
     ptr::write_unaligned(tss.add(TSS_IOMAP_OFFSET).cast::<u16>(), TSS_SIZE as u16);
 }
@@ -70,12 +83,12 @@ pub(super) fn init_gdt() {
         | (((tss_base >> 24) & 0xFF) << 56);
     let tss_high = (tss_base >> 32) & 0xFFFF_FFFF;
 
-    let gdt_guard = GDT.lock();
-    let gdt = gdt_guard.as_ptr() as *mut u64;
-    // SAFETY: GDT is ours; TSS descriptor occupies slots 3+4 (16 bytes).
+    let mut gdt_guard = GDT.lock();
+    let gdt = gdt_guard.as_mut_ptr();
+    // SAFETY: GDT is ours; TSS descriptor occupies slots 5+6 (16 bytes).
     unsafe {
-        ptr::write(gdt.add(3), tss_low);
-        ptr::write(gdt.add(4), tss_high);
+        ptr::write(gdt.add(5), tss_low);
+        ptr::write(gdt.add(6), tss_high);
     }
 
     let gdtr = DescriptorTablePointer {
@@ -102,7 +115,7 @@ pub(super) fn init_gdt() {
             out("rax") _,
         );
         core::arch::asm!(
-            "mov eax, 0x18",
+            "mov eax, 0x28",
             "ltr ax",
             out("eax") _,
             options(preserves_flags),

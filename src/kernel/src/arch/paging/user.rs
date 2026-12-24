@@ -50,17 +50,34 @@ pub struct UserRoot(u64);
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 impl UserRoot {
     pub fn new(phys: &mut dyn PageAlloc) -> Result<Self> {
-        let kernel = cpu::read_cr3() & PTE_ADDR_MASK;
         let root = phys.allocate(1).ok_or(Error::exhausted("user PML4"))?;
         // SAFETY: fresh exclusive page; caller serializes kernel map changes.
         unsafe {
             zero_phys_page(root);
+        }
+        let mut result = Self(root);
+        result.refresh_kernel();
+        Ok(result)
+    }
+
+    // Copy newly created high-half slots as well as existing shared subtrees.
+    // Only called on the kernel root, with the destination inactive.
+    fn refresh_kernel(&mut self) {
+        let kernel = cpu::read_cr3() & PTE_ADDR_MASK;
+        assert_ne!(kernel, self.0);
+        // SAFETY: both roots are live. The kernel owns all borrowed subtrees.
+        unsafe {
             for i in 256..512 {
                 let entry = read_entry(table_ptr(kernel), i);
-                write_entry(table_ptr(root), i, entry & !PTE_USER);
+                write_entry(table_ptr(self.0), i, entry & !PTE_USER);
             }
         }
-        Ok(Self(root))
+    }
+
+    #[cfg(feature = "selftest")]
+    pub(crate) unsafe fn run_fixture(&mut self, context: &mut cpu::user::Context) {
+        self.refresh_kernel();
+        context.run(self.0);
     }
 
     /// Caller supplies exclusively owned, initialized user frames. No implicit replacement.

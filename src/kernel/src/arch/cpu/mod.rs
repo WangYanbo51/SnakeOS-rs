@@ -32,6 +32,8 @@ mod gdt;
 mod idt;
 mod io;
 mod probe;
+#[cfg(feature = "selftest")]
+pub mod user;
 
 #[allow(unused_imports)]
 pub use crash::exception_handler;

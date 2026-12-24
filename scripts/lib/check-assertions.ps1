@@ -35,6 +35,7 @@ function Add-ModeChecks {
     Add-Check $checks "vmem: private anonymous pages" ((Rep $Rep "vmem.vma") -eq "ok")
     Add-Check $checks "vmem: checked user copies" ((Rep $Rep "vmem.user_copy") -eq "ok")
     Add-Check $checks "process: exit and reap" ((Rep $Rep "proc.table") -eq "ok")
+    Add-Check $checks "user: ring 3 faults and retry" ((Rep $Rep "user.ring3") -eq "ok")
     Add-Check $checks "paging: 2MiB split/merge round trip" ((Rep $Rep "paging.splitmerge") -eq "ok")
     Add-Check $checks "mem: allocator self-test + DMA region ok" `
         ((Rep $Rep "mem.selftest") -eq "ok" -and (Rep $Rep "mem.dma") -eq "ok")

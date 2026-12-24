@@ -42,6 +42,31 @@ impl AddressSpace {
         })
     }
 
+    /// Install a trusted fixture into a fresh RX page while the root is
+    /// inactive. Never grant write access to the user mapping.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn install_fixture(&mut self, code: &[u8]) -> Result<(), Errno> {
+        use snake_user_abi::layout::USER_MMAP_BASE;
+        assert!(code.len() <= PAGE_SIZE as usize);
+        self.replace(USER_MMAP_BASE, PAGE_SIZE, Some(PROT_EXEC))?;
+        let frame = self.resolve(USER_MMAP_BASE, Access::Execute)?;
+        // SAFETY: private, inactive frame, bounded to one page and disjoint
+        // from the boot fixture stored in kernel rodata.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                code.as_ptr(),
+                crate::arch::paging::phys_to_virt(frame) as *mut u8,
+                code.len(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "selftest")]
+    pub(crate) unsafe fn run_fixture(&mut self, context: &mut crate::arch::cpu::user::Context) {
+        self.root.as_mut().unwrap().run_fixture(context);
+    }
+
     /// Replace private mappings, or remove them for None. All fallible
     /// metadata work precedes removal of the old 4 KiB leaves.
     pub fn replace(&mut self, start: u64, len: u64, prot: Option<u32>) -> Result<(), Errno> {

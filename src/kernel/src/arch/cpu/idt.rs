@@ -80,6 +80,21 @@ isr_common:
     push r13
     push r14
     push r15
+    cld
+    .if {ring3_probe}
+    # Only synchronous probe exceptions from CPL3 can unwind to the runner.
+    cmp word ptr [rsp + {cs}], 0x23
+    jne 1f
+    cmp qword ptr [rip + snake_runner_rsp], 0
+    je 1f
+    cmp qword ptr [rsp + {vector}], 14
+    je snake_user_trap
+    cmp qword ptr [rsp + {vector}], 6
+    je snake_user_trap
+    cmp qword ptr [rsp + {vector}], 13
+    je snake_user_trap
+1:
+    .endif
     mov rdi, rsp
     mov r15, rsp
     and rsp, -16
@@ -108,7 +123,10 @@ isr_common:
     .balign 16
 isr_fx_area:
     .space 512
-    "#
+    "#,
+    ring3_probe = const cfg!(feature="selftest") as usize,
+    cs = const core::mem::offset_of!(ExceptionFrame, cs),
+    vector = const core::mem::offset_of!(ExceptionFrame, vector),
 );
 
 // IRQ stubs for the external interrupts: vectors 32..63. Each stub pushes a
@@ -318,6 +336,7 @@ static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
 // Layout pushed by the exception stubs; fields are consumed by assembly
 // and the crash dump, not all by Rust code.
 #[allow(dead_code)]
+#[derive(Default)]
 pub struct ExceptionFrame {
     pub r15: u64,
     pub r14: u64,
