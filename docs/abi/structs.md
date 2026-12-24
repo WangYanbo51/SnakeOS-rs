@@ -109,6 +109,8 @@ struct snake_input_event {
 
 ## 标志与常量
 
+> 本节的标志位常量语义类型均为 `u32`；寄存器传入的 `flags`/`prot`/`request`/`whence`/`clock_id` 参数只取低 32 位，高 32 位不参与检查（见 [`syscalls.md`](syscalls.md) 总览“参数位宽”）。
+
 ### open 标志（`SYS_OPEN` 的 `flags`）
 
 | 常量 | 值 | 说明 |

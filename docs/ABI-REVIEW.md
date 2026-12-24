@@ -1,12 +1,12 @@
-# SnakeOS-rs 用户态 ABI 评审（阶段 7.0.3 评审 + 7.0.4 复审）
+# SnakeOS-rs 用户态 ABI 评审（阶段 7.0.3 评审 + 7.0.4 复审 + 7.0.5 复审）
 
-> **处理状态**：7.0.3 评审 13 条（P0-1/P0-2/P1-1..7/P2-1..4）已在 7.0.4 全部收口（见“处理状态（7.0.3 评审）”表）；7.0.4 复审 10 条（R-P1-1/R-P1-2、R-P2-1..6、R-P3-1/R-P3-2）已在 7.0.5 全部收口（见文末“处理状态（7.0.4 复审）”表）。
+> **处理状态**：7.0.3 评审 13 条（P0-1/P0-2/P1-1..7/P2-1..4）已在 7.0.4 全部收口（见“处理状态（7.0.3 评审）”表）；7.0.4 复审 10 条（R-P1-1/R-P1-2、R-P2-1..6、R-P3-1/R-P3-2）已在 7.0.5 全部收口（见“处理状态（7.0.4 复审）”表）；7.0.5 复审 6 条（S-P3-1..6，均为 P3）已全部收口（S-P3-1 随复审文档更新、其余 5 条在 7.0.6 修复，见文末“处理状态（7.0.5 复审）”表）。
 
 > 评审基线：`HEAD 83872a4`（`docs(abi): auditable docs/abi contract set, Stability levels and check_abi_docs guard (7.0.3)`）
 > 评审范围：`src/user-abi`（`layout`/`syscall`/`errno`/`types`/`status`）、`docs/abi/`（`README.md`/`syscalls.md`/`structs.md`/`arch/x86_64.md`）、`scripts/check_abi_docs.py`、`docs/DESIGN.md` §5.7 与 §6、`docs/ROADMAP.md` 阶段 7（7.0.3–7g）、`src/user` 与 `tools/mkuser.py` 相关条目。
 > 方法：逐条对照 `docs/abi/` 表格与 `src/user-abi` 常量/测试；审读 `check_abi_docs.py` 的实际校验范围；对照 `DESIGN.md` §5.7、`syscall.rs`、`layout.rs`、`ROADMAP.md` 的重复表述；核对 7c–7f 计划中的用户程序（`sh`/`snake`/`init`）所需能力。
 > 级别：**P0** 进入 7c/7e 前必须定（缺语义会让 ABI 表或实现先写死错误假设）；**P1** 对应阶段（7c–7f）落地前必须修；**P2** 加固与文档一致性。
-> 说明：上一轮（阶段 7.0）的 A/B/C/D 条目已全部处理完毕，按“只保留当前有效条目”的原则从本文件移除。本文件包含两轮：上半部分为 **7.0.3 评审**（13 条，已在 7.0.4 全部收口，正文保留作为历史证据）；文末“**7.0.4 复审**”为当前待处理条目（10 条）。
+> 说明：上一轮（阶段 7.0）的 A/B/C/D 条目已全部处理完毕，按“只保留当前有效条目”的原则从本文件移除。本文件包含三轮：上半部分为 **7.0.3 评审**（13 条，已在 7.0.4 全部收口，正文保留作为历史证据）；中部“**7.0.4 复审**”10 条已在 7.0.5 全部收口；文末“**7.0.5 复审**”6 条（均为 P3）已在 7.0.6 全部收口。
 
 ## 总评
 
@@ -539,3 +539,131 @@
 | R-P2-6 | P2 | 已修复（7.0.5） | 措辞改为“集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）”，`structs.md` 与 `errno.rs` 模块/`ALL` 注释同步 |
 | R-P3-1 | P3 | 已修复（7.0.5） | 权威划分统一为：编码以 `snake-user-abi` 为准、逐条语义以 `docs/abi/` 为准、`DESIGN.md` §5.7 只留边界承诺/失败语义/强制方式（`DESIGN` 引言、`docs/abi/README.md`、`syscalls.md` 同步）；`C-SYS-1.4/1.5/1.6` 细节句压缩为引用 |
 | R-P3-2 | P3 | 已修复（7.0.5） | `MAP_FIXED` 替换原子化（中途 `ENOMEM` 时原有映射全部不变）；`O_APPEND` 未带写权限 `EINVAL`；`SYS_POLL` 正超时按 `TICK_HZ` tick 计时（与 `SYS_SLEEP_MS` 同粒度，可能多等至多一个 tick）；`syscalls.md`/`syscall.rs`/`structs.md`/`DESIGN` 同步 |
+
+---
+
+## 7.0.5 复审（阶段 7.0.5，收口确认）
+
+> 复审基线：`HEAD fc3b2bf`（`docs(abi): resolve 7.0.4 re-review (pipe flags, console byte stream, ABI note/guard hardening) (7.0.5)`）
+> 评审范围：7.0.5 全部 15 个改动文件；实测 `python scripts/check_abi_docs.py`（`26 syscalls (testing=26), 32 errno, 115 constants, 5 struct layouts`）与 `python scripts/check_fixtures.py`（15 项用户夹具）均 PASS；抽查 `build/user/*.ELF` 的 `PT_NOTE p_align`（`INIT`/`SH`/`SNAKE` 为 1、占位 `HELLO.ELF` 为 4），与 `docs/abi/arch/x86_64.md` 一致。
+> 方法：逐条核对 7.0.4 复审 10 条的落地质量；核对新增语义与守卫是否自洽、是否有新引入的空白；检查文档状态文字与实现/契约是否同步。
+> 级别：同前；本轮**无 P0–P2 级新问题**，仅 6 条 P3（文档残留、实现前可补的边界细节、守卫健壮性）。
+
+### 总评
+
+7.0.5 把 7.0.4 复审的 10 条全部真实收口，且处理方式合理：`SYS_PIPE` 增加 `flags` 让管道非阻塞/`CLOEXEC` 在 ABI 内可达（`testing` 级、尚无实现，`USER_ABI_VERSION` 保持 1 与稳定性规则自洽）；`/dev/console` 读改为可拆分的字节流（与 POSIX 终端一致，消除了“不拆开”与短读的矛盾）；`validate_user_elf()` 只统计 SnakeOS note、`p_align` 与实现统一；`check_fixtures.py` 真正解析 `user.ld` 的 `LONG(...)` 值；`check_abi_docs.py` 强制 `align_of!`/`offset_of!` 断言齐全、校验号表连续、`CONST_RE` 识别任意拼写；`DESIGN` §5.7 复述压缩、权威划分统一。按代码路径逐项核对，守卫声称捕获的负向情形（缺 `offset_of!`/缺 `align_of!`/号表空洞/小写常量/非整数常量/`user.ld` desc 改动）均会报错。
+
+本轮仅剩文档状态残留与几处实现前值得写清的边界，均不阻塞进入 7a。
+
+### 问题索引（7.0.5 复审）
+
+| 编号 | 问题 | 级别 | 影响阶段 |
+| --- | --- | --- | --- |
+| S-P3-1 | 文档状态残留：`docs/abi/README.md:25` 仍写“阶段 7.0.4”；`docs/ABI-REVIEW.md:9` 原写“7.0.4 复审为当前待处理条目（10 条）”（两处均已随本次追加修正） | P3 | 7.0.6 |
+| S-P3-2 | `docs/ROADMAP.md:350`（7e）的 `/dev/input` 仍写 `len < 24` 返回 `EINVAL`，漏了 `len == 0` 返回 0 的例外 | P3 | 7e |
+| S-P3-3 | `SYS_OPEN` / `SYS_PIPE` 的 `flags` 位宽未定义（按 `u32` 低 32 位还是 64 位全检） | P3 | 7c |
+| S-P3-4 | `SYS_PIPE` 失败原子性与校验顺序未写；`SYS_READ`/`SYS_WRITE` 的 `len == 0` 与 `EBADF` 优先级未写 | P3 | 7c / 7f |
+| S-P3-5 | `check_fixtures.py` 的 note 期望值硬编码 `namesz=8`/`descsz=4`，name padding 却动态计算 | P3 | 7.0.6 |
+| S-P3-6 | 守卫负向行为无自动化自测（仅人工验证），仓库内无守卫自测入口 | P3 | 7a 可选 |
+
+### S-P3-1 文档状态残留（P3）
+
+**证据**
+
+- `docs/abi/README.md:25`：“**当前策略（阶段 7.0.4，`USER_ABI_VERSION = 1`）**”，7.0.5 后阶段号已过期。
+- `docs/ABI-REVIEW.md:9`（本轮追加前）：“文末‘**7.0.4 复审**’为当前待处理条目（10 条）”，而第 3 行与文末表已改为 7.0.5 全部收口。
+
+**影响**
+
+- 读者/后续评审按阶段号或“待处理”字样会误判当前状态；不影响契约数值。
+
+**建议**
+
+- `docs/abi/README.md:25` 改为“阶段 7.0.5”或去掉阶段号只留 `USER_ABI_VERSION = 1`；`docs/ABI-REVIEW.md:9` 已随本次追加改为三轮说明。**两处已在本次追加中同步修正**（`docs/abi/README.md:25` → 阶段 7.0.5，`:70` 同步补 7.0.5 复审）。
+
+### S-P3-2 `ROADMAP` 7e 的 `/dev/input` 表述落后于契约（P3）
+
+**证据**
+
+- `docs/ROADMAP.md:350`（7e 清单）：“`/dev/input`（读返回整条 `InputEvent`，`len < 24` 返回 `EINVAL`，无事件阻塞/`-EAGAIN`）”。
+- 现行契约：`docs/abi/syscalls.md:143`、`docs/abi/structs.md:88`、`src/user-abi/src/syscall.rs:88-102` 均为“`len == 0` 返回 0；其余 `len < 24` 返回 `EINVAL`”。
+
+**影响**
+
+- 7e 按 `ROADMAP` 清单实现时容易把 `len == 0` 也写成 `EINVAL`，与契约/`sh` 的零长度探测冲突（契约文档本身正确，属清单同步遗漏）。
+
+**建议**
+
+- 改为“读返回整条 `InputEvent`，`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，无事件阻塞/`-EAGAIN`”。
+
+### S-P3-3 `SYS_OPEN` / `SYS_PIPE` 的 `flags` 位宽未定义（P3）
+
+**证据**
+
+- `docs/abi/syscalls.md:152`（`SYS_OPEN` 的 `flags`）、`:246`（`SYS_PIPE` 的 `flags`）、`:190`（`SYS_MMAP` 的 `prot`/`flags`）只写“未知位返回 `EINVAL`”，未写参数取寄存器低 32 位（`u32`，与 `types.rs` 的 `O_*` 类型一致）还是按 64 位全检。
+- `docs/DESIGN.md:419`（`C-SYS-1.2`）只规定了 fd 按 `i32` 符号扩展、`SYS_WAIT` 首参按 `i64`、`SYS_POLL` 的 `timeout_ms` 按 `i64`，未提 `flags`。
+
+**影响**
+
+- 7c 分发器需临时决定：用户传 `0x1_0000_1000` 时是按 `O_NONBLOCK` 接受（截断）还是按未知位 `EINVAL`；不同选择会变成事实 ABI。
+
+**建议**
+
+- 在 `C-SYS-1.2` 与 `syscalls.md` 总览各补一句：“`flags`/`prot` 参数按 `u32` 取低 32 位，高 32 位不参与检查（或高 32 位非零返回 `EINVAL`，二选一）”。
+
+### S-P3-4 `SYS_PIPE` 失败原子性、错误优先级与 `len == 0` 校验顺序（P3）
+
+**证据**
+
+- `docs/abi/syscalls.md:246-249`（`SYS_PIPE`）：未写 `flags` 非法且 `fds` 指针非法时的报错顺序；未写 FD 表只剩一个空位或环形缓冲 `ENOMEM` 时是否保证不安装任何 fd（整体失败）。
+- `docs/abi/syscalls.md:143`（`SYS_READ`）与 `:133`（`SYS_WRITE`）：`len == 0` 返回 0（读侧写“不触碰设备”），但未写 `fd` 无效时返回 0 还是 `EBADF`（是否先做 fd 校验）。
+
+**影响**
+
+- 7c/7f 实现可能留下半分配的 fd 或对 `read(badfd, buf, 0)` 返回不一致；`sh`/libc 的探测路径可能依赖其中一种。
+
+**建议**
+
+- 补：“`SYS_PIPE` 失败不安装任何 fd（FD 表不足 `EMFILE` 时不占用槽位）；`flags` 校验先于指针拷贝”或相反顺序；`len == 0` 仍先校验 `fd`（无效返回 `EBADF`）再返回 0，或明确“`len == 0` 不检查 fd 直接返回 0”。
+
+### S-P3-5 `check_fixtures.py` 的 note 期望值硬编码（P3）
+
+**证据**
+
+- `scripts/check_fixtures.py` 的 note 检查：`padded = note_name + ...` 动态计算 name 的 4 字节对齐长度，但 `expected_longs = [8, 4, note_type, *struct.unpack(f"<{len(padded) // 4}I", padded), abi_version]` 把 `namesz`/`descsz` 写死为 8/4。
+
+**影响**
+
+- 若 `ABI_NOTE_NAME` 长度变化（crate/mkuser/`user.ld` 同步修改时），守卫会因期望的 `namesz=8` 误报失败（属于误报，不会漏报）。
+
+**建议**
+
+- 改为 `expected_longs = [len(padded), 4, note_type, ...]`（`descsz` 仍为 4），或同时校验 `len(note_name) == 8` 并保留硬编码。
+
+### S-P3-6 守卫负向行为缺少自动化自测（P3，可选）
+
+**证据**
+
+- `docs/ABI-REVIEW.md`（7.0.4 复审处理表）与 `docs/ROADMAP.md`（7.0.5 完成标准）称“负向测试（缺 `offset_of!`/缺 `align_of!`/号表留空洞/小写常量未登记/非整数常量类型/`user.ld` desc 改动）全部捕获”，但仓库内没有对应的守卫自测脚本，`scripts/check.ps1` 只运行正向守卫。
+
+**影响**
+
+- 守卫逻辑后续改动（如正则或分支重构）可能悄悄退化，人工验证结论无法在回归中复现。
+
+**建议**
+
+- 可选：给 `check_abi_docs.py`/`check_fixtures.py` 加 `--selftest`（在临时目录复制 `src/user-abi` 与 `docs/abi`，逐项注入上述 6 种破坏并断言非零退出），或由 `check.ps1` 增加一步负向检查。
+
+## 处理状态（7.0.5 复审）
+
+> 本表跟踪 7.0.5 复审条目；修复时同步对应文档并在此写明。均为 P3，不阻塞 7a。
+> 处理结论：**全部 6 条已收口**（S-P3-1 随复审文档更新，S-P3-2..S-P3-6 在 7.0.6 修复，提交见 `git log --grep 7.0.6`）；下方正文保留复审时的证据与建议，作为历史记录，不再代表当前契约。
+
+| 编号 | 级别 | 状态 | 备注（7.0.6 处理方式） |
+| --- | --- | --- | --- |
+| S-P3-1 | P3 | 已修复（复审文档更新） | `docs/ABI-REVIEW.md:9` 改为三轮说明；`docs/abi/README.md` 阶段号改为 7.0.5（7.0.6 再同步为 7.0.6）、关系节补 7.0.5 复审 |
+| S-P3-2 | P3 | 已修复（7.0.6） | `docs/ROADMAP.md` 7e `/dev/input` 改为“读返回整条 `InputEvent`，`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，无事件阻塞/`-EAGAIN`”，与 `docs/abi/` 契约一致 |
+| S-P3-3 | P3 | 已修复（7.0.6） | 采用“取低 32 位、高位忽略”：`C-SYS-1.2` 与 `syscalls.md` 总览新增“参数位宽”条（`flags`/`prot`/`request`/`whence`/`clock_id` 按 `arg as u32` 取低 32 位；fd 取低 32 位按 `i32`；`SYS_WAIT` 首参/`timeout_ms`/`offset` 按完整 64 位 `i64`），`structs.md` 标志节与 `syscall.rs` 模块文档同步 |
+| S-P3-4 | P3 | 已修复（7.0.6） | `SYS_READ`/`SYS_WRITE` 的 `len == 0` 仍先校验 `fd`（无效或方向不符 `EBADF` 优先），有效则返回 0 且不触碰缓冲区或设备；`SYS_PIPE` 校验顺序定为 `flags`（`EINVAL`）→ FD 表空位（`EMFILE`）→ 缓冲分配（`ENOMEM`）→ 写出 `[read_end, write_end]`（`EFAULT`），任一失败不安装任何 fd、不占槽位、不泄漏缓冲（写出失败回滚）；`C-SYS-1.4`/`C-IPC-1`、`syscalls.md` 指针表与逐条契约、`syscall.rs` 同步 |
+| S-P3-5 | P3 | 已修复（7.0.6） | `check_fixtures.py` 的 note `namesz` 改为 `len(padded)`（由 `ABI_NOTE_NAME` 推导），仅 `descsz` 保留 4 |
+| S-P3-6 | P3 | 已修复（7.0.6） | `check_abi_docs.py` 与 `check_fixtures.py` 新增 `--root`/`--selftest`：临时目录复制最小输入集，基线须通过，再注入缺 `offset_of!`/缺 `align_of!`/`SYS_*` 号表空洞/小写常量未登记/非整数常量类型/`user.ld` desc 改动 6 种破坏并断言非零退出与预期报错；`check.ps1` 在两个正向守卫后各运行一步 `--selftest` |

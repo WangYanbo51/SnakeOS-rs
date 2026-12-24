@@ -9,6 +9,7 @@
 - **稳定性**：全部已定义调用当前为 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 逐项给出；提升规则见 [`README.md`](README.md)）。
 - **返回值**：`rax >= 0` 成功，`rax < 0` 为 `-(errno)`（`snake_user_abi::errno::neg`）；不使用全局 `errno` 变量。允许短读/短写，返回实际传输字节数。
 - **错误码列**：只列契约明确写出的 `-errno`；“—”表示该调用不定义错误（总是成功或永不返回）。所有列出的名字都属于 `snake_user_abi::errno::ALL`。
+- **参数位宽**：寄存器参数均为 64 位，但只按语义类型读取——语义类型为 `u32` 的参数（`flags`、`prot`、`request`、`whence`、`clock_id`）取低 32 位，高 32 位不参与检查（`arg as u32`）；`fd` 参数取低 32 位按 `i32` 解释（符号扩展）；`SYS_WAIT` 的 `pid`、`SYS_POLL` 的 `timeout_ms` 与 `SYS_LSEEK` 的 `offset` 按完整 64 位 `i64` 解释。
 - **阻塞与非阻塞**：`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若描述符带 `O_NONBLOCK`（`/dev/console`、`/dev/input` 经 `SYS_OPEN`，管道经 `SYS_PIPE` 的 `flags` 在创建时设在两端），这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
 
 ## 总表
@@ -48,13 +49,13 @@
 
 | 调用 | 指针参数 | 方向 | 校验与前提 | 失败 |
 | --- | --- | --- | --- | --- |
-| `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0 | `EFAULT` |
-| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 逐页拷贝；`len == 0` 返回 0（不消费、不触碰设备）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
+| `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
+| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 逐页拷贝；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
 | `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `E2BIG` |
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
-| `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`，其他位 `EINVAL` | `EFAULT` `EINVAL` |
+| `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`（按 `u32` 取低 32 位），其他位 `EINVAL`；校验顺序 `flags` → `EMFILE` → `ENOMEM` → `EFAULT`，任一失败不安装任何 fd | `EFAULT` `EINVAL` |
 | `SYS_IOCTL` | `arg`（按 `request` 解释） | 双向（按请求） | `IOCTL_TTY_GETSIZE` 时指向 `TtySize`（4 B）；未知请求或非 TTY fd 返回 `ENOTTY` | `EFAULT` `ENOTTY` |
 | `SYS_POLL` | `fds`（`nfds` 个 `PollFd`，每项 8 B） | 用户 → 内核读 `fd`/`events`；内核 → 用户只写 `revents` | `nfds <= MAX_FDS`；内核先整体拷入内核缓冲，等待结束后只把每项的 `revents` 写回（`fd`/`events` 保持原值）；`nfds == 0` 时 `fds` 可为 0 | `EFAULT` |
 
@@ -130,7 +131,7 @@
 
 - **What**：向 FD 写字节；允许短写，返回实际写入数。
 - **Args**：`fd`（`i32` 符号扩展）、`buf`、`len`。
-- **Returns**：`0..=len` 实际写入字节数；`len == 0` 返回 0；管道满时阻塞到至少 1 字节可写即返回写入数（允许短写），带 `O_NONBLOCK` 时满则 `-EAGAIN`；写端关闭/无读端的管道返回 `EPIPE`；`/dev/console` 按上表最小控制集合绘制，其余字节忽略；只读 FAT32 挂载返回 `EROFS`；ramfs 单文件超限 `EFBIG`、总容量或文件数超限 `ENOSPC`。
+- **Returns**：`0..=len` 实际写入字节数；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则返回 0 且不触碰缓冲区或设备）；管道满时阻塞到至少 1 字节可写即返回写入数（允许短写），带 `O_NONBLOCK` 时满则 `-EAGAIN`；写端关闭/无读端的管道返回 `EPIPE`；`/dev/console` 按上表最小控制集合绘制，其余字节忽略；只读 FAT32 挂载返回 `EROFS`；ramfs 单文件超限 `EFBIG`、总容量或文件数超限 `ENOSPC`。
 - **Errors**：`EBADF`（fd 无效或不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_from_user`。
 - **Stability**：testing。
@@ -140,7 +141,7 @@
 
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`、`buf`、`len`。
-- **Returns**：`0..=len`；`len == 0` 返回 0（不消费、不触碰设备）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
+- **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
 - **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_to_user`。
 - **Stability**：testing。
@@ -243,10 +244,10 @@
 ### 17. `SYS_PIPE` — pipe
 
 - **What**：创建匿名管道（容量 `PIPE_CAPACITY` 字节，内核环形缓冲，不落 ramfs）；`flags` 在创建时设置两端的标志。
-- **Args**：`*mut [i32; 2]`（输出）、`flags`（允许 `O_NONBLOCK` 与 `O_CLOEXEC` 的任意组合；其他位返回 `EINVAL`）。`O_NONBLOCK` 设在两端的打开文件描述上，`O_CLOEXEC` 设在两个描述符上。
-- **Returns**：0，并写入 `[read_end, write_end]`；读在空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、返回可用字节（短读）；写在满时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、至少 1 字节可写即写入并返回（允许短写）；写端全关后读端 EOF，读端全关后写返回 `EPIPE`。
-- **Errors**：`EFAULT`（指针非法）、`EINVAL`（`flags` 含未知位）、`EMFILE`（FD 表满）、`ENOMEM`（环形缓冲分配失败）。
-- **Safety**：输出数组由内核写出（见上表）；`flags` 仅做位检查。
+- **Args**：`*mut [i32; 2]`（输出）、`flags`（按 `u32` 取低 32 位；允许 `O_NONBLOCK` 与 `O_CLOEXEC` 的任意组合；其他位返回 `EINVAL`）。`O_NONBLOCK` 设在两端的打开文件描述上，`O_CLOEXEC` 设在两个描述符上。校验顺序：`flags`（`EINVAL`）→ FD 表空位（`EMFILE`）→ 缓冲分配（`ENOMEM`）→ 写出 `[read_end, write_end]`（`EFAULT`）。
+- **Returns**：0，并写入 `[read_end, write_end]`；读在空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、返回可用字节（短读）；写在满时阻塞（`O_NONBLOCK` 下 `-EAGAIN`）、至少 1 字节可写即写入并返回（允许短写）；写端全关后读端 EOF，读端全关后写返回 `EPIPE`。任一失败都不安装任何 fd、不占用 FD 槽位、不泄漏缓冲（写出失败时回滚已分配的描述符与缓冲）。
+- **Errors**：`EINVAL`（`flags` 含未知位；先于其他检查）、`EMFILE`（FD 表不足两个空位）、`ENOMEM`（环形缓冲分配失败）、`EFAULT`（指针非法，写出失败时回滚）。
+- **Safety**：输出数组由内核写出（见上表）；`flags` 仅做位检查；`flags` 校验先于指针写出。
 - **Stability**：testing。
 - **Users**：`sh`（管道，7f）。
 

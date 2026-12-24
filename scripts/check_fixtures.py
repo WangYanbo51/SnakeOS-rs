@@ -14,13 +14,20 @@ crate, `user.ld` must emit the `PT_NOTE` note with `LONG(...)` values matching
 those constants, the placeholder ELF must pass `mkuser.validate_user_elf`,
 and the data volume must contain `/BIN/HELLO.ELF` byte-for-byte.
 Run from `scripts/check.ps1` before the QEMU chains.
+
+`--root PATH` runs the checks against another checkout (used by `--selftest`);
+`--selftest` copies the fixture inputs to a temporary directory, injects
+known corruptions and asserts that the guard rejects each one.
 """
 
 import ast
 import pathlib
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MKFAT = ROOT / "tools" / "mkfat.py"
@@ -32,6 +39,17 @@ USER_LD = ROOT / "src" / "user" / "user.ld"
 sys.path.insert(0, str(ROOT / "tools"))
 import mkfat  # noqa: E402
 import mkuser  # noqa: E402
+
+def set_root(root):
+    """Point the fixture inputs at another checkout (see `--root`)."""
+    global ROOT, MKFAT, FAT32_MOD, USER_ABI_LAYOUT, USER_ABI_LIB, USER_LD
+    ROOT = root
+    MKFAT = ROOT / "tools" / "mkfat.py"
+    FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
+    USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
+    USER_ABI_LIB = ROOT / "src" / "user-abi" / "src" / "lib.rs"
+    USER_LD = ROOT / "src" / "user" / "user.ld"
+
 
 PY_NAMES = {"FAT32_LABEL", "FAT32_HELLO", "FAT32_README"}
 
@@ -230,13 +248,19 @@ def check_user_fixture(errors):
     if not re.search(r"^\s*note\s+PT_NOTE\b", ld_text, re.MULTILINE) or ".note.snakeos.abi" not in ld_text:
         errors.append("src/user/user.ld: PT_NOTE phdr or .note.snakeos.abi section missing")
     # The ABI note LONG(...) values in user.ld must match the crate/mkuser
-    # constants (namesz=8, descsz=4, type, two name words, desc=version).
+    # constants (namesz=len(name), descsz=4, type, padded name words,
+    # desc=version). Nothing is hard-coded: namesz and the name word count
+    # are derived from the crate constant.
     checks += 1
     note_m = re.search(r"\.note\.snakeos\.abi\s*:\s*\{(.*?)\}", ld_text, re.S)
     note_body = re.sub(r"/\*.*?\*/", "", note_m.group(1), flags=re.S) if note_m else ""
     longs = [int(tok, 0) for tok in re.findall(r"LONG\(\s*(0x[0-9A-Fa-f]+|\d+)\s*\)", note_body)]
     padded = note_name + b"\x00" * ((4 - len(note_name) % 4) % 4)
-    expected_longs = [8, 4, note_type, *struct.unpack(f"<{len(padded) // 4}I", padded), abi_version]
+    expected_longs = [
+        len(padded), 4, note_type,
+        *struct.unpack(f"<{len(padded) // 4}I", padded),
+        abi_version,
+    ]
     if longs != expected_longs:
         errors.append(
             "src/user/user.ld: .note.snakeos.abi LONG values "
@@ -260,7 +284,89 @@ def check_user_fixture(errors):
     return checks
 
 
-def main():
+SELFTEST_FILES = (
+    "tools/mkfat.py",
+    "tools/mkuser.py",
+    "src/kernel/src/fs/fat32/mod.rs",
+    "src/user-abi/src/layout.rs",
+    "src/user-abi/src/lib.rs",
+    "src/user/user.ld",
+)
+
+
+def mutate_user_ld_desc(root):
+    """Change the ABI note descriptor in user.ld (last LONG of the note)."""
+    path = root / "src" / "user" / "user.ld"
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r"(\.note\.snakeos\.abi\s*:\s*\{)(.*?)(\})", text, re.S)
+    body = m.group(2)
+    last = list(re.finditer(r"LONG\(\s*(?:0x[0-9A-Fa-f]+|\d+)\s*\)", body))[-1]
+    body = body[:last.start()] + "LONG(0x7FFFFFFF)" + body[last.end():]
+    path.write_text(text[:m.start(2)] + body + text[m.end(2):], encoding="utf-8")
+
+
+SELFTEST_CASES = (
+    ("user.ld ABI note descriptor", mutate_user_ld_desc, ".note.snakeos.abi LONG values"),
+)
+
+
+def selftest():
+    """Negative self-test: corrupt a temporary copy and expect rejection."""
+    script = pathlib.Path(__file__).resolve()
+    repo = pathlib.Path(__file__).resolve().parent.parent
+
+    def copy_inputs(dst):
+        for rel in SELFTEST_FILES:
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / rel, target)
+
+    def run_guard(root):
+        return subprocess.run(
+            [sys.executable, str(script), "--root", str(root)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        base = tmp / "base"
+        copy_inputs(base)
+        res = run_guard(base)
+        if res.returncode != 0:
+            print(f"[fixtures] selftest FAIL: baseline copy must pass (exit {res.returncode}):")
+            print(res.stdout + res.stderr)
+            return 1
+        for idx, (label, mutate, expected) in enumerate(SELFTEST_CASES):
+            case = tmp / f"case{idx}"
+            copy_inputs(case)
+            mutate(case)
+            res = run_guard(case)
+            output = res.stdout + res.stderr
+            if res.returncode == 0 or expected not in output:
+                print(
+                    f"[fixtures] selftest FAIL: `{label}` was not rejected with "
+                    f"{expected!r} (exit {res.returncode}):"
+                )
+                print(output)
+                return 1
+    print(f"[fixtures] selftest ok: baseline passes, {len(SELFTEST_CASES)} negative case(s) rejected")
+    return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    selftest_mode = False
+    while args:
+        arg = args.pop(0)
+        if arg == "--root" and args:
+            set_root(pathlib.Path(args.pop(0)).resolve())
+        elif arg == "--selftest":
+            selftest_mode = True
+        else:
+            print(f"[fixtures] FAIL: unknown argument: {arg}")
+            return 1
+    if selftest_mode:
+        return selftest()
     errors = []
     try:
         py = py_constants(MKFAT, PY_NAMES)

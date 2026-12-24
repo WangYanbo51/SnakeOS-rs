@@ -173,6 +173,14 @@ try {
         Write-Host "[baseline] FAIL: fixture constant mismatch (see above)"
         exit 1
     }
+    # Guard self-test: corrupt a temporary copy and assert the guard rejects it.
+    $fixSelfOut = & $pyExe @($fixScript, "--selftest") 2>&1 | ForEach-Object { "$_" }
+    $fixSelfCode = $LASTEXITCODE
+    $fixSelfOut | ForEach-Object { Write-Host $_ }
+    if ($fixSelfCode -ne 0) {
+        Write-Host "[baseline] FAIL: fixture guard self-test failed (see above)"
+        exit 1
+    }
 
     # ABI docs guard: every number in docs/abi/ must match src/user-abi
     # (syscall table, struct layouts, errno/layout/status constants).
@@ -182,6 +190,14 @@ try {
     $abiOut | ForEach-Object { Write-Host $_ }
     if ($abiCode -ne 0) {
         Write-Host "[baseline] FAIL: ABI docs drift from src/user-abi (see above)"
+        exit 1
+    }
+    # Guard self-test: inject known corruptions and assert the guard rejects them.
+    $abiSelfOut = & $pyExe @($abiScript, "--selftest") 2>&1 | ForEach-Object { "$_" }
+    $abiSelfCode = $LASTEXITCODE
+    $abiSelfOut | ForEach-Object { Write-Host $_ }
+    if ($abiSelfCode -ne 0) {
+        Write-Host "[baseline] FAIL: ABI docs guard self-test failed (see above)"
         exit 1
     }
 

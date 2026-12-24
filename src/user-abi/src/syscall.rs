@@ -16,9 +16,13 @@
 //!   `copy_to_user`, page by page); a bad pointer yields `-EFAULT`, never a
 //!   kernel fault. Nested pointers (the `argv` array of `SYS_EXEC`) are
 //!   validated level by level;
-//! - file descriptors are `i32` sign-extended in a register; `pid` values are
-//!   positive, monotonically increasing and never reused while the system is
-//!   up. `SYS_WAIT` interprets its first argument as a signed `i64` so that
+//! - register arguments are 64-bit but only read at their semantic width:
+//!   `u32` parameters (`flags`, `prot`, `request`, `whence`, `clock_id`) use
+//!   the low 32 bits and ignore the upper 32 bits; file descriptors are `i32`
+//!   taken from the low 32 bits and sign-extended; `SYS_WAIT`'s first
+//!   argument, `SYS_POLL`'s `timeout_ms` and `SYS_LSEEK`'s `offset` are
+//!   signed 64-bit values. `pid` values are positive, monotonically
+//!   increasing and never reused while the system is up; `SYS_WAIT` with
 //!   `-1` means "any child".
 //!
 //! Path arguments are `(ptr, path_len)`: `path_len` bytes of UTF-8/ASCII
@@ -29,8 +33,10 @@
 //! `MAX_PATH` -> `ENAMETOOLONG`; missing entry -> `ENOENT`.
 //!
 //! Short transfers: `SYS_READ`/`SYS_WRITE` may transfer fewer bytes than
-//! requested and return the count actually moved; `len == 0` returns 0. If a
-//! buffer spans an unmapped page, the bytes before the fault are transferred
+//! requested and return the count actually moved; `len == 0` returns 0 after
+//! validating `fd` (an invalid or wrongly-directed descriptor returns
+//! `-EBADF`; a valid one returns 0 without touching the buffer or the
+//! device). If a buffer spans an unmapped page, the bytes before the fault are transferred
 //! and the partial count is returned; if no byte could be transferred the
 //! call returns `-EFAULT`. On a pipe a blocking write waits until at least
 //! one byte fits, then writes `1..=available` bytes and returns that count
@@ -84,6 +90,9 @@ pub const SYS_SLEEP_MS: u64 = 4;
 /// `0x20..=0x7E` is written, and every other byte is ignored (no ANSI/CSI
 /// parsing, no UTF-8). With `O_NONBLOCK` a full pipe returns `-EAGAIN`
 /// instead of blocking; writing a pipe with no readers returns `-EPIPE`.
+/// `len == 0` returns 0, but `fd` is validated first: an invalid or
+/// non-writable descriptor returns `-EBADF`, a valid one returns 0 without
+/// touching the buffer or the device.
 pub const SYS_WRITE: u64 = 5;
 /// Read bytes from a file descriptor (`SYS_READ(fd, buf, len) -> read`).
 /// `/dev/console` returns a translated ASCII character stream: the kernel
@@ -95,7 +104,9 @@ pub const SYS_WRITE: u64 = 5;
 /// discipline (always raw), no echo, no auto-repeat and no termios. Reads
 /// are a plain byte stream: short reads are allowed and an escape sequence
 /// may be split across several reads (callers assemble sequences with an
-/// incremental parser); `len == 0` returns 0 without consuming input.
+/// incremental parser); `len == 0` returns 0 after validating `fd` (`-EBADF`
+/// if invalid or not readable) without consuming input or touching the
+/// buffer/device.
 /// `/dev/input` returns whole [`crate::types::InputEvent`] records (raw HID
 /// key codes; `len == 0` returns 0, otherwise `len < 24` -> `-EINVAL` and
 /// `len` is rounded down to a multiple of 24). `/dev/console`, `/dev/input`
@@ -200,7 +211,10 @@ pub const SYS_KILL: u64 = 16;
 /// one byte fits (short write allowed, never waits for the whole buffer);
 /// EOF is reported once all write ends are closed, and writing with no
 /// readers returns `-EPIPE`. The kernel ring buffer allocation can fail with
-/// `-ENOMEM`.
+/// `-ENOMEM`. Checks run in this order: `flags` (`-EINVAL`), free FD slots
+/// (`-EMFILE`), ring buffer (`-ENOMEM`), writing `[read_end, write_end]` to
+/// user memory (`-EFAULT`); any failure installs no descriptor, consumes no
+/// FD slot and leaks no buffer (a failed write-back rolls back both ends).
 pub const SYS_PIPE: u64 = 17;
 /// Device-specific control (`SYS_IOCTL(fd, request, arg) -> 0`). Stage 7
 /// defines `IOCTL_TTY_GETSIZE` (`arg` points to [`crate::types::TtySize`]);

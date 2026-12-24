@@ -28,11 +28,20 @@ The auditable ABI document set must agree with the numbers frozen in the
 * `SYS_*` numbers form a contiguous, duplicate-free range `1..=SYSCALL_MAX`.
 
 Run from `scripts/check.ps1` right after `scripts/check_fixtures.py`.
+
+`--root PATH` runs the checks against another checkout (used by `--selftest`);
+`--selftest` copies the ABI inputs to a temporary directory, injects known
+corruptions (missing `offset_of!`/`align_of!` assertion, a hole in the
+`SYS_*` numbers, an undocumented lower-case constant, a non-integer
+constant type) and asserts that the guard rejects each one.
 """
 
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ABI_SRC = ROOT / "src" / "user-abi" / "src"
@@ -127,7 +136,132 @@ def errno_tokens(cell: str) -> set:
     }
 
 
-def main() -> int:
+def set_root(root: pathlib.Path) -> None:
+    """Point the ABI inputs at another checkout (see `--root`)."""
+    global ROOT, ABI_SRC, ABI_DOC
+    ROOT = root
+    ABI_SRC = ROOT / "src" / "user-abi" / "src"
+    ABI_DOC = ROOT / "docs" / "abi"
+
+
+SELFTEST_CASES = (
+    "missing offset_of!",
+    "missing align_of!",
+    "SYS_* number hole",
+    "undocumented lower-case constant",
+    "non-integer constant type",
+)
+
+
+def selftest() -> int:
+    """Negative self-test: corrupt a temporary copy and expect rejection."""
+    script = pathlib.Path(__file__).resolve()
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    rel_files = [
+        p.relative_to(repo)
+        for p in sorted((repo / "src" / "user-abi" / "src").glob("*.rs"))
+    ] + [
+        p.relative_to(repo)
+        for p in sorted((repo / "docs" / "abi").rglob("*.md"))
+    ]
+
+    def copy_inputs(dst: pathlib.Path) -> None:
+        for rel in rel_files:
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / rel, target)
+
+    def run_guard(root: pathlib.Path):
+        return subprocess.run(
+            [sys.executable, str(script), "--root", str(root)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+
+    def edit(rel: str, old: str, new: str) -> None:
+        path = case / rel
+        text = path.read_text(encoding="utf-8")
+        if old not in text:
+            raise AssertionError(f"selftest mutation source {old!r} not found in {rel}")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+    def drop_lines(rel: str, pattern: str) -> None:
+        path = case / rel
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        kept = [line for line in lines if not re.search(pattern, line)]
+        if len(kept) == len(lines):
+            raise AssertionError(f"selftest mutation pattern {pattern!r} matched nothing in {rel}")
+        path.write_text("".join(kept), encoding="utf-8")
+
+    types_rs = "src/user-abi/src/types.rs"
+    syscall_rs = "src/user-abi/src/syscall.rs"
+
+    def mutate_missing_offset_of():
+        drop_lines(types_rs, r"offset_of!\(Stat,")
+
+    def mutate_missing_align_of():
+        drop_lines(types_rs, r"align_of::<PollFd>\(\) ==")
+
+    def mutate_number_hole():
+        edit(syscall_rs, "pub const SYS_POLL: u64 = 26;", "pub const SYS_POLL: u64 = 27;")
+
+    def mutate_lowercase_const():
+        path = case / types_rs
+        path.write_text(path.read_text(encoding="utf-8") + "\npub const hidden_flag: u32 = 0x40;\n", encoding="utf-8")
+
+    def mutate_bad_const_type():
+        path = case / types_rs
+        path.write_text(path.read_text(encoding="utf-8") + '\npub const BAD_TYPE: &str = "x";\n', encoding="utf-8")
+
+    cases = (
+        (mutate_missing_offset_of, "has no offset_of! assertions"),
+        (mutate_missing_align_of, "has no align_of! assertion"),
+        (mutate_number_hole, "must be contiguous"),
+        (mutate_lowercase_const, "is not documented"),
+        (mutate_bad_const_type, "unhandled type"),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        base = tmp / "base"
+        copy_inputs(base)
+        res = run_guard(base)
+        if res.returncode != 0:
+            print(f"[abi-docs] selftest FAIL: baseline copy must pass (exit {res.returncode}):")
+            print(res.stdout + res.stderr)
+            return 1
+        for idx, (mutate, expected) in enumerate(cases):
+            case = tmp / f"case{idx}"
+            copy_inputs(case)
+            mutate()
+            res = run_guard(case)
+            output = res.stdout + res.stderr
+            if res.returncode == 0 or expected not in output:
+                print(
+                    f"[abi-docs] selftest FAIL: `{SELFTEST_CASES[idx]}` was not rejected with "
+                    f"{expected!r} (exit {res.returncode}):"
+                )
+                print(output)
+                return 1
+    print(
+        f"[abi-docs] selftest ok: baseline passes, {len(cases)} negative cases rejected"
+    )
+    return 0
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    selftest_mode = False
+    while args:
+        arg = args.pop(0)
+        if arg == "--root" and args:
+            set_root(pathlib.Path(args.pop(0)).resolve())
+        elif arg == "--selftest":
+            selftest_mode = True
+        else:
+            print(f"[abi-docs] FAIL: unknown argument: {arg}")
+            return 1
+    if selftest_mode:
+        return selftest()
     errors = []
     try:
         errno_text = (ABI_SRC / "errno.rs").read_text(encoding="utf-8")

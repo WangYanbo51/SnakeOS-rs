@@ -2,7 +2,7 @@
 
 > 本目录把“内核承诺给用户态什么”从代码里的隐式约定变成可审计、可测试、可演进的显式契约。
 > **权威划分**：编码（syscall 号、errno 值、结构体布局、标志位、常量、稳定性函数）以 `src/user-abi`（`snake-user-abi`）为准；逐条语义（契约、字符语义、错误条件、指针安全前提）以本目录（`syscalls.md`/`structs.md`/`arch/x86_64.md`）为准；`docs/DESIGN.md` §5.7 只保留边界级承诺（编号 `C-xxx`）、失败语义与强制方式。本目录同时是面向调用方与评审者的**审计视图 + 稳定性声明**。
-> **文档不脱节**：`scripts/check_abi_docs.py` 在每次 `scripts/check.ps1` 回归里解析本目录**表格与逐条契约**，与 `src/user-abi` 逐项比对：常量表的每个数值对应 crate 的整数 `pub const`（未知常量、未登记常量、冲突值都报错）；`syscalls.md` 总表的编号/名称/稳定性/签名/错误码与 `syscall.rs` 常量、`syscall_name()`、`syscall_stability()`（逐项 `match` 臂）一致，且 `SYS_*` 编号在 `1..=SYSCALL_MAX` 连续、无重复；逐条契约的标题名称、`Stability`、`Errors` 与总表互查；`structs.md` 的每个结构体大小/对齐/字段偏移与 `size_of`/`align_of`/`offset_of!` 断言一致且字段连续（无隐式 padding），每个 `pub struct` 必须存在 `align_of!` 断言且 `offset_of!` 覆盖全部字段（缺失直接报错，不再静默跳过）。**正文叙述性文字不在自动校验范围内**，因此正文不写易变计数（契约文档不写死易变事实，C-DOC-1）。
+> **文档不脱节**：`scripts/check_abi_docs.py` 在每次 `scripts/check.ps1` 回归里解析本目录**表格与逐条契约**，与 `src/user-abi` 逐项比对：常量表的每个数值对应 crate 的整数 `pub const`（未知常量、未登记常量、冲突值都报错）；`syscalls.md` 总表的编号/名称/稳定性/签名/错误码与 `syscall.rs` 常量、`syscall_name()`、`syscall_stability()`（逐项 `match` 臂）一致，且 `SYS_*` 编号在 `1..=SYSCALL_MAX` 连续、无重复；逐条契约的标题名称、`Stability`、`Errors` 与总表互查；`structs.md` 的每个结构体大小/对齐/字段偏移与 `size_of`/`align_of`/`offset_of!` 断言一致且字段连续（无隐式 padding），每个 `pub struct` 必须存在 `align_of!` 断言且 `offset_of!` 覆盖全部字段（缺失直接报错，不再静默跳过）。两个守卫都带 `--selftest` 负向自测（在临时目录复制输入、注入缺 `offset_of!`/缺 `align_of!`/号表空洞/小写常量未登记/非整数常量类型/`user.ld` desc 改动并断言拒绝），由 `check.ps1` 在正向检查后运行。**正文叙述性文字不在自动校验范围内**，因此正文不写易变计数（契约文档不写死易变事实，C-DOC-1）。
 
 ## 目录
 
@@ -22,7 +22,7 @@
 | `testing` | 已定义、可实现，但仍可能调整 | 用户态使用需自担风险；任何调整必须在同一提交更新本目录与 `snake-user-abi` |
 | `deprecated` | 仍可用，已计划移除 | 条目必须写明**替代路径**与**移除条件**；不得新增调用方 |
 
-**当前策略（阶段 7.0.4，`USER_ABI_VERSION = 1`）**：所有已定义的系统调用都是 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 为每个编号单独给出 `Some(Testing)`，未定义号为 `None`），因为尚无真实用户态负载。**提升规则**：阶段 7d 起，一旦某个常驻用户程序（`init`/`sh`/`snake` 或 `libc` 封装）真实依赖某个 syscall，就在同一提交里把它在 `syscalls.md` 标为 `stable` 并把 `syscall_stability` 的对应臂改为 `Stable`（守卫逐行核对两者）；此后对该调用的破坏性变更必须走 `USER_ABI_VERSION` 升级。
+**当前策略（阶段 7.0.6，`USER_ABI_VERSION = 1`）**：所有已定义的系统调用都是 `testing`（`snake_user_abi::syscall::syscall_stability(nr)` 为每个编号单独给出 `Some(Testing)`，未定义号为 `None`），因为尚无真实用户态负载。**提升规则**：阶段 7d 起，一旦某个常驻用户程序（`init`/`sh`/`snake` 或 `libc` 封装）真实依赖某个 syscall，就在同一提交里把它在 `syscalls.md` 标为 `stable` 并把 `syscall_stability` 的对应臂改为 `Stable`（守卫逐行核对两者）；此后对该调用的破坏性变更必须走 `USER_ABI_VERSION` 升级。
 
 错误码（`errno`）、结构体布局、标志位与地址空间常量属于**编码层契约**：它们与 `USER_ABI_VERSION` 绑定，任何改动都是 ABI 破坏（bump 版本 + 重建全部用户二进制），不按 syscall 单独分级；本目录把它们统一登记为 `testing`（数值已冻结、集合仍可能随 7b–7f 增补新错误码——**新增**错误码不算破坏，**改值**才算）。
 
@@ -67,6 +67,6 @@ Linux `Documentation/ABI/` 里的 `Date`/`KernelVersion`/`Contact` 字段本目�
 ## 与其它文档的关系
 
 - `docs/DESIGN.md` §5.7：**规范条文**（边界/承诺/失败语义/强制/状态），契约编号 C-MEM-5、C-PROC-1/2、C-SYS-1/2、C-USER-1、C-IO-1、C-IPC-1。
-- `docs/ABI-REVIEW.md`：7.0.3 评审（13 条，已在 7.0.4 收口）与 7.0.4 复审（10 条，已在 7.0.5 收口）的条目、证据、修复建议与处理状态；每轮评审后更新。
-- `docs/ROADMAP.md`：阶段 7.0.3–7.0.5 的落地清单与 7a–7g 实现顺序。
+- `docs/ABI-REVIEW.md`：7.0.3 评审（13 条，已在 7.0.4 收口）、7.0.4 复审（10 条，已在 7.0.5 收口）与 7.0.5 复审（6 条 P3，已在 7.0.6 收口）的条目、证据、修复建议与处理状态；每轮评审后更新。
+- `docs/ROADMAP.md`：阶段 7.0.3–7.0.6 的落地清单与 7a–7g 实现顺序。
 - `docs/HISTORY.md`：逐提交记录。
