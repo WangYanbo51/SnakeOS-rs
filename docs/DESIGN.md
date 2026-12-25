@@ -181,7 +181,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-SYS-1.5**　`brk/mmap` 先提交区间，首次合法访问分配清零页。替换失败保留原 VMA。私有页写时复制，共享页即使在 fork 后首次访问也须共享。提交前资源不足返回 `ENOMEM`，提交后物化或 COW 耗尽终止进程并记录 `faulted(14)`。
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
-- **C-IO-1.1–1.3**　根卷 FAT32，`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null。标准 FD 指向控制台。描述符标志独立，OpenFile 偏移与状态共享。只读卷拒绝修改，ramfs 掉电清空。
+- **C-IO-1.1–1.3**　根卷 FAT32，`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null。标准 FD 指向控制台。只读卷拒绝修改，ramfs 掉电清空。
+- `sys::fd` 将 FD 表与 ELF 映像分开。`O_CLOEXEC` 属于表项，偏移、访问模式和状态位属于共享的 OpenFile。全局预留 `MAX_PROCS × MAX_FDS` 个槽，最后一个引用释放时归还。文件锁仅保护元数据，用户复制和输出在锁外执行。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。
 
 ## 6. 契约状态汇总
@@ -236,7 +237,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`。生产环境 exec 待接入 | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
-| C-IO-1.2 | FD 表与文件/设备调用 | 阶段 9 分发器/设备 selftest + 用户态链路 + `docs/abi/` 守卫 | 未强制 |
+| C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.rust` 验证共享、回收和标准输出重定向。可定位文件由自测模拟，VFS 和设备待接入 | 部分强制 |
 | C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |
 | C-IPC-1 | 管道语义 | 阶段 9.9 pipe/shell 链路 + selftest + `docs/abi/` 守卫 + `sh.*` 报告键 | 未强制 |
 

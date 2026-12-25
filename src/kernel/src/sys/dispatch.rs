@@ -1,13 +1,16 @@
 //! Ordinary syscall errors and terminal process events are distinct.
 //! Only faults while materializing an already valid user mapping are fatal.
-use super::Output;
+use super::{fd::FdTable, Output};
 use crate::{
     mm::address_space::AddressSpace,
     task::{process, thread, user::Image},
 };
 use snake_user_abi::{
-    errno::{EBADF, EFAULT, ENOMEM, ENOSYS},
-    syscall::{SYS_EXIT, SYS_GETPID, SYS_WAIT, SYS_WRITE, SYS_YIELD},
+    errno::{EFAULT, ENOMEM, ENOSYS},
+    syscall::{
+        SYS_CLOSE, SYS_DUP2, SYS_EXIT, SYS_FCNTL, SYS_GETPID, SYS_LSEEK, SYS_WAIT, SYS_WRITE,
+        SYS_YIELD,
+    },
     Errno,
 };
 
@@ -24,7 +27,7 @@ fn user_copy(result: Result<i64, Errno>) -> Outcome {
     }
 }
 
-pub(super) fn dispatch(pid: i64, image: &mut Image, output: Output) -> Outcome {
+pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
     assert!(crate::task::sync::blocking_allowed());
     let f = &image.context.frame;
     let space = &mut image.space;
@@ -42,7 +45,15 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, output: Output) -> Outcome {
             }
             Ok(())
         })),
-        SYS_WRITE => user_copy(write(space, f.rdi as i32, f.rsi, f.rdx, output)),
+        SYS_CLOSE => Outcome::Return(files.close(f.rdi as i32)),
+        SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
+        SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
+        SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
+        SYS_WRITE => user_copy(
+            files
+                .writer(f.rdi as i32)
+                .and_then(|output| write(space, f.rsi, f.rdx, output)),
+        ),
         _ => {
             #[cfg(feature = "selftest")]
             super::fixtures::unknown();
@@ -52,16 +63,10 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, output: Output) -> Outcome {
 }
 
 // Early ASCII stdout for trusted fixtures. Limit each transfer to a
-// single bounded kernel buffer until the FD and console layers arrive.
-fn write(
-    space: &mut AddressSpace,
-    fd: i32,
-    addr: u64,
-    len: u64,
-    output: Output,
-) -> Result<i64, Errno> {
-    if fd != 1 {
-        return Err(EBADF);
+// single bounded kernel buffer until the console device arrives.
+fn write(space: &mut AddressSpace, addr: u64, len: u64, output: Output) -> Result<i64, Errno> {
+    if len == 0 {
+        return Ok(0);
     }
     if addr.checked_add(len).is_none() {
         return Err(EFAULT);

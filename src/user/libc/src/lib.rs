@@ -32,6 +32,26 @@ pub fn wait(pid: i64, status: Option<&mut i32>) -> Result<i64, Errno> {
     unsafe { call(syscall::SYS_WAIT, pid as u64, ptr, 0) }.map(|child| child as i64)
 }
 
+pub fn close(fd: i32) -> Result<(), Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_CLOSE, fd as u64, 0, 0) }.map(|_| ())
+}
+
+pub fn dup2(old: i32, new: i32) -> Result<i32, Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_DUP2, old as u64, new as u64, 0) }.map(|n| n as i32)
+}
+
+pub fn fcntl(fd: i32, cmd: u32, arg: u32) -> Result<u32, Errno> {
+    // SAFETY: all ABI v1 commands take scalar arguments.
+    unsafe { call(syscall::SYS_FCNTL, fd as u64, cmd as u64, arg as u64) }.map(|n| n as u32)
+}
+
+pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result<i64, Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_LSEEK, fd as u64, offset as u64, whence as u64) }.map(|n| n as i64)
+}
+
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, Errno> {
     // SAFETY: the kernel reads at most this slice during the call.
     unsafe {

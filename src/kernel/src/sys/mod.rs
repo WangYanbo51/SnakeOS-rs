@@ -1,6 +1,7 @@
 //! System-call orchestration above the scheduler and memory layers.
 //! Only trusted programs are supported on this single CPU.
 mod dispatch;
+mod fd;
 #[cfg(feature = "selftest")]
 mod fixtures;
 #[cfg(feature = "selftest")]
@@ -41,6 +42,7 @@ fn execute(
     output: Output,
     mut irq: impl FnMut(i64, &mut Image),
 ) -> i32 {
+    let mut files = fd::FdTable::standard(output);
     image.context.frame.rflags = 0x202;
     cpu::irq_save();
     let raw = loop {
@@ -51,7 +53,7 @@ fn execute(
                 // Kernel CR3, stack and FX state have been restored. No
                 // landing pointer is live, so this thread can block or yield.
                 cpu::sti();
-                let result = dispatch::dispatch(pid, &mut image, output);
+                let result = dispatch::dispatch(pid, &mut image, &mut files);
                 let enabled = cpu::irq_save();
                 assert!(enabled, "syscall returned with interrupts masked");
                 match result {
@@ -64,6 +66,7 @@ fn execute(
             }
         }
     };
+    drop(files);
     drop(image);
     if let Some(vector) = status::fault_vector(raw) {
         crate::report!("proc.fault", "pid={},vector={}", pid, vector);

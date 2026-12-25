@@ -18,15 +18,17 @@
 
 ## 从 FAT32 运行 Rust ELF
 
-在仓库根目录构建用户程序，选择一种启动方式。两种方式都使用生产内核和临时数据盘。`--build` 与 `--user-elf` 通过 Cargo 离线运行[宿主校验器](src/logic/examples/check_user_elf.rs)，复用内核的 [ELF 装载规则](docs/abi/arch/x86_64.md#elf-装载规则)。仅生成占位镜像仍只需 Python。
+在仓库根目录构建用户程序，选择一种启动方式。以下示例使用生产内核和临时数据盘。`--build` 与 `--user-elf` 通过 Cargo 离线运行[宿主校验器](src/logic/examples/check_user_elf.rs)，复用内核的 [ELF 装载规则](docs/abi/arch/x86_64.md#elf-装载规则)。仅生成占位镜像仍只需 Python。
 
 ```powershell
 python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/DISK.ELF
+.\scripts\run.ps1 -UserElf build/user/RUSTHEL.ELF
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
 - [DISK.ELF](src/user/smoke/src/disk.rs) 作为子进程运行，输出 `Hello from FAT32 on SnakeOS!`，回收后进入演示。
+- [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
 - [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `getpid` 和无子进程时的 `wait`，输出 `SnakeOS init: PID 1 ready` 后退出并关机。尚未启动 Shell。
 
 磁盘启动时，`argv[0]` 是镜像内路径，子进程为 `/BIN/HELLO.ELF`，PID 1 为 `/BIN/INIT.ELF`。环境变量为空。

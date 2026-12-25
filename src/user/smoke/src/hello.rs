@@ -6,6 +6,37 @@ use snake_user_libc::{exit, getpid, write, yield_now};
 
 snake_user_libc::entry!(main);
 
+fn check_descriptors() -> i32 {
+    use snake_user_libc::{
+        close, dup2,
+        errno::{EBADF, EINVAL, ESPIPE},
+        fcntl,
+        layout::MAX_FDS,
+        lseek,
+        types::*,
+    };
+    assert_eq!(write(0, &[]), Err(EBADF));
+    assert_eq!(write(2, &[]), Ok(0));
+    assert_eq!(lseek(1, 0, SEEK_CUR), Err(ESPIPE));
+    assert_eq!(fcntl(1, 99, 0), Err(EINVAL));
+    assert_eq!(fcntl(1, F_SETFD, u32::MAX), Ok(0));
+    assert_eq!(dup2(1, 1), Ok(1));
+    assert_eq!(fcntl(1, F_GETFD, 0), Ok(O_CLOEXEC));
+    assert_eq!(dup2(1, MAX_FDS as i32), Err(EBADF));
+    assert_eq!(dup2(-1, 1), Err(EBADF));
+    let alias = dup2(1, 7).unwrap();
+    assert_eq!(alias, 7);
+    assert_eq!(fcntl(alias, F_GETFD, 0), Ok(0));
+    assert_eq!(fcntl(alias, F_SETFL, u32::MAX), Ok(0));
+    assert_eq!(fcntl(1, F_GETFL, 0), Ok(O_WRONLY | O_NONBLOCK));
+    assert_eq!(fcntl(2, F_GETFL, 0), Ok(O_WRONLY));
+    assert_eq!(close(1), Ok(()));
+    assert_eq!(close(1), Err(EBADF));
+    assert_eq!(dup2(1, 1), Err(EBADF));
+    assert_eq!(write(1, &[]), Err(EBADF));
+    alias
+}
+
 extern "C" fn main(initial_stack: *const u8) -> ! {
     let pid = getpid().unwrap();
     assert!(pid > 1 && (initial_stack as usize).is_multiple_of(16));
@@ -40,11 +71,12 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
         }
         _ => exit(101),
     }
+    let alias = check_descriptors();
     yield_now().unwrap();
     assert_eq!(getpid(), Ok(pid));
     let mut rest = &b"Hello from Rust on SnakeOS!\n"[..];
     while !rest.is_empty() {
-        let n = write(1, rest).unwrap();
+        let n = write(alias, rest).unwrap();
         assert!(n != 0);
         rest = &rest[n..];
     }

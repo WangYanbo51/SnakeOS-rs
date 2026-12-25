@@ -47,6 +47,7 @@ function Add-ModeChecks {
     Add-Check $checks "user: two complete stdout writes" ((Rep $Rep "user.stdout") -eq "2")
     Add-Check $checks "process: spawn rollback, wait OOM and orphan collection" ((Rep $Rep "proc.rollback") -eq "ok")
     Add-Check $checks "user: blocking wait, fault status and copyout retry" ((Rep $Rep "user.wait") -eq "ok" -and (Rep $Rep "proc.fault") -match "^pid=[0-9]+,vector=6$")
+    Add-Check $checks "user: FD sharing and cleanup" ((Rep $Rep "user.fd") -eq "ok")
     Add-Check $checks "user: full argument page and auxv" ((Rep $Rep "user.argv") -eq "ok")
     Add-Check $checks "user: Rust ELF fault isolation, stdout and exit" ((Rep $Rep "user.rust") -eq "ok")
     Add-Check $checks "paging: 2MiB split/merge round trip" ((Rep $Rep "paging.splitmerge") -eq "ok")

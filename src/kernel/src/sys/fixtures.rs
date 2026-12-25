@@ -189,7 +189,7 @@ fn wait_oom(pid: i64, mut image: Image) -> i32 {
     image.context.frame.rdi = child as u64;
     image.context.frame.rsi = snake_user_abi::layout::USER_STACK_BASE;
     assert!(matches!(
-        dispatch::dispatch(pid, &mut image, output),
+        dispatch::dispatch(pid, &mut image, &mut fd::FdTable::standard(output)),
         Outcome::Fault(14)
     ));
     // A failed copy may neither reap nor change the zombie. Leave it
@@ -206,6 +206,7 @@ fn wait_oom(pid: i64, mut image: Image) -> i32 {
 }
 
 pub(crate) fn selftest() -> Result<()> {
+    fd::selftest();
     let mut invalid = Context::new(u64::MAX, USER_STACK_TOP);
     invalid.frame.vector = SYSCALL_TRAP;
     assert!(!invalid.prepare_sysret());
@@ -272,6 +273,8 @@ pub(crate) fn selftest() -> Result<()> {
     crate::report!("user.stdout", "{}", OUTPUTS.load(SeqCst));
     crate::report!("syscall.unknown", "{}", UNKNOWN.load(SeqCst));
     assert_eq!(RUST_OUTPUTS.load(SeqCst), 1);
+    fd::assert_idle();
+    crate::report!("user.fd", "ok");
     crate::report!("user.rust", "ok");
     crate::report!("user.preempt", "ok");
     crate::report!("user.syscall", "ok");

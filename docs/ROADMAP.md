@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　8.5 已完成。磁盘 ELF 通过 `argv[0]` 接收镜像内路径。下一步推进 8.6 文件描述符表和 OpenFile。
+**当前**　8.6 已完成。下一步推进 8.7 `exec`，在成功替换映像时关闭带 `O_CLOEXEC` 的描述符。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -39,7 +39,7 @@
   - [x] `proc.init_reaped` 验证 PID 1 终止后不再绑定已回收线程，启动监督者只能收取一次状态。
 - [x] 8.4 ELF64。共用静态 ET_EXEC 校验，支持多个 Note、非零页内偏移和同页权限合并。拒绝字节重叠、W+X 和超额映像，装载时清零 BSS。
 - [x] 8.5 初始化用户栈。64 KiB 栈、4 KiB guard、入口 16 字节对齐。`user.rust` 和 `user.argv` 验证空参数与满 4096 字节参数、空 envp 和 auxv。
-- [ ] 8.6 FD 表和 OpenFile。区分描述符标志与共享偏移、状态位。
+- [x] 8.6 每进程 FD 表和共享 OpenFile。接通 `close`、`dup2`、`fcntl`、`lseek` 和基于 FD 的 `write`。`user.fd` 验证独立标志、共享偏移与状态、满表和退出回收。
 - [ ] 8.7 exec。先准备完整新映像再替换，成功后处理 CLOEXEC。磁盘加载 `/BIN/INIT.ELF`，失败保留旧进程。
   - [x] `--user-elf` 从 FAT32 读取 `/BIN/HELLO.ELF`，加 `--as-init` 则运行 `/BIN/INIT.ELF`。两者均为初次加载，尚未实现 `SYS_EXEC`。
 - [ ] 8.8 fork 与内存调用。接入 brk、mmap、munmap，验证非固定地址选址与配额。独立页表根，私有数据页只读共享并按需复制，共享匿名页在首次物化前后均共享。用 `read` 写入未触碰页和 COW 页，验证只读页拒绝写入。
@@ -48,7 +48,7 @@
 
 ## 阶段 9：用户态 I/O 与 Shell
 
-- 9.1–9.3：VFS 接入 OpenFile，FAT32 根、ramfs `/tmp`、devfs `/dev` 共用挂载表。实现 console、input、null 和标准 FD。
+- 9.1–9.3：VFS 接入 OpenFile，FAT32 根、ramfs `/tmp`、devfs `/dev` 共用挂载表。实现 console、input、null，将标准 FD 接到真实控制台。
 - 9.4–9.7：实现文件调用、dup2、fcntl、管道和 poll。覆盖共享偏移、非阻塞、短传输、EOF、EPIPE 与就绪竞争。跨页读失败不得丢失管道数据或输入事件，短读按实际量推进共享偏移，`lseek` 溢出保留原偏移。
 - 9.8–9.10：完善 libc 和 shell。验收磁盘程序、管道、前台终止、进程回收，覆盖 ABI v1 的全部 27 项调用与错误路径。
 
