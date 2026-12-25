@@ -54,6 +54,17 @@ impl<T> ProcessTable<T> {
         Ok(resources)
     }
 
+    /// Find the live process bound to a scheduler resource. Zombies have
+    /// already relinquished their thread and must never match a reused TID.
+    pub fn find_live_mut(&mut self, matches: impl Fn(&T) -> bool) -> Option<(i64, &mut T)> {
+        self.entries
+            .iter_mut()
+            .find_map(|entry| match &mut entry.state {
+                State::Live(resource) if matches(resource) => Some((entry.pid, resource)),
+                _ => None,
+            })
+    }
+
     /// Publish only after all child resources have been prepared.
     pub fn spawn(
         &mut self,
@@ -133,6 +144,16 @@ impl<T> ProcessTable<T> {
 mod tests {
     use super::*;
     use snake_user_abi::errno::EFAULT;
+
+    #[test]
+    fn binding_ends_at_exit_before_wait() {
+        let mut table = ProcessTable::new(10).unwrap();
+        let pid = table.spawn(1, || Ok(20)).unwrap();
+        assert_eq!(table.find_live_mut(|tid| *tid == 20).unwrap().0, pid);
+        assert_eq!(table.exit(pid, status::exited(0)), Ok(20));
+        assert!(table.find_live_mut(|tid| *tid == 20).is_none());
+        assert_eq!(table.try_wait(1, pid, |_, _| Ok(())), Ok(Some(pid)));
+    }
 
     #[test]
     fn publication_and_pid_exhaustion() {

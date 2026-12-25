@@ -81,6 +81,7 @@ param(
 #                     512-byte BlockIO ISO-9660 path), APIC-only
 #  15. elf-nvme / elf-sata : external Rust ELF from disposable FAT32 disks
 #  16. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  17. user-init : FAT32 PID 1 exits and powers off without entering the demo
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
@@ -375,7 +376,12 @@ try {
         # keeps repeated regressions free of filesystem-delete confirmations.
         Set-Content -Path $reportPath -Value '{}' -Encoding UTF8
         $logPath = Join-Path $baseline "$name.log"
-        $runArgs = @($runner, "--irq", "apic", "--action", $action, "--timeout", $timeoutText)
+        $runArgs = @($runner, "--irq", "apic", "--timeout", $timeoutText)
+        if ($am.Init) {
+            $runArgs += @("--user-elf", (Join-Path $buildDir "user\INIT.ELF"), "--as-init")
+        } else {
+            $runArgs += @("--action", $action)
+        }
         $r = Invoke-Capture -Exe $pyExe -Arguments $runArgs -LogPath $logPath
         $text = $r.Text
         $sum = Read-Json $reportPath
@@ -396,6 +402,9 @@ try {
         Add-Check $checks "boot.post_action = $($am.Code) reached kernel" ((Rep $rep "boot.post_action") -eq $am.Code)
         Add-Check $checks "ACPI $action ran on APIC-only backend" ((Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "boot.irq_mode") -eq "2")
 
+        if ($am.Init) {
+            Add-Check $checks "PID 1 exited normally before shutdown" ((Rep $rep "user.init.status") -eq "0" -and $null -eq (Rep $rep "kernel.ready"))
+        }
         $actionPass = $true
         foreach ($c in $checks) {
             if ($c.Pass) {

@@ -82,7 +82,6 @@ isr_common:
     push r14
     push r15
     cld
-    .if {ring3_probe}
     # User IRQs are dispatched after recovering the kernel root and stack.
     cmp word ptr [rsp + {cs}], 0x23
     jne 1f
@@ -96,7 +95,6 @@ isr_common:
     cmp qword ptr [rsp + {vector}], 18
     jne snake_user_trap
 1:
-    .endif
     mov rdi, rsp
     mov r15, rsp
     and rsp, -16
@@ -126,7 +124,6 @@ isr_common:
 isr_fx_area:
     .space 512
     "#,
-    ring3_probe = const cfg!(feature="selftest") as usize,
     cs = const core::mem::offset_of!(ExceptionFrame, cs),
     vector = const core::mem::offset_of!(ExceptionFrame, vector),
 );
@@ -203,11 +200,9 @@ global_asm!(
     IRQ 63
 
 irq_common:
-    .if {ring3_probe}
     # vector, error, RIP, CS. Avoid overwriting the thread's kernel FX area.
     cmp word ptr [rsp + 24], 0x23
     je isr_common
-    .endif
     push rax
     mov rax, [rip + CURRENT_FX_PTR]
     fxsave [rax]
@@ -252,7 +247,6 @@ irq_common:
     add rsp, 16
     iretq
     "#,
-    ring3_probe = const cfg!(feature="selftest") as usize,
 );
 extern "C" {
     fn isr0();

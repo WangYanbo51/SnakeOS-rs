@@ -5,7 +5,7 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--stall-timeout SEC] [--no-capture] 
                    [--iso] [--usb-iso] [--hdd-iso] [--bios] [--keys] [--mouse]
                    [--interactive] [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
-                   [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]] [--user-elf PATH]
+                   [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]] [--user-elf PATH [--as-init]]
                    [--extra-device SPEC] [--mem SIZE] [--x2apic]
 
 Storage disks (default images are 16 MiB; see tools/mkdisk.py):
@@ -313,9 +313,11 @@ def main():
         help="inject relative mouse moves + a left click through the QEMU monitor, "
              "check decoded input.mouse events and the cursor screen diff",
     )
+    ap.add_argument("--as-init", action="store_true",
+                    help="run --user-elf as PID 1 from /BIN/INIT.ELF and power off on exit")
     ap.add_argument(
         "--user-elf", metavar="PATH",
-        help="run a trusted SnakeOS ELF from a temporary FAT32 disk (selftest kernel; NVMe by default or --sata-disk)",
+        help="run a trusted SnakeOS ELF from a temporary FAT32 disk (NVMe by default or --sata-disk)",
     )
     ap.add_argument(
         "--nvme",
@@ -359,6 +361,8 @@ def main():
         return
     RUN_DIR = os.path.abspath(args.run_dir) if args.run_dir else BUILD
     os.makedirs(RUN_DIR, exist_ok=True)
+    if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
+        ap.error("--as-init requires --user-elf and powers off before the interactive demo")
     if args.user_elf:
         if (args.action or args.nvme_disk or args.sata_disk not in (None, "@default")
                 or (args.nvme and args.sata_disk)):
@@ -372,14 +376,15 @@ def main():
             # Keep the directory alive until QEMU has released the image.
             program_dir = tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="elf-")
             disk = os.path.join(program_dir.name, "program.img")
-            mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program)
+            mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program, init=args.as_init)
         except (OSError, ValueError) as error:
             ap.error(str(error))
         if args.sata_disk:
             args.sata_disk = disk
         else:
             args.nvme_disk = disk
-        print(f"[run] {args.user_elf} -> /BIN/HELLO.ELF ({len(program)} bytes)")
+        target = "INIT" if args.as_init else "HELLO"
+        print(f"[run] {args.user_elf} -> /BIN/{target}.ELF ({len(program)} bytes)")
     if args.nvme_disk:
         args.nvme = True
     if sum(bool(x) for x in (args.iso, args.usb_iso, args.hdd_iso)) > 1:
@@ -451,7 +456,7 @@ def main():
     if args.irq != "auto":
         cmd += ["-fw_cfg", f"name=opt/snakeos/mode,string={args.irq}"]
     if args.action or args.user_elf:
-        action = "elf" if args.user_elf else args.action
+        action = args.action or ("init" if args.as_init else "elf")
         cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={action}"]
     if args.no_ps2:
         cmd += ["-fw_cfg", "name=opt/snakeos/ps2,string=none"]
@@ -560,7 +565,7 @@ def main():
     expected_source = "BIOS" if args.bios else "UEFI"
     timeout = args.timeout if args.timeout > 0 else (120.0 if args.action else 300.0)
     stall_timeout = args.stall_timeout
-    if args.action:
+    if args.action or args.as_init:
         # ACPI shutdown/reset test: the kernel powers off or resets right after
         # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
         try:
@@ -573,10 +578,11 @@ def main():
         if os.path.exists(serial_log):
             data = open(serial_log, "rb").read().decode("utf-8", "replace")
         rep, _, _ = parse_reports(data)
-        saw = rep.get("acpi.action") == args.action
+        expected_action = "poweroff" if args.as_init else args.action
+        saw = rep.get("acpi.action") == expected_action
         result["qemu_exit"] = rc
         result["report"] = rep
-        print(f"[run] ACPI {args.action}: qemu exit={rc}, reported={'yes' if saw else 'no'}")
+        print(f"[run] ACPI {expected_action}: qemu exit={rc}, reported={'yes' if saw else 'no'}")
         if os.path.exists(serial_log):
             print("---- serial.log ----")
             print(data)
@@ -587,6 +593,15 @@ def main():
                 print("[qemu stderr]", err[:2000])
         write_summary(result)
         if rc == 0 and saw:
+            if args.as_init:
+                if (rep.get("boot.source") != expected_source or rep.get("boot.post_action") != "4"
+                        or rep.get("user.disk.bytes") != str(len(program))
+                        or rep.get("user.disk") != "ok" or "kernel.ready" in rep):
+                    sys.exit("[run] PID 1 did not start as requested")
+                status = rep.get("user.init.status")
+                print(f"[run] PID 1 status={status}")
+                if status != "0":
+                    sys.exit(1)
             return
         print("[run] FAILED: ACPI action test")
         sys.exit(1)
@@ -814,7 +829,7 @@ def main():
         report = result["report"]
         if (report.get("user.disk") != "ok"
                 or report.get("user.disk.bytes") != str(len(program))):
-            sys.exit("[run] disk ELF did not run; check the selftest kernel and ELF layout")
+            sys.exit("[run] disk ELF did not run; check the mounted volume and ELF layout")
         status = report.get("user.disk.status")
         print(f"[run] disk ELF status={status}")
         if status != "0":

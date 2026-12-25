@@ -48,10 +48,17 @@ mod scheduler;
 mod stack;
 mod wait_queue;
 
+pub use lifecycle::detach;
 pub use lifecycle::exit;
-use lifecycle::reap_detached;
 #[cfg(feature = "selftest")]
-pub use lifecycle::{detach, join};
+pub use lifecycle::join;
+use lifecycle::reap_detached;
+
+/// Collect exited detached workers after a waiter has switched back in.
+pub(super) fn collect_exited() {
+    // SAFETY: with_sched masks interrupts and holds the scheduler cell.
+    with_sched(|s| unsafe { reap_detached(s) });
+}
 pub use scheduler::{on_tick, preempt_point};
 use scheduler::{ready_push_back, schedule_locked};
 use stack::{alloc_stack, free_stack};
@@ -410,7 +417,6 @@ pub fn init(root: u64) -> Result<()> {
 
 /// Create a new runnable thread. The entry function runs with interrupts
 /// enabled on its own stack; returning from it exits the thread.
-#[cfg(feature = "selftest")]
 pub fn spawn(entry: fn()) -> Result<u64> {
     // The new TCB is not linked until fully built; the guard keeps IF=0.
     with_sched(|s| unsafe {

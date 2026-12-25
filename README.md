@@ -1,6 +1,6 @@
 # SnakeOS-rs
 
-[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。图形演示仍运行在内核地址空间。自测构建会在 Ring 3 运行[独立编译的 Rust 程序](src/user/smoke/src/hello.rs)。生产镜像尚未启动磁盘上的用户 ELF。
+[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。默认进入内核图形演示，也可在 QEMU 中显式启动 FAT32 上的 Ring 3 程序。
 
 ## 在 Windows 上运行
 
@@ -18,19 +18,22 @@
 
 ## 从 FAT32 运行 Rust ELF
 
-运行 `.\scripts\check.ps1` 生成自测内核和示例程序后，执行
+在仓库根目录构建用户程序，选择一种启动方式。两种方式都使用生产内核和临时数据盘。
 
 ```powershell
-python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console
+python tools/mkuser.py --build
+.\scripts\run.ps1 -UserElf build/user/DISK.ELF
+.\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
-脚本把指定文件写入临时 NVMe 盘的 `/BIN/HELLO.ELF`，退出后清理。加 `--bios --sata-disk` 可测试 BIOS 和 SATA。串口应输出 `[user] Hello from FAT32 on SnakeOS!` 和 `user.disk.status=0`。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 作为子进程运行，输出 `Hello from FAT32 on SnakeOS!`，回收后进入演示。
+- [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `getpid` 和无子进程时的 `wait`，输出 `SnakeOS init: PID 1 ready` 后退出并关机。尚未启动 Shell。
 
-仅用于可信的 SnakeOS 静态 ELF，普通启动不会执行磁盘文件。修改[示例](src/user/smoke/src/disk.rs)后用 `python tools/mkuser.py --build` 重建用户程序即可。
+仅运行可信的 SnakeOS 静态 ELF。普通启动不会执行磁盘文件。复用已有内核可用 `python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console`。加 `--bios --sata-disk` 切换到 BIOS 和 SATA。
 
 ## 验证与排错
 
-- `scripts/check.ps1` 先验证用户线程抢占，再运行故意触发非法指令的 ELF 和正常 Rust ELF。串口应出现 `Hello from Rust on SnakeOS!` 和 `[report] user.rust=ok`。运行 `python tools/mkuser.py --build` 可单独生成 `build/user/RUSTHEL.ELF` 与 `RUSTBAD.ELF`。
+- `scripts/check.ps1` 验证抢占和进程回收。[WAIT.ELF](src/user/smoke/src/wait.rs) 依赖测试框架创建两个子进程，串口出现 `user.wait=ok` 表示阻塞等待、错误地址重试和状态回收通过。
 - 快速检查可运行 `cargo test -p snake-logic -p snake-user-abi`。完整回归还检查模块依赖、夹具、ABI 文档、格式、Clippy 和用户 ELF。
 - QEMU 覆盖 UEFI/BIOS、PIC/PIT 和 APIC、5 GiB 内存、PS/2 与 USB Hub、NVMe/GPT 与 AHCI/MBR、FAT32 持久化，以及 ACPI 关机和重启。具体组合见 [测试配置](scripts/lib/check-modes.ps1)。
 - 单次启动查看 `build/serial.log`、`report.json` 和 `screen-*.png`。批量回归先看 `build/baseline/summary.txt`，再查对应链路的串口、报告和截图。`-SkipBuild` 复用构建产物，改过源码后请重新构建。

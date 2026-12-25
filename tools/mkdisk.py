@@ -199,7 +199,7 @@ def format_data_volume(path: str, start: int, count: int, *, bin_files=None) -> 
     return clusters
 
 
-def create_program_disk(path: str, scheme: str, elf: bytes) -> None:
+def create_program_disk(path: str, scheme: str, elf: bytes, *, init: bool = False) -> None:
     """Create a new, disposable FAT32 fixture. Never reuse an existing disk."""
     partition = {"gpt": format_gpt, "mbr": format_mbr}[scheme]
     # Allow room for the partition, FATs and fixtures even at the ELF limit.
@@ -207,7 +207,8 @@ def create_program_disk(path: str, scheme: str, elf: bytes) -> None:
     with open(path, "xb") as image:
         image.truncate(size)
     info = partition(path, size)
-    format_data_volume(path, info["start"], info["blocks"], bin_files={"HELLO.ELF": elf})
+    name = "INIT.ELF" if init else "HELLO.ELF"
+    format_data_volume(path, info["start"], info["blocks"], bin_files={name: elf})
 
 
 def ensure_disk(path: str, scheme: str, size: int = DEFAULT_SIZE) -> str:

@@ -1038,8 +1038,15 @@ read_fwcfg_hints:
     jmp .Lfc_ps2
 .Lfc_chk_r:
     cmp al, 'r'
-    jne .Lfc_chk_elf
+    jne .Lfc_chk_init
     mov byte ptr [boot_post_action], 2
+    jmp .Lfc_ps2
+.Lfc_chk_init:
+    cmp dword ptr [fc_size], 4
+    jne .Lfc_chk_elf
+    cmp dword ptr [0x5640], 0x74696e69  # "init"
+    jne .Lfc_ps2
+    mov byte ptr [boot_post_action], {POST_ACTION_USER_INIT}
     jmp .Lfc_ps2
 .Lfc_chk_elf:
     cmp dword ptr [fc_size], 3
@@ -1580,6 +1587,7 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     OFF_KERNEL_ENTRY = const OFF_KERNEL_ENTRY,
     OFF_IRQ_MODE = const OFF_IRQ_MODE,
     OFF_POST_ACTION = const OFF_POST_ACTION,
+    POST_ACTION_USER_INIT = const boot_abi::POST_ACTION_USER_INIT,
     POST_ACTION_USER_ELF = const boot_abi::POST_ACTION_USER_ELF,
     OFF_PS2_MODE = const OFF_PS2_MODE,
     ABI_KERNEL_BASE = const ABI_KERNEL_BASE,

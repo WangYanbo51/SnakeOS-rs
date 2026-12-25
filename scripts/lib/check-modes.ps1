@@ -224,6 +224,7 @@ function Get-CheckModes {
 function Get-ActionModes {
     return @(
         @{ Name = "acpi-poweroff"; Action = "poweroff"; Code = "1" },
-        @{ Name = "acpi-reboot"; Action = "reboot"; Code = "2" }
+        @{ Name = "acpi-reboot"; Action = "reboot"; Code = "2" },
+        @{ Name = "user-init"; Action = "poweroff"; Code = "4"; Init = $true }
     )
 }

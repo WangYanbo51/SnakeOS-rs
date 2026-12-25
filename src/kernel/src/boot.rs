@@ -25,8 +25,9 @@ use crate::drivers::{device, pci};
 use crate::error;
 use crate::fs::partition;
 use crate::fs::runtime;
+use crate::fs::vfs;
 #[cfg(feature = "selftest")]
-use crate::fs::{block_cache, fat32, vfs};
+use crate::fs::{block_cache, fat32};
 use crate::host::{Info, KernelHost};
 #[cfg(feature = "selftest")]
 use crate::input;
@@ -326,11 +327,16 @@ impl BootContext {
         boot.init_devices_and_interrupts();
         boot.run_selftests();
         boot.start_storage();
-        #[cfg(feature = "selftest")]
-        if boot.boot.post_action == boot_abi::POST_ACTION_USER_ELF {
-            if let Err(e) = run_disk_elf() {
+        let init = boot.boot.post_action == boot_abi::POST_ACTION_USER_INIT;
+        if init || boot.boot.post_action == boot_abi::POST_ACTION_USER_ELF {
+            if let Err(e) = run_disk_elf(init) {
                 kprintln!("[user] disk ELF unavailable: {}", e);
                 report!("user.disk", "error");
+            }
+            if init {
+                // Dedicated init boots never fall through to the kernel demo.
+                report!("acpi.action", "poweroff");
+                acpi::poweroff(&boot.acpi);
             }
         }
         boot.enter_demo()
@@ -496,10 +502,13 @@ fn on_timer_tick() {
 
 /// Only the explicit emulator action opts into running a trusted test disk.
 /// Finish all VFS operations before publishing the process or switching CR3.
-#[cfg(feature = "selftest")]
-fn run_disk_elf() -> error::Result<()> {
-    const PATH: &str = "/BIN/HELLO.ELF";
-    let stat = runtime::stat(PATH)?;
+fn run_disk_elf(init: bool) -> error::Result<()> {
+    let path = if init {
+        "/BIN/INIT.ELF"
+    } else {
+        "/BIN/HELLO.ELF"
+    };
+    let stat = runtime::stat(path)?;
     // Bound the whole file separately from the parser's PT_LOAD budget.
     if stat.kind != vfs::FileKind::File
         || stat.size == 0
@@ -513,13 +522,13 @@ fn run_disk_elf() -> error::Result<()> {
         .try_reserve_exact(size + 1)
         .map_err(|_| error::Error::exhausted("disk ELF buffer"))?;
     bytes.resize(size + 1, 0);
-    if runtime::read_file(PATH, &mut bytes)? != size {
+    if runtime::read_file(path, &mut bytes)? != size {
         return Err(error::Error::corrupt("disk ELF size changed during read"));
     }
     bytes.truncate(size);
     report!("user.disk.bytes", "{}", size);
     // SAFETY: requested via the emulator's trusted test-image action.
-    let raw = unsafe { crate::task::user::run_disk(&bytes) }?;
+    let raw = unsafe { crate::task::user::run_disk(&bytes, init) }?;
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())

@@ -27,7 +27,6 @@ pub fn page_fault(
 
 /// Dispatch synchronous traps after the kernel stack and CR3 are restored.
 /// Only exceptions captured by the Ring 3 runner may reach this path.
-#[cfg(feature = "selftest")]
 fn dispatch(
     table: &mut ProcessTable<AddressSpace>,
     pid: i64,
@@ -42,7 +41,6 @@ fn dispatch(
     }
 }
 
-#[cfg(feature = "selftest")]
 fn exercise() -> Result<(), Errno> {
     use snake_user_abi::{
         errno::{ECHILD, EFAULT},
@@ -87,7 +85,6 @@ fn exercise() -> Result<(), Errno> {
     Ok(())
 }
 
-#[cfg(feature = "selftest")]
 pub fn selftest() -> crate::error::Result<()> {
     let free = || crate::mm::heap::with_phys(|p| p.stats().free_pages).unwrap();
     let before = free();
@@ -100,7 +97,6 @@ pub fn selftest() -> crate::error::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "selftest")]
 fn ring3() -> Result<(), Errno> {
     use crate::arch::cpu::{read_cr3, user::Context};
     use snake_user_abi::layout::{USER_MMAP_BASE as CODE, USER_STACK_TOP as TOP};
@@ -118,7 +114,7 @@ fn ring3() -> Result<(), Errno> {
     space.install_fixture(STACK)?;
     // SAFETY: only these fixed straight-line instructions run with IF=0.
     unsafe {
-        space.run_fixture(&mut ctx);
+        space.run_user(&mut ctx);
     }
     assert_eq!(read_cr3(), kernel);
     assert_eq!((ctx.frame.cs, ctx.ss, ctx.rsp), (0x23, 0x1b, TOP));
@@ -134,7 +130,7 @@ fn ring3() -> Result<(), Errno> {
     let space = table.live_mut(pid)?;
     // SAFETY: retry the verified PUSH in the same fixture.
     unsafe {
-        space.run_fixture(&mut ctx);
+        space.run_user(&mut ctx);
     }
     assert_eq!(read_cr3(), kernel);
     assert_eq!(
@@ -157,7 +153,7 @@ fn ring3() -> Result<(), Errno> {
         let mut ctx = Context::new(CODE, TOP);
         // SAFETY: all three fixtures are bounded and end in a synchronous trap.
         unsafe {
-            space.run_fixture(&mut ctx);
+            space.run_user(&mut ctx);
         }
         assert_eq!(read_cr3(), kernel);
         assert_eq!(ctx.frame.vector, vector);
@@ -175,7 +171,6 @@ fn ring3() -> Result<(), Errno> {
     Ok(())
 }
 
-#[cfg(feature = "selftest")]
 fn finish(
     table: &mut ProcessTable<AddressSpace>,
     pid: i64,

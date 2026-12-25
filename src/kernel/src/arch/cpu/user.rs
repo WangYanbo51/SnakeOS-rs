@@ -1,5 +1,5 @@
-//! Single-CPU runner for trusted Ring 3 fixtures. User IRQs suspend the
-//! fixture and return to the kernel before invoking the scheduler.
+//! Single-CPU runner for trusted Ring 3 programs. User IRQs suspend the
+//! program and return to the kernel before invoking the scheduler.
 //! The exception stub saves the register prefix on IST1 (#PF) or RSP0
 //! (#UD/#GP). Switch back to the original stack before calling any Rust.
 use super::{gdt, interrupts_enabled, rdmsr, read_cr3, switch_cr3, wrmsr, ExceptionFrame};
@@ -12,12 +12,12 @@ const STAR: u32 = 0xc0000081;
 const LSTAR: u32 = 0xc0000082;
 const FMASK: u32 = 0xc0000084;
 
-/// Save the previous MSRs for the duration of the single-CPU test.
+/// Save the previous MSRs for the duration of the single-CPU session.
 pub struct SyscallGate([u64; 4]);
 
 impl SyscallGate {
     /// # Safety
-    /// Only trusted fixtures may enter CPL3 while this gate is installed.
+    /// Only trusted programs may enter CPL3 while this gate is installed.
     pub unsafe fn install() -> Self {
         let saved = Self([rdmsr(EFER), rdmsr(STAR), rdmsr(LSTAR), rdmsr(FMASK)]);
         wrmsr(STAR, (0x10 << 48) | (0x08 << 32));
@@ -31,7 +31,7 @@ impl SyscallGate {
 
 impl Drop for SyscallGate {
     fn drop(&mut self) {
-        // SAFETY: all user threads have been joined before restoring the gate.
+        // SAFETY: all user contexts have stopped before restoring the gate.
         unsafe {
             wrmsr(EFER, self.0[0]);
             wrmsr(STAR, self.0[1]);
@@ -87,7 +87,7 @@ impl Context {
     }
 
     /// # Safety
-    /// The root must map the kernel high half and only trusted test code
+    /// The root must map the kernel high half and only trusted code
     /// may run. No nested entry. Dispatch IRQs only after returning.
     pub unsafe fn run(&mut self, root: u64) {
         assert!(!interrupts_enabled());

@@ -148,7 +148,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-TEST-2 自测仅开发构建编译、失败响亮**
 
-`selftest!` 展开的代码只在 `--features selftest` 下存在。生产启动只做初始化。任何自测失败经 `fatal` 停机，不带病继续。`Err` → `fatal`。panic → `panic_handler` 打印 `PANIC` 并停机。
+`selftest!` 只在 `--features selftest` 下展开。生产内核仅在收到显式启动请求时执行磁盘 ELF。自测返回 `Err` 时由 `fatal` 停机，panic 时由 `panic_handler` 打印 `PANIC` 并停机。
 
 **C-TEST-3 双轨进入同一回归且可强制选择**
 
@@ -223,8 +223,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
 | C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` + `user.preempt` | 部分强制 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `snake_logic::process` 单测 + `proc.table` + `user.preempt` | 部分强制 |
-| C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。调度与 `proc.fault` 报告待接入 | 部分强制 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`。fork、exec、kill 待接入 | 部分强制 |
+| C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。`proc.fault` 记录 PID 和异常向量，`user.wait` 验证父进程收到 #UD 状态 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`，仅测试构建启用入口 | 部分强制 |
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |
@@ -243,7 +243,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **启动**　BIOS stage2 处理前 4 GiB E820 和 32 bpp 线性 VBE。BIOS、UEFI 分别解析 ISO/ELF，变更格式时核对两套实现和 `BootConfig` 偏移。ACPI `_S5_` 仅做最小 AML 扫描。
 - **存储**　运行时只挂载首个 FAT32 卷。扇区 512 B，8.3 短名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，控制台只处理最小 ASCII 字符集。
-- **用户态**　单核，无 KPTI、swap、动态链接、ASLR、完整信号或作业控制。演示通过 `host.rs` 接入内核，迁移计划见[路线图](ROADMAP.md)。
-- **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。自测内核的 `build.rs` 在独立目标目录离线编译 `snake-smoke`，仅嵌入这两个测试 ELF。文档守卫核对编码和布局，无法证明运行时行为。
+- **用户态**　单核，仅支持可信程序。进程表按 TID 交付映像。关中断覆盖检查、入队和阻塞，切换前释放进程表锁。退出唤醒全部等待者，各自复查子进程。磁盘程序累计收到 5 秒对应的用户态定时器中断后会被终止。
+- **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。仅自测内核嵌入 `rust-hello`、`rust-fault` 和 `rust-wait`。
 
 变更记录见[里程碑](HISTORY.md)。完整旧版可用 `git show 915e560:docs/DESIGN.md` 查阅。

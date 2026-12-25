@@ -16,5 +16,9 @@ path = "src/fault.rs"
 name = "disk-hello"
 path = "src/disk.rs"
 
+[[bin]]
+name = "rust-wait"
+path = "src/wait.rs"
+
 [dependencies]
 snake-user-libc = { path = "../libc" }

@@ -40,6 +40,8 @@ pub const POST_ACTION_POWEROFF: u32 = 1;
 pub const POST_ACTION_REBOOT: u32 = 2;
 /// Explicit QEMU request to run a trusted ELF from a disposable data disk.
 pub const POST_ACTION_USER_ELF: u32 = 3;
+/// Run a trusted disk init as PID 1 and power off on termination.
+pub const POST_ACTION_USER_INIT: u32 = 4;
 
 /// [`BootConfig::ps2_mode`] value: initialise the 8042 PS/2 controller and
 /// route IRQ1/IRQ12 as usual.

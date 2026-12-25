@@ -12,7 +12,7 @@ Two responsibilities:
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
   ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``{RUSTHEL,RUSTBAD,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
+  ``{RUSTHEL,RUSTBAD,WAIT,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
   the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
   for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
   segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
@@ -65,6 +65,7 @@ STUB_CODE = b"\xEB\xFE"
 USER_BINARIES = (
     ("snake-smoke", "disk-hello", "DISK.ELF"),
     ("snake-smoke", "rust-hello", "RUSTHEL.ELF"),
+    ("snake-smoke", "rust-wait", "WAIT.ELF"),
     ("snake-smoke", "rust-fault", "RUSTBAD.ELF"),
     ("snake-init", "init", "INIT.ELF"),
     ("snake-sh", "sh", "SH.ELF"),

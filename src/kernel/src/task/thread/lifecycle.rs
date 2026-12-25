@@ -89,7 +89,6 @@ pub fn join(tid: u64) -> Result<()> {
 /// Detach thread `tid`: when it exits, its TCB and stack are reclaimed
 /// automatically instead of waiting for `join`. If the thread already exited,
 /// it is reclaimed immediately. Joining a detached thread is rejected.
-#[cfg(feature = "selftest")]
 pub fn detach(tid: u64) -> Result<()> {
     // SAFETY: scheduler cell held with IF=0; no switch in this path.
     with_sched(|s| unsafe {
@@ -121,7 +120,6 @@ pub fn detach(tid: u64) -> Result<()> {
 }
 
 /// SAFETY: caller must have interrupts disabled.
-#[cfg(feature = "selftest")]
 unsafe fn find_pos(s: *mut Scheduler, tid: u64) -> Option<usize> {
     let threads = &(*s).threads;
     threads.iter().position(|&t| (*t).tid == tid)

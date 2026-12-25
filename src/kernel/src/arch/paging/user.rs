@@ -46,7 +46,6 @@ fn permissions(prot: u32) -> Result<MapFlags> {
 #[must_use = "destroy an inactive root before releasing its frames"]
 pub struct UserRoot(u64);
 
-// Process ownership and scheduling arrive in stage 8. Exercised at boot by selftest.
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 impl UserRoot {
     pub fn new(phys: &mut dyn PageAlloc) -> Result<Self> {
@@ -74,8 +73,7 @@ impl UserRoot {
         }
     }
 
-    #[cfg(feature = "selftest")]
-    pub(crate) unsafe fn run_fixture(&mut self, context: &mut cpu::user::Context) {
+    pub(crate) unsafe fn run_user(&mut self, context: &mut cpu::user::Context) {
         self.refresh_kernel();
         context.run(self.0);
     }

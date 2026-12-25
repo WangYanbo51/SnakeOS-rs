@@ -1,5 +1,8 @@
-//! Trusted, independently mapped CPL3 programs. Each kernel thread
-//! owns its stopped context and address space. Never schedule under TABLE.
+//! Single-CPU execution of trusted user programs. PID 1 is the boot
+//! supervisor until an explicit init boot hands it a user image.
+#[cfg(feature = "selftest")]
+mod fixtures;
+mod registry;
 use super::thread;
 use crate::{
     arch::{
@@ -8,111 +11,41 @@ use crate::{
             user::{Context, SyscallGate, SYSCALL_TRAP},
         },
         interrupts,
-        sync::IrqLock,
     },
     error::{Error, Result},
     mm::address_space::AddressSpace,
 };
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use snake_logic::process::ProcessTable;
+#[cfg(feature = "selftest")]
+pub use fixtures::selftest;
 use snake_user_abi::{
-    errno::{neg, EBADF, ENOMEM, ENOSYS},
-    layout::{USER_MMAP_BASE, USER_STACK_TOP},
+    errno::{neg, EBADF, EFAULT, ENOMEM, ENOSYS},
     status,
-    syscall::{SYS_EXIT, SYS_GETPID, SYS_WRITE, SYS_YIELD},
+    syscall::{SYS_EXIT, SYS_GETPID, SYS_WAIT, SYS_WRITE, SYS_YIELD},
+    Errno,
 };
 
-const HELLO: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/user/x86_64-unknown-none/release/rust-hello"
-));
-const FAULT: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/user/x86_64-unknown-none/release/rust-fault"
-));
-static RUST_OUTPUTS: AtomicU64 = AtomicU64::new(0);
-static TABLE: IrqLock<Option<ProcessTable<()>>> = IrqLock::new(None);
-static TIMER_MASK: AtomicU64 = AtomicU64::new(0);
-static SWITCHED: AtomicU64 = AtomicU64::new(0);
-const MESSAGE: &[u8] = b"hello from user\n";
-static OUTPUTS: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN: AtomicU64 = AtomicU64::new(0);
+enum Mode {
+    Disk,
+    #[cfg(feature = "selftest")]
+    Preempt(u64),
+    #[cfg(feature = "selftest")]
+    Test,
+}
 
-// Each process stores its PID on its private stack and in XMM1. It spins
-// without yielding until a timer IRQ has switched to the other program.
-// Deliberately set DF before SYSCALL to verify return flag sanitization.
-core::arch::global_asm!(r#"
-    .section .rodata
-    .global snake_program_start
-snake_program_start:
-    mov eax, {getpid}
-    syscall
-    mov r12, rax
-    movq xmm1, rax
-    push rax
-2:
-    pause
-    cmp byte ptr [rsp - 8], 0
-    je 2b
-    std
-    mov eax, {unknown}
-    syscall
-    cmp rax, {enosys}
-    jne 3f
-    pushfq
-    pop rbx
-    and ebx, 0x600
-    cmp ebx, 0x200
-    jne 3f
-    xor eax,eax
-    syscall
-    cmp rax,{enosys}
-    jne 3f
-    mov eax,{pending}
-    syscall
-    cmp rax,{enosys}
-    jne 3f
-    mov eax, {write}
-    mov edi, 1
-    lea rsi, [rip + 4f]
-    mov edx, {length}
-    syscall
-    cmp rax, {length}
-    jne 3f
-    mov eax, {yield_nr}
-    syscall
-    test rax, rax
-    jne 3f
-    pop rbx
-    cmp rbx, r12
-    jne 3f
-    movq rdi, xmm1
-    cmp rdi, r12
-    jne 3f
-    mov eax, {exit}
-    syscall
-3:
-    ud2
-4:
-    .ascii "hello from user\n"
-    .global snake_program_end
-snake_program_end:
-    .section .text
-"#,
-length=const MESSAGE.len(),
-pending=const snake_user_abi::syscall::SYS_SLEEP_MS,
-getpid=const SYS_GETPID,write=const SYS_WRITE,exit=const SYS_EXIT,
-yield_nr=const SYS_YIELD,unknown=const snake_user_abi::syscall::SYSCALL_MAX+1,enosys=const neg(ENOSYS));
-
-fn program() -> &'static [u8] {
-    extern "C" {
-        static snake_program_start: u8;
-        static snake_program_end: u8;
+struct Image {
+    space: AddressSpace,
+    context: Context,
+    mode: Mode,
+}
+impl Image {
+    fn load(bytes: &[u8], mode: Mode) -> core::result::Result<Self, Errno> {
+        let (space, context) = AddressSpace::from_elf(bytes)?;
+        Ok(Self {
+            space,
+            context,
+            mode,
+        })
     }
-    let start = core::ptr::addr_of!(snake_program_start);
-    let end = core::ptr::addr_of!(snake_program_end);
-    // SAFETY: immutable linker-delimited bytes in the same rodata section.
-    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
 // Early ASCII stdout for trusted fixtures. Limit each transfer to a
@@ -143,78 +76,53 @@ fn write(space: &mut AddressSpace, fd: i32, addr: u64, len: u64, disk: bool) -> 
         }
         return n as i64;
     }
-    if &bytes[..n] == MESSAGE {
-        OUTPUTS.fetch_add(1, SeqCst);
-    }
-    if &bytes[..n] == b"Hello from Rust on SnakeOS!\n" {
-        RUST_OUTPUTS.fetch_add(1, SeqCst);
-    }
+    #[cfg(feature = "selftest")]
+    fixtures::output(&bytes[..n]);
     crate::log::write_fmt(format_args!("{}", text));
     n as i64
 }
 
-type Prepared = (AddressSpace, Context);
-// One-shot handoff to the thread entry, whose signature takes no arguments.
-static DISK: IrqLock<Option<Prepared>> = IrqLock::new(None);
-
-enum Program {
-    Disk,
-    Preempt(u64),
-    Rust(&'static [u8]),
+fn worker() {
+    let (pid, image) = registry::take_image();
+    let raw = execute(pid, image);
+    registry::exit(pid, raw)
 }
 
-fn worker(program_kind: Program) {
-    let (mut space, mut context) = match program_kind {
-        Program::Preempt(_) => {
-            let mut space = AddressSpace::new().unwrap();
-            space.install_fixture(program()).unwrap();
-            (space, Context::new(USER_MMAP_BASE, USER_STACK_TOP))
-        }
-        Program::Disk => DISK.lock().take().expect("prepared disk image"),
-        Program::Rust(elf) => AddressSpace::from_elf(elf).unwrap(),
-    };
-    let pid = TABLE.lock().as_mut().unwrap().spawn(1, || Ok(())).unwrap();
+/// Runs on the owning scheduler thread. Returns with IF clear so a worker
+/// can publish exit and switch stacks without a preemption window.
+fn execute(pid: i64, image: Image) -> i32 {
+    let Image {
+        mut space,
+        mut context,
+        mode,
+    } = image;
     context.frame.rflags = 0x202;
     let kernel = cpu::read_cr3();
+    #[cfg(feature = "selftest")]
     let mut ticks = 0;
     let mut remaining = 5 * interrupts::TICK_HZ;
-    let was = cpu::irq_save();
+    cpu::irq_save();
     let status = loop {
-        // SAFETY: trusted test program, IF disabled until IRET/SYSRET. All traps
+        // SAFETY: trusted program, IF disabled until IRET/SYSRET. All traps
         // return on this thread's kernel stack before any scheduler call.
         unsafe {
-            space.run_fixture(&mut context);
+            space.run_user(&mut context);
         }
         assert_eq!(cpu::read_cr3(), kernel);
         assert!(!cpu::interrupts_enabled());
         match context.frame.vector {
             32..=63 => {
-                let Program::Preempt(bit) = program_kind else {
-                    interrupts::irq_dispatch(&mut context.frame);
-                    if context.frame.vector == 32 {
-                        remaining -= 1;
-                        if remaining == 0 {
-                            break status::killed();
-                        }
-                    }
+                #[cfg(feature = "selftest")]
+                if let Mode::Preempt(bit) = mode {
+                    fixtures::preempt(bit, &mut ticks, pid, &mut context, &mut space);
                     continue;
-                };
-                // Only count timer interrupts after GETPID has returned
-                // via SYSRET and the program has saved its result.
-                let timer = context.frame.vector == 32 && context.frame.r12 == pid as u64;
-                assert_eq!((context.frame.cs, context.ss), (0x23, 0x1b));
-                if timer {
-                    ticks += 1;
-                    assert!(ticks < 100, "no user preemption");
-                    TIMER_MASK.fetch_or(bit, SeqCst);
                 }
-                let before = TIMER_MASK.load(SeqCst);
                 interrupts::irq_dispatch(&mut context.frame);
-                if timer && before != 3 && TIMER_MASK.load(SeqCst) == 3 {
-                    SWITCHED.store(1, SeqCst);
-                }
-                if SWITCHED.load(SeqCst) == 1 && ticks != 0 {
-                    space.write_record(USER_STACK_TOP - 16, &[1]).unwrap();
+                if context.frame.vector == 32 {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break status::killed();
+                    }
                 }
             }
             14 => {
@@ -237,15 +145,25 @@ fn worker(program_kind: Program) {
                         0
                     }
                     SYS_EXIT => break status::exited(f.rdi as i32),
+                    SYS_WAIT => registry::wait(pid, f.rdi as i64, |raw| {
+                        if f.rsi != 0 {
+                            space
+                                .write_record(f.rsi, &raw.to_le_bytes())
+                                .map_err(|_| EFAULT)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_or_else(neg),
                     SYS_WRITE => write(
                         &mut space,
                         f.rdi as i32,
                         f.rsi,
                         f.rdx,
-                        matches!(program_kind, Program::Disk),
+                        matches!(mode, Mode::Disk),
                     ),
                     _ => {
-                        UNKNOWN.fetch_add(1, SeqCst);
+                        #[cfg(feature = "selftest")]
+                        fixtures::unknown();
                         neg(ENOSYS)
                     }
                 };
@@ -261,95 +179,52 @@ fn worker(program_kind: Program) {
             ),
         }
     };
-    cpu::irq_restore(was);
 
+    // Back on the kernel root. Destroy mappings before publishing the
+    // zombie. Only a different thread can reclaim the detached stack.
     drop(space);
-    TABLE.lock().as_mut().unwrap().exit(pid, status).unwrap();
+    if let Some(vector) = status::fault_vector(status) {
+        crate::report!("proc.fault", "pid={},vector={}", pid, vector);
+    }
+    status
 }
 
-pub fn selftest() -> Result<()> {
-    let mut invalid = Context::new(u64::MAX, USER_STACK_TOP);
-    invalid.frame.vector = SYSCALL_TRAP;
-    assert!(!invalid.prepare_sysret());
-    invalid.frame.rip = USER_MMAP_BASE;
-    invalid.rsp = 0;
-    assert!(!invalid.prepare_sysret());
-    let baseline = thread::stats();
-    *TABLE.lock() = Some(ProcessTable::new(()).map_err(|_| Error::exhausted("user table"))?);
-    // SAFETY: only the fixed programs can enter user mode in this test.
-    let gate = unsafe { SyscallGate::install() };
-    let a = thread::spawn(|| worker(Program::Preempt(1)))?;
-    let b = thread::spawn(|| worker(Program::Preempt(2)))?;
-    thread::join(a)?;
-    thread::join(b)?;
-    // A faulting user ELF must not prevent the next program from running.
-    thread::join(thread::spawn(|| worker(Program::Rust(FAULT)))?)?;
-    assert_eq!(RUST_OUTPUTS.load(SeqCst), 0);
-    thread::join(thread::spawn(|| worker(Program::Rust(HELLO)))?)?;
-    drop(gate);
-    let mut table = TABLE.lock().take().unwrap();
-    for (pid, expected) in [
-        (2, status::exited(2)),
-        (3, status::exited(3)),
-        (4, status::faulted(6)),
-        (5, status::exited(0)),
-    ] {
-        assert_eq!(
-            table.try_wait(1, pid, |_, raw| {
-                assert_eq!(raw, expected);
-                Ok(())
-            }),
-            Ok(Some(pid))
-        );
-    }
-    let after = thread::stats();
-    assert_eq!(after.live, baseline.live);
-    assert_eq!(after.stack_bytes_live, baseline.stack_bytes_live);
-    assert_eq!(SWITCHED.load(SeqCst), 1);
-    assert_eq!(UNKNOWN.load(SeqCst), 6);
-    assert_eq!(OUTPUTS.load(SeqCst), 2);
-    crate::report!("user.stdout", "{}", OUTPUTS.load(SeqCst));
-    crate::report!("syscall.unknown", "{}", UNKNOWN.load(SeqCst));
-    assert_eq!(RUST_OUTPUTS.load(SeqCst), 1);
-    crate::report!("user.rust", "ok");
-    crate::report!("user.preempt", "ok");
-    crate::report!("user.syscall", "ok");
-    Ok(())
+fn reap(pid: i64) -> Result<i32> {
+    let mut raw = 0;
+    registry::wait(1, pid, |status| {
+        raw = status;
+        Ok(())
+    })
+    .map_err(|_| Error::missing("user child"))?;
+    Ok(raw)
 }
 
 /// # Safety
-/// Only run a trusted, explicitly selected QEMU test program. The early
-/// syscall gate and scheduler are single-CPU boot fixtures, not a sandbox.
-pub(crate) unsafe fn run_disk(bytes: &[u8]) -> Result<i32> {
-    let image = AddressSpace::from_elf(bytes).map_err(|e| {
+/// Only run trusted boot programs on the single CPU. This is not a sandbox.
+pub(crate) unsafe fn run_disk(bytes: &[u8], init: bool) -> Result<i32> {
+    let image = Image::load(bytes, Mode::Disk).map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("disk ELF mapping")
         } else {
             Error::invalid("unsupported disk ELF")
         }
     })?;
-    let table = ProcessTable::new(()).map_err(|_| Error::exhausted("disk process table"))?;
-    let before = thread::stats();
-    *TABLE.lock() = Some(table);
-    *DISK.lock() = Some(image);
+    registry::ensure_supervisor().map_err(|_| Error::exhausted("disk process table"))?;
     let gate = SyscallGate::install();
-    let result = thread::spawn(|| worker(Program::Disk)).and_then(thread::join);
+    let result = if init {
+        // PID 1 already owns the boot thread. Never turn it into a zombie
+        // or try to reclaim its static kernel stack.
+        let was = cpu::irq_save();
+        let raw = execute(1, image);
+        cpu::irq_restore(was);
+        crate::report!("user.init.status", "{}", raw);
+        Ok(raw)
+    } else {
+        registry::spawn(1, image)
+            .map_err(|_| Error::exhausted("disk worker"))
+            .and_then(reap)
+    };
+    registry::assert_idle();
     drop(gate);
-    let mut table = TABLE.lock().take().unwrap();
-    let pending = DISK.lock().take();
-    result?;
-    if pending.is_some()
-        || thread::stats().live != before.live
-        || thread::stats().stack_bytes_live != before.stack_bytes_live
-    {
-        return Err(Error::corrupt("disk worker did not release its stack"));
-    }
-    let mut status = None;
-    table
-        .try_wait(1, -1, |_, raw| {
-            status = Some(raw);
-            Ok(())
-        })
-        .map_err(|_| Error::missing("disk child"))?;
-    status.ok_or(Error::missing("disk exit status"))
+    result
 }

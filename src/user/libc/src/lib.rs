@@ -24,6 +24,14 @@ pub fn yield_now() -> Result<(), Errno> {
     unsafe { call(syscall::SYS_YIELD, 0, 0, 0) }.map(|_| ())
 }
 
+/// Block for a particular child or -1 for any child. A null status pointer
+/// discards the encoded exit status.
+pub fn wait(pid: i64, status: Option<&mut i32>) -> Result<i64, Errno> {
+    let ptr = status.map_or(0, |slot| slot as *mut i32 as u64);
+    // SAFETY: the optional exclusive borrow is valid until the call returns.
+    unsafe { call(syscall::SYS_WAIT, pid as u64, ptr, 0) }.map(|child| child as i64)
+}
+
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, Errno> {
     // SAFETY: the kernel reads at most this slice during the call.
     unsafe {

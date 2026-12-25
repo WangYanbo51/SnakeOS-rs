@@ -115,6 +115,7 @@ pub fn post_action() -> u32 {
     match core::str::from_utf8(&buf[..n]).map(str::trim) {
         Ok("poweroff") => boot_abi::POST_ACTION_POWEROFF,
         Ok("reboot") => boot_abi::POST_ACTION_REBOOT,
+        Ok("init") => boot_abi::POST_ACTION_USER_INIT,
         Ok("elf") => boot_abi::POST_ACTION_USER_ELF,
         _ => boot_abi::POST_ACTION_NONE,
     }
@@ -152,6 +153,7 @@ pub fn name_post_action(action: u32) -> &'static str {
     match action {
         boot_abi::POST_ACTION_POWEROFF => "poweroff",
         boot_abi::POST_ACTION_REBOOT => "reboot",
+        boot_abi::POST_ACTION_USER_INIT => "init",
         boot_abi::POST_ACTION_USER_ELF => "elf",
         _ => "none",
     }

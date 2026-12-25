@@ -121,7 +121,6 @@ impl WaitQueue {
 
     /// Pop and wake every waiter in FIFO order. Allocation-free and safe in
     /// IRQ context.
-    #[cfg(feature = "selftest")]
     pub fn wake_all(&mut self) {
         while self.wake_front() {}
     }

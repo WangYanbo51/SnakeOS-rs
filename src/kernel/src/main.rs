@@ -15,7 +15,7 @@
 //! - interrupt handlers never draw, print normal logs or allocate,
 //! - no static multi-megabyte buffers: memory comes from the UEFI map.
 //!
-//! Production boot only *initialises* every subsystem. The self-tests are a
+//! Production boot can run an explicitly selected disk ELF. Self-tests are a
 //! development tool: they are compiled only with `--features selftest` (used
 //! by `scripts/check.ps1`) and must never run in a normal boot. The demo is
 //! not kernel code either: `snake-demo` is a separate crate that only sees

@@ -51,7 +51,6 @@ static IST1_STACK: IrqLock<IstStack> = IrqLock::new(IstStack([0; 8192]));
 
 /// Caller keeps interrupts off and the owning kernel stack live until
 /// the user trap has returned. #PF and #DF continue to use IST1.
-#[cfg(feature = "selftest")]
 pub(super) unsafe fn set_rsp0(top: u64) {
     let mut tss = TSS.lock();
     ptr::write_unaligned(tss.as_mut_ptr().add(4).cast::<u64>(), top);

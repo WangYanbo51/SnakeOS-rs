@@ -54,7 +54,6 @@ impl AddressSpace {
 
     // Only called on a fresh segment while its address space is inactive.
     // Frames start zeroed, including the file tail and demand-zero BSS.
-    #[cfg(feature = "selftest")]
     fn populate(&mut self, start: u64, data: &[u8]) -> Result<(), Errno> {
         for (index, part) in data.chunks(PAGE_SIZE as usize).enumerate() {
             let frame = self.resolve(start + index as u64 * PAGE_SIZE, Access::Read)?;
@@ -72,7 +71,6 @@ impl AddressSpace {
     }
 
     /// Prepare an entirely new root. Any failure drops the partial image.
-    #[cfg(feature = "selftest")]
     pub(crate) fn from_elf(data: &[u8]) -> Result<(Self, crate::arch::cpu::user::Context), Errno> {
         use snake_user_abi::{
             layout::{
@@ -111,9 +109,8 @@ impl AddressSpace {
         ))
     }
 
-    #[cfg(feature = "selftest")]
-    pub(crate) unsafe fn run_fixture(&mut self, context: &mut crate::arch::cpu::user::Context) {
-        self.root.as_mut().unwrap().run_fixture(context);
+    pub(crate) unsafe fn run_user(&mut self, context: &mut crate::arch::cpu::user::Context) {
+        self.root.as_mut().unwrap().run_user(context);
     }
 
     /// Replace private mappings, or remove them for None. All fallible
