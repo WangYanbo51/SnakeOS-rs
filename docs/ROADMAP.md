@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　8.8 已实现 `fork` 和按需分页。下一步推进 8.9 `kill`、孤儿进程与 PID 1 退出策略。
+**当前**　8.9 已完成。下一步推进 8.10 进程生命周期压力测试，检查连续创建、替换映像与退出后的资源回收。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -45,7 +45,7 @@
   - [x] 8.7d–e `user.exec_rollback` 验证新栈分配失败时旧映像和 FD 不变。NVMe 与 SATA 用 `DISK → EXEC → DISK` 验证入口、数据段、BSS、PID、参数和 CLOEXEC。错误语义见 [ABI](abi/syscalls.md#14-sys_exec--exec)。
 - [x] 8.8 `brk`、匿名 `mmap`、`munmap` 和 `fork`。非固定映射选首个空洞，固定映射可跨区替换。独立页表、私有页 COW 和共享匿名页均通过验证。
   - [x] `vmem.cow`、`proc.fork_rollback` 验证跨代共享、分配失败和回收。`user.fork` 通过只读测试 FD 验证 `read` 写入未触碰页、COW 页及只读页拒写。磁盘程序验证 `fork → exec → wait`。
-- [ ] 8.9 kill、孤儿与 PID 1。验证等待中断、孤儿重挂和 init 退出停机策略。
+- [x] 8.9 `kill`、孤儿与 PID 1。`user.kill_wait` 验证中断 `wait` 和 `sleep_ms`，`user.wait` 验证自杀、抢占终止和僵尸状态。PID 1 回收孤儿，退出后由监督线程终止并回收剩余进程，再关机。
 - [ ] 8.10 压测。循环 fork/exec/exit/wait，进程槽、物理页、TCB、FD 与内核栈回到基线。验证父进程回收崩溃子进程。
 
 ## 阶段 9：用户态 I/O 与 Shell

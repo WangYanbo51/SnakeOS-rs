@@ -9,7 +9,8 @@ use snake_user_abi::{
     errno::{EFAULT, ENOMEM, ENOSYS},
     syscall::{
         SYS_BRK, SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETPID,
-        SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_READ, SYS_WAIT, SYS_WRITE, SYS_YIELD,
+        SYS_KILL, SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_READ, SYS_SLEEP_MS, SYS_WAIT, SYS_WRITE,
+        SYS_YIELD,
     },
     Errno,
 };
@@ -17,6 +18,7 @@ use snake_user_abi::{
 pub(super) enum Outcome {
     Return(Result<i64, Errno>),
     Replaced,
+    Killed,
     Exit(i32),
     Fault(u8),
 }
@@ -33,6 +35,8 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
     let f = &image.context.frame;
     let space = &mut image.space;
     match f.rax {
+        SYS_KILL => Outcome::Return(process::kill(f.rdi as i64)),
+        SYS_SLEEP_MS => Outcome::Return(process::sleep_ms(pid, f.rdi as i64)),
         SYS_FORK => Outcome::Return(super::fork(pid, image, files)),
         SYS_BRK => Outcome::Return(space.brk(f.rdi)),
         SYS_MMAP => Outcome::Return(space.mmap(f.rdi, f.rsi, f.rdx as u32, f.r10 as u32)),
@@ -43,13 +47,17 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Outcome::Return(Ok(0))
         }
         SYS_EXIT => Outcome::Exit(f.rdi as i32),
-        SYS_WAIT => user_copy(process::wait(pid, f.rdi as i64, |raw| {
+        SYS_WAIT => match process::wait(pid, f.rdi as i64, |raw| {
             if f.rsi != 0 {
                 debug_assert!(crate::task::sync::blocking_allowed());
                 space.write_record(f.rsi, &raw.to_le_bytes())?;
             }
             Ok(())
-        })),
+        }) {
+            Ok(Some(child)) => Outcome::Return(Ok(child)),
+            Ok(None) => Outcome::Killed,
+            Err(e) => user_copy(Err(e)),
+        },
         SYS_CLOSE => Outcome::Return(files.close(f.rdi as i32)),
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),

@@ -29,7 +29,7 @@ python tools/mkuser.py --build
 
 - [DISK.ELF](src/user/smoke/src/disk.rs) 验证 `exec` 失败回滚后调用 `fork`。子进程执行 [EXEC.ELF](src/user/smoke/src/exec_child.rs) 再切回原程序，父进程回收子进程并输出 `fork exec wait ok`。脚本仅为 `build/user/DISK.ELF` 配套第二个程序，盘内路径为 `/BIN/INIT.ELF`。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
-- [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `getpid` 和无子进程时的 `wait`，输出 `SnakeOS init: PID 1 ready` 后退出并关机。尚未启动 Shell。
+- [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready`。退出后内核回收剩余子进程并关机。尚未启动 Shell。
 
 磁盘启动时，`argv[0]` 是镜像内路径，子进程为 `/BIN/HELLO.ELF`，PID 1 为 `/BIN/INIT.ELF`。环境变量为空。
 

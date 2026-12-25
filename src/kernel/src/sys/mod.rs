@@ -67,6 +67,11 @@ fn execute(
 ) -> i32 {
     cpu::irq_save();
     let raw = loop {
+        // IF=0 from the last cancellation check through the user transition.
+        // This also covers a new child killed before its first dispatch.
+        if process::killed(pid) {
+            break status::killed();
+        }
         match image.resume() {
             Trap::Irq => irq(pid, &mut image),
             Trap::Fault(vector) => break status::faulted(vector),
@@ -78,6 +83,7 @@ fn execute(
                 let enabled = cpu::irq_save();
                 assert!(enabled, "syscall returned with interrupts masked");
                 match result {
+                    Outcome::Killed => break status::killed(),
                     Outcome::Return(value) => {
                         image.context.frame.rax = value.unwrap_or_else(neg) as u64
                     }
@@ -87,6 +93,12 @@ fn execute(
                 }
             }
         }
+    };
+    // A kill delivered inside a terminal syscall takes precedence too.
+    let raw = if process::killed(pid) {
+        status::killed()
+    } else {
+        raw
     };
     drop(files);
     drop(image);
@@ -120,6 +132,8 @@ pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i3
         }
     })?;
     if init {
+        #[cfg(feature = "selftest")]
+        fd::assert_idle();
         crate::report!("user.init.status", "{}", raw);
     }
     Ok(raw)

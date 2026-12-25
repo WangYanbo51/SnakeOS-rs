@@ -25,6 +25,10 @@ name = "rust-fork"
 path = "src/fork.rs"
 
 [[bin]]
+name = "rust-kill"
+path = "src/kill.rs"
+
+[[bin]]
 name = "rust-wait"
 path = "src/wait.rs"
 

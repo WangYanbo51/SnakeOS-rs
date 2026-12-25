@@ -10,6 +10,10 @@ use snake_user_abi::errno::ENOSYS;
 use snake_user_abi::layout::{USER_MMAP_BASE, USER_STACK_TOP};
 use snake_user_abi::syscall::{SYS_EXIT, SYS_GETPID, SYS_WAIT, SYS_WRITE, SYS_YIELD};
 
+const KILL: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/user/x86_64-unknown-none/release/rust-kill"
+));
 const FORK: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/user/x86_64-unknown-none/release/rust-fork"
@@ -99,7 +103,7 @@ snake_program_end:
     .section .text
 "#,
 length=const MESSAGE.len(),
-pending=const snake_user_abi::syscall::SYS_SLEEP_MS,
+pending=const snake_user_abi::syscall::SYS_POLL,
 getpid=const SYS_GETPID,write=const SYS_WRITE,exit=const SYS_EXIT,
 yield_nr=const SYS_YIELD,unknown=const snake_user_abi::syscall::SYSCALL_MAX+1,enosys=const neg(ENOSYS));
 
@@ -179,7 +183,8 @@ fn reap(pid: i64) -> Result<i32> {
         raw = status;
         Ok(())
     })
-    .map_err(|_| Error::missing("test child"))?;
+    .map_err(|_| Error::missing("test child"))?
+    .expect("supervisor cannot be killed");
     Ok(raw)
 }
 
@@ -281,6 +286,24 @@ pub(crate) fn selftest() -> Result<()> {
     process::assert_idle();
     fd::assert_idle();
     crate::report!("user.fork", "ok");
+    // No other process spawns in this test. The only fork takes the next PID.
+    let waiter = process::spawn(process::SUPERVISOR, elf(KILL), run_test).unwrap();
+    let sleeper = waiter + 1;
+    for _ in 0..64 {
+        if process::parked(waiter) && process::parked(sleeper) {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(process::parked(waiter) && process::parked(sleeper));
+    assert_eq!(process::kill(waiter), Ok(0));
+    assert_eq!(reap(waiter)?, status::killed());
+    assert!(process::parked(sleeper));
+    assert_eq!(process::kill(sleeper), Ok(0));
+    assert_eq!(reap(sleeper)?, status::killed());
+    process::assert_idle();
+    fd::assert_idle();
+    crate::report!("user.kill_wait", "ok");
     let prior = process::blocked_waits();
     // Publish the family together, in FIFO order, so the parent can enter
     // WAIT before the fault. No test syscall or kernel-side status copy.

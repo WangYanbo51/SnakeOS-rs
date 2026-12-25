@@ -24,6 +24,17 @@ pub fn getpid() -> Result<u64, Errno> {
     unsafe { call(syscall::SYS_GETPID, 0, 0, 0) }
 }
 
+/// Request termination. A successful self-kill does not return.
+pub fn kill(pid: i64) -> Result<(), Errno> {
+    // SAFETY: signed scalar argument.
+    unsafe { call(syscall::SYS_KILL, pid as u64, 0, 0) }.map(|_| ())
+}
+
+pub fn sleep_ms(ms: i64) -> Result<(), Errno> {
+    // SAFETY: signed scalar argument.
+    unsafe { call(syscall::SYS_SLEEP_MS, ms as u64, 0, 0) }.map(|_| ())
+}
+
 pub fn yield_now() -> Result<(), Errno> {
     // SAFETY: no arguments or user buffers.
     unsafe { call(syscall::SYS_YIELD, 0, 0, 0) }.map(|_| ())

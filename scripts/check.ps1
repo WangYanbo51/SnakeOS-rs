@@ -403,6 +403,8 @@ try {
         Add-Check $checks "ACPI $action ran on APIC-only backend" ((Rep $rep "irq.backend") -eq "apic" -and (Rep $rep "boot.irq_mode") -eq "2")
 
         if ($am.Init) {
+            Add-Check $checks "PID 1 reaped an adopted process" ($text.Contains("[user] SnakeOS init: orphan reaped"))
+            Add-Check $checks "PID 1 shutdown drained remaining child" ((Rep $rep "proc.init_drained") -eq "1")
             Add-Check $checks "PID 1 binding retired and status consumed once" ((Rep $rep "proc.init_reaped") -eq "ok")
             Add-Check $checks "PID 1 exited normally before shutdown" ((Rep $rep "user.init.status") -eq "0" -and $null -eq (Rep $rep "kernel.ready"))
         }

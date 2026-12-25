@@ -174,7 +174,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 - **C-MEM-5**　每进程独立低半区页表，高半区共享内核映射并禁止用户访问。`UserRoot` 释放页表，`AddressSpace` 释放私有数据页。切离当前 CR3 后才能销毁。启动自测在进入 Ring 3 前同步高半区根项，切回内核页表后再分配或回收。
 - **C-PROC-1.1**　PID 为单调正数，不复用。进程持有地址空间、FD、内核栈、通用寄存器和 FPU 状态。创建失败不发布进程。定时抢占，睡眠按 tick 计且不提前返回。
-- **C-PROC-1.2**　`fork` 复制 FD 表并保留共享关系。`exec` 成功才替换映像和关闭 CLOEXEC 描述符。退出释放资源并唤醒等待者，`wait` 写回成功才回收槽位。启动线程使用内部监督者句柄 0，不占用户 PID。孤儿交给存活的 PID 1，否则交给监督者。init 在线程退出前进入终态，监督者在 join 后取一次状态并停机。`kill` 唤醒并终止目标。
+- **C-PROC-1.2**　`fork` 复制 FD 表，`exec` 成功才关闭 CLOEXEC。退出释放资源并唤醒等待者，`wait` 写回成功才回收槽位。孤儿优先交给 PID 1，否则交给内部监督者（句柄 0）。PID 1 正常退出或故障后禁止新建进程，监督者回收所有后代，取一次 init 状态再关机。
+- `kill` 标记终止请求，仅唤醒处于可中断等待的目标。单核上，检查请求、登记等待和阻塞在关中断下完成。线程自己退出内核调用并释放资源，返回用户态前检查终止请求。
 - **C-PROC-2**　用户异常只终止当前进程，记录 `proc.fault` 和 `faulted(vector)`。内核异常走独立故障路径。
 - **C-SYS-1.1–1.2**　编码来自 `snake-user-abi`。启动时安装 `SYSCALL/SYSRET` 入口。恢复内核栈、CR3 和浮点状态后开中断分发，允许阻塞。返回用户态前关中断并检查上下文。分发结果区分普通返回、退出和故障。已提交用户页物化失败触发 `faulted(14)`，普通资源不足保留 `ENOMEM`。
 - **C-SYS-1.3–1.4**　嵌套指针、长度和溢出逐项校验。用户复制复用 VMA 权限、物化与 COW 规则。首个传输单位失败返回 `EFAULT`，已有进度返回短传输量。避免错误消费队列或推进偏移。非阻塞操作遵守 `O_NONBLOCK` 与 `poll`。
@@ -227,7 +228,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
 | C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测、`proc.table`、`user.preempt`、`proc.rollback` | 部分强制 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`、`user.exec`、`user.fork`、`proc.fork_rollback`。kill 待接入 | 部分强制 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.fork`、`proc.fork_rollback`、`user.exec`、`user.wait`、`user.kill_wait`、`proc.init_drained`、`user.init.status` | 已强制 |
 | C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。`proc.fault` 记录 PID 和异常向量，`user.wait` 验证父进程收到 #UD 状态 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`、`user.wait` 和磁盘 ELF 共用常驻入口 | 部分强制 |

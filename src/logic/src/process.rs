@@ -116,6 +116,36 @@ impl<T> ProcessTable<T> {
         Ok(resources)
     }
 
+    /// A zombie accepts kill without changing the status owed to its parent.
+    pub fn kill_target(&mut self, pid: i64) -> Result<Option<&mut T>, Errno> {
+        match pid {
+            ..=0 => return Err(EINVAL),
+            1 => return Err(EPERM),
+            _ => {}
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.pid == pid)
+            .ok_or(ESRCH)?;
+        match &mut entry.state {
+            State::Live(resources) => Ok(Some(resources)),
+            State::Zombie(_) => Ok(None),
+            State::InitExited(_) => unreachable!(),
+        }
+    }
+
+    /// Visit every surviving user worker after init retires, including
+    /// descendants whose immediate parent has not yet exited.
+    pub fn survivors(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries
+            .iter_mut()
+            .filter_map(|entry| match &mut entry.state {
+                State::Live(resources) if entry.pid != 1 => Some(resources),
+                _ => None,
+            })
+    }
+
     /// Find the live process bound to a scheduler resource. Zombies have
     /// already relinquished their thread and must never match a reused TID.
     pub fn find_live_mut(&mut self, matches: impl Fn(&T) -> bool) -> Option<(i64, &mut T)> {
@@ -230,6 +260,52 @@ impl<T> ProcessTable<T> {
 mod tests {
     use super::*;
     use snake_user_abi::errno::EFAULT;
+
+    #[test]
+    fn kill_distinguishes_zombies_and_reaped_pids() {
+        let mut table = ProcessTable::supervised(0).unwrap();
+        for pid in [i64::MIN, -1, 0] {
+            assert_eq!(table.kill_target(pid), Err(EINVAL));
+        }
+        assert_eq!(table.kill_target(1), Err(EPERM));
+        assert_eq!(table.kill_target(i64::MAX), Err(ESRCH));
+        let pid = table.spawn(0, || Ok(10)).unwrap();
+        assert_eq!(table.kill_target(pid).unwrap().copied(), Some(10));
+        table.exit(pid, status::exited(42)).unwrap();
+        assert_eq!(table.kill_target(pid), Ok(None));
+        assert_eq!(
+            table.try_wait(0, pid, |_, raw| {
+                assert_eq!(raw, status::exited(42));
+                Ok(())
+            }),
+            Ok(Some(pid))
+        );
+        assert_eq!(table.kill_target(pid), Err(ESRCH));
+    }
+
+    #[test]
+    fn shutdown_includes_descendants_and_preserves_existing_zombies() {
+        let mut t = ProcessTable::supervised(0).unwrap();
+        t.start_init(|| Ok(1)).unwrap();
+        let p = t.spawn(1, || Ok(2)).unwrap();
+        let grandchild = t.spawn(p, || Ok(3)).unwrap();
+        let sibling = t.spawn(1, || Ok(4)).unwrap();
+        t.exit(sibling, status::exited(7)).unwrap();
+        t.finish_init(status::faulted(14)).unwrap();
+        assert_eq!(t.survivors().map(|v| *v).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(t.spawn(p, || panic!()), Err(EPERM));
+        t.exit(grandchild, status::killed()).unwrap();
+        t.exit(p, status::killed()).unwrap();
+        for (id, raw) in [
+            (grandchild, status::killed()),
+            (p, status::killed()),
+            (sibling, status::exited(7)),
+        ] {
+            assert_eq!(t.waitable(0, id), Ok(Some((id, raw))));
+            t.try_wait(0, id, |_, _| Ok(())).unwrap();
+        }
+        assert_eq!(t.waitable(0, -1), Err(ECHILD));
+    }
 
     #[test]
     fn init_is_terminal_before_join_and_status_is_consumed_once() {

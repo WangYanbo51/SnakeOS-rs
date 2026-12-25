@@ -232,9 +232,9 @@
 
 ### 16. `SYS_KILL` — kill
 
-- **What**：终止另一个进程（阶段 7 无信号机制，单参）。
+- **What**：请求终止指定进程，包括调用者自身。PID 1 受保护。
 - **Args**：`pid`（必须为正）。
-- **Returns**：0；目标以 `status::killed()` 状态退出；阻塞在可中断等待（`SYS_READ` 的 console/input/pipe、`SYS_WAIT`、`SYS_SLEEP_MS`、`SYS_POLL`）中的目标被立即唤醒并退出、不再返回用户态；处于不可中断内核路径的目标在下次返回用户态前终止；僵尸为空操作成功；`kill(getpid())` 允许并终止调用者。
+- **Returns**：成功返回 0。目标以 `status::killed()` 退出。内核立即唤醒可中断等待，其他内核操作完成后在返回用户态前终止。`kill(getpid())` 成功时不返回。僵尸保留原状态，重复请求成功。当前可中断等待包括 `SYS_WAIT` 和 `SYS_SLEEP_MS`，后续阻塞式 `read` 与 `poll` 也须遵守此约定。
 - **Errors**：`EINVAL`（`pid <= 0`）、`EPERM`（`pid == 1`，init 不可杀）、`ESRCH`（不存在或已回收）。
 - **Stability**：testing。
 
