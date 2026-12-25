@@ -11,31 +11,28 @@
 # Usage: scripts\make-iso.ps1
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot
-$env:RUSTUP_HOME = Join-Path $root ".tools\toolchain\rustup"
-$env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
-$cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
+& (Join-Path $PSScriptRoot "env.ps1")
+$cargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"
 
-$pyExe = $null
-$pyArgs = @()
-foreach ($cand in @("py", "python")) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) { $pyExe = $cmd.Source; if ($cand -eq "py") { $pyArgs = @("-3.15") }; break }
-}
-if (-not $pyExe) {
-    $fallback = "C:\Users\WYB51\AppData\Local\Python\pythoncore-3.15-64\python.exe"
-    if (Test-Path $fallback) { $pyExe = $fallback }
-}
-if (-not $pyExe) { Write-Error "Python 3 not found in PATH"; exit 1 }
+. (Join-Path $PSScriptRoot "common.ps1")
+$py = Find-Python
+if (-not $py) { Write-Error "Python 3 not found (set PYTHON or add it to PATH)"; exit 1 }
+$pyExe = $py.Exe
+$pyArgs = $py.Args
 
 Push-Location $root
 try {
-    & $cargo build --release -p snake-loader --target x86_64-unknown-uefi
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $cargo build --release -p snake-kernel --target x86_64-unknown-none
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Build-SnakeOS -Cargo $cargo
 
     $stage = Join-Path $root "build\esp"
-    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    $ErrorActionPreference = "Stop"
+    # mkiso packs the whole directory. Do not include unexpected files.
+    $expected = @((Join-Path $stage "EFI\BOOT\BOOTX64.EFI"), (Join-Path $stage "kernel.elf"))
+    if (Test-Path -LiteralPath $stage) {
+        foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File -Force) {
+            if ($file.FullName -notin $expected) { throw "Unexpected ISO input: $($file.FullName)" }
+        }
+    }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "EFI\BOOT") | Out-Null
     Copy-Item (Join-Path $root "build\target\x86_64-unknown-uefi\release\snake-loader.efi") `
         (Join-Path $stage "EFI\BOOT\BOOTX64.EFI")

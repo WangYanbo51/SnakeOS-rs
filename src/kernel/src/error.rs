@@ -27,6 +27,8 @@ pub enum Kind {
     /// A required object is absent: table, device, capability, mapping,
     /// allocator, calibration clock, thread id.
     Missing,
+    /// An intermediate path component is a regular file.
+    NotDirectory,
     /// Something exists but is malformed, inconsistent or failed a check.
     Corrupt,
     /// Valid input or hardware that this kernel/device does not support.

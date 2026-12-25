@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　阶段 8 已完成。下一步推进 9.1，将 VFS 接入 `OpenFile`。
+**当前**　9.1 已接通只读 FAT32 文件。下一步 9.2，挂载限额 ramfs 到 `/tmp`。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -50,7 +50,9 @@
 
 ## 阶段 9：用户态 I/O 与 Shell
 
-- 9.1–9.3：VFS 接入 OpenFile，FAT32 根、ramfs `/tmp`、devfs `/dev` 共用挂载表。实现 console、input、null，将标准 FD 接到真实控制台。
+- [x] 9.1 VFS 接入 OpenFile。支持 FAT32 只读 `open/read/lseek/close`，验证共享偏移、短读、EOF、CLOEXEC 和退出回收。
+- [ ] 9.2 在同一挂载表接入限额 ramfs `/tmp`。
+- [ ] 9.3 挂载 devfs `/dev`，实现 console、input、null，将标准 FD 接到真实控制台。
 - 9.4–9.7：实现文件调用、dup2、fcntl、管道和 poll。覆盖共享偏移、非阻塞、短传输、EOF、EPIPE 与就绪竞争。跨页读失败不得丢失管道数据或输入事件，短读按实际量推进共享偏移，`lseek` 溢出保留原偏移。
 - 9.8–9.10：完善 libc 和 shell。验收磁盘程序、管道、前台终止、进程回收，覆盖 ABI v1 的全部 27 项调用与错误路径。
 

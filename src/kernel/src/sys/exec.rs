@@ -1,38 +1,20 @@
 //! `SYS_EXEC` loads a disk ELF into a fresh address space before committing.
 //! Failure leaves the old image, context and FD table untouched.
-use super::{dispatch::Outcome, fd::FdTable};
+use super::{
+    dispatch::{fs_errno, read_user, Outcome},
+    fd::FdTable,
+};
 use crate::{
-    error::Kind,
     fs::runtime::{self, BoundedFile},
     mm::address_space::AddressSpace,
     task::user::Image,
 };
 use alloc::vec::Vec;
 use snake_user_abi::{
-    errno::{E2BIG, EFAULT, EINVAL, EIO, EISDIR, ENOENT, ENOEXEC, ENOMEM},
+    errno::{E2BIG, EINVAL, EISDIR, ENOEXEC, ENOMEM},
     layout::{MAX_ARGS, MAX_ARG_BYTES, MAX_PATH, MAX_USER_IMAGE},
     Errno,
 };
-
-// User pointer reads happen against the old, still committed address space.
-// Only demand-zero materialization OOM terminates the caller.
-fn read_user(space: &mut AddressSpace, addr: u64, dst: &mut [u8]) -> Result<(), Outcome> {
-    match space.copy_from_user(addr, dst) {
-        Ok(n) if n == dst.len() => Ok(()),
-        Ok(_) => Err(Outcome::Return(Err(EFAULT))),
-        Err(ENOMEM) => Err(Outcome::Fault(14)),
-        Err(_) => Err(Outcome::Return(Err(EFAULT))),
-    }
-}
-
-fn fs_errno(kind: Kind) -> Errno {
-    match kind {
-        Kind::Missing => ENOENT,
-        Kind::Exhausted => ENOMEM,
-        Kind::Invalid => EINVAL,
-        _ => EIO,
-    }
-}
 
 type ArgRanges = [(usize, usize); MAX_ARGS];
 

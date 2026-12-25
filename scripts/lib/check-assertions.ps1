@@ -37,6 +37,7 @@ function Add-ModeChecks {
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+            Add-Check $checks "VFS: read, seek and share offset across fork/exec" ($Text.Contains("[user] VFS shared offset ok"))
             Add-Check $checks "fork: parent reaped replacement image" ($Text.Contains("[user] fork exec wait ok"))
             Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `
                 ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec errors preserved") -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))

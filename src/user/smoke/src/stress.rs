@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use snake_user_libc::{
     dup2, errno, exec, exit, fcntl, fork, getpid,
     layout::{MAX_FDS, MAX_PROCS, USER_BASE},
-    status,
+    open, status,
     types::*,
     wait, write,
 };
@@ -73,6 +73,8 @@ extern "C" fn main(stack: *const u8) -> ! {
         unsafe { exec_stack::check(stack, &args[..argc as usize], USER_BASE) };
         assert_eq!(fcntl(3, F_GETFD, 0), Err(errno::EBADF));
         assert_eq!(fcntl(MAX_FDS as i32 - 1, F_GETFD, 0), Ok(0));
+        // Exit and #UD must both release the last reference to a real handle.
+        assert_eq!(open(PATH, O_RDONLY), Ok(3));
         if argc == 3 {
             // Deliberate #UD in Ring 3. The parent checks the vector.
             unsafe { core::arch::asm!("ud2", options(noreturn)) }
@@ -84,6 +86,7 @@ extern "C" fn main(stack: *const u8) -> ! {
         assert_eq!(dup2(1, fd), Ok(fd));
     }
     assert_eq!(fcntl(3, F_SETFD, O_CLOEXEC), Ok(0));
+    assert_eq!(open(PATH, O_RDONLY), Err(errno::EMFILE));
     BSS.store(1, SeqCst);
     fill_table();
     cycle(true);

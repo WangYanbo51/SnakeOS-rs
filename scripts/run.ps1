@@ -14,9 +14,8 @@ $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 #   -Timeout 0 (default) uses a generous auto ceiling and exits as soon as the
 #   kernel is ready; pass a positive number only to force a hard cap.
 $root = Split-Path -Parent $PSScriptRoot
-$env:RUSTUP_HOME = Join-Path $root ".tools\toolchain\rustup"
-$env:CARGO_HOME = Join-Path $root ".tools\toolchain\cargo"
-$cargo = Join-Path $root ".tools\toolchain\cargo\bin\cargo.exe"
+& (Join-Path $PSScriptRoot "env.ps1")
+$cargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"
 
 # The helper scripts only need the Python standard library; any Python 3 works.
 . (Join-Path $PSScriptRoot "common.ps1")
@@ -33,10 +32,7 @@ if ($AsInit -and (-not $UserElf -or $Gui -or $Keys)) {
 if ($UserElf) { $UserElf = (Resolve-Path -LiteralPath $UserElf -ErrorAction Stop).Path }
 Push-Location $root
 try {
-    & $cargo build --release -p snake-loader --target x86_64-unknown-uefi
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $cargo build --release -p snake-kernel --target x86_64-unknown-none
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Build-SnakeOS -Cargo $cargo
     $runArgs = @((Join-Path $root "scripts\run-qemu.py"), "--timeout", $Timeout)
     if ($UserElf) { $runArgs += @("--user-elf", $UserElf) }
     if ($AsInit) { $runArgs += "--as-init" }

@@ -184,7 +184,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
 - **C-IO-1.1–1.3**　根卷 FAT32，`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null。标准 FD 指向控制台。只读卷拒绝修改，ramfs 掉电清空。
-- `sys::fd` 将 FD 表与 ELF 映像分开。`O_CLOEXEC` 属于表项，偏移、访问模式和状态位属于共享的 OpenFile。全局预留 `MAX_PROCS × MAX_FDS` 个槽，最后一个引用释放时归还。文件锁仅保护元数据，用户复制和输出在锁外执行。
+- `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读取与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。
+- 9.1 用户态 FAT32 始终只读，`disk-write` 仅授权内核测试写入。只读文件以打开时的大小计算 `SEEK_END`，接入可写文件时需改用实时大小。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。
 
 ## 6. 契约状态汇总

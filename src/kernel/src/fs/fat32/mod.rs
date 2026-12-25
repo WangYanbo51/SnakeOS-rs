@@ -705,7 +705,10 @@ impl<D: BlockDevice> Fat32<D> {
                 .find_entry(cluster, comp)?
                 .ok_or(Error::missing("fat32: no such directory"))?;
             if ent.attr & ATTR_DIRECTORY == 0 {
-                return Err(Error::invalid("fat32: not a directory"));
+                return Err(Error::new(
+                    crate::error::Kind::NotDirectory,
+                    "fat32: not a directory",
+                ));
             }
             if ent.first_cluster < 2 || ent.first_cluster >= self.cluster_count + 2 {
                 return Err(Error::corrupt("fat32: directory cluster out of range"));

@@ -94,13 +94,17 @@ fn execute(
             }
         }
     };
+    // Last-close can block on the mount mutex. Check cancellation again
+    // after cleanup, before the worker publishes its exit status.
+    cpu::sti();
+    drop(files);
+    cpu::irq_save();
     // A kill delivered inside a terminal syscall takes precedence too.
     let raw = if process::killed(pid) {
         status::killed()
     } else {
         raw
     };
-    drop(files);
     drop(image);
     if let Some(vector) = status::fault_vector(raw) {
         crate::report!("proc.fault", "pid={},vector={}", pid, vector);

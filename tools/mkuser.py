@@ -63,6 +63,8 @@ USER_BINARIES = (
     ("snake-init", "init", "INIT.ELF"),
     ("snake-sh", "sh", "SH.ELF"),
     ("snake-game", "snake", "SNAKE.ELF"),
+
+    ("snake-smoke", "myapp", "MYAPP.ELF"),
 )
 
 

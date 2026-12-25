@@ -337,10 +337,9 @@ mod selftest_impl {
             "fat32 selftest: invalid 8.3 create name accepted",
         )?;
         let mut tmp = Vec::new();
-        expect_invalid(
-            fs.readdir("/HELLO.TXT", &mut tmp),
-            "fat32 selftest: readdir of file succeeded",
-        )?;
+        if !matches!(fs.readdir("/HELLO.TXT", &mut tmp), Err(e) if e.kind() == Kind::NotDirectory) {
+            return Err(Error::corrupt("fat32 selftest: expected NotDirectory"));
+        }
 
         // ---- Write / multi-cluster chain / truncate / unlink -------------
         let free_before = fs.free_clusters();

@@ -42,7 +42,7 @@ use crate::error::{Error, Kind, Result};
 use crate::fs::block_cache::BlockCache;
 use crate::fs::fat32::Fat32;
 use crate::fs::partition;
-use crate::fs::vfs::{DirEntry, FileStat, MountTable, OpenFlags};
+use crate::fs::vfs::{DirEntry, FileHandle, FileStat, MountTable, OpenFlags};
 use crate::task::sync::Mutex;
 
 /// Whether this build may write to the mounted volume.
@@ -346,6 +346,19 @@ fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
         return Err(Error::missing("fs: no FAT32 volume mounted"));
     };
     f(m)
+}
+
+/// Persistent handles for user descriptors. Only read-only opens are exposed.
+pub(crate) fn open_reader(path: &str) -> Result<FileHandle> {
+    with_mounted(|m| m.table.open(path, OpenFlags::READ_ONLY))
+}
+
+pub(crate) fn read_at(handle: FileHandle, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    with_mounted(|m| m.table.read(handle, offset, buf))
+}
+
+pub(crate) fn close_reader(handle: FileHandle) -> Result<()> {
+    with_mounted(|m| m.table.close(handle))
 }
 
 /// Read a whole file into `buf`; returns the number of bytes read (clamped

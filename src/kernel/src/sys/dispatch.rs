@@ -2,15 +2,17 @@
 //! Only faults while materializing an already valid user mapping are fatal.
 use super::{exec, fd::FdTable, Output};
 use crate::{
+    error::Kind,
     mm::address_space::AddressSpace,
     task::{process, thread, user::Image},
 };
 use snake_user_abi::{
-    errno::{EFAULT, ENOMEM, ENOSYS},
+    errno::{EFAULT, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTDIR},
+    layout::MAX_PATH,
     syscall::{
         SYS_BRK, SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETPID,
-        SYS_KILL, SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_READ, SYS_SLEEP_MS, SYS_WAIT, SYS_WRITE,
-        SYS_YIELD,
+        SYS_KILL, SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_SLEEP_MS, SYS_WAIT,
+        SYS_WRITE, SYS_YIELD,
     },
     Errno,
 };
@@ -28,6 +30,49 @@ fn user_copy(result: Result<i64, Errno>) -> Outcome {
         Err(ENOMEM) => Outcome::Fault(14),
         other => Outcome::Return(other),
     }
+}
+
+// Paths and argv pointers require an exact copy, even across page boundaries.
+// Only demand-zero materialization OOM terminates the caller.
+pub(super) fn read_user(
+    space: &mut AddressSpace,
+    addr: u64,
+    dst: &mut [u8],
+) -> Result<(), Outcome> {
+    match space.copy_from_user(addr, dst) {
+        Ok(n) if n == dst.len() => Ok(()),
+        Ok(_) => Err(Outcome::Return(Err(EFAULT))),
+        Err(ENOMEM) => Err(Outcome::Fault(14)),
+        Err(_) => Err(Outcome::Return(Err(EFAULT))),
+    }
+}
+
+pub(super) fn fs_errno(kind: Kind) -> Errno {
+    match kind {
+        Kind::Missing => ENOENT,
+        Kind::NotDirectory => ENOTDIR,
+        Kind::Exhausted => ENOMEM,
+        Kind::Invalid => EINVAL,
+        _ => EIO,
+    }
+}
+
+fn open(files: &mut FdTable, space: &mut AddressSpace, addr: u64, len: u64, flags: u32) -> Outcome {
+    if len > MAX_PATH as u64 {
+        return Outcome::Return(Err(ENAMETOOLONG));
+    }
+    if len == 0 {
+        return Outcome::Return(Err(EINVAL));
+    }
+    let mut buf = [0; MAX_PATH];
+    let path = &mut buf[..len as usize];
+    if let Err(outcome) = read_user(space, addr, path) {
+        return outcome;
+    }
+    let Ok(path) = core::str::from_utf8(path) else {
+        return Outcome::Return(Err(EINVAL));
+    };
+    Outcome::Return(files.open(path, flags).map(i64::from))
 }
 
 pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
@@ -62,6 +107,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Ok(None) => Outcome::Killed,
             Err(e) => user_copy(Err(e)),
         },
+        SYS_OPEN => open(files, space, f.rdi, f.rsi, f.rdx as u32),
         SYS_CLOSE => Outcome::Return(files.close(f.rdi as i32)),
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),

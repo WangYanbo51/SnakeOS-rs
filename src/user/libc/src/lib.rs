@@ -84,6 +84,20 @@ pub unsafe fn read_raw(fd: i32, addr: u64, len: u64) -> Result<usize, Errno> {
     unsafe { call(syscall::SYS_READ, fd as u64, addr, len) }.map(|n| n as usize)
 }
 
+/// Open a regular file. The current FAT32 user mount is read-only.
+pub fn open(path: &[u8], flags: u32) -> Result<i32, Errno> {
+    // SAFETY: the path slice stays alive throughout the syscall.
+    unsafe {
+        call(
+            syscall::SYS_OPEN,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            flags as u64,
+        )
+    }
+    .map(|fd| fd as i32)
+}
+
 pub fn close(fd: i32) -> Result<(), Errno> {
     // SAFETY: scalar arguments only.
     unsafe { call(syscall::SYS_CLOSE, fd as u64, 0, 0) }.map(|_| ())

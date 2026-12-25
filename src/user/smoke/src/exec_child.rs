@@ -28,6 +28,10 @@ extern "C" fn main(stack: *const u8) -> ! {
     assert_eq!(close(3), Err(errno::EBADF));
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     assert_eq!(lseek(4, 0, SEEK_CUR), Err(errno::ESPIPE));
+    assert_eq!(close(5), Err(errno::EBADF));
+    let mut buf = [0; 2];
+    assert_eq!(snake_user_libc::read(6, &mut buf), Ok(2));
+    assert_eq!(&buf, b"LF");
     let msg = b"exec CLOEXEC ok\n";
     assert_eq!(write(4, msg), Ok(msg.len()));
     assert_eq!(dup2(4, 1), Ok(1));

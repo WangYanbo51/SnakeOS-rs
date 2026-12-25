@@ -4,9 +4,9 @@
 #![no_main]
 
 use snake_user_libc::{
-    dup2, errno, exec, exec_raw, exit, fcntl, fork, getpid,
+    close, dup2, errno, exec, exec_raw, exit, fcntl, fork, getpid,
     layout::{MAX_ARGS, MAX_ARG_BYTES, MAX_PATH, USER_BASE},
-    status,
+    lseek, open, read, read_raw, status,
     types::*,
     wait, write, yield_now,
 };
@@ -20,6 +20,35 @@ static DATA: AtomicU64 = AtomicU64::new(1234);
 
 fn say(fd: i32, bytes: &[u8]) {
     assert_eq!(write(fd, bytes), Ok(bytes.len()));
+}
+
+fn check_file() {
+    let path = b"/BIN/HELLO.ELF";
+    assert_eq!(open(b"/BIN", u32::MAX), Err(errno::EISDIR));
+    assert_eq!(open(b"/BIN/HELLO.ELF/x", 0), Err(errno::ENOTDIR));
+    assert_eq!(open(b"/BIN/MISSING", 0), Err(errno::ENOENT));
+    assert_eq!(open(b"relative", 0), Err(errno::EINVAL));
+    assert_eq!(open(&[b'x'; MAX_PATH + 1], 0), Err(errno::ENAMETOOLONG));
+    assert_eq!(open(path, O_APPEND), Err(errno::EINVAL));
+    assert_eq!(open(path, O_WRONLY), Err(errno::EROFS));
+    assert_eq!(open(path, O_TRUNC | O_RDWR), Err(errno::EROFS));
+    assert_eq!(open(path, O_CLOEXEC | O_NONBLOCK), Ok(5));
+    assert_eq!(fcntl(5, F_GETFD, 0), Ok(O_CLOEXEC));
+    assert_eq!(fcntl(5, F_GETFL, 0), Ok(O_NONBLOCK));
+    assert_eq!(write(5, b"x"), Err(errno::EBADF));
+    assert_eq!(dup2(5, 6), Ok(6));
+    let mut buf = [0; 2];
+    // SAFETY: null is intentionally unmapped. Failed copyout must not consume data.
+    assert_eq!(unsafe { read_raw(5, 0, 1) }, Err(errno::EFAULT));
+    assert_eq!(read(6, &mut buf), Ok(2));
+    assert_eq!(&buf, b"\x7fE");
+    assert_eq!(lseek(5, 0, SEEK_CUR), Ok(2));
+    assert_eq!(open(b"/BIN/../BIN//HELLO.ELF", 0), Ok(7));
+    assert_eq!(lseek(7, 0, SEEK_CUR), Ok(0));
+    assert!(lseek(7, -1, SEEK_END).unwrap() > 0);
+    assert_eq!(read(7, &mut buf), Ok(1));
+    assert_eq!(read(7, &mut buf), Ok(0));
+    close(7).unwrap();
 }
 
 fn initial_stage() -> ! {
@@ -73,6 +102,7 @@ fn initial_stage() -> ! {
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     say(1, b"exec errors preserved\n");
 
+    check_file();
     let child = fork().unwrap();
     if child != 0 {
         let mut raw = -1;
@@ -82,6 +112,10 @@ fn initial_stage() -> ! {
         assert_eq!(fcntl(3, F_GETFD, 0), Ok(O_CLOEXEC));
         assert_eq!(BSS.load(SeqCst), 0);
         assert_eq!(DATA.load(SeqCst), 1234);
+        assert_eq!(lseek(5, 0, SEEK_CUR), Ok(4));
+        close(6).unwrap();
+        close(5).unwrap();
+        say(1, b"VFS shared offset ok\n");
         say(1, b"fork exec wait ok\n");
         exit(0)
     }
