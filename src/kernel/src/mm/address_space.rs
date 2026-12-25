@@ -52,20 +52,24 @@ impl AddressSpace {
         self.populate(USER_MMAP_BASE, code)
     }
 
-    // Only called on a fresh segment while its address space is inactive.
-    // Frames start zeroed, including the file tail and demand-zero BSS.
-    fn populate(&mut self, start: u64, data: &[u8]) -> Result<(), Errno> {
-        for (index, part) in data.chunks(PAGE_SIZE as usize).enumerate() {
-            let frame = self.resolve(start + index as u64 * PAGE_SIZE, Access::Read)?;
-            // SAFETY: owned frame, bounded to one page, disjoint from the
-            // embedded image in kernel rodata. User permissions never change.
+    // Copy exact file fragments into zeroed frames. Two disjoint segments
+    // may share a page; never clear the other segment's bytes.
+    fn populate(&mut self, mut addr: u64, mut data: &[u8]) -> Result<(), Errno> {
+        while !data.is_empty() {
+            let frame = self.resolve(addr, Access::Read)?;
+            let offset = addr % PAGE_SIZE;
+            let count = data.len().min((PAGE_SIZE - offset) as usize);
+            // SAFETY: owned inactive frame and disjoint input. Both ranges
+            // are bounded by this page fragment and the remaining file.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    part.as_ptr(),
-                    crate::arch::paging::phys_to_virt(frame) as *mut u8,
-                    part.len(),
+                    data.as_ptr(),
+                    crate::arch::paging::phys_to_virt(frame + offset) as *mut u8,
+                    count,
                 );
             }
+            data = &data[count..];
+            addr += count as u64;
         }
         Ok(())
     }
@@ -80,8 +84,20 @@ impl AddressSpace {
         };
         let image = snake_logic::elf::user::parse(data)?;
         let mut space = Self::new()?;
+        for run in image
+            .pages
+            .chunk_by(|a, b| a.prot == b.prot && a.start + PAGE_SIZE == b.start)
+        {
+            space.areas =
+                space
+                    .areas
+                    .image(run[0].start, run.len() as u64 * PAGE_SIZE, run[0].prot)?;
+        }
+        // Materialize all PT_LOAD pages (including whole BSS pages) now.
+        for page in image.pages {
+            space.resolve(page.start, Access::Read)?;
+        }
         for load in image.loads {
-            space.areas = space.areas.image(load.start, load.memsz, load.prot)?;
             space.populate(load.start, load.data)?;
         }
         // argc=0, argv terminator, envp terminator, then auxv.

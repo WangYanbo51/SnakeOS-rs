@@ -1,4 +1,4 @@
-//! Single-owner process registry. PID 1 is permanent until shutdown.
+//! Single-owner process registry. The boot supervisor is not a user process.
 //! A zombie retains its slot but no longer owns execution resources.
 use alloc::vec::Vec;
 use snake_user_abi::{
@@ -10,6 +10,7 @@ use snake_user_abi::{
 enum State<T> {
     Live(T),
     Zombie(i32),
+    InitExited(Option<i32>),
 }
 
 struct Entry<T> {
@@ -21,21 +22,79 @@ struct Entry<T> {
 pub struct ProcessTable<T> {
     entries: Vec<Entry<T>>,
     last_pid: i64,
+    supervisor: Option<T>,
 }
 
 impl<T> ProcessTable<T> {
     pub fn new(init: T) -> Result<Self, Errno> {
+        let mut table = Self::empty()?;
+        table.start_init(|| Ok(init))?;
+        Ok(table)
+    }
+
+    fn empty() -> Result<Self, Errno> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(MAX_PROCS).map_err(|_| ENOMEM)?;
-        entries.push(Entry {
+        Ok(Self {
+            entries,
+            last_pid: 1,
+            supervisor: None,
+        })
+    }
+
+    /// Zero is an internal parent handle, never a PID or a wait target.
+    pub fn supervised(owner: T) -> Result<Self, Errno> {
+        let mut table = Self::empty()?;
+        table.supervisor = Some(owner);
+        Ok(table)
+    }
+
+    pub fn start_init(&mut self, prepare: impl FnOnce() -> Result<T, Errno>) -> Result<(), Errno> {
+        if !self.entries.is_empty() {
+            return Err(EPERM);
+        }
+        let init = prepare()?;
+        self.entries.push(Entry {
             pid: 1,
             parent: 0,
             state: State::Live(init),
         });
-        Ok(Self {
-            entries,
-            last_pid: 1,
-        })
+        Ok(())
+    }
+
+    /// Terminal even after the boot joiner consumes the status.
+    pub fn finish_init(&mut self, raw: i32) -> Result<T, Errno> {
+        if matches!(status::decode(raw), status::ExitStatus::Other(_)) {
+            return Err(EINVAL);
+        }
+        let index = self.live_index(1)?;
+        let State::Live(owner) =
+            core::mem::replace(&mut self.entries[index].state, State::InitExited(Some(raw)))
+        else {
+            unreachable!()
+        };
+        for e in &mut self.entries {
+            if e.parent == 1 {
+                e.parent = 0;
+            }
+        }
+        Ok(owner)
+    }
+
+    pub fn take_init_status(&mut self) -> Option<i32> {
+        self.entries
+            .iter_mut()
+            .find_map(|entry| match &mut entry.state {
+                State::InitExited(raw) => raw.take(),
+                _ => None,
+            })
+    }
+
+    fn check_parent(&self, pid: i64) -> Result<(), Errno> {
+        if pid == 0 && self.supervisor.is_some() {
+            return Ok(());
+        }
+        self.live_index(pid).map(|_| ())
     }
 
     fn live_index(&self, pid: i64) -> Result<usize, Errno> {
@@ -47,6 +106,9 @@ impl<T> ProcessTable<T> {
 
     /// Borrow execution resources only while the process is alive.
     pub fn live_mut(&mut self, pid: i64) -> Result<&mut T, Errno> {
+        if pid == 0 {
+            return self.supervisor.as_mut().ok_or(ESRCH);
+        }
         let index = self.live_index(pid)?;
         let State::Live(resources) = &mut self.entries[index].state else {
             unreachable!()
@@ -71,7 +133,14 @@ impl<T> ProcessTable<T> {
         parent: i64,
         prepare: impl FnOnce() -> Result<T, Errno>,
     ) -> Result<i64, Errno> {
-        self.live_index(parent)?;
+        self.check_parent(parent)?;
+        if self
+            .entries
+            .iter()
+            .any(|e| matches!(e.state, State::InitExited(_)))
+        {
+            return Err(EPERM);
+        }
         if self.entries.len() >= MAX_PROCS {
             return Err(ENOMEM);
         }
@@ -101,9 +170,10 @@ impl<T> ProcessTable<T> {
         else {
             unreachable!()
         };
+        let adopter = if self.live_index(1).is_ok() { 1 } else { 0 };
         for e in &mut self.entries {
             if e.parent == pid {
-                e.parent = 1;
+                e.parent = adopter;
             }
         }
         Ok(resources)
@@ -137,10 +207,10 @@ impl<T> ProcessTable<T> {
         if target == 0 || target < -1 {
             return Err(EINVAL);
         }
-        self.live_index(parent)?;
+        self.check_parent(parent)?;
         let mut pending = false;
         for (index, e) in self.entries.iter().enumerate() {
-            if e.parent != parent || (target != -1 && e.pid != target) {
+            if e.pid == 1 || e.parent != parent || (target != -1 && e.pid != target) {
                 continue;
             }
             if let State::Zombie(raw) = e.state {
@@ -160,6 +230,27 @@ impl<T> ProcessTable<T> {
 mod tests {
     use super::*;
     use snake_user_abi::errno::EFAULT;
+
+    #[test]
+    fn init_is_terminal_before_join_and_status_is_consumed_once() {
+        for raw in [status::exited(0), status::faulted(6)] {
+            let mut t = ProcessTable::supervised(10).unwrap();
+            assert_eq!(t.live_mut(1), Err(ESRCH));
+            assert_eq!(t.start_init(|| Err(ENOMEM)), Err(ENOMEM));
+            t.start_init(|| Ok(20)).unwrap();
+            let child = t.spawn(1, || Ok(30)).unwrap();
+            assert_eq!(t.finish_init(raw), Ok(20));
+            assert!(t.find_live_mut(|tid| *tid == 20).is_none());
+            assert_eq!(t.live_mut(1), Err(ESRCH));
+            assert_eq!(*t.live_mut(0).unwrap(), 10);
+            assert_eq!(t.take_init_status(), Some(raw));
+            assert_eq!(t.take_init_status(), None);
+            assert_eq!(t.start_init(|| panic!()), Err(EPERM));
+            assert_eq!(t.spawn(1, || panic!()), Err(ESRCH));
+            t.exit(child, status::exited(1)).unwrap();
+            assert_eq!(t.waitable(0, -1), Ok(Some((child, status::exited(1)))));
+        }
+    }
 
     #[test]
     fn snapshot_survives_another_parents_reap() {

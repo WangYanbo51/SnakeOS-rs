@@ -18,7 +18,8 @@ pub(crate) fn blocked_waits() -> u64 {
     BLOCKED.load(core::sync::atomic::Ordering::SeqCst)
 }
 
-pub(crate) const INIT: i64 = 1;
+pub(crate) const SUPERVISOR: i64 = 0;
+const INIT: i64 = 1;
 type Runner = fn(i64, Image) -> i32;
 
 struct Binding {
@@ -35,13 +36,13 @@ static WAITERS: IrqLock<thread::WaitQueue> = IrqLock::new(thread::WaitQueue::new
 pub(crate) fn ensure_supervisor() -> Result<(), Errno> {
     let mut slot = TABLE.lock();
     if slot.is_none() {
-        *slot = Some(ProcessTable::new(Binding {
+        *slot = Some(ProcessTable::supervised(Binding {
             tid: thread::current_tid(),
             pending: None,
         })?);
     }
     assert_eq!(
-        slot.as_mut().unwrap().live_mut(INIT)?.tid,
+        slot.as_mut().unwrap().live_mut(SUPERVISOR)?.tid,
         thread::current_tid()
     );
     Ok(())
@@ -49,13 +50,16 @@ pub(crate) fn ensure_supervisor() -> Result<(), Errno> {
 
 #[cfg(feature = "selftest")]
 pub(crate) fn assert_idle() {
-    // Only the kernel supervisor (PID 1) remains after draining its children.
+    // Only the kernel supervisor remains after draining its children.
     assert!(WAITERS.lock().front_tid().is_none());
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
-    assert_eq!(table.live_mut(INIT).unwrap().tid, thread::current_tid());
     assert_eq!(
-        table.try_wait(INIT, -1, |_, _| unreachable!()),
+        table.live_mut(SUPERVISOR).unwrap().tid,
+        thread::current_tid()
+    );
+    assert_eq!(
+        table.try_wait(SUPERVISOR, -1, |_, _| unreachable!()),
         Err(snake_user_abi::errno::ECHILD)
     );
 }
@@ -75,22 +79,33 @@ pub(crate) fn spawn(parent: i64, image: Image, run: Runner) -> Result<i64, Errno
 
 // PID 1 has no parent. Its boot joiner collects the status and powers
 // off, even when the exiting init had children. Never wait on PID 1.
-static INIT_EXIT: IrqLock<Option<i32>> = IrqLock::new(None);
-
 pub(crate) fn run_init(image: Image, run: Runner) -> Result<i32, Errno> {
     let tid = {
         let mut guard = TABLE.lock();
-        let init = guard.as_mut().unwrap().live_mut(INIT)?;
-        assert_eq!(init.tid, thread::current_tid());
-        let tid = thread::spawn(worker).map_err(|_| ENOMEM)?;
-        *init = Binding {
-            tid,
-            pending: Some((image, run)),
-        };
-        tid
+        let table = guard.as_mut().unwrap();
+        table.start_init(|| {
+            Ok(Binding {
+                tid: thread::spawn(worker).map_err(|_| ENOMEM)?,
+                pending: Some((image, run)),
+            })
+        })?;
+        table.live_mut(INIT)?.tid
     };
     thread::join(tid).expect("boot is the sole init joiner");
-    let raw = INIT_EXIT.lock().take().expect("init exit status");
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let raw = table
+        .take_init_status()
+        .ok_or(snake_user_abi::errno::ESRCH)?;
+    #[cfg(feature = "selftest")]
+    {
+        assert!(table.live_mut(INIT).is_err());
+        assert!(table.find_live_mut(|b| b.tid == tid).is_none());
+        assert_eq!(table.take_init_status(), None);
+        drop(guard);
+        ensure_supervisor()?;
+        crate::report!("proc.init_reaped", "ok");
+    }
     Ok(raw)
 }
 
@@ -99,7 +114,8 @@ fn worker() {
     let raw = run(pid, image);
     cpu::irq_save();
     if pid == INIT {
-        *INIT_EXIT.lock() = Some(raw);
+        let owner = TABLE.lock().as_mut().unwrap().finish_init(raw).unwrap();
+        assert_eq!(owner.tid, thread::current_tid());
         thread::exit()
     }
     exit(pid, raw)
@@ -141,7 +157,7 @@ pub(crate) fn wait(
             Err(error) => break Err(error),
             Ok(None) => {
                 #[cfg(feature = "selftest")]
-                if parent != INIT {
+                if parent != SUPERVISOR {
                     BLOCKED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                 }
                 WAITERS.lock().push_current();
@@ -172,11 +188,11 @@ pub(crate) fn wait(
 /// The boot supervisor reaps reparented children as well as the foreground
 /// process. Never assert an empty table on a production exit.
 pub(crate) fn supervise(image: Image, run: Runner) -> Result<i32, Errno> {
-    let foreground = spawn(INIT, image, run)?;
+    let foreground = spawn(SUPERVISOR, image, run)?;
     let mut result = None;
     loop {
         let mut raw = 0;
-        match wait(INIT, -1, |status| {
+        match wait(SUPERVISOR, -1, |status| {
             raw = status;
             Ok(())
         }) {

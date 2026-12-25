@@ -172,7 +172,7 @@ fn run_test(pid: i64, image: Image) -> i32 {
 
 fn reap(pid: i64) -> Result<i32> {
     let mut raw = 0;
-    process::wait(process::INIT, pid, |status| {
+    process::wait(process::SUPERVISOR, pid, |status| {
         raw = status;
         Ok(())
     })
@@ -221,7 +221,7 @@ pub(crate) fn selftest() -> Result<()> {
     let was = cpu::irq_save();
     thread::fail_next_tcb();
     assert_eq!(
-        process::spawn(process::INIT, probe(), run_probe::<1>),
+        process::spawn(process::SUPERVISOR, probe(), run_probe::<1>),
         Err(ENOMEM)
     );
     cpu::irq_restore(was);
@@ -230,8 +230,8 @@ pub(crate) fn selftest() -> Result<()> {
     assert_eq!(failed.spawned, baseline.spawned);
     assert_eq!(failed.stack_bytes_live, baseline.stack_bytes_live);
     process::assert_idle();
-    let a = process::spawn(process::INIT, probe(), run_probe::<1>).unwrap();
-    let b = process::spawn(process::INIT, probe(), run_probe::<2>).unwrap();
+    let a = process::spawn(process::SUPERVISOR, probe(), run_probe::<1>).unwrap();
+    let b = process::spawn(process::SUPERVISOR, probe(), run_probe::<2>).unwrap();
     for pid in [a, b] {
         assert_eq!(reap(pid)?, status::exited(pid as i32));
     }
@@ -249,7 +249,7 @@ pub(crate) fn selftest() -> Result<()> {
     let bad = elf(FAULT);
     let good = elf(HELLO);
     let was = cpu::irq_save();
-    let pid = process::spawn(process::INIT, parent, run_test).unwrap();
+    let pid = process::spawn(process::SUPERVISOR, parent, run_test).unwrap();
     assert_eq!(process::spawn(pid, bad, run_test), Ok(pid + 1));
     assert_eq!(process::spawn(pid, good, run_test), Ok(pid + 2));
     cpu::irq_restore(was);

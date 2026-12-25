@@ -515,6 +515,70 @@ mod tests {
     }
 
     #[test]
+    fn notes_span_headers_and_share_a_segment() {
+        let mut img = user_image();
+        le16(&mut img, 56, 3);
+        img.copy_within(120..176, 176);
+        le64(&mut img, 184, 280);
+        le64(&mut img, 208, 16);
+        // An unrelated record with four name bytes and no descriptor.
+        le32(&mut img, 280, 4);
+        img[292..296].copy_from_slice(b"GNU\0");
+        assert!(user::parse(&img).is_ok());
+        le16(&mut img, 56, 2);
+        le64(&mut img, 152, 40);
+        assert!(user::parse(&img).is_ok());
+        le64(&mut img, 168, 16);
+        assert!(user::parse(&img).is_err());
+        le64(&mut img, 168, 4);
+        le64(&mut img, 152, 39);
+        assert!(user::parse(&img).is_err());
+    }
+
+    #[test]
+    fn page_congruence_shared_permissions_and_budget() {
+        let mut img = user_image();
+        let base = snake_user_abi::layout::USER_BASE;
+        img.resize(8193, 0);
+        le16(&mut img, 56, 3);
+        le64(&mut img, 104, 1);
+        img.copy_within(64..120, 176);
+        le32(&mut img, 180, 4);
+        le64(&mut img, 184, 8191);
+        le64(&mut img, 192, base + 4095);
+        le64(&mut img, 208, 2);
+        le64(&mut img, 216, 2);
+        let parsed = user::parse(&img).unwrap();
+        assert_eq!(parsed.pages.len(), 2);
+        assert_eq!(parsed.pages[0].prot, parsed.loads[0].prot);
+        assert_eq!(parsed.pages[1].prot, parsed.loads[1].prot);
+        le32(&mut img, 180, 6);
+        assert!(user::parse(&img).is_err());
+        le32(&mut img, 180, 4);
+        le64(&mut img, 184, 8190);
+        assert!(user::parse(&img).is_err());
+        le64(&mut img, 184, 8191);
+        le64(&mut img, 216, 2047 * 4096);
+        assert!(user::parse(&img).is_err());
+    }
+
+    #[test]
+    fn static_metadata_only() {
+        let mut img = user_image();
+        le16(&mut img, 56, 3);
+        img[176..232].fill(0);
+        for kind in [0, 6, 0x6474e550, 0x6474e551, 0x6474e552, 0x6474e553] {
+            le32(&mut img, 176, kind);
+            assert!(user::parse(&img).is_ok());
+        }
+        le32(&mut img, 180, 1);
+        for kind in [2, 3, 7, 0x6474e551, 99] {
+            le32(&mut img, 176, kind);
+            assert!(user::parse(&img).is_err());
+        }
+    }
+
+    #[test]
     fn user_rejects_duplicate_notes_and_overlapping_loads() {
         for source in [64, 120] {
             let mut img = user_image();

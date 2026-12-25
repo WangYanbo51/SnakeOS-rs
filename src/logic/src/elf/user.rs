@@ -1,5 +1,4 @@
-//! Strict subset emitted by src/user/user.ld for the embedded programs.
-//! Static ELF64, page-aligned disjoint segments and a single ABI note.
+//! Shared host/kernel policy for static SnakeOS user images.
 use super::{header, u32_at, u64_at, PHDR_SIZE, PT_LOAD};
 use alloc::vec::Vec;
 use snake_user_abi::{
@@ -19,9 +18,42 @@ pub struct Load<'a> {
     pub prot: u32,
 }
 
+pub struct Page {
+    pub start: u64,
+    pub prot: u32,
+}
+
 pub struct Image<'a> {
     pub entry: u64,
     pub loads: Vec<Load<'a>>,
+    pub pages: Vec<Page>,
+}
+
+// Each record is padded separately after its name and descriptor.
+fn notes(mut bytes: &[u8], found: &mut bool) -> Result<(), Errno> {
+    if bytes.is_empty() {
+        return Err(ENOEXEC);
+    }
+    while !bytes.is_empty() {
+        let name_len = u32_at(bytes, 0).ok_or(ENOEXEC)? as usize;
+        let desc_len = u32_at(bytes, 4).ok_or(ENOEXEC)? as usize;
+        let kind = u32_at(bytes, 8).ok_or(ENOEXEC)?;
+        let name_end = 12usize.checked_add(name_len).ok_or(ENOEXEC)?;
+        let desc_start = name_end.checked_next_multiple_of(4).ok_or(ENOEXEC)?;
+        let desc_end = desc_start.checked_add(desc_len).ok_or(ENOEXEC)?;
+        let next = desc_end.checked_next_multiple_of(4).ok_or(ENOEXEC)?;
+        if next > bytes.len() {
+            return Err(ENOEXEC);
+        }
+        if kind == ABI_NOTE_TYPE && bytes[12..name_end] == ABI_NOTE_NAME {
+            if *found || bytes[desc_start..desc_end] != USER_ABI_VERSION.to_le_bytes() {
+                return Err(ENOEXEC);
+            }
+            *found = true;
+        }
+        bytes = &bytes[next..];
+    }
+    Ok(())
 }
 
 pub fn parse(data: &[u8]) -> Result<Image<'_>, Errno> {
@@ -43,27 +75,24 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Errno> {
         let file = data
             .get(off..off.checked_add(size).ok_or(ENOEXEC)?)
             .ok_or(ENOEXEC)?;
-        if kind == 4 {
-            if note
-                || file.len() != 24
-                || u32_at(file, 0) != Some(8)
-                || u32_at(file, 4) != Some(4)
-                || u32_at(file, 8) != Some(ABI_NOTE_TYPE)
-                || file[12..20] != ABI_NOTE_NAME
-                || u32_at(file, 20) != Some(USER_ABI_VERSION)
-            {
-                return Err(ENOEXEC);
+        match kind {
+            PT_LOAD => (),
+            4 => {
+                if !matches!(at(48)?, 0 | 1 | 4 | 8) {
+                    return Err(ENOEXEC);
+                }
+                notes(file, &mut note)?;
+                continue;
             }
-            note = true;
-            continue;
-        }
-        if kind != PT_LOAD {
-            return Err(ENOEXEC);
+            // PT_NULL, PT_PHDR and descriptive GNU metadata.
+            0 | 6 | 0x6474_e550 | 0x6474_e552 | 0x6474_e553 => continue,
+            0x6474_e551 if flags & 1 == 0 => continue, // non-executable GNU_STACK
+            _ => return Err(ENOEXEC),
         }
         let start = at(16)?;
         let memsz = at(40)?;
         if at(48)? != PAGE_SIZE
-            || !(off as u64 | start).is_multiple_of(PAGE_SIZE)
+            || off as u64 % PAGE_SIZE != start % PAGE_SIZE
             || !(USER_BASE..USER_BRK_LIMIT).contains(&start)
             || memsz == 0
             || memsz > USER_BRK_LIMIT - start
@@ -79,7 +108,7 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Errno> {
         };
         files_left = files_left.checked_sub(filesz).ok_or(ENOEXEC)?;
         pages_left = pages_left
-            .checked_sub(memsz.div_ceil(PAGE_SIZE))
+            .checked_sub((start % PAGE_SIZE + memsz).div_ceil(PAGE_SIZE))
             .ok_or(ENOEXEC)?;
         executable |= prot & PROT_EXEC != 0 && (start..start + filesz).contains(&entry);
         loads.push(Load {
@@ -98,5 +127,29 @@ pub fn parse(data: &[u8]) -> Result<Image<'_>, Errno> {
     {
         return Err(ENOEXEC);
     }
-    Ok(Image { entry, loads })
+    let mut pages: Vec<Page> = Vec::new();
+    pages
+        .try_reserve_exact((MAX_USER_VM_PAGES - pages_left) as usize)
+        .map_err(|_| ENOMEM)?;
+    for load in &loads {
+        let first = load.start & !(PAGE_SIZE - 1);
+        for start in (first..load.start + load.memsz).step_by(PAGE_SIZE as usize) {
+            if let Some(page) = pages.last_mut().filter(|p| p.start == start) {
+                page.prot |= load.prot;
+                if page.prot & PROT_WRITE != 0 && page.prot & PROT_EXEC != 0 {
+                    return Err(ENOEXEC);
+                }
+            } else {
+                pages.push(Page {
+                    start,
+                    prot: load.prot,
+                });
+            }
+        }
+    }
+    Ok(Image {
+        entry,
+        loads,
+        pages,
+    })
 }

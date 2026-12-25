@@ -12,17 +12,8 @@ Two responsibilities:
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
   ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``{RUSTHEL,RUSTBAD,WAIT,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. Every produced image (and
-  the placeholder) is checked by ``validate_user_elf()``: ELF64 ``ET_EXEC``
-  for x86-64, entry inside ``[USER_BASE, USER_BRK_LIMIT)`` in an executable
-  segment, every ``PT_LOAD`` page-aligned, in-window, never W+X and not
-  overlapping another segment, total ``PT_LOAD`` ``p_filesz`` within
-  ``MAX_USER_IMAGE`` and page-rounded ``p_memsz`` sum within ``MAX_USER_VM_PAGES``,
-  plus exactly one ``PT_NOTE`` SnakeOS ABI note
-  (name ``"SnakeOS\\0"``, type ``ABI_NOTE_TYPE``, descriptor
-  ``USER_ABI_VERSION``). Use run-qemu.py --user-elf to supply a staged
-  program on a temporary disk without changing the default fixture.
-
+  ``{RUSTHEL,RUSTBAD,WAIT,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. The host checks staged programs with the kernel's
+  SnakeOS ELF parser in snake-logic.
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
 
@@ -83,139 +74,24 @@ def abi_note() -> bytes:
 
 
 def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
-    """Validate a user image against the ABI layout (C-USER-1).
-
-    Checks ELF64 little-endian `ET_EXEC` for x86-64, an entry point inside
-    `[USER_BASE, USER_BRK_LIMIT)` that lies in an executable `PT_LOAD`, every
-    `PT_LOAD` page-aligned, page-congruent, inside the image window, never
-    writable and executable at once, no two segments sharing a page, and
-    within `MAX_USER_IMAGE` (file bytes) and `MAX_USER_VM_PAGES` (mapped memory
-    pages), and carries exactly one `PT_NOTE` SnakeOS ABI note whose name/type
-    match and whose descriptor equals `USER_ABI_VERSION`. Raises ``ValueError``
-    on the first
-    violation.
-    """
-    if len(data) < 64:
-        raise ValueError(f"{label}: too small for an ELF64 header")
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        raise ValueError(f"{label}: not an ELF64 little-endian image")
-    (e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _flags,
-     e_ehsize, e_phentsize, e_phnum) = struct.unpack_from("<HHIQQQIHHH", data, 16)
-    if e_type != 2:
-        raise ValueError(f"{label}: not ET_EXEC (e_type={e_type})")
-    if e_machine != 62:
-        raise ValueError(f"{label}: not x86-64 (e_machine={e_machine})")
-    if e_ehsize != 64 or e_phentsize != 56 or e_phnum == 0:
-        raise ValueError(
-            f"{label}: bad ELF header sizes (ehsize={e_ehsize} "
-            f"phentsize={e_phentsize} phnum={e_phnum})"
-        )
-    if e_phoff + e_phnum * e_phentsize > len(data):
-        raise ValueError(f"{label}: program header table out of bounds")
-    if not (USER_BASE <= e_entry < USER_BRK_LIMIT):
-        raise ValueError(
-            f"{label}: entry {e_entry:#x} outside [USER_BASE, USER_BRK_LIMIT)"
-        )
-    segments = []
-    total_filesz = 0
-    total_mem_pages = 0
-    notes = []
-    entry_exec = False
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        (p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz,
-         p_align) = struct.unpack_from("<IIQQQQQQ", data, off)
-        if p_type == 4:  # PT_NOTE
-            if p_filesz == 0 or p_offset + p_filesz > len(data):
-                raise ValueError(f"{label}: PT_NOTE[{i}] file range out of bounds")
-            if p_align not in (0, 1, 4, 8):
-                raise ValueError(f"{label}: PT_NOTE[{i}] p_align {p_align:#x} invalid")
-            notes.append((i, data[p_offset:p_offset + p_filesz]))
-            continue
-        if p_type != 1:  # PT_LOAD
-            continue
-        if p_flags & ~7:
-            raise ValueError(f"{label}: PT_LOAD[{i}] has unknown flags {p_flags:#x}")
-        if (p_flags & 3) == 3:
-            raise ValueError(f"{label}: PT_LOAD[{i}] is writable and executable (W+X)")
-        if p_align != PAGE_SIZE:
-            raise ValueError(f"{label}: PT_LOAD[{i}] p_align {p_align:#x} != {PAGE_SIZE:#x}")
-        if p_memsz == 0:
-            raise ValueError(f"{label}: PT_LOAD[{i}] has p_memsz 0")
-        if p_filesz > p_memsz:
-            raise ValueError(f"{label}: PT_LOAD[{i}] p_filesz > p_memsz")
-        if p_offset % PAGE_SIZE != p_vaddr % PAGE_SIZE:
-            raise ValueError(f"{label}: PT_LOAD[{i}] offset/vaddr not page-congruent")
-        if p_offset + p_filesz > len(data):
-            raise ValueError(f"{label}: PT_LOAD[{i}] file range out of bounds")
-        end = p_vaddr + p_memsz
-        if p_vaddr < USER_BASE or end > USER_BRK_LIMIT:
-            raise ValueError(
-                f"{label}: PT_LOAD[{i}] [{p_vaddr:#x}, {end:#x}) outside "
-                f"[USER_BASE, USER_BRK_LIMIT)"
-            )
-        if end > USER_STACK_GUARD_BASE:
-            raise ValueError(f"{label}: PT_LOAD[{i}] reaches the stack guard region")
-        lo = p_vaddr & ~(PAGE_SIZE - 1)
-        hi = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
-        for lo2, hi2, j in segments:
-            if lo < hi2 and lo2 < hi:
-                raise ValueError(f"{label}: PT_LOAD[{i}] pages overlap PT_LOAD[{j}]")
-        segments.append((lo, hi, i))
-        total_filesz += p_filesz
-        total_mem_pages += (p_memsz + PAGE_SIZE - 1) // PAGE_SIZE
-        if p_vaddr <= e_entry < end and (p_flags & 1):  # PF_X
-            entry_exec = True
-    if not segments:
-        raise ValueError(f"{label}: no PT_LOAD segments")
-    if total_filesz > MAX_USER_IMAGE:
-        raise ValueError(
-            f"{label}: PT_LOAD p_filesz sum {total_filesz:#x} exceeds "
-            f"MAX_USER_IMAGE {MAX_USER_IMAGE:#x}"
-        )
-    if total_mem_pages > MAX_USER_VM_PAGES:
-        raise ValueError(
-            f"{label}: PT_LOAD p_memsz page sum {total_mem_pages} pages exceeds "
-            f"MAX_USER_VM_PAGES {MAX_USER_VM_PAGES}"
-        )
-    if not entry_exec:
-        raise ValueError(f"{label}: entry {e_entry:#x} is not in an executable PT_LOAD")
-    # Exactly one SnakeOS ABI note across all PT_NOTE segments; any other
-    # notes (for example toolchain `.note.gnu.build-id`/`.note.gnu.property`)
-    # are ignored. All note headers/bodies are still bounds-checked.
-    abi_notes = []
-    for i, blob in notes:
-        pos = 0
-        while pos < len(blob):
-            if pos + 12 > len(blob):
-                raise ValueError(f"{label}: PT_NOTE[{i}] truncated note header")
-            namesz, descsz, ntype = struct.unpack_from("<III", blob, pos)
-            pos += 12
-            name_end = pos + namesz
-            desc_start = (name_end + 3) & ~3
-            desc_end = desc_start + descsz
-            if desc_start > len(blob) or desc_end > len(blob):
-                raise ValueError(f"{label}: PT_NOTE[{i}] note body out of bounds")
-            if blob[pos:name_end] == ABI_NOTE_NAME and ntype == ABI_NOTE_TYPE:
-                abi_notes.append((i, blob[desc_start:desc_end]))
-            pos = (desc_end + 3) & ~3
-    if len(abi_notes) != 1:
-        raise ValueError(
-            f"{label}: expected exactly one SnakeOS ABI note "
-            f"(name={ABI_NOTE_NAME!r}, type={ABI_NOTE_TYPE}), found {len(abi_notes)}"
-        )
-    _i, desc = abi_notes[0]
-    if len(desc) != 4:
-        raise ValueError(f"{label}: ABI note descriptor size {len(desc)} != 4")
-    version = struct.unpack("<I", desc)[0]
-    if version != USER_ABI_VERSION:
-        raise ValueError(
-            f"{label}: ABI note version {version} != USER_ABI_VERSION {USER_ABI_VERSION}"
-        )
+    """Use the kernel parser directly. Cargo reuses the offline host build."""
+    env = _toolchain_env()
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
+        env.pop(key, None)
+    check = subprocess.run(
+        ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "snake-logic",
+         "--example", "check_user_elf"],
+        cwd=ROOT, env=env, input=data, capture_output=True,
+    )
+    if check.returncode:
+        reason = check.stderr.decode("utf-8", "replace").strip()
+        raise ValueError(f"{label}: {reason or 'ELF validator failed'}")
 
 
 def stub_elf(code: bytes = STUB_CODE) -> bytes:
     """Return a minimal static non-PIE ELF64 ET_EXEC image linked at USER_BASE."""
+    if len(code) > min(MAX_USER_IMAGE, MAX_USER_VM_PAGES * PAGE_SIZE):
+        raise ValueError("stub exceeds image budget")
     if not code:
         raise ValueError("stub code must not be empty")
     ehdr_size = 64
@@ -273,9 +149,7 @@ def stub_elf(code: bytes = STUB_CODE) -> bytes:
     img[ehdr_size + phdr_size:note_off] = note_phdr
     img[note_off:note_off + len(note)] = note
     img[code_off:code_off + len(code)] = code
-    data = bytes(img)
-    validate_user_elf(data, "mkuser stub")
-    return data
+    return bytes(img)
 
 
 def default_bin_files() -> dict:
