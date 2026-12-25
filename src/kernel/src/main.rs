@@ -40,6 +40,7 @@ mod input;
 mod log;
 mod mm;
 mod serial;
+mod sys;
 mod task;
 mod ui;
 

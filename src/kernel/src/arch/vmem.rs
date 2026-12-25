@@ -119,7 +119,8 @@ pub struct MapFlags {
     pub mem: MemType,
     pub write: bool,
     pub exec: bool,
-    pub user: bool,
+    // User leaves may only be requested inside arch (UserRoot or CPU probes).
+    pub(super) user: bool,
 }
 
 impl MapFlags {
@@ -141,7 +142,7 @@ impl MapFlags {
         self
     }
     #[cfg(feature = "selftest")]
-    pub const fn user(mut self, on: bool) -> Self {
+    const fn user(mut self, on: bool) -> Self {
         self.user = on;
         self
     }

@@ -1,16 +1,19 @@
-//! Boot-only preemption and ELF probes. No fixture bytes in production.
+//! Boot-only preemption and ELF probes, separate from the normal runner.
 use super::*;
+use crate::{
+    arch::cpu::user::{Context, SYSCALL_TRAP},
+    mm::address_space::AddressSpace,
+    task::{sync::Mutex, thread},
+};
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use snake_user_abi::errno::ENOSYS;
 use snake_user_abi::layout::{USER_MMAP_BASE, USER_STACK_TOP};
+use snake_user_abi::syscall::{SYS_EXIT, SYS_GETPID, SYS_WAIT, SYS_WRITE, SYS_YIELD};
 
 const WAIT: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/user/x86_64-unknown-none/release/rust-wait"
 ));
-static BLOCKED: AtomicU64 = AtomicU64::new(0);
-pub(super) fn blocked() {
-    BLOCKED.fetch_add(1, SeqCst);
-}
 pub(super) fn unknown() {
     UNKNOWN.fetch_add(1, SeqCst);
 }
@@ -107,7 +110,12 @@ fn program() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
-pub(super) fn output(bytes: &[u8]) {
+fn output(bytes: &[u8]) {
+    // This is reached via SYS_WRITE. A sleeping lock would panic if
+    // dispatch still ran on the IF=0 trap path.
+    static CONSOLE: Mutex<()> = Mutex::new(());
+    let _guard = CONSOLE.lock();
+    crate::log::write_fmt(format_args!("{}", core::str::from_utf8(bytes).unwrap()));
     if bytes == MESSAGE {
         OUTPUTS.fetch_add(1, SeqCst);
     }
@@ -116,13 +124,7 @@ pub(super) fn output(bytes: &[u8]) {
     }
 }
 
-pub(super) fn preempt(
-    bit: u64,
-    ticks: &mut u64,
-    pid: i64,
-    context: &mut Context,
-    space: &mut AddressSpace,
-) {
+fn preempt(bit: u64, ticks: &mut u64, pid: i64, context: &mut Context, space: &mut AddressSpace) {
     // Only count timer interrupts after GETPID has returned
     // via SYSRET and the program has saved its result.
     let timer = context.frame.vector == 32 && context.frame.r12 == pid as u64;
@@ -142,21 +144,68 @@ pub(super) fn preempt(
     }
 }
 
-fn probe(bit: u64) -> Image {
+fn probe() -> Image {
     let mut space = AddressSpace::new().unwrap();
     space.install_fixture(program()).unwrap();
     Image {
         space,
         context: Context::new(USER_MMAP_BASE, USER_STACK_TOP),
-        mode: Mode::Preempt(bit),
     }
 }
 
 fn elf(bytes: &[u8]) -> Image {
-    Image::load(bytes, Mode::Test).unwrap()
+    Image::load(bytes).unwrap()
 }
 
-pub fn selftest() -> Result<()> {
+fn run_probe<const BIT: u64>(pid: i64, image: Image) -> i32 {
+    let mut ticks = 0;
+    execute(pid, image, output, |pid, image| {
+        preempt(BIT, &mut ticks, pid, &mut image.context, &mut image.space)
+    })
+}
+
+fn run_test(pid: i64, image: Image) -> i32 {
+    execute(pid, image, output, |_, image| {
+        interrupts::irq_dispatch(&mut image.context.frame)
+    })
+}
+
+fn reap(pid: i64) -> Result<i32> {
+    let mut raw = 0;
+    process::wait(process::INIT, pid, |status| {
+        raw = status;
+        Ok(())
+    })
+    .map_err(|_| Error::missing("test child"))?;
+    Ok(raw)
+}
+
+// Force materialization failure during status delivery. The zombie must
+// survive the failed copy, then become waitable by the supervisor.
+fn wait_oom(pid: i64, mut image: Image) -> i32 {
+    let child = process::spawn(pid, elf(FAULT), |_, _| status::exited(19)).unwrap();
+    image.space.fail_next_frame = true;
+    image.context.frame.rax = SYS_WAIT;
+    image.context.frame.rdi = child as u64;
+    image.context.frame.rsi = snake_user_abi::layout::USER_STACK_BASE;
+    assert!(matches!(
+        dispatch::dispatch(pid, &mut image, output),
+        Outcome::Fault(14)
+    ));
+    // A failed copy may neither reap nor change the zombie. Leave it
+    // behind so the supervisor must collect it after this parent exits.
+    assert_eq!(
+        process::wait(pid, child, |raw| {
+            assert!(cpu::interrupts_enabled());
+            assert_eq!(raw, status::exited(19));
+            Err(snake_user_abi::errno::EFAULT)
+        }),
+        Err(snake_user_abi::errno::EFAULT)
+    );
+    status::faulted(14)
+}
+
+pub(crate) fn selftest() -> Result<()> {
     let mut invalid = Context::new(u64::MAX, USER_STACK_TOP);
     invalid.frame.vector = SYSCALL_TRAP;
     assert!(!invalid.prepare_sysret());
@@ -165,29 +214,48 @@ pub fn selftest() -> Result<()> {
     assert!(!invalid.prepare_sysret());
     let baseline = thread::stats();
 
-    registry::ensure_supervisor().unwrap();
-    // SAFETY: all workers run fixed programs and are reaped before gate restoration.
-    let gate = unsafe { SyscallGate::install() };
-    let a = registry::spawn(1, probe(1)).unwrap();
-    let b = registry::spawn(1, probe(2)).unwrap();
+    process::ensure_supervisor().unwrap();
+    // Fail after stack allocation, before publication of either TID or PID.
+    let free_pages = || crate::mm::heap::with_phys(|p| p.stats().free_pages).unwrap();
+    let before_failure = free_pages();
+    let was = cpu::irq_save();
+    thread::fail_next_tcb();
+    assert_eq!(
+        process::spawn(process::INIT, probe(), run_probe::<1>),
+        Err(ENOMEM)
+    );
+    cpu::irq_restore(was);
+    let failed = thread::stats();
+    assert_eq!(free_pages(), before_failure);
+    assert_eq!(failed.spawned, baseline.spawned);
+    assert_eq!(failed.stack_bytes_live, baseline.stack_bytes_live);
+    process::assert_idle();
+    let a = process::spawn(process::INIT, probe(), run_probe::<1>).unwrap();
+    let b = process::spawn(process::INIT, probe(), run_probe::<2>).unwrap();
     for pid in [a, b] {
         assert_eq!(reap(pid)?, status::exited(pid as i32));
     }
 
+    assert_eq!(
+        process::supervise(elf(FAULT), wait_oom),
+        Ok(status::faulted(14))
+    );
+    process::assert_idle();
+    crate::report!("proc.rollback", "ok");
+    let prior = process::blocked_waits();
     // Publish the family together, in FIFO order, so the parent can enter
     // WAIT before the fault. No test syscall or kernel-side status copy.
     let parent = elf(WAIT);
     let bad = elf(FAULT);
     let good = elf(HELLO);
     let was = cpu::irq_save();
-    let pid = registry::spawn(1, parent).unwrap();
-    assert_eq!(registry::spawn(pid, bad), Ok(pid + 1));
-    assert_eq!(registry::spawn(pid, good), Ok(pid + 2));
+    let pid = process::spawn(process::INIT, parent, run_test).unwrap();
+    assert_eq!(process::spawn(pid, bad, run_test), Ok(pid + 1));
+    assert_eq!(process::spawn(pid, good, run_test), Ok(pid + 2));
     cpu::irq_restore(was);
     assert_eq!(reap(pid)?, status::exited(0));
-    assert!(BLOCKED.load(SeqCst) > 0);
-    registry::assert_idle();
-    drop(gate);
+    assert!(process::blocked_waits() > prior);
+    process::assert_idle();
     crate::report!("user.wait", "ok");
     let after = thread::stats();
     assert_eq!(after.live, baseline.live);

@@ -30,7 +30,6 @@ pub fn exit() -> ! {
 }
 
 /// Wait until thread `tid` exits, then reclaim its stack and TCB.
-#[cfg(feature = "selftest")]
 pub fn join(tid: u64) -> Result<()> {
     let me = current_ptr();
     loop {
@@ -169,7 +168,6 @@ pub(super) unsafe fn reap_detached(s: *mut Scheduler) {
 }
 
 /// SAFETY: caller must hold the scheduler cell and IF=0.
-#[cfg(feature = "selftest")]
 unsafe fn try_reap_locked(s: *mut Scheduler, tid: u64) -> Result<bool> {
     if (*(*s).current).tid == tid {
         return Err(Error::invalid("thread: join on self"));

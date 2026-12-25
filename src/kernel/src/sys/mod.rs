@@ -1,0 +1,101 @@
+//! System-call orchestration above the scheduler and memory layers.
+//! Only trusted programs are supported on this single CPU.
+mod dispatch;
+#[cfg(feature = "selftest")]
+mod fixtures;
+#[cfg(feature = "selftest")]
+pub(crate) use fixtures::selftest;
+
+use crate::{
+    arch::{cpu, interrupts},
+    error::{Error, Result},
+    task::{
+        process,
+        user::{Image, Trap},
+    },
+};
+use dispatch::Outcome;
+use snake_user_abi::{
+    errno::{neg, ENOMEM},
+    status,
+};
+
+type Output = fn(&[u8]);
+
+fn disk_output(bytes: &[u8]) {
+    // Keep the early serial sink distinct from machine-readable reports.
+    for line in core::str::from_utf8(bytes).unwrap().lines() {
+        crate::kprintln!("[user] {}", line);
+    }
+}
+
+fn run(pid: i64, image: Image) -> i32 {
+    execute(pid, image, disk_output, |_, image| {
+        interrupts::irq_dispatch(&mut image.context.frame)
+    })
+}
+
+fn execute(
+    pid: i64,
+    mut image: Image,
+    output: Output,
+    mut irq: impl FnMut(i64, &mut Image),
+) -> i32 {
+    image.context.frame.rflags = 0x202;
+    cpu::irq_save();
+    let raw = loop {
+        match image.resume() {
+            Trap::Irq => irq(pid, &mut image),
+            Trap::Fault(vector) => break status::faulted(vector),
+            Trap::Syscall => {
+                // Kernel CR3, stack and FX state have been restored. No
+                // landing pointer is live, so this thread can block or yield.
+                cpu::sti();
+                let result = dispatch::dispatch(pid, &mut image, output);
+                let enabled = cpu::irq_save();
+                assert!(enabled, "syscall returned with interrupts masked");
+                match result {
+                    Outcome::Return(value) => {
+                        image.context.frame.rax = value.unwrap_or_else(neg) as u64
+                    }
+                    Outcome::Exit(code) => break status::exited(code),
+                    Outcome::Fault(vector) => break status::faulted(vector),
+                }
+            }
+        }
+    };
+    drop(image);
+    if let Some(vector) = status::fault_vector(raw) {
+        crate::report!("proc.fault", "pid={},vector={}", pid, vector);
+    }
+    raw
+}
+
+/// # Safety
+/// The boot caller must explicitly select a trusted program.
+pub(crate) unsafe fn run_disk(bytes: &[u8], init: bool) -> Result<i32> {
+    let image = Image::load(bytes).map_err(|e| {
+        if e == ENOMEM {
+            Error::exhausted("disk ELF mapping")
+        } else {
+            Error::invalid("unsupported disk ELF")
+        }
+    })?;
+    process::ensure_supervisor().map_err(|_| Error::exhausted("process table"))?;
+    let result = if init {
+        process::run_init(image, run)
+    } else {
+        process::supervise(image, run)
+    };
+    let raw = result.map_err(|e| {
+        if e == ENOMEM {
+            Error::exhausted("disk worker")
+        } else {
+            Error::corrupt("disk process lifecycle")
+        }
+    })?;
+    if init {
+        crate::report!("user.init.status", "{}", raw);
+    }
+    Ok(raw)
+}

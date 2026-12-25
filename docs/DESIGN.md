@@ -42,6 +42,8 @@
 
 依赖白名单见 [check_layers.py](../scripts/check_layers.py)。`block.rs` 是驱动与文件系统共享的中立块设备接口层。`ui/` 是 UI 消费层，`host.rs` 是 `snake-demo` 的内核适配层，`diag.rs`（仅 `selftest` 构建）是诊断消费层。`input/` 不得依赖 `drivers/`。`ui/` 不依赖 `fs`/`block`/`host`。除 `host.rs`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`。依赖图无环。违反即回归 FAIL。
 
+`sys` 驱动用户程序执行并分发系统调用，可依赖 `task`、`mm`、`fs` 和 `input`。`task::process` 管理线程绑定、等待和回收，`task::user` 负责恢复用户上下文并返回陷入原因。`task` 与 `fs` 均不可反向依赖 `sys`。用户页表经 `AddressSpace` 和 `UserRoot` 操作，只有 `arch` 内部能设置映射的用户位。
+
 **C-LAYER-2 日志/报告底座独立于 `ui`**
 
 宏只调用独立 `log` 底座的写入函数。serial / console 等 sink 由上层注册。宏展开不得引用 `ui::console` 或任何具体 UI 类型。写入不分配、不截断，格式化直接扇出到已注册 sink。无 sink 时丢弃并计数，不 panic。写入不分配。
@@ -174,7 +176,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-PROC-1.1**　PID 为单调正数，不复用。进程持有地址空间、FD、内核栈、通用寄存器和 FPU 状态。创建失败不发布进程。定时抢占，睡眠按 tick 计且不提前返回。
 - **C-PROC-1.2**　`fork` 复制 FD 表并保留共享关系。`exec` 成功才替换映像和关闭 CLOEXEC 描述符。退出释放资源并唤醒等待者，`wait` 写回成功才回收槽位。孤儿交 PID 1，init 退出停机。`kill` 唤醒并终止目标。
 - **C-PROC-2**　用户异常只终止当前进程，记录 `proc.fault` 和 `faulted(vector)`。内核异常走独立故障路径。
-- **C-SYS-1.1–1.2**　编码统一来自 `snake-user-abi`。仅支持 `SYSCALL/SYSRET`，校验返回上下文。`int 0x80` 触发 #GP。
+- **C-SYS-1.1–1.2**　编码来自 `snake-user-abi`。启动时安装 `SYSCALL/SYSRET` 入口。恢复内核栈、CR3 和浮点状态后开中断分发，允许阻塞。返回用户态前关中断并检查上下文。分发结果区分普通返回、退出和故障。已提交用户页物化失败触发 `faulted(14)`，普通资源不足保留 `ENOMEM`。
 - **C-SYS-1.3–1.4**　嵌套指针、长度和溢出逐项校验。用户复制复用 VMA 权限、物化与 COW 规则。首个传输单位失败返回 `EFAULT`，已有进度返回短传输量。避免错误消费队列或推进偏移。非阻塞操作遵守 `O_NONBLOCK` 与 `poll`。
 - **C-SYS-1.5**　`brk/mmap` 先提交区间，首次合法访问分配清零页。替换失败保留原 VMA。私有页写时复制，共享页即使在 fork 后首次访问也须共享。提交前资源不足返回 `ENOMEM`，提交后物化或 COW 耗尽终止进程并记录 `faulted(14)`。
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
@@ -222,11 +224,11 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-4 | 关键不变量有可执行检验 | 编译期断言 + selftest + `snake-logic` 宿主单测 + report | 部分强制 |
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
-| C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测 + `proc.table` + `user.preempt` | 部分强制 |
+| C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测、`proc.table`、`user.preempt`、`proc.rollback` | 部分强制 |
 | C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`。fork、exec、kill 待接入 | 部分强制 |
 | C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。`proc.fault` 记录 PID 和异常向量，`user.wait` 验证父进程收到 #UD 状态 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
-| C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`，仅测试构建启用入口 | 部分强制 |
+| C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`、`user.wait` 和磁盘 ELF 共用常驻入口 | 部分强制 |
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7.8/9 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
@@ -243,7 +245,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **启动**　BIOS stage2 处理前 4 GiB E820 和 32 bpp 线性 VBE。BIOS、UEFI 分别解析 ISO/ELF，变更格式时核对两套实现和 `BootConfig` 偏移。ACPI `_S5_` 仅做最小 AML 扫描。
 - **存储**　运行时只挂载首个 FAT32 卷。扇区 512 B，8.3 短名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，控制台只处理最小 ASCII 字符集。
-- **用户态**　单核，仅支持可信程序。进程表按 TID 交付映像。关中断覆盖检查、入队和阻塞，切换前释放进程表锁。退出唤醒全部等待者，各自复查子进程。磁盘程序累计收到 5 秒对应的用户态定时器中断后会被终止。
+- **用户态**　单核，仅支持可信程序，每个进程只有一个回收线程。`wait` 关中断检查、入队和阻塞，切换前释放进程表锁。唤醒后按 PID 取状态快照，开中断写回用户内存，成功后按同一 PID 回收。多线程进程需要额外的回收互斥机制。
 - **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。仅自测内核嵌入 `rust-hello`、`rust-fault` 和 `rust-wait`。
 
 变更记录见[里程碑](HISTORY.md)。完整旧版可用 `git show 915e560:docs/DESIGN.md` 查阅。

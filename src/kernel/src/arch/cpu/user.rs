@@ -12,34 +12,21 @@ const STAR: u32 = 0xc0000081;
 const LSTAR: u32 = 0xc0000082;
 const FMASK: u32 = 0xc0000084;
 
-/// Save the previous MSRs for the duration of the single-CPU session.
-pub struct SyscallGate([u64; 4]);
-
-impl SyscallGate {
-    /// # Safety
-    /// Only trusted programs may enter CPL3 while this gate is installed.
-    pub unsafe fn install() -> Self {
-        let saved = Self([rdmsr(EFER), rdmsr(STAR), rdmsr(LSTAR), rdmsr(FMASK)]);
-        wrmsr(STAR, (0x10 << 48) | (0x08 << 32));
-        wrmsr(LSTAR, snake_syscall_entry as *const () as u64);
-        // Mask TF, IF, DF, IOPL, NT and AC before touching the kernel stack.
-        wrmsr(FMASK, 0x47700);
-        wrmsr(EFER, saved.0[0] | 1);
-        saved
-    }
+/// Install once per CPU after GDT/TSS setup. The user trap stub clears
+/// its landing pointer before the kernel can schedule another process.
+///
+/// # Safety
+/// Run at boot with IF clear. Only trusted programs may enter CPL3 via
+/// the single-CPU runner, which supplies the active kernel landing stack.
+pub(crate) unsafe fn install_syscall_gate() {
+    assert!(!interrupts_enabled());
+    wrmsr(STAR, (0x10 << 48) | (0x08 << 32));
+    wrmsr(LSTAR, snake_syscall_entry as *const () as u64);
+    // Mask TF, IF, DF, IOPL, NT and AC before touching the kernel stack.
+    wrmsr(FMASK, 0x47700);
+    wrmsr(EFER, rdmsr(EFER) | 1);
 }
 
-impl Drop for SyscallGate {
-    fn drop(&mut self) {
-        // SAFETY: all user contexts have stopped before restoring the gate.
-        unsafe {
-            wrmsr(EFER, self.0[0]);
-            wrmsr(STAR, self.0[1]);
-            wrmsr(LSTAR, self.0[2]);
-            wrmsr(FMASK, self.0[3]);
-        }
-    }
-}
 use core::mem::{offset_of, size_of};
 
 #[repr(C, align(16))]

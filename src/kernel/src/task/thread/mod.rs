@@ -50,8 +50,7 @@ mod wait_queue;
 
 pub use lifecycle::detach;
 pub use lifecycle::exit;
-#[cfg(feature = "selftest")]
-pub use lifecycle::join;
+pub(crate) use lifecycle::join;
 use lifecycle::reap_detached;
 
 /// Collect exited detached workers after a waiter has switched back in.
@@ -318,18 +317,40 @@ fn idle_entry() {
     }
 }
 
+/// Allocate without invoking the infallible heap error handler. The Box
+/// owns this exact allocation until publication in the scheduler.
+fn allocate_tcb(value: Thread) -> Result<Box<Thread>> {
+    #[cfg(feature = "selftest")]
+    if FAIL_TCB.swap(false, Ordering::SeqCst) {
+        return Err(Error::exhausted("thread: injected TCB allocation failure"));
+    }
+    // SAFETY: nonzero Thread layout, initialized once before Box takes ownership.
+    unsafe {
+        let raw = alloc::alloc::alloc(core::alloc::Layout::new::<Thread>()).cast::<Thread>();
+        if raw.is_null() {
+            return Err(Error::exhausted("thread: out of memory for TCB"));
+        }
+        raw.write(value);
+        Ok(Box::from_raw(raw))
+    }
+}
+
+#[cfg(feature = "selftest")]
+static FAIL_TCB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+pub(crate) fn fail_next_tcb() {
+    assert!(!cpu::interrupts_enabled());
+    FAIL_TCB.store(true, Ordering::SeqCst);
+}
+
 /// Allocate a TCB and build its initial stack frame:
 /// `[sp+0..sp+48]` = saved r15..rbp (zero), `[sp+48]` = trampoline address,
 /// `sp = top - 64` so that after the 6 pops + `ret` the trampoline starts with
 /// `rsp = top - 8` (16-byte aligned minus 8, the normal function entry ABI).
-unsafe fn make_tcb(
-    tid: u64,
-    stack: *mut u8,
-    stack_slot: u64,
-    stack_phys: u64,
-    entry: fn(),
-    is_idle: bool,
-) -> *mut Thread {
+unsafe fn make_tcb(tid: u64, s: *mut Scheduler, entry: fn(), is_idle: bool) -> Result<*mut Thread> {
+    let (stack, stack_slot, stack_phys) =
+        alloc_stack(s).ok_or(Error::exhausted("thread: out of memory for stack"))?;
     let top = ((stack as usize + STACK_SIZE) & !(STACK_ALIGN - 1)) as u64;
     let sp = top - 64;
     let frame = sp as *mut u64;
@@ -337,7 +358,7 @@ unsafe fn make_tcb(
         ptr::write(frame.add(i), 0);
     }
     ptr::write(frame.add(6), thread_trampoline as *const () as usize as u64);
-    let tcb = Box::into_raw(Box::new(Thread {
+    let allocation = allocate_tcb(Thread {
         tid,
         state: State::Ready,
         rsp: sp,
@@ -357,16 +378,23 @@ unsafe fn make_tcb(
         wait_next: ptr::null_mut(),
         wake_tick: 0,
         fx: FxArea([0; 512]),
-    }));
+    });
+    let tcb = match allocation {
+        Ok(tcb) => Box::into_raw(tcb),
+        Err(error) => {
+            free_stack(s, stack_slot, stack_phys);
+            return Err(error);
+        }
+    };
     init_fx(fx_ptr(tcb));
-    tcb
+    Ok(tcb)
 }
 
 /// Register the boot thread (tid 1) and create the idle thread (tid 2).
 /// Call once with interrupts disabled after the heap is ready; `root` is the
 /// live kernel PML4 physical address used to map thread stacks.
 pub fn init(root: u64) -> Result<()> {
-    let main_tcb = Box::into_raw(Box::new(Thread {
+    let main = allocate_tcb(Thread {
         tid: 1,
         state: State::Running,
         rsp: 0,
@@ -386,18 +414,16 @@ pub fn init(root: u64) -> Result<()> {
         wait_next: ptr::null_mut(),
         wake_tick: 0,
         fx: FxArea([0; 512]),
-    }));
-    // SAFETY: fresh TCB owned by us, interrupts are off during boot.
-    unsafe {
-        init_fx(fx_ptr(main_tcb));
-    }
+    })?;
     // SAFETY: single-threaded boot with IF=0; the closure never switches.
     with_sched(|s| unsafe {
         (*s).root = root;
-        let (stack, slot, stack_phys) =
-            alloc_stack(s).ok_or(Error::exhausted("thread: out of memory for idle stack"))?;
-        let idle_tcb = make_tcb(2, stack, slot, stack_phys, idle_entry, true);
-        (*idle_tcb).state = State::Ready;
+        (*s).threads
+            .try_reserve(2)
+            .map_err(|_| Error::exhausted("thread: initial table"))?;
+        let idle_tcb = make_tcb(2, s, idle_entry, true)?;
+        let main_tcb = Box::into_raw(main);
+        init_fx(fx_ptr(main_tcb));
         (*s).current = main_tcb;
         (*s).idle = idle_tcb;
         (*s).threads.push(main_tcb);
@@ -405,9 +431,9 @@ pub fn init(root: u64) -> Result<()> {
         (*s).next_tid = 3;
         (*s).live = 2;
         (*s).stack_bytes_live = STACK_SIZE;
+        cpu::set_current_fx_ptr(fx_ptr(main_tcb));
         Ok::<(), Error>(())
     })?;
-    cpu::set_current_fx_ptr(fx_ptr(main_tcb));
     kprintln!(
         "[kernel] thread: scheduler ready (boot thread tid 1, idle tid 2, {} KiB stacks, guard pages)",
         STACK_SIZE >> 10
@@ -420,20 +446,21 @@ pub fn init(root: u64) -> Result<()> {
 pub fn spawn(entry: fn()) -> Result<u64> {
     // The new TCB is not linked until fully built; the guard keeps IF=0.
     with_sched(|s| unsafe {
-        match alloc_stack(s) {
-            None => Err(Error::exhausted("thread: out of memory for stack")),
-            Some((stack, slot, stack_phys)) => {
-                let tid = (*s).next_tid;
-                (*s).next_tid += 1;
-                let tcb = make_tcb(tid, stack, slot, stack_phys, entry, false);
-                (*s).threads.push(tcb);
-                ready_push_back(s, tcb);
-                (*s).live += 1;
-                (*s).spawned += 1;
-                (*s).stack_bytes_live += STACK_SIZE;
-                Ok(tid)
-            }
-        }
+        let tid = (*s).next_tid;
+        let next = tid
+            .checked_add(1)
+            .ok_or(Error::exhausted("thread: TID exhausted"))?;
+        (*s).threads
+            .try_reserve(1)
+            .map_err(|_| Error::exhausted("thread: scheduler table"))?;
+        let tcb = make_tcb(tid, s, entry, false)?;
+        (*s).next_tid = next;
+        (*s).threads.push(tcb);
+        ready_push_back(s, tcb);
+        (*s).live += 1;
+        (*s).spawned += 1;
+        (*s).stack_bytes_live += STACK_SIZE;
+        Ok(tid)
     })
 }
 

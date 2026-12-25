@@ -304,6 +304,9 @@ impl BootContext {
             fatal(e);
         }
         report!("thread.ready", "1");
+        // SAFETY: GDT, TSS and scheduler installed, still on the sole CPU
+        // with interrupts off. Only explicitly selected trusted images run.
+        unsafe { cpu::user::install_syscall_gate() };
 
         // PCI/PCIe bus: map ECAM (from ACPI MCFG) or fall back to legacy CAM,
         // enumerate every function, probe BAR sizes and walk capability lists.
@@ -427,7 +430,7 @@ impl BootContext {
         selftest!(interrupts::selftest());
         selftest!(thread::selftest());
         selftest!(thread::selftest_preempt());
-        selftest!(crate::task::user::selftest());
+        selftest!(crate::sys::selftest());
         selftest!(thread::selftest_stack_and_detach());
         selftest!(thread::selftest_churn_and_stress());
         selftest!(sync::selftest());
@@ -528,7 +531,7 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     bytes.truncate(size);
     report!("user.disk.bytes", "{}", size);
     // SAFETY: requested via the emulator's trusted test-image action.
-    let raw = unsafe { crate::task::user::run_disk(&bytes, init) }?;
+    let raw = unsafe { crate::sys::run_disk(&bytes, init) }?;
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())

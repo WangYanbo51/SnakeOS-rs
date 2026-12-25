@@ -117,6 +117,23 @@ impl<T> ProcessTable<T> {
         target: i64,
         copyout: impl FnOnce(&mut T, i32) -> Result<(), Errno>,
     ) -> Result<Option<i64>, Errno> {
+        let Some((index, raw)) = self.wait_index(parent, target)? else {
+            return Ok(None);
+        };
+        copyout(self.live_mut(parent)?, raw)?;
+        Ok(Some(self.entries.swap_remove(index).pid))
+    }
+
+    /// Snapshot only stable values. The scheduler can release its lock for
+    /// copyout, then commit by exact PID (never by a stale vector index).
+    /// Requires a single reaper per parent and non-reused PIDs.
+    pub fn waitable(&self, parent: i64, target: i64) -> Result<Option<(i64, i32)>, Errno> {
+        Ok(self
+            .wait_index(parent, target)?
+            .map(|(index, raw)| (self.entries[index].pid, raw)))
+    }
+
+    fn wait_index(&self, parent: i64, target: i64) -> Result<Option<(usize, i32)>, Errno> {
         if target == 0 || target < -1 {
             return Err(EINVAL);
         }
@@ -127,8 +144,7 @@ impl<T> ProcessTable<T> {
                 continue;
             }
             if let State::Zombie(raw) = e.state {
-                copyout(self.live_mut(parent)?, raw)?;
-                return Ok(Some(self.entries.swap_remove(index).pid));
+                return Ok(Some((index, raw)));
             }
             pending = true;
         }
@@ -144,6 +160,30 @@ impl<T> ProcessTable<T> {
 mod tests {
     use super::*;
     use snake_user_abi::errno::EFAULT;
+
+    #[test]
+    fn snapshot_survives_another_parents_reap() {
+        let mut t = ProcessTable::new(()).unwrap();
+        let other = t.spawn(1, || Ok(())).unwrap();
+        let sibling = t.spawn(other, || Ok(())).unwrap();
+        let child = t.spawn(1, || Ok(())).unwrap();
+        assert_eq!(t.waitable(1, -1), Ok(None));
+        t.exit(sibling, status::exited(2)).unwrap();
+        t.exit(child, status::exited(7)).unwrap();
+        let saved = t.waitable(1, -1).unwrap().unwrap();
+        assert_eq!(saved, (child, status::exited(7)));
+        // swap_remove moves child into sibling's former slot.
+        assert_eq!(t.try_wait(other, sibling, |_, _| Ok(())), Ok(Some(sibling)));
+        assert_eq!(t.waitable(1, child), Ok(Some(saved)));
+        assert_eq!(
+            t.try_wait(1, saved.0, |_, raw| {
+                assert_eq!(saved.1, raw);
+                Ok(())
+            }),
+            Ok(Some(child))
+        );
+        assert_eq!(t.waitable(1, child), Err(ECHILD));
+    }
 
     #[test]
     fn binding_ends_at_exit_before_wait() {

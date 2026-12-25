@@ -52,6 +52,7 @@ MODULES = {
     "main",
     "mm",
     "serial",
+    "sys",
     "task",
     "ui",
 }
@@ -65,6 +66,7 @@ ALLOWED = {
     "entry": set(),
     "arch": {"error", "log"},
     "mm": {"arch", "error", "log"},
+    "sys": {"arch", "task", "mm", "fs", "input", "error", "log"},
     "task": {"arch", "mm", "error", "log"},
     "input": {"arch", "error", "log"},
     "block": {"task", "error"},
@@ -688,6 +690,9 @@ def run_guard(src_dir, abi_root=ROOT):
 
 def selftest(repo_src):
     cases = [
+        ("task/user.rs", lambda t: t + "\nuse crate::sys;\n", "task -> sys"),
+        ("task/process.rs", lambda t: t + "\nuse crate::fs::runtime;\n", "task -> fs"),
+        ("fs/runtime.rs", lambda t: t + "\nuse crate::sys;\n", "fs -> sys"),
         ("main.rs", lambda t: t + "\nconst SYS_READ: u64 = 6;\n", "duplicate ABI number SYS_READ"),
         ("main.rs", lambda t: t + "\nconst EFAULT: i32 = 14;\n", "duplicate ABI number EFAULT"),
         (
