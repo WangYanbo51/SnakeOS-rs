@@ -156,6 +156,9 @@ impl<D: BlockDevice> BlockCache<D> {
         let slot = if let Some(pos) = self.entries.iter().position(|e| !e.valid) {
             pos
         } else if self.entries.len() < self.capacity {
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| Error::exhausted("cache: entry"))?;
             self.entries.push(Entry {
                 index: 0,
                 data: Vec::new(),
@@ -190,7 +193,10 @@ impl<D: BlockDevice> BlockCache<D> {
         // Load the chunk from the device.
         let need = self.cache_block_size;
         if self.entries[slot].data.len() != need {
-            self.entries[slot].data.resize(need, 0);
+            let data = &mut self.entries[slot].data;
+            data.try_reserve_exact(need.saturating_sub(data.len()))
+                .map_err(|_| Error::exhausted("cache: block buffer"))?;
+            data.resize(need, 0);
         }
         let load_lba = chunk * self.per_chunk;
         self.device

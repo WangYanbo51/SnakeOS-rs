@@ -25,7 +25,7 @@ function Add-ModeChecks {
         Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
         Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `
-            ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))
+            ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec errors preserved") -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))
     } else {
         Add-Check $checks "boot: disk ELF not requested" ((Rep $Rep "boot.post_action") -eq "0" -and $null -eq (Rep $Rep "user.disk"))
     }
@@ -49,6 +49,7 @@ function Add-ModeChecks {
     Add-Check $checks "user: two complete stdout writes" ((Rep $Rep "user.stdout") -eq "2")
     Add-Check $checks "process: spawn rollback, wait OOM and orphan collection" ((Rep $Rep "proc.rollback") -eq "ok")
     Add-Check $checks "user: blocking wait, fault status and copyout retry" ((Rep $Rep "user.wait") -eq "ok" -and (Rep $Rep "proc.fault") -match "^pid=[0-9]+,vector=6$")
+    Add-Check $checks "user: exec stack OOM rollback" ((Rep $Rep "user.exec_rollback") -eq "ok")
     Add-Check $checks "user: FD sharing and cleanup" ((Rep $Rep "user.fd") -eq "ok")
     Add-Check $checks "user: full argument page and auxv" ((Rep $Rep "user.argv") -eq "ok")
     Add-Check $checks "user: Rust ELF fault isolation, stdout and exit" ((Rep $Rep "user.rust") -eq "ok")

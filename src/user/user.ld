@@ -22,6 +22,7 @@ SECTIONS
     . = 0x400000;
 
     .text : {
+        KEEP(*(.text.exec_pad)) /* optional entry offset for the exec fixture */
         *(.text._start)
         *(.text .text.*)
         *(.rodata .rodata.*)
@@ -49,6 +50,8 @@ SECTIONS
     .data : {
         *(.data .data.*)
         *(.got .got.*) /* Keep static GOT entries out of PT_NOTE. */
+    } :data
+    .bss (NOLOAD) : {
         *(.bss .bss.*)
         *(COMMON)
     } :data

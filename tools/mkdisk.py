@@ -199,23 +199,21 @@ def format_data_volume(path: str, start: int, count: int, *, bin_files=None) -> 
     return clusters
 
 
-def create_program_disk(path: str, scheme: str, elf: bytes, *, init: bool = False) -> None:
+def create_program_disk(path: str, scheme: str, elf: bytes, *, init: bool = False,
+                        exec_target: bytes | None = None) -> None:
     """Create a new, disposable FAT32 fixture. Never reuse an existing disk."""
     partition = {"gpt": format_gpt, "mbr": format_mbr}[scheme]
-    # Non-init disks carry INIT.ELF as a second target so SYS_EXEC can load it
-    # by its roadmap path, plus a non-ELF file for ENOEXEC checks.
-    copies = 1 if init else 2
-    if copies * len(elf) + 2 * 1024 * 1024 <= DEFAULT_SIZE:
-        size = DEFAULT_SIZE
-    else:
-        size = DEFAULT_SIZE * (copies + 1)
+    bin_files = {"INIT.ELF" if init else "HELLO.ELF": elf}
+    if exec_target is not None:
+        if init or exec_target == elf:
+            raise ValueError("exec smoke test requires two distinct programs")
+        bin_files.update({"INIT.ELF": exec_target, "TXT.ELF": b"not an ELF image\n"})
+    size = DEFAULT_SIZE
+    while sum(map(len, bin_files.values())) + 2 * 1024 * 1024 > size:
+        size += DEFAULT_SIZE
     with open(path, "xb") as image:
         image.truncate(size)
     info = partition(path, size)
-    if init:
-        bin_files = {"INIT.ELF": elf}
-    else:
-        bin_files = {"HELLO.ELF": elf, "INIT.ELF": elf, "TXT.ELF": b"not an ELF image\n"}
     format_data_volume(path, info["start"], info["blocks"], bin_files=bin_files)
 
 

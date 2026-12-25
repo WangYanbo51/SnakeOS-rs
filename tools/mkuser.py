@@ -12,7 +12,7 @@ Two responsibilities:
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
   ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
   ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``{RUSTHEL,RUSTBAD,WAIT,DISK,INIT,SH,SNAKE}.ELF`` in ``build/user``. The host checks staged programs with the kernel's
+  ``{RUSTHEL,RUSTBAD,WAIT,DISK,EXEC,INIT,SH,SNAKE}.ELF`` in ``build/user``. The host checks staged programs with the kernel's
   SnakeOS ELF parser in snake-logic.
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
@@ -55,6 +55,7 @@ STUB_CODE = b"\xEB\xFE"
 # (package, cargo output binary, staged /BIN name) for --build.
 USER_BINARIES = (
     ("snake-smoke", "disk-hello", "DISK.ELF"),
+    ("snake-smoke", "exec-child", "EXEC.ELF"),
     ("snake-smoke", "rust-hello", "RUSTHEL.ELF"),
     ("snake-smoke", "rust-wait", "WAIT.ELF"),
     ("snake-smoke", "rust-fault", "RUSTBAD.ELF"),

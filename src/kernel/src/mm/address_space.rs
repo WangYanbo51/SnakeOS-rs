@@ -75,10 +75,7 @@ impl AddressSpace {
     }
 
     /// Prepare an entirely new root. Any failure drops the partial image.
-    pub(crate) fn from_elf(
-        data: &[u8],
-        args: &[&[u8]],
-    ) -> Result<(Self, crate::arch::cpu::user::Context), Errno> {
+    pub(crate) fn from_elf(data: &[u8]) -> Result<(Self, u64), Errno> {
         let image = snake_logic::elf::user::parse(data)?;
         let mut space = Self::new()?;
         for run in image
@@ -97,13 +94,7 @@ impl AddressSpace {
         for load in image.loads {
             space.populate(load.start, load.data)?;
         }
-        let rsp = snake_logic::stack::write_initial(image.entry, args, |addr, bytes| {
-            space.write_record(addr, bytes)
-        })?;
-        Ok((
-            space,
-            crate::arch::cpu::user::Context::new(image.entry, rsp),
-        ))
+        Ok((space, image.entry))
     }
 
     pub(crate) unsafe fn run_user(&mut self, context: &mut crate::arch::cpu::user::Context) {

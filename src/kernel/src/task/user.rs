@@ -22,7 +22,20 @@ pub(crate) enum Trap {
 
 impl Image {
     pub(crate) fn load(bytes: &[u8], args: &[&[u8]]) -> Result<Self, Errno> {
-        let (space, context) = AddressSpace::from_elf(bytes, args)?;
+        let (space, entry) = AddressSpace::from_elf(bytes)?;
+        Self::with_stack(space, entry, args)
+    }
+
+    pub(crate) fn with_stack(
+        mut space: AddressSpace,
+        entry: u64,
+        args: &[&[u8]],
+    ) -> Result<Self, Errno> {
+        let rsp = snake_logic::stack::write_initial(entry, args, |addr, bytes| {
+            space.write_record(addr, bytes)
+        })?;
+        let mut context = Context::new(entry, rsp);
+        context.frame.rflags = 0x202;
         Ok(Self { space, context })
     }
 

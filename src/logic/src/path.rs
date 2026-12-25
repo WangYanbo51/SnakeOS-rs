@@ -4,7 +4,6 @@
 //! The normalized result always starts with `/`; the root is `"/"`.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 /// Maximum accepted input path length (bytes). The single source of truth is
 /// the user ABI (`snake-user-abi::layout::MAX_PATH`), so user-visible
@@ -23,6 +22,7 @@ pub enum PathError {
     ComponentTooLong,
     NoParent,
     NoFileName,
+    NoMemory,
 }
 
 impl PathError {
@@ -30,6 +30,7 @@ impl PathError {
     /// detail when the wrapper maps a rejection to `Error::invalid`).
     pub fn describe(&self) -> &'static str {
         match self {
+            Self::NoMemory => "vfs: path allocation failed",
             Self::Empty => "vfs: empty path",
             Self::NotAbsolute => "vfs: path must be absolute",
             Self::TooLong => "vfs: path too long",
@@ -56,28 +57,25 @@ pub fn normalize(path: &str) -> Result<String, PathError> {
     if path.contains('\0') {
         return Err(PathError::Nul);
     }
-    let mut parts: Vec<&str> = Vec::new();
+    // Normalization never grows the input. Pop components in place.
+    let mut out = String::new();
+    out.try_reserve_exact(path.len())
+        .map_err(|_| PathError::NoMemory)?;
     for comp in path.split('/') {
         match comp {
             "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
             c => {
                 if c.len() > MAX_COMPONENT_LEN {
                     return Err(PathError::ComponentTooLong);
                 }
-                parts.push(c);
+                out.push('/');
+                out.push_str(c);
             }
         }
     }
-    if parts.is_empty() {
-        return Ok(String::from("/"));
-    }
-    let mut out = String::new();
-    for p in parts {
+    if out.is_empty() {
         out.push('/');
-        out.push_str(p);
     }
     Ok(out)
 }
@@ -129,6 +127,16 @@ mod tests {
         assert_eq!(normalize("/..").unwrap(), "/");
         assert_eq!(normalize("/.").unwrap(), "/");
         assert_eq!(normalize("/docs/readme.txt").unwrap(), "/docs/readme.txt");
+    }
+
+    #[test]
+    fn utf8_components_pop_on_byte_boundaries() {
+        let path = normalize("/目录/临时/.././程序//").unwrap();
+        assert_eq!(path, "/目录/程序");
+        assert_eq!(normalize(&path).unwrap(), path);
+        assert_eq!(normalize("/目录/../../..").unwrap(), "/");
+        let long = format!("/{}", "界".repeat(86));
+        assert_eq!(normalize(&long), Err(PathError::ComponentTooLong));
     }
 
     #[test]

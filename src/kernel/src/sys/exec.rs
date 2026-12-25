@@ -3,11 +3,11 @@
 use super::{dispatch::Outcome, fd::FdTable};
 use crate::{
     error::Kind,
-    fs::{runtime, vfs::FileKind},
+    fs::runtime::{self, BoundedFile},
+    mm::address_space::AddressSpace,
     task::user::Image,
 };
 use alloc::vec::Vec;
-use snake_logic::path;
 use snake_user_abi::{
     errno::{E2BIG, EFAULT, EINVAL, EIO, EISDIR, ENOENT, ENOEXEC, ENOMEM},
     layout::{MAX_ARGS, MAX_ARG_BYTES, MAX_PATH, MAX_USER_IMAGE},
@@ -15,12 +15,8 @@ use snake_user_abi::{
 };
 
 // User pointer reads happen against the old, still committed address space.
-// Only demand-zero materialization OOM terminates the caller (pointer table).
-fn read_user(
-    space: &mut crate::mm::address_space::AddressSpace,
-    addr: u64,
-    dst: &mut [u8],
-) -> Result<(), Outcome> {
+// Only demand-zero materialization OOM terminates the caller.
+fn read_user(space: &mut AddressSpace, addr: u64, dst: &mut [u8]) -> Result<(), Outcome> {
     match space.copy_from_user(addr, dst) {
         Ok(n) if n == dst.len() => Ok(()),
         Ok(_) => Err(Outcome::Return(Err(EFAULT))),
@@ -41,7 +37,7 @@ fn fs_errno(kind: Kind) -> Errno {
 type ArgRanges = [(usize, usize); MAX_ARGS];
 
 fn copy_argv(
-    space: &mut crate::mm::address_space::AddressSpace,
+    space: &mut AddressSpace,
     argv: u64,
     argc: u64,
 ) -> Result<(Vec<u8>, ArgRanges), Outcome> {
@@ -58,40 +54,24 @@ fn copy_argv(
         read_user(space, argv, &mut slots[..count * 8])?;
     }
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve(MAX_ARG_BYTES)
-        .map_err(|_| Outcome::Return(Err(ENOMEM)))?;
     let mut ranges = [(0usize, 0usize); MAX_ARGS];
-    let mut total = 0usize;
-    for (i, range) in ranges.iter_mut().enumerate().take(count) {
-        let slot = i * 8;
-        let mut addr = u64::from_le_bytes(slots[slot..slot + 8].try_into().unwrap());
-        let start = bytes.len();
-        loop {
-            // `used` excludes this string's NUL; the NUL still needs one byte.
-            let used = total + (bytes.len() - start);
-            if used >= MAX_ARG_BYTES {
-                return Err(Outcome::Return(Err(E2BIG)));
-            }
-            let want = (MAX_ARG_BYTES - used).min(64);
-            let mut chunk = [0u8; 64];
-            let n = match space.copy_from_user(addr, &mut chunk[..want]) {
-                Ok(0) => return Err(Outcome::Return(Err(EFAULT))),
-                Ok(n) => n,
-                Err(ENOMEM) => return Err(Outcome::Fault(14)),
-                Err(_) => return Err(Outcome::Return(Err(EFAULT))),
-            };
-            if let Some(pos) = chunk[..n].iter().position(|&b| b == 0) {
-                bytes.extend_from_slice(&chunk[..pos]);
-                total += pos + 1;
-                *range = (start, bytes.len() - start);
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..n]);
-            addr = addr
-                .checked_add(n as u64)
-                .ok_or(Outcome::Return(Err(EFAULT)))?;
-        }
+    if count != 0 {
+        bytes
+            .try_reserve_exact(MAX_ARG_BYTES)
+            .map_err(|_| Outcome::Return(Err(ENOMEM)))?;
+        bytes.resize(MAX_ARG_BYTES, 0);
+    }
+    let mut used = 0;
+    for (slot, range) in slots.as_chunks::<8>().0.iter().zip(&mut ranges).take(count) {
+        let addr = u64::from_le_bytes(*slot);
+        let n = space
+            .copy_cstr_from_user(addr, &mut bytes[used..])
+            .map_err(|e| match e {
+                ENOMEM => Outcome::Fault(14),
+                _ => Outcome::Return(Err(e)),
+            })?;
+        *range = (used, n - 1);
+        used += n;
     }
     Ok((bytes, ranges))
 }
@@ -122,49 +102,53 @@ pub(super) fn exec(
     let Ok(path_str) = core::str::from_utf8(&raw_path[..path_len as usize]) else {
         return Outcome::Return(Err(EINVAL));
     };
-    let Ok(normalized) = path::normalize(path_str) else {
-        return Outcome::Return(Err(EINVAL));
-    };
-
-    // Everything fallible below builds a separate image. Only the commit at
-    // the end touches the live address space, context and descriptors.
-    let stat = match runtime::stat(&normalized) {
-        Ok(stat) => stat,
+    // VFS validates and normalizes the absolute path under the mount lock.
+    let file = match runtime::read_bounded(path_str, MAX_USER_IMAGE) {
+        Ok(BoundedFile::Bytes(file)) => file,
+        Ok(BoundedFile::Directory) => return Outcome::Return(Err(EISDIR)),
+        Ok(BoundedFile::TooLarge) => return Outcome::Return(Err(ENOEXEC)),
         Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
     };
-    if stat.kind != FileKind::File {
-        return Outcome::Return(Err(EISDIR));
-    }
-    if stat.size == 0 || stat.size > MAX_USER_IMAGE {
-        return Outcome::Return(Err(ENOEXEC));
-    }
-    let size = stat.size as usize;
-    let mut file = Vec::new();
-    if file.try_reserve_exact(size).is_err() {
-        return Outcome::Return(Err(ENOMEM));
-    }
-    file.resize(size, 0);
-    match runtime::read_file(&normalized, &mut file) {
-        Ok(n) if n == size => {}
-        Ok(_) => return Outcome::Return(Err(EIO)),
-        Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
-    }
-
     let mut refs = [&[][..]; MAX_ARGS];
     for (i, &(start, len)) in ranges.iter().take(argc as usize).enumerate() {
         refs[i] = &bytes[start..start + len];
     }
-    let next = match Image::load(&file, &refs[..argc as usize]) {
+    replace(image, files, Image::load(&file, &refs[..argc as usize]))
+}
+
+fn replace(image: &mut Image, files: &mut FdTable, prepared: Result<Image, Errno>) -> Outcome {
+    let next = match prepared {
         Ok(next) => next,
         Err(e) => return Outcome::Return(Err(if e == ENOMEM { ENOMEM } else { ENOEXEC })),
     };
-    let mut context = next.context;
-    context.frame.rflags = 0x202;
-    let space = next.space;
-
-    image.space = space;
-    image.context = context;
+    // The owner is on the kernel root. No fallible operations after this point.
+    *image = next;
     files.close_on_exec();
     crate::report!("user.exec", "ok");
-    Outcome::Return(Ok(0))
+    Outcome::Replaced
+}
+
+#[cfg(feature = "selftest")]
+pub(super) fn test_rollback(old: &[u8], new: &[u8]) {
+    use snake_user_abi::types::{F_GETFD, F_SETFD, O_CLOEXEC};
+    let mut image = Image::load(old, &[b"original"]).unwrap();
+    let rsp = image.context.rsp;
+    image.context.frame.rax = 123;
+    let mut files = FdTable::standard(|_| {});
+    files.fcntl(1, F_SETFD, O_CLOEXEC).unwrap();
+    // Fail at the last allocation, after mapping the new PT_LOAD segments.
+    let (mut space, entry) = AddressSpace::from_elf(new).unwrap();
+    space.fail_next_frame = true;
+    let prepared = Image::with_stack(space, entry, &[]);
+    assert!(matches!(
+        replace(&mut image, &mut files, prepared),
+        Outcome::Return(Err(ENOMEM))
+    ));
+    assert_eq!(image.context.frame.rax, 123);
+    assert_eq!(image.context.rsp, rsp);
+    let mut argc = [0; 8];
+    assert_eq!(image.space.copy_from_user(rsp, &mut argc), Ok(8));
+    assert_eq!(u64::from_le_bytes(argc), 1);
+    assert_eq!(files.fcntl(1, F_GETFD, 0), Ok(O_CLOEXEC as i64));
+    crate::report!("user.exec_rollback", "ok");
 }

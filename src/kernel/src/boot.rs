@@ -25,6 +25,7 @@ use crate::drivers::{device, pci};
 use crate::error;
 use crate::fs::partition;
 use crate::fs::runtime;
+#[cfg(feature = "selftest")]
 use crate::fs::vfs;
 #[cfg(feature = "selftest")]
 use crate::fs::{block_cache, fat32};
@@ -511,25 +512,12 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     } else {
         "/BIN/HELLO.ELF"
     };
-    let stat = runtime::stat(path)?;
-    // Bound the whole file separately from the parser's PT_LOAD budget.
-    if stat.kind != vfs::FileKind::File
-        || stat.size == 0
-        || stat.size > snake_user_abi::layout::MAX_USER_IMAGE
-    {
+    let runtime::BoundedFile::Bytes(bytes) =
+        runtime::read_bounded(path, snake_user_abi::layout::MAX_USER_IMAGE)?
+    else {
         return Err(error::Error::invalid("disk ELF file size or type"));
-    }
-    let mut bytes = Vec::new();
-    let size = stat.size as usize;
-    bytes
-        .try_reserve_exact(size + 1)
-        .map_err(|_| error::Error::exhausted("disk ELF buffer"))?;
-    bytes.resize(size + 1, 0);
-    if runtime::read_file(path, &mut bytes)? != size {
-        return Err(error::Error::corrupt("disk ELF size changed during read"));
-    }
-    bytes.truncate(size);
-    report!("user.disk.bytes", "{}", size);
+    };
+    report!("user.disk.bytes", "{}", bytes.len());
     // SAFETY: requested via the emulator's trusted test-image action.
     let raw = unsafe { crate::sys::run_disk(&bytes, path, init) }?;
     report!("user.disk.status", "{}", raw);

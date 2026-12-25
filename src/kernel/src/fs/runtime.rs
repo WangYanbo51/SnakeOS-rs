@@ -351,23 +351,55 @@ fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
 /// Read a whole file into `buf`; returns the number of bytes read (clamped
 /// to `buf.len()`). Returns `Error::missing` when unmounted or absent.
 pub fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
+    with_mounted(|m| read_into(m, path, buf))
+}
+
+fn read_into(m: &mut Mounted, path: &str, buf: &mut [u8]) -> Result<usize> {
+    let handle = m.table.open(path, OpenFlags::READ_ONLY)?;
+    let mut total = 0usize;
+    let result = loop {
+        if total == buf.len() {
+            break Ok(total);
+        }
+        match m.table.read(handle, total as u64, &mut buf[total..]) {
+            Ok(0) => break Ok(total),
+            Ok(n) => total += n,
+            Err(e) => break Err(e),
+        }
+    };
+    let closed = m.table.close(handle);
+    let total = result?;
+    closed?;
+    Ok(total)
+}
+
+pub(crate) enum BoundedFile {
+    Directory,
+    TooLarge,
+    Bytes(Vec<u8>),
+}
+
+/// Keep the mount mutex from stat through close. No other runtime caller
+/// can change the file or replace the mount between sizing and reading it.
+pub(crate) fn read_bounded(path: &str, limit: u64) -> Result<BoundedFile> {
     with_mounted(|m| {
-        let handle = m.table.open(path, OpenFlags::READ_ONLY)?;
-        let mut total = 0usize;
-        let result = loop {
-            if total == buf.len() {
-                break Ok(total);
-            }
-            match m.table.read(handle, total as u64, &mut buf[total..]) {
-                Ok(0) => break Ok(total),
-                Ok(n) => total += n,
-                Err(e) => break Err(e),
-            }
-        };
-        let closed = m.table.close(handle);
-        let total = result?;
-        closed?;
-        Ok(total)
+        let stat = m.table.stat(path)?;
+        if stat.kind == crate::fs::vfs::FileKind::Directory {
+            return Ok(BoundedFile::Directory);
+        }
+        if stat.size > limit {
+            return Ok(BoundedFile::TooLarge);
+        }
+        let size = stat.size as usize;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| Error::exhausted("file buffer"))?;
+        bytes.resize(size, 0);
+        if read_into(m, path, &mut bytes)? != size {
+            return Err(Error::corrupt("short file read"));
+        }
+        Ok(BoundedFile::Bytes(bytes))
     })
 }
 

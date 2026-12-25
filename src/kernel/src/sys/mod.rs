@@ -61,6 +61,7 @@ fn execute(
                     Outcome::Return(value) => {
                         image.context.frame.rax = value.unwrap_or_else(neg) as u64
                     }
+                    Outcome::Replaced => continue,
                     Outcome::Exit(code) => break status::exited(code),
                     Outcome::Fault(vector) => break status::faulted(vector),
                 }

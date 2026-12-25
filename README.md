@@ -27,7 +27,7 @@ python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
-- [DISK.ELF](src/user/smoke/src/disk.rs) 作为子进程运行，验证 `SYS_EXEC` 失败保留旧进程、`/BIN/INIT.ELF` 与 `argc=0` 两次成功替换及 `O_CLOEXEC` 处理，最后输出 `Hello from FAT32 on SnakeOS!` 并退出，回收后进入演示。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 先验证 `exec` 失败回滚，再执行独立的 [EXEC.ELF](src/user/smoke/src/exec_child.rs)，最后以空参数切回原程序，输出 `Hello from FAT32 on SnakeOS!`。脚本仅为 `build/user/DISK.ELF` 自动配套第二个程序，盘内路径为 `/BIN/INIT.ELF`。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
 - [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `getpid` 和无子进程时的 `wait`，输出 `SnakeOS init: PID 1 ready` 后退出并关机。尚未启动 Shell。
 

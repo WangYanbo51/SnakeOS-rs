@@ -17,6 +17,10 @@ name = "disk-hello"
 path = "src/disk.rs"
 
 [[bin]]
+name = "exec-child"
+path = "src/exec_child.rs"
+
+[[bin]]
 name = "rust-wait"
 path = "src/wait.rs"
 

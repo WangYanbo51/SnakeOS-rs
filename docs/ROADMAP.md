@@ -41,8 +41,8 @@
 - [x] 8.5 初始化用户栈。64 KiB 栈、4 KiB guard、入口 16 字节对齐。`user.rust` 和 `user.argv` 验证空参数与满 4096 字节参数、空 envp 和 auxv。
 - [x] 8.6 每进程 FD 表和共享 OpenFile。接通 `close`、`dup2`、`fcntl`、`lseek` 和基于 FD 的 `write`。`user.fd` 验证独立标志、共享偏移与状态、满表和退出回收。
 - [x] 8.7 exec。先准备完整新映像再替换，成功后处理 CLOEXEC。失败保留旧进程。
-  - [x] `SYS_EXEC` 校验路径与嵌套 `argv` 指针（先读完整指针数组再读 NUL 字符串，限 `MAX_ARGS`/`MAX_ARG_BYTES`），从挂载的 FAT32 整文件读入 ELF 到独立新地址空间与初始栈，提交时才替换 CR3/上下文并调用 `close_on_exec`；普通内存不足返回 `ENOMEM` 保留旧进程。
-  - [x] `--user-elf` 从 FAT32 读取 `/BIN/HELLO.ELF`（加 `--as-init` 运行 `/BIN/INIT.ELF`）；非 init 测试盘同时预置 `/BIN/INIT.ELF`（副本）与 `/BIN/TXT.ELF`（非 ELF 内容）。`DISK.ELF` 与 `user.exec` 报告、`elf-nvme`/`elf-sata` 链路验证 15 项失败 errno 下旧映像/FD 表不变，以及带参替换 `/BIN/INIT.ELF` 和 `argv=NULL, argc=0` 替换回 `/BIN/HELLO.ELF`、CLOEXEC fd 关闭与非 CLOEXEC fd 保留、PID 不变。
+  - [x] 8.7a–c 按页读取 NUL 字符串，启动与 `exec` 共用带大小上限的 FAT32 读取。`Outcome::Replaced` 直接恢复新上下文。
+  - [x] 8.7d–e `user.exec_rollback` 验证新栈分配失败时旧映像和 FD 不变。NVMe 与 SATA 用 `DISK → EXEC → DISK` 验证入口、数据段、BSS、PID、参数和 CLOEXEC。错误语义见 [ABI](abi/syscalls.md#14-sys_exec--exec)。
 - [ ] 8.8 fork 与内存调用。接入 brk、mmap、munmap，验证非固定地址选址与配额。独立页表根，私有数据页只读共享并按需复制，共享匿名页在首次物化前后均共享。用 `read` 写入未触碰页和 COW 页，验证只读页拒绝写入。
 - [ ] 8.9 kill、孤儿与 PID 1。验证等待中断、孤儿重挂和 init 退出停机策略。
 - [ ] 8.10 压测。循环 fork/exec/exit/wait，进程槽、物理页、TCB、FD 与内核栈回到基线。验证父进程回收崩溃子进程。

@@ -89,6 +89,15 @@ struct RawEntry {
     size: u32,
 }
 
+fn cluster_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| Error::exhausted("fat32: cluster buffer"))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
 /// Encode an 8.3 name into padded uppercase `(base[8], ext[3])`.
 fn parse_83(name: &str) -> Result<([u8; 8], [u8; 3])> {
     snake_logic::fat::parse_83(name).ok_or_else(|| Error::invalid("fat32: invalid 8.3 name"))
@@ -380,6 +389,8 @@ impl<D: BlockDevice> Fat32<D> {
                 return Err(Error::corrupt("fat32: bad cluster in chain")
                     .context(core::format_args!("first {} cluster {}", first, c)));
             }
+            out.try_reserve(1)
+                .map_err(|_| Error::exhausted("fat32: cluster chain"))?;
             out.push(c);
             if out.len() > self.cluster_count as usize {
                 return Err(Error::corrupt("fat32: cluster chain cycle")
@@ -540,7 +551,7 @@ impl<D: BlockDevice> Fat32<D> {
         let chain = self.chain(dir_cluster)?;
         let cb = self.cluster_bytes as usize;
         let per = cb / 32;
-        let mut buf = vec![0u8; cb];
+        let mut buf = cluster_buffer(cb)?;
         let mut out = Vec::new();
         for c in chain {
             self.read_cluster(c, &mut buf)?;
@@ -551,6 +562,8 @@ impl<D: BlockDevice> Fat32<D> {
                 if e[0] == 0x00 {
                     return Ok(out);
                 }
+                out.try_reserve(1)
+                    .map_err(|_| Error::exhausted("fat32: directory entries"))?;
                 out.push((
                     Slot {
                         cluster: c,
@@ -569,7 +582,7 @@ impl<D: BlockDevice> Fat32<D> {
         let chain = self.chain(dir_cluster)?;
         let cb = self.cluster_bytes as usize;
         let per = cb / 32;
-        let mut buf = vec![0u8; cb];
+        let mut buf = cluster_buffer(cb)?;
         for &c in &chain {
             self.read_cluster(c, &mut buf)?;
             for i in 0..per {
@@ -685,7 +698,7 @@ impl<D: BlockDevice> Fat32<D> {
         Ok(None)
     }
 
-    fn resolve_dir(&mut self, comps: &[&str]) -> Result<u32> {
+    fn resolve_dir<'a>(&mut self, comps: impl Iterator<Item = &'a str>) -> Result<u32> {
         let mut cluster = self.root_cluster;
         for comp in comps {
             let ent = self
@@ -702,12 +715,13 @@ impl<D: BlockDevice> Fat32<D> {
         Ok(cluster)
     }
 
-    fn resolve_parent<'a>(&mut self, comps: &[&'a str]) -> Result<(u32, &'a str)> {
-        let Some((last, parents)) = comps.split_last() else {
-            return Err(Error::invalid("fat32: root has no parent"));
-        };
-        let parent = self.resolve_dir(parents)?;
-        Ok((parent, *last))
+    fn resolve_parent<'a>(&mut self, path: &'a str) -> Result<(u32, &'a str)> {
+        let mut parts = path[1..].split('/');
+        let name = parts
+            .next_back()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::invalid("fat32: root has no parent"))?;
+        Ok((self.resolve_dir(parts)?, name))
     }
 
     fn find_open(&self, handle: FileHandle) -> Result<usize> {
@@ -758,8 +772,10 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         if norm == "/" {
             return Err(Error::invalid("open: is a directory"));
         }
-        let comps: Vec<&str> = norm[1..].split('/').collect();
-        let (parent, name) = self.resolve_parent(&comps)?;
+        let (parent, name) = self.resolve_parent(&norm)?;
+        self.open
+            .try_reserve(1)
+            .map_err(|_| Error::exhausted("fat32: open handle"))?;
         let slot = match self.find_entry(parent, name)? {
             Some(ent) => {
                 if ent.attr & ATTR_DIRECTORY != 0 {
@@ -824,7 +840,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         let mut cluster = self.nth_cluster(first, offset / cb)?;
         let mut within = (offset % cb) as usize;
         let mut done = 0usize;
-        let mut scratch = vec![0u8; self.cluster_bytes as usize];
+        let mut scratch = cluster_buffer(self.cluster_bytes as usize)?;
         while done < n {
             self.read_cluster(cluster, &mut scratch)?;
             let take = core::cmp::min(n - done, self.cluster_bytes as usize - within);
@@ -891,7 +907,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         let mut cluster = self.nth_cluster(first, offset / cb)?;
         let mut pos = offset;
         let mut done = 0usize;
-        let mut scratch = vec![0u8; self.cluster_bytes as usize];
+        let mut scratch = cluster_buffer(self.cluster_bytes as usize)?;
         while done < buf.len() {
             let within = (pos % cb) as usize;
             let take = core::cmp::min(buf.len() - done, cb as usize - within);
@@ -929,8 +945,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         let cluster = if norm == "/" {
             self.root_cluster
         } else {
-            let comps: Vec<&str> = norm[1..].split('/').collect();
-            self.resolve_dir(&comps)?
+            self.resolve_dir(norm[1..].split('/'))?
         };
         let entries = self.dir_entries_raw(cluster)?;
         let mut count = 0;
@@ -967,8 +982,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
                 readonly: false,
             });
         }
-        let comps: Vec<&str> = norm[1..].split('/').collect();
-        let (parent, name) = self.resolve_parent(&comps)?;
+        let (parent, name) = self.resolve_parent(&norm)?;
         let ent = self
             .find_entry(parent, name)?
             .ok_or(Error::missing("fat32: no such file or directory"))?;
@@ -989,8 +1003,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         if norm == "/" {
             return Err(Error::conflict("mkdir: already exists"));
         }
-        let comps: Vec<&str> = norm[1..].split('/').collect();
-        let (parent, name) = self.resolve_parent(&comps)?;
+        let (parent, name) = self.resolve_parent(&norm)?;
         if self.find_entry(parent, name)?.is_some() {
             return Err(Error::conflict("mkdir: already exists"));
         }
@@ -1044,8 +1057,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         if norm == "/" {
             return Err(Error::invalid("unlink: cannot remove root"));
         }
-        let comps: Vec<&str> = norm[1..].split('/').collect();
-        let (parent, name) = self.resolve_parent(&comps)?;
+        let (parent, name) = self.resolve_parent(&norm)?;
         let ent = self
             .find_entry(parent, name)?
             .ok_or(Error::missing("unlink: no such file"))?;

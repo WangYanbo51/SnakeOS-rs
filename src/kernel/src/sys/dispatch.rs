@@ -16,6 +16,7 @@ use snake_user_abi::{
 
 pub(super) enum Outcome {
     Return(Result<i64, Errno>),
+    Replaced,
     Exit(i32),
     Fault(u8),
 }

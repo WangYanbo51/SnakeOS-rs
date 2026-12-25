@@ -373,10 +373,19 @@ def main():
             if len(program) > mkuser.MAX_USER_IMAGE:
                 raise ValueError("user ELF exceeds the boot fixture file limit")
             mkuser.validate_user_elf(program, args.user_elf)
+            # Only the project's DISK fixture needs a second executable.
+            fixture = os.path.join(ROOT, "build", "user", "DISK.ELF")
+            exec_target = None
+            if not args.as_init and os.path.isfile(fixture) and os.path.samefile(args.user_elf, fixture):
+                child = os.path.join(os.path.dirname(fixture), "EXEC.ELF")
+                with open(child, "rb") as source:
+                    exec_target = source.read(mkuser.MAX_USER_IMAGE + 1)
+                mkuser.validate_user_elf(exec_target, child)
             # Keep the directory alive until QEMU has released the image.
             program_dir = tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="elf-")
             disk = os.path.join(program_dir.name, "program.img")
-            mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program, init=args.as_init)
+            mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program, init=args.as_init,
+                                       exec_target=exec_target)
         except (OSError, ValueError) as error:
             ap.error(str(error))
         if args.sata_disk:

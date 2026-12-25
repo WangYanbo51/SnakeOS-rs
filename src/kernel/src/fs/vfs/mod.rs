@@ -152,7 +152,10 @@ pub trait Vfs: Send {
 /// The result always starts with `/`; the root is `"/"`. The pure algorithm
 /// lives in `snake_logic::path` (host-tested).
 pub fn normalize_path(path: &str) -> Result<String> {
-    snake_logic::path::normalize(path).map_err(|e| Error::invalid(e.describe()))
+    snake_logic::path::normalize(path).map_err(|e| match e {
+        snake_logic::path::PathError::NoMemory => Error::exhausted(e.describe()),
+        _ => Error::invalid(e.describe()),
+    })
 }
 
 /// Split a normalized, non-root path into `(parent, name)`.
@@ -235,13 +238,14 @@ impl MountTable {
         }
         let (idx, len) = best.ok_or(Error::missing("vfs: no filesystem mounted for path"))?;
         let point = self.mounts[idx].point.as_str();
-        let rel = if point == "/" {
-            norm
-        } else if norm.len() == len {
-            String::from("/")
-        } else {
-            String::from(&norm[len..])
-        };
+        let mut rel = norm;
+        if point != "/" {
+            if rel.len() == len {
+                rel.truncate(1);
+            } else {
+                rel.drain(..len);
+            }
+        }
         Ok((idx, rel))
     }
 

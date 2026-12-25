@@ -2,7 +2,11 @@
 //! copy through the supervisor direct map, keeping SMAP enabled throughout.
 use super::{Access, AddressSpace};
 use crate::arch::paging::phys_to_virt;
-use snake_user_abi::{errno::EFAULT, layout::PAGE_SIZE, Errno};
+use snake_user_abi::{
+    errno::{E2BIG, EFAULT},
+    layout::PAGE_SIZE,
+    Errno,
+};
 
 impl AddressSpace {
     /// Check overflow before committing any bytes. A later inaccessible
@@ -40,6 +44,31 @@ impl AddressSpace {
                 core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr().add(start), count);
             }
         })
+    }
+
+    /// Copy through the first NUL, returning the length including it.
+    /// Never resolve a page beyond the terminator, even for a short string.
+    pub(crate) fn copy_cstr_from_user(
+        &mut self,
+        mut addr: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let mut used = 0;
+        while used < dst.len() {
+            let page_left = (PAGE_SIZE - addr % PAGE_SIZE) as usize;
+            let count = page_left.min(dst.len() - used).min(64);
+            let chunk = &mut dst[used..used + count];
+            let n = self.copy_from_user(addr, chunk)?;
+            if let Some(end) = chunk[..n].iter().position(|&b| b == 0) {
+                return Ok(used + end + 1);
+            }
+            if n != count {
+                return Err(EFAULT);
+            }
+            used += n;
+            addr = addr.checked_add(n as u64).ok_or(EFAULT)?;
+        }
+        Err(E2BIG)
     }
 
     pub fn copy_to_user(&mut self, addr: u64, src: &[u8]) -> Result<usize, Errno> {
@@ -80,6 +109,19 @@ pub(super) fn exercise() -> Result<(), Errno> {
     assert_eq!(space.copy_to_user(0, &[1]), Err(EFAULT));
     assert!(space.frames.is_empty());
     let mut buf = [9; 4];
+    space.write_record(edge - 2, b"a\0")?;
+    space.fail_next_frame = true;
+    assert_eq!(space.copy_cstr_from_user(edge - 2, &mut buf), Ok(2));
+    assert!(space.fail_next_frame);
+    assert_eq!(
+        space.copy_cstr_from_user(edge - 2, &mut buf[..1]),
+        Err(E2BIG)
+    );
+    space.write_record(edge - 1, b"b")?;
+    assert_eq!(space.copy_cstr_from_user(edge - 2, &mut buf), Err(ENOMEM));
+    assert_eq!(space.copy_cstr_from_user(edge - 2, &mut buf), Ok(3));
+    assert_eq!(&buf[..3], b"ab\0");
+    space.write_record(edge - 2, &[0; 2])?;
     assert_eq!(space.copy_from_user(edge - 2, &mut buf)?, 4);
     assert_eq!(buf, [0; 4]);
     space.write_record(edge - 2, &[1, 2, 3, 4])?;
@@ -99,6 +141,7 @@ pub(super) fn exercise() -> Result<(), Errno> {
     assert_eq!(buf, [7, 8, 3, 4]);
     space.replace(edge, PAGE_SIZE, None)?;
     assert_eq!(space.copy_from_user(edge - 1, &mut buf)?, 1);
+    assert_eq!(space.copy_cstr_from_user(edge - 1, &mut buf), Err(EFAULT));
     assert_eq!(space.copy_to_user(USER_STACK_TOP - 1, &[1, 2])?, 1);
     space.replace(edge, PAGE_SIZE, Some(PROT_EXEC))?;
     for code in [0, 2, 5, 6, 12, 0x15, 0x24] {
