@@ -719,6 +719,8 @@ pub struct ThreadStats {
     pub spawned: u64,
     pub exited: u64,
     pub switches: u64,
+    #[cfg(feature = "selftest")]
+    pub tcbs: usize,
     pub stack_bytes_live: usize,
 }
 
@@ -730,6 +732,8 @@ pub fn stats() -> ThreadStats {
             spawned: s.spawned,
             exited: s.exited,
             switches: s.switches,
+            #[cfg(feature = "selftest")]
+            tcbs: s.threads.len(),
             stack_bytes_live: s.stack_bytes_live,
         }
     })

@@ -32,5 +32,9 @@ path = "src/kill.rs"
 name = "rust-wait"
 path = "src/wait.rs"
 
+[[bin]]
+name = "rust-stress"
+path = "src/stress.rs"
+
 [dependencies]
 snake-user-libc = { path = "../libc" }

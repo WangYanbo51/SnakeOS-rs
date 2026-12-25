@@ -26,6 +26,15 @@ pub struct ProcessTable<T> {
 }
 
 impl<T> ProcessTable<T> {
+    /// Count live processes and pending statuses. After join, PID 1 keeps
+    /// only a terminal marker to prevent restarting init.
+    pub fn unreaped(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| !matches!(e.state, State::InitExited(None)))
+            .count()
+    }
+
     pub fn new(init: T) -> Result<Self, Errno> {
         let mut table = Self::empty()?;
         table.start_init(|| Ok(init))?;
@@ -319,12 +328,17 @@ mod tests {
             assert!(t.find_live_mut(|tid| *tid == 20).is_none());
             assert_eq!(t.live_mut(1), Err(ESRCH));
             assert_eq!(*t.live_mut(0).unwrap(), 10);
+            assert_eq!(t.unreaped(), 2);
             assert_eq!(t.take_init_status(), Some(raw));
+            assert_eq!(t.unreaped(), 1);
             assert_eq!(t.take_init_status(), None);
             assert_eq!(t.start_init(|| panic!()), Err(EPERM));
             assert_eq!(t.spawn(1, || panic!()), Err(ESRCH));
             t.exit(child, status::exited(1)).unwrap();
             assert_eq!(t.waitable(0, -1), Ok(Some((child, status::exited(1)))));
+            assert_eq!(t.unreaped(), 1);
+            t.try_wait(0, child, |_, _| Ok(())).unwrap();
+            assert_eq!(t.unreaped(), 0);
         }
     }
 

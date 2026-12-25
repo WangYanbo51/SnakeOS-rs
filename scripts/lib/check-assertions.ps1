@@ -22,11 +22,25 @@ function Add-ModeChecks {
     Add-Check $checks "boot irq_mode = $($Mode.IrqModeCode)" ((Rep $Rep "boot.irq_mode") -eq $Mode.IrqModeCode)
     if ($Mode.DiskElf) {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
-        Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
-        Add-Check $checks "fork: parent reaped replacement image" ($Text.Contains("[user] fork exec wait ok"))
-        Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `
-            ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec errors preserved") -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))
+        Add-Check $checks "disk process resources restored" ((Rep $Rep "proc.disk_reaped") -eq "ok")
+        if ($Mode.Stress) {
+            $window = [regex]::Match($Text, '(?s)\[user\] stress begin(.*?)\[user\] stress end')
+            $body = $window.Groups[1].Value
+            # One baseline wait followed by 64 measured waits.
+            $samples = [regex]::Matches($body, '\[report\] proc\.resources=[^\r\n]+')
+            $unique = @($samples | ForEach-Object { $_.Value } | Select-Object -Unique)
+            Add-Check $checks "stress: stable resource counts after every wait" `
+                ($window.Success -and $samples.Count -eq 65 -and $unique.Count -eq 1)
+            Add-Check $checks "stress: baseline plus 64 execs, 16 deliberate faults" `
+                ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
+                 [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
+        } else {
+            Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+            Add-Check $checks "fork: parent reaped replacement image" ($Text.Contains("[user] fork exec wait ok"))
+            Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `
+                ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec errors preserved") -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))
+        }
     } else {
         Add-Check $checks "boot: disk ELF not requested" ((Rep $Rep "boot.post_action") -eq "0" -and $null -eq (Rep $Rep "user.disk"))
     }

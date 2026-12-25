@@ -3,6 +3,8 @@
 mod copy;
 mod cow;
 mod page;
+#[cfg(feature = "selftest")]
+pub(crate) use page::live_pages;
 use page::Page;
 
 use super::heap::with_phys;

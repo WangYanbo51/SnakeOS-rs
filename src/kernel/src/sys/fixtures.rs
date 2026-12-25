@@ -22,6 +22,46 @@ const WAIT: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/user/x86_64-unknown-none/release/rust-wait"
 ));
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Resources {
+    slots: usize,
+    tcbs: usize,
+    threads: usize,
+    stack: usize,
+    files: usize,
+    fds: usize,
+    pages: usize,
+    available: usize,
+}
+
+pub(super) fn resources() -> Resources {
+    use crate::mm::{address_space, heap};
+    let enabled = cpu::irq_save();
+    let threads = thread::stats();
+    let (files, fds) = fd::counts();
+    let free = heap::with_phys(|p| p.stats().free_pages).unwrap();
+    // Heap segments stay reserved even after all allocations are freed.
+    let snapshot = Resources {
+        slots: process::unreaped(),
+        tcbs: threads.tcbs,
+        threads: threads.live,
+        stack: threads.stack_bytes_live,
+        files,
+        fds,
+        pages: address_space::live_pages(),
+        available: free + heap::stats().total_bytes / snake_user_abi::layout::PAGE_SIZE as usize,
+    };
+    cpu::irq_restore(enabled);
+    snapshot
+}
+
+pub(super) fn sample_wait() {
+    if process::unreaped() == 1 {
+        let free = crate::mm::heap::with_phys(|p| p.stats().free_pages).unwrap();
+        crate::report!("proc.resources", "free={},snapshot={:?}", free, resources());
+    }
+}
+
 pub(super) fn unknown() {
     UNKNOWN.fetch_add(1, SeqCst);
 }

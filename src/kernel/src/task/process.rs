@@ -141,7 +141,13 @@ pub(crate) fn ensure_supervisor() -> Result<(), Errno> {
 }
 
 #[cfg(feature = "selftest")]
+pub(crate) fn unreaped() -> usize {
+    TABLE.lock().as_ref().unwrap().unreaped()
+}
+
+#[cfg(feature = "selftest")]
 pub(crate) fn assert_idle() {
+    assert_eq!(unreaped(), 0);
     // Only the kernel supervisor remains after draining its children.
     assert!(WAITERS.lock().front_tid().is_none());
     let mut guard = TABLE.lock();

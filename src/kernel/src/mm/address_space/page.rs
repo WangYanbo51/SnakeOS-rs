@@ -25,6 +25,11 @@ static POOL: IrqLock<Pool> = IrqLock::new(Pool {
 // The index never escapes this module. An outstanding handle prevents reuse.
 pub(super) struct Page(usize);
 
+#[cfg(feature = "selftest")]
+pub(crate) fn live_pages() -> usize {
+    POOL.lock().live
+}
+
 impl Page {
     pub(super) fn new() -> Result<Self, Errno> {
         let mut pool = POOL.lock();

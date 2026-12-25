@@ -1,4 +1,4 @@
-//! Shared checks for the two independent exec test images.
+//! Shared checks for independent exec test images.
 use snake_user_libc::layout::*;
 
 pub(super) fn decimal(mut value: u64, out: &mut [u8; 20]) -> &[u8] {

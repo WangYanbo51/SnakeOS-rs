@@ -215,8 +215,13 @@ function Get-CheckModes {
             $mode.RunArgs += "--bios"
         }
         $mode.Label = "$($mode.Source) disk ELF from FAT32 ($($mode.Name))"
+        $stress = $mode.Clone()
+        $stress.Stress = $true
+        $stress.Name = $mode.Name.Replace("elf-", "stress-")
+        $stress.Label = "$($mode.Source) process lifecycle ($($stress.Name))"
+        $stress.RunArgs += @("--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\STRESS.ELF"))
         $mode.RunArgs += @("--user-elf", $program)
-        $modes += $mode
+        $modes += @($mode, $stress)
     }
     return $modes
 }

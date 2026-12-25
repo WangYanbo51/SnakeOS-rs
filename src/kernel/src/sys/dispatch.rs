@@ -54,7 +54,11 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             }
             Ok(())
         }) {
-            Ok(Some(child)) => Outcome::Return(Ok(child)),
+            Ok(Some(child)) => {
+                #[cfg(feature = "selftest")]
+                super::fixtures::sample_wait();
+                Outcome::Return(Ok(child))
+            }
             Ok(None) => Outcome::Killed,
             Err(e) => user_copy(Err(e)),
         },

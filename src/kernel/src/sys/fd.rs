@@ -268,6 +268,19 @@ pub(super) fn selftest() {
 }
 
 #[cfg(feature = "selftest")]
+pub(super) fn counts() -> (usize, usize) {
+    let mut files = 0;
+    let mut refs = 0;
+    for slot in &FILES {
+        if let Some(file) = slot.lock().as_ref() {
+            files += 1;
+            refs += file.refs;
+        }
+    }
+    (files, refs)
+}
+
+#[cfg(feature = "selftest")]
 pub(super) fn assert_idle() {
-    assert!(FILES.iter().all(|file| file.lock().is_none()));
+    assert_eq!(counts(), (0, 0));
 }

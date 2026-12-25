@@ -111,6 +111,8 @@ fn execute(
 /// # Safety
 /// The boot caller must explicitly select a trusted program.
 pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i32> {
+    #[cfg(feature = "selftest")]
+    let before = fixtures::resources();
     let image = Image::load(bytes, &[path.as_bytes()]).map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("disk ELF mapping")
@@ -131,9 +133,14 @@ pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i3
             Error::corrupt("disk process lifecycle")
         }
     })?;
-    if init {
-        #[cfg(feature = "selftest")]
+    #[cfg(feature = "selftest")]
+    {
+        process::assert_idle();
         fd::assert_idle();
+        assert_eq!(before, fixtures::resources());
+        crate::report!("proc.disk_reaped", "ok");
+    }
+    if init {
         crate::report!("user.init.status", "{}", raw);
     }
     Ok(raw)
