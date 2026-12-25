@@ -4,12 +4,17 @@
 pub use snake_user_abi as abi;
 pub use snake_user_abi::{errno, layout, status, syscall, types, Errno};
 
-// Only the first three arguments are needed by the initial calls.
+// Most early calls need at most three arguments; exec also uses r10.
 // SAFETY: callers must validate any pointer and its lifetime for the call.
 unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Result<u64, Errno> {
+    // SAFETY: same contract, zero fourth register argument.
+    unsafe { call4(nr, a, b, c, 0) }
+}
+
+unsafe fn call4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64, Errno> {
     let result: i64;
     core::arch::asm!("syscall", inlateout("rax") nr=>result,
-        in("rdi") a,in("rsi") b,in("rdx") c,
+        in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,
         lateout("rcx") _,lateout("r11") _,options(nostack));
     errno::check(result)
 }
@@ -63,6 +68,57 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, Errno> {
         )
     }
     .map(|n| n as usize)
+}
+
+/// Replace the current process image from a disk ELF. Success never returns;
+/// failure leaves the current image and descriptors unchanged.
+pub fn exec(path: &[u8], argv: &[&[u8]]) -> Result<(), Errno> {
+    if argv.len() >= layout::MAX_ARGS {
+        return Err(errno::E2BIG);
+    }
+    // ABI argv strings are NUL-terminated. Pack slices into one bounded
+    // buffer that lives until the syscall returns.
+    let mut storage = [0u8; layout::MAX_ARG_BYTES];
+    let mut ptrs = [0u64; layout::MAX_ARGS];
+    let mut used = 0usize;
+    for (slot, arg) in ptrs.iter_mut().zip(argv.iter()) {
+        if arg.contains(&0) {
+            return Err(errno::EINVAL);
+        }
+        if used + arg.len() + 1 > storage.len() {
+            return Err(errno::E2BIG);
+        }
+        let start = used;
+        storage[start..start + arg.len()].copy_from_slice(arg);
+        used += arg.len();
+        storage[used] = 0;
+        used += 1;
+        *slot = storage.as_ptr() as u64 + start as u64;
+    }
+    let argp = if argv.is_empty() {
+        0
+    } else {
+        ptrs.as_ptr() as u64
+    };
+    // SAFETY: ptrs and storage live for the duration of the syscall.
+    unsafe {
+        exec_raw(
+            path.as_ptr() as u64,
+            path.len() as u64,
+            argp,
+            argv.len() as u64,
+        )
+    }
+    .map(|_| ())
+}
+
+/// Raw `SYS_EXEC` register arguments for callers testing fault/bounds rules.
+///
+/// # Safety
+/// `path` and `argv` are raw user addresses supplied to the kernel.
+pub unsafe fn exec_raw(path: u64, path_len: u64, argv: u64, argc: u64) -> Result<u64, Errno> {
+    // SAFETY: forwarded verbatim to the kernel's checked user-copy path.
+    unsafe { call4(syscall::SYS_EXEC, path, path_len, argv, argc) }
 }
 
 pub fn exit(code: u8) -> ! {

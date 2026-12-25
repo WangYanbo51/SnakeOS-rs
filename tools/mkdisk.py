@@ -202,13 +202,21 @@ def format_data_volume(path: str, start: int, count: int, *, bin_files=None) -> 
 def create_program_disk(path: str, scheme: str, elf: bytes, *, init: bool = False) -> None:
     """Create a new, disposable FAT32 fixture. Never reuse an existing disk."""
     partition = {"gpt": format_gpt, "mbr": format_mbr}[scheme]
-    # Allow room for the partition, FATs and fixtures even at the ELF limit.
-    size = DEFAULT_SIZE if len(elf) + 2 * 1024 * 1024 <= DEFAULT_SIZE else 2 * DEFAULT_SIZE
+    # Non-init disks carry INIT.ELF as a second target so SYS_EXEC can load it
+    # by its roadmap path, plus a non-ELF file for ENOEXEC checks.
+    copies = 1 if init else 2
+    if copies * len(elf) + 2 * 1024 * 1024 <= DEFAULT_SIZE:
+        size = DEFAULT_SIZE
+    else:
+        size = DEFAULT_SIZE * (copies + 1)
     with open(path, "xb") as image:
         image.truncate(size)
     info = partition(path, size)
-    name = "INIT.ELF" if init else "HELLO.ELF"
-    format_data_volume(path, info["start"], info["blocks"], bin_files={name: elf})
+    if init:
+        bin_files = {"INIT.ELF": elf}
+    else:
+        bin_files = {"HELLO.ELF": elf, "INIT.ELF": elf, "TXT.ELF": b"not an ELF image\n"}
+    format_data_volume(path, info["start"], info["blocks"], bin_files=bin_files)
 
 
 def ensure_disk(path: str, scheme: str, size: int = DEFAULT_SIZE) -> str:

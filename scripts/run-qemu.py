@@ -828,7 +828,8 @@ def main():
     if args.user_elf:
         report = result["report"]
         if (report.get("user.disk") != "ok"
-                or report.get("user.disk.bytes") != str(len(program))):
+                or report.get("user.disk.bytes") != str(len(program))
+                or report.get("user.exec") != "ok"):
             sys.exit("[run] disk ELF did not run; check the mounted volume and ELF layout")
         status = report.get("user.disk.status")
         print(f"[run] disk ELF status={status}")

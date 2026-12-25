@@ -1,6 +1,7 @@
 //! System-call orchestration above the scheduler and memory layers.
 //! Only trusted programs are supported on this single CPU.
 mod dispatch;
+mod exec;
 mod fd;
 #[cfg(feature = "selftest")]
 mod fixtures;

@@ -1,6 +1,6 @@
 //! Ordinary syscall errors and terminal process events are distinct.
 //! Only faults while materializing an already valid user mapping are fatal.
-use super::{fd::FdTable, Output};
+use super::{exec, fd::FdTable, Output};
 use crate::{
     mm::address_space::AddressSpace,
     task::{process, thread, user::Image},
@@ -8,8 +8,8 @@ use crate::{
 use snake_user_abi::{
     errno::{EFAULT, ENOMEM, ENOSYS},
     syscall::{
-        SYS_CLOSE, SYS_DUP2, SYS_EXIT, SYS_FCNTL, SYS_GETPID, SYS_LSEEK, SYS_WAIT, SYS_WRITE,
-        SYS_YIELD,
+        SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_GETPID, SYS_LSEEK, SYS_WAIT,
+        SYS_WRITE, SYS_YIELD,
     },
     Errno,
 };
@@ -49,6 +49,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
+        SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
         SYS_WRITE => user_copy(
             files
                 .writer(f.rdi as i32)

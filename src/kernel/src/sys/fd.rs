@@ -167,7 +167,6 @@ impl FdTable {
     }
 
     // Called only after a replacement image has been prepared successfully.
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub(super) fn close_on_exec(&mut self) {
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|d| d.flags & O_CLOEXEC != 0) {

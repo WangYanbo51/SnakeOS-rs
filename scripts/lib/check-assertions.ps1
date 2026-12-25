@@ -24,6 +24,8 @@ function Add-ModeChecks {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
         Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
+        Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `
+            ((Rep $Rep "user.exec") -eq "ok" -and $Text.Contains("[user] exec CLOEXEC ok") -and $Text.Contains("[user] exec argc0 ok"))
     } else {
         Add-Check $checks "boot: disk ELF not requested" ((Rep $Rep "boot.post_action") -eq "0" -and $null -eq (Rep $Rep "user.disk"))
     }

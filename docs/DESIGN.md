@@ -226,16 +226,16 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
 | C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测、`proc.table`、`user.preempt`、`proc.rollback` | 部分强制 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`。fork、exec、kill 待接入 | 部分强制 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`、`user.exec`。fork、kill 待接入 | 部分强制 |
 | C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。`proc.fault` 记录 PID 和异常向量，`user.wait` 验证父进程收到 #UD 状态 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`、`user.wait` 和磁盘 ELF 共用常驻入口 | 部分强制 |
-| C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`。嵌套指针与 COW 待接入 | 部分强制 |
+| C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先读后写指针数组再读 NUL 字符串）。COW 与其他嵌套结构待接入 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7.8/9 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
-| C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`。生产环境 exec 待接入 | 部分强制 |
+| C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`（`SYS_EXEC` 装载 FAT32 ELF） | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
 | C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.rust` 验证共享、回收和标准输出重定向。可定位文件由自测模拟，VFS 和设备待接入 | 部分强制 |
 | C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |
@@ -246,7 +246,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **启动**　BIOS stage2 处理前 4 GiB E820 和 32 bpp 线性 VBE。BIOS、UEFI 分别解析 ISO/ELF，变更格式时核对两套实现和 `BootConfig` 偏移。ACPI `_S5_` 仅做最小 AML 扫描。
 - **存储**　运行时只挂载首个 FAT32 卷。扇区 512 B，8.3 短名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，控制台只处理最小 ASCII 字符集。
-- **用户态**　单核，仅支持可信程序，每个进程只有一个回收线程。`wait` 关中断检查、入队和阻塞，切换前释放进程表锁。唤醒后按 PID 取状态快照，开中断写回用户内存，成功后按同一 PID 回收。多线程进程需要额外的回收互斥机制。
+- **用户态**　单核，仅支持可信程序，每个进程只有一个回收线程。`wait` 关中断检查、入队和阻塞，切换前释放进程表锁。唤醒后按 PID 取状态快照，开中断写回用户内存，成功后按同一 PID 回收。多线程进程需要额外的回收互斥机制。`SYS_EXEC` 只从当前挂载的 FAT32 整文件读入 ELF（≤ `MAX_USER_IMAGE`）后替换单线程进程映像，不支持带环境变量与 shebang。
 - **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。仅自测内核嵌入 `rust-hello`、`rust-fault` 和 `rust-wait`。
 
 变更记录见[里程碑](HISTORY.md)。完整旧版可用 `git show 915e560:docs/DESIGN.md` 查阅。
