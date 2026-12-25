@@ -154,7 +154,7 @@ fn probe() -> Image {
 }
 
 fn elf(bytes: &[u8]) -> Image {
-    Image::load(bytes).unwrap()
+    Image::load(bytes, &[]).unwrap()
 }
 
 fn run_probe<const BIT: u64>(pid: i64, image: Image) -> i32 {
@@ -242,6 +242,12 @@ pub(crate) fn selftest() -> Result<()> {
     );
     process::assert_idle();
     crate::report!("proc.rollback", "ok");
+    // Fill the top page with strings, forcing the header into the page below.
+    static FILL: [u8; snake_user_abi::layout::MAX_ARG_BYTES - 8] =
+        [b'x'; snake_user_abi::layout::MAX_ARG_BYTES - 8];
+    let args = Image::load(HELLO, &[b"hello", b"", &FILL]).unwrap();
+    assert_eq!(process::supervise(args, run_test), Ok(status::exited(42)));
+    crate::report!("user.argv", "ok");
     let prior = process::blocked_waits();
     // Publish the family together, in FIFO order, so the parent can enter
     // WAIT before the fault. No test syscall or kernel-side status copy.

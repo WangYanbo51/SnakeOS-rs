@@ -29,6 +29,8 @@ python tools/mkuser.py --build
 - [DISK.ELF](src/user/smoke/src/disk.rs) 作为子进程运行，输出 `Hello from FAT32 on SnakeOS!`，回收后进入演示。
 - [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `getpid` 和无子进程时的 `wait`，输出 `SnakeOS init: PID 1 ready` 后退出并关机。尚未启动 Shell。
 
+磁盘启动时，`argv[0]` 是镜像内路径，子进程为 `/BIN/HELLO.ELF`，PID 1 为 `/BIN/INIT.ELF`。环境变量为空。
+
 仅运行可信的 SnakeOS 静态 ELF。普通启动不会执行磁盘文件。内核不再按五秒时限终止程序，QEMU 脚本仍有超时保护。复用已有内核可用 `python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console`。加 `--bios --sata-disk` 切换到 BIOS 和 SATA。
 
 ## 验证与排错

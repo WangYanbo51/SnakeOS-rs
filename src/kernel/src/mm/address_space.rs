@@ -75,13 +75,10 @@ impl AddressSpace {
     }
 
     /// Prepare an entirely new root. Any failure drops the partial image.
-    pub(crate) fn from_elf(data: &[u8]) -> Result<(Self, crate::arch::cpu::user::Context), Errno> {
-        use snake_user_abi::{
-            layout::{
-                AT_ABI_VERSION, AT_ENTRY, AT_NULL, AT_PAGESZ, USER_STACK_ALIGN, USER_STACK_TOP,
-            },
-            USER_ABI_VERSION,
-        };
+    pub(crate) fn from_elf(
+        data: &[u8],
+        args: &[&[u8]],
+    ) -> Result<(Self, crate::arch::cpu::user::Context), Errno> {
         let image = snake_logic::elf::user::parse(data)?;
         let mut space = Self::new()?;
         for run in image
@@ -100,25 +97,9 @@ impl AddressSpace {
         for load in image.loads {
             space.populate(load.start, load.data)?;
         }
-        // argc=0, argv terminator, envp terminator, then auxv.
-        let words = [
-            0,
-            0,
-            0,
-            AT_PAGESZ,
-            PAGE_SIZE,
-            AT_ENTRY,
-            image.entry,
-            AT_ABI_VERSION,
-            USER_ABI_VERSION as u64,
-            AT_NULL,
-            0,
-        ];
-        let rsp =
-            (USER_STACK_TOP - core::mem::size_of_val(&words) as u64) & !(USER_STACK_ALIGN - 1);
-        for (i, word) in words.into_iter().enumerate() {
-            space.write_record(rsp + i as u64 * 8, &word.to_le_bytes())?;
-        }
+        let rsp = snake_logic::stack::write_initial(image.entry, args, |addr, bytes| {
+            space.write_record(addr, bytes)
+        })?;
         Ok((
             space,
             crate::arch::cpu::user::Context::new(image.entry, rsp),

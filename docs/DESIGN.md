@@ -234,7 +234,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
-| C-USER-1 | 用户程序映像与加载 | `elf::user` 单测、`validate_user_elf`、`user.rust`、`user.disk`。生产环境 exec 待接入 | 部分强制 |
+| C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`。生产环境 exec 待接入 | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
 | C-IO-1.2 | FD 表与文件/设备调用 | 阶段 9 分发器/设备 selftest + 用户态链路 + `docs/abi/` 守卫 | 未强制 |
 | C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |

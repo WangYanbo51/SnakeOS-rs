@@ -73,8 +73,8 @@ fn execute(
 
 /// # Safety
 /// The boot caller must explicitly select a trusted program.
-pub(crate) unsafe fn run_disk(bytes: &[u8], init: bool) -> Result<i32> {
-    let image = Image::load(bytes).map_err(|e| {
+pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i32> {
+    let image = Image::load(bytes, &[path.as_bytes()]).map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("disk ELF mapping")
         } else {

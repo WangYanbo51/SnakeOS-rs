@@ -29,4 +29,5 @@ pub mod partition;
 pub mod path;
 pub mod process;
 pub mod ps2;
+pub mod stack;
 pub mod vma;

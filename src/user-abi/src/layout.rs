@@ -36,7 +36,7 @@
 //! [rsp + 0]                    argc
 //! [rsp + 8 .. +8*argc]         argv[0..argc]   (user pointers, NUL-terminated strings)
 //! [rsp + 8 + 8*argc]           NULL            (argv terminator, written by the kernel)
-//! [rsp + 16 + 8*argc]          NULL            (envp[0]: the environment is empty in stage 7)
+//! [rsp + 16 + 8*argc]          NULL            (envp[0]: ABI v1 has an empty environment)
 //! [rsp + 24 + 8*argc]          auxv pairs: (AT_PAGESZ, PAGE_SIZE),
 //!                              (AT_ENTRY, entry), (AT_ABI_VERSION, USER_ABI_VERSION),
 //!                              (AT_NULL, 0)

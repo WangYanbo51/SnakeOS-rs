@@ -21,8 +21,8 @@ pub(crate) enum Trap {
 }
 
 impl Image {
-    pub(crate) fn load(bytes: &[u8]) -> Result<Self, Errno> {
-        let (space, context) = AddressSpace::from_elf(bytes)?;
+    pub(crate) fn load(bytes: &[u8], args: &[&[u8]]) -> Result<Self, Errno> {
+        let (space, context) = AddressSpace::from_elf(bytes, args)?;
         Ok(Self { space, context })
     }
 
