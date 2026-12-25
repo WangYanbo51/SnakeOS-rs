@@ -4,10 +4,11 @@
 #![no_main]
 
 use snake_user_libc::{
-    dup2, errno, exec, exec_raw, exit, fcntl, getpid,
+    dup2, errno, exec, exec_raw, exit, fcntl, fork, getpid,
     layout::{MAX_ARGS, MAX_ARG_BYTES, MAX_PATH, USER_BASE},
+    status,
     types::*,
-    write, yield_now,
+    wait, write, yield_now,
 };
 
 snake_user_libc::entry!(main);
@@ -72,12 +73,26 @@ fn initial_stage() -> ! {
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     say(1, b"exec errors preserved\n");
 
+    let child = fork().unwrap();
+    if child != 0 {
+        let mut raw = -1;
+        assert_eq!(wait(child, Some(&mut raw)), Ok(child));
+        assert_eq!(raw, status::exited(0));
+        assert_eq!(getpid(), Ok(pid));
+        assert_eq!(fcntl(3, F_GETFD, 0), Ok(O_CLOEXEC));
+        assert_eq!(BSS.load(SeqCst), 0);
+        assert_eq!(DATA.load(SeqCst), 1234);
+        say(1, b"fork exec wait ok\n");
+        exit(0)
+    }
+    let child_pid = getpid().unwrap();
+    assert_ne!(child_pid, pid);
     BSS.store(45, SeqCst);
     DATA.store(90, SeqCst);
     let mut pid_buf = [0u8; 20];
     let _ = exec(
         b"/BIN/INIT.ELF",
-        &[b"exec-child", exec_stack::decimal(pid, &mut pid_buf)],
+        &[b"exec-child", exec_stack::decimal(child_pid, &mut pid_buf)],
     );
     exit(102)
 }

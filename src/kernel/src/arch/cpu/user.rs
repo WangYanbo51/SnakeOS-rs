@@ -30,6 +30,7 @@ pub(crate) unsafe fn install_syscall_gate() {
 use core::mem::{offset_of, size_of};
 
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub struct Context {
     pub frame: ExceptionFrame,
     pub rsp: u64,

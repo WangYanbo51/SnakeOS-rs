@@ -32,19 +32,39 @@ fn disk_output(bytes: &[u8]) {
 }
 
 fn run(pid: i64, image: Image) -> i32 {
-    execute(pid, image, disk_output, |_, image| {
-        interrupts::irq_dispatch(&mut image.context.frame)
+    execute(
+        pid,
+        image,
+        fd::FdTable::standard(disk_output),
+        |_, image| interrupts::irq_dispatch(&mut image.context.frame),
+    )
+}
+
+fn fork(
+    pid: i64,
+    image: &mut Image,
+    files: &fd::FdTable,
+) -> core::result::Result<i64, snake_user_abi::Errno> {
+    let mut context = image.context.clone();
+    context.frame.rax = 0;
+    let child = Image {
+        context,
+        space: image.space.fork()?,
+    };
+    let inherited = files.clone();
+    process::spawn(pid, child, move |pid, image| {
+        execute(pid, image, inherited, |_, image| {
+            interrupts::irq_dispatch(&mut image.context.frame)
+        })
     })
 }
 
 fn execute(
     pid: i64,
     mut image: Image,
-    output: Output,
+    mut files: fd::FdTable,
     mut irq: impl FnMut(i64, &mut Image),
 ) -> i32 {
-    let mut files = fd::FdTable::standard(output);
-    image.context.frame.rflags = 0x202;
     cpu::irq_save();
     let raw = loop {
         match image.resume() {

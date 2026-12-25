@@ -179,6 +179,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-SYS-1.1–1.2**　编码来自 `snake-user-abi`。启动时安装 `SYSCALL/SYSRET` 入口。恢复内核栈、CR3 和浮点状态后开中断分发，允许阻塞。返回用户态前关中断并检查上下文。分发结果区分普通返回、退出和故障。已提交用户页物化失败触发 `faulted(14)`，普通资源不足保留 `ENOMEM`。
 - **C-SYS-1.3–1.4**　嵌套指针、长度和溢出逐项校验。用户复制复用 VMA 权限、物化与 COW 规则。首个传输单位失败返回 `EFAULT`，已有进度返回短传输量。避免错误消费队列或推进偏移。非阻塞操作遵守 `O_NONBLOCK` 与 `poll`。
 - **C-SYS-1.5**　`brk/mmap` 先提交区间，首次合法访问分配清零页。替换失败保留原 VMA。私有页写时复制，共享页即使在 fork 后首次访问也须共享。提交前资源不足返回 `ENOMEM`，提交后物化或 COW 耗尽终止进程并记录 `faulted(14)`。
+- `AddressSpace` 按虚拟地址跟踪页。共享匿名区提前建立每页的引用，首次访问才分配物理帧。`fork` 先准备子页表，再撤销父进程私有可写页的写权限。用户写故障和内核写回共用 COW 路径，最后一个持有者可直接恢复可写。
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
 - **C-IO-1.1–1.3**　根卷 FAT32，`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null。标准 FD 指向控制台。只读卷拒绝修改，ramfs 掉电清空。
@@ -226,18 +227,18 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-TEST-5 | 纯逻辑可宿主秒级回归 | `cargo test -p snake-logic -p snake-user-abi` | 已强制 |
 | C-DOC-1 | 契约文档不写死易变事实 | 评审约定 | 未强制 |
 | C-PROC-1.1 | 进程模型与调度 | `snake_logic::process` 单测、`proc.table`、`user.preempt`、`proc.rollback` | 部分强制 |
-| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`、`user.exec`。fork、kill 待接入 | 部分强制 |
+| C-PROC-1.2 | 生命周期调用（fork/exec/exit/wait/kill） | `proc.table`、`user.wait`、`user.init.status`、`user.exec`、`user.fork`、`proc.fork_rollback`。kill 待接入 | 部分强制 |
 | C-PROC-2 | 进程崩溃隔离 | `user.ring3` 覆盖 #PF、#UD、#GP。`proc.fault` 记录 PID 和异常向量，`user.wait` 验证父进程收到 #UD 状态 | 部分强制 |
 | C-SYS-1.1 | ABI 单一来源与编码冻结 | 内核依赖、宿主冻结测试、`check_abi_docs.py`、`check_fixtures.py` 与 `check_layers.py` 的同名定义检查 | 已强制 |
 | C-SYS-1.2 | 调用约定与入口 | `user.syscall`、`user.stdout`、`user.wait` 和磁盘 ELF 共用常驻入口 | 部分强制 |
-| C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。COW 与其他嵌套结构待接入 | 部分强制 |
+| C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。`user.fork` 覆盖 COW 写回 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity` 宿主测试 + 阶段 7.8/9 分发器与 devfs selftest/链路 + `docs/abi/` 守卫 | 未强制 |
-| C-SYS-1.5 | 内存调用语义（brk/mmap/munmap/fork 内存） | `effective_prot`、`checked_mmap_end` 宿主测试 + 阶段 8/7.8 selftest + `layout` 冻结断言 + `docs/abi/` 守卫 | 未强制 |
+| C-SYS-1.5 | 内存调用与写时复制 | `vma` 宿主测试、`vmem.cow`、`user.fork`、`proc.fork_rollback` | 已强制 |
 | C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
-| C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.rust` 验证共享、回收和标准输出重定向。可定位文件由自测模拟，VFS 和设备待接入 | 部分强制 |
+| C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.rust` 验证共享、回收和标准输出重定向。`read` 使用自测注入的只读字节源。生产环境的 VFS 和控制台输入待接入 | 部分强制 |
 | C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |
 | C-IPC-1 | 管道语义 | 阶段 9.9 pipe/shell 链路 + selftest + `docs/abi/` 守卫 + `sh.*` 报告键 | 未强制 |
 

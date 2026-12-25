@@ -10,6 +10,10 @@ use snake_user_abi::errno::ENOSYS;
 use snake_user_abi::layout::{USER_MMAP_BASE, USER_STACK_TOP};
 use snake_user_abi::syscall::{SYS_EXIT, SYS_GETPID, SYS_WAIT, SYS_WRITE, SYS_YIELD};
 
+const FORK: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/user/x86_64-unknown-none/release/rust-fork"
+));
 const WAIT: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/user/x86_64-unknown-none/release/rust-wait"
@@ -147,10 +151,9 @@ fn preempt(bit: u64, ticks: &mut u64, pid: i64, context: &mut Context, space: &m
 fn probe() -> Image {
     let mut space = AddressSpace::new().unwrap();
     space.install_fixture(program()).unwrap();
-    Image {
-        space,
-        context: Context::new(USER_MMAP_BASE, USER_STACK_TOP),
-    }
+    let mut context = Context::new(USER_MMAP_BASE, USER_STACK_TOP);
+    context.frame.rflags = 0x202;
+    Image { space, context }
 }
 
 fn elf(bytes: &[u8]) -> Image {
@@ -159,13 +162,13 @@ fn elf(bytes: &[u8]) -> Image {
 
 fn run_probe<const BIT: u64>(pid: i64, image: Image) -> i32 {
     let mut ticks = 0;
-    execute(pid, image, output, |pid, image| {
+    execute(pid, image, fd::FdTable::standard(output), |pid, image| {
         preempt(BIT, &mut ticks, pid, &mut image.context, &mut image.space)
     })
 }
 
 fn run_test(pid: i64, image: Image) -> i32 {
-    execute(pid, image, output, |_, image| {
+    execute(pid, image, fd::FdTable::standard(output), |_, image| {
         interrupts::irq_dispatch(&mut image.context.frame)
     })
 }
@@ -217,6 +220,23 @@ pub(crate) fn selftest() -> Result<()> {
     let baseline = thread::stats();
 
     process::ensure_supervisor().unwrap();
+    // A failed worker publication leaves a sole COW owner able to write.
+    let mut original = elf(HELLO);
+    let fds = fd::FdTable::standard(output);
+    let rsp = original.context.rsp;
+    let was = cpu::irq_save();
+    thread::fail_next_tcb();
+    let result = super::fork(process::SUPERVISOR, &mut original, &fds);
+    cpu::irq_restore(was);
+    assert_eq!(result, Err(ENOMEM));
+    original
+        .space
+        .write_record(rsp, &0u64.to_le_bytes())
+        .unwrap();
+    drop((original, fds));
+    process::assert_idle();
+    fd::assert_idle();
+    crate::report!("proc.fork_rollback", "ok");
     // Fail after stack allocation, before publication of either TID or PID.
     let free_pages = || crate::mm::heap::with_phys(|p| p.stats().free_pages).unwrap();
     let before_failure = free_pages();
@@ -250,6 +270,17 @@ pub(crate) fn selftest() -> Result<()> {
     let args = Image::load(HELLO, &[b"hello", b"", &FILL]).unwrap();
     assert_eq!(process::supervise(args, run_test), Ok(status::exited(42)));
     crate::report!("user.argv", "ok");
+    let mut files = fd::FdTable::standard(output);
+    assert_eq!(files.input(b"ABCD"), Ok(3));
+    let result = process::supervise(elf(FORK), move |pid, image| {
+        execute(pid, image, files, |_, image| {
+            interrupts::irq_dispatch(&mut image.context.frame)
+        })
+    });
+    assert_eq!(result, Ok(status::exited(0)));
+    process::assert_idle();
+    fd::assert_idle();
+    crate::report!("user.fork", "ok");
     let prior = process::blocked_waits();
     // Publish the family together, in FIFO order, so the parent can enter
     // WAIT before the fault. No test syscall or kernel-side status copy.

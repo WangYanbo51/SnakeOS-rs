@@ -338,7 +338,7 @@ static ISR_STUBS: [unsafe extern "C" fn(); 32] = [
 // Layout pushed by the exception stubs; fields are consumed by assembly
 // and the crash dump, not all by Rust code.
 #[allow(dead_code)]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ExceptionFrame {
     pub r15: u64,
     pub r14: u64,

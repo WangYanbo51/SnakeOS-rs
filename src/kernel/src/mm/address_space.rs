@@ -1,22 +1,41 @@
 //! Inactive user roots only. Never drop an address space under the physical
 //! allocator lock or while running on its CR3.
 mod copy;
+mod cow;
+mod page;
+use page::Page;
 
 use super::heap::with_phys;
 use crate::arch::paging::user::{UserPages, UserRoot};
 use alloc::vec::Vec;
 use snake_logic::vma::Vmas;
 use snake_user_abi::{
-    errno::{EFAULT, ENOMEM},
-    layout::PAGE_SIZE,
-    types::{checked_mmap_end, PROT_EXEC, PROT_READ, PROT_WRITE},
+    errno::{EFAULT, EINVAL, ENOMEM},
+    layout::{PAGE_SIZE, USER_BASE, USER_BRK_LIMIT},
+    types::{checked_mmap_end, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE},
     Errno,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Private,
+    Cow,
+    Shared,
+    LazyShared,
+}
+
+struct Leaf {
+    va: u64,
+    page: Page,
+    state: State,
+}
 
 pub struct AddressSpace {
     root: Option<UserRoot>,
     areas: Vmas,
-    frames: Vec<(u64, u64)>,
+    frames: Vec<Leaf>,
+    initial_brk: u64,
+    brk: u64,
     #[cfg(feature = "selftest")]
     pub(crate) fail_next_frame: bool,
 }
@@ -37,6 +56,8 @@ impl AddressSpace {
             root: Some(root),
             areas: Vmas::default(),
             frames: Vec::new(),
+            initial_brk: USER_BASE,
+            brk: USER_BASE,
             #[cfg(feature = "selftest")]
             fail_next_frame: false,
         })
@@ -87,6 +108,8 @@ impl AddressSpace {
                     .areas
                     .image(run[0].start, run.len() as u64 * PAGE_SIZE, run[0].prot)?;
         }
+        space.initial_brk = image.pages.last().ok_or(EINVAL)?.start + PAGE_SIZE;
+        space.brk = space.initial_brk;
         // Materialize all PT_LOAD pages (including whole BSS pages) now.
         for page in image.pages {
             space.resolve(page.start, Access::Read)?;
@@ -101,36 +124,123 @@ impl AddressSpace {
         self.root.as_mut().unwrap().run_user(context);
     }
 
-    /// Replace private mappings, or remove them for None. All fallible
-    /// metadata work precedes removal of the old 4 KiB leaves.
+    fn protection(&self, addr: u64) -> Option<u32> {
+        if (self.initial_brk..self.brk).contains(&addr) {
+            Some(PROT_READ | PROT_WRITE)
+        } else {
+            self.areas.protection(addr)
+        }
+    }
+
+    pub(crate) fn brk(&mut self, addr: u64) -> Result<i64, Errno> {
+        if addr != 0 {
+            if !addr.is_multiple_of(PAGE_SIZE)
+                || !(self.initial_brk..=USER_BRK_LIMIT).contains(&addr)
+            {
+                return Err(EINVAL);
+            }
+            if addr < self.brk {
+                self.remove(addr, self.brk)?;
+            }
+            self.brk = addr;
+        }
+        Ok(self.brk as i64)
+    }
+
+    pub(crate) fn mmap(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+    ) -> Result<i64, Errno> {
+        let start = self.areas.placement(addr, len, prot, flags)?;
+        self.change(start, len, Some(prot), flags & MAP_SHARED != 0)?;
+        Ok(start as i64)
+    }
+
     pub fn replace(&mut self, start: u64, len: u64, prot: Option<u32>) -> Result<(), Errno> {
+        self.change(start, len, prot, false)
+    }
+
+    fn change(
+        &mut self,
+        start: u64,
+        len: u64,
+        prot: Option<u32>,
+        shared: bool,
+    ) -> Result<(), Errno> {
         let end = checked_mmap_end(start, len)?;
         let next = match prot {
             Some(bits) => self.areas.map(start, len, bits, true)?,
             None => self.areas.unmap(start, len)?,
         };
-        let root = self.root.as_mut().unwrap();
-        with_phys(|p| {
-            self.frames.retain(|&(va, pa)| {
-                if !(start..end).contains(&va) {
-                    return true;
-                }
-                // These are exclusively owned small leaves. No huge-page split
-                // or allocation is possible, and every tracked page must exist.
-                let page = UserPages::new(va, PAGE_SIZE).expect("tracked user address");
-                assert_eq!(root.unmap(p, page).expect("private leaf"), 1);
-                assert!(p.deallocate(pa, 1));
-                false
-            });
-        })
-        .ok_or(ENOMEM)?;
+        let mut pending = Vec::new();
+        if shared && prot != Some(0) {
+            let count = ((end - start) / PAGE_SIZE) as usize;
+            pending.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+            self.frames.try_reserve(count).map_err(|_| ENOMEM)?;
+            for i in 0..count {
+                pending.push(Leaf {
+                    va: start + i as u64 * PAGE_SIZE,
+                    page: Page::new()?,
+                    state: State::LazyShared,
+                });
+            }
+        }
+        // Commit only after all allocations, including shared identities.
+        self.remove(start, end)?;
+        if !pending.is_empty() {
+            let pos = self.frames.partition_point(|f| f.va < start);
+            let count = pending.len();
+            self.frames.append(&mut pending);
+            self.frames[pos..].rotate_right(count);
+        }
         self.areas = next;
         Ok(())
     }
 
-    /// Resolve only non-present user faults. Protection faults (including
-    /// future COW), reserved bits and kernel faults must never retry here.
+    fn remove(&mut self, start: u64, end: u64) -> Result<(), Errno> {
+        let lo = self.frames.partition_point(|f| f.va < start);
+        let hi = self.frames.partition_point(|f| f.va < end);
+        if lo == hi {
+            return Ok(());
+        }
+        let root = self.root.as_mut().unwrap();
+        with_phys(|p| {
+            for leaf in &self.frames[lo..hi] {
+                if leaf.state != State::LazyShared {
+                    let page = UserPages::new(leaf.va, PAGE_SIZE).unwrap();
+                    assert_eq!(root.unmap(p, page).expect("tracked leaf"), 1);
+                }
+            }
+        })
+        .ok_or(ENOMEM)?;
+        // Page drops can reacquire PHYS.
+        self.frames.drain(lo..hi);
+        Ok(())
+    }
+
+    fn map_leaf(&mut self, va: u64, pa: u64, prot: u32) -> Result<(), Errno> {
+        let range = UserPages::new(va, PAGE_SIZE).map_err(|_| EFAULT)?;
+        let root = self.root.as_mut().unwrap();
+        with_phys(|p| root.map(p, range, pa, prot))
+            .ok_or(ENOMEM)?
+            .map_err(|_| ENOMEM)
+    }
+
     pub fn user_fault(&mut self, addr: u64, code: u64) -> Result<(), Errno> {
+        if code == 0x07 {
+            let va = addr & !(PAGE_SIZE - 1);
+            let i = self
+                .frames
+                .binary_search_by_key(&va, |f| f.va)
+                .map_err(|_| EFAULT)?;
+            if self.frames[i].state != State::Cow {
+                return Err(EFAULT);
+            }
+            return self.break_cow(i).map(|_| ());
+        }
         let access = match code {
             0x04 => Access::Read,
             0x06 => Access::Write,
@@ -140,7 +250,6 @@ impl AddressSpace {
         self.resolve_page(addr, access, true).map(|_| ())
     }
 
-    /// Return the physical page base, checking permissions even on cache hits.
     pub fn resolve(&mut self, addr: u64, access: Access) -> Result<u64, Errno> {
         self.resolve_page(addr, access, false)
     }
@@ -151,7 +260,7 @@ impl AddressSpace {
         access: Access,
         missing_only: bool,
     ) -> Result<u64, Errno> {
-        let prot = self.areas.protection(addr).ok_or(EFAULT)?;
+        let prot = self.protection(addr).ok_or(EFAULT)?;
         let required = match access {
             Access::Read => PROT_READ,
             Access::Write => PROT_WRITE,
@@ -161,51 +270,61 @@ impl AddressSpace {
             return Err(EFAULT);
         }
         let va = addr & !(PAGE_SIZE - 1);
-        let index = match self.frames.binary_search_by_key(&va, |&(v, _)| v) {
-            Ok(i) => {
-                let pa = self.frames[i].1;
-                if missing_only || !self.root.as_ref().unwrap().permits(va, pa, required) {
+        let found = self.frames.binary_search_by_key(&va, |f| f.va);
+        if let Ok(i) = found {
+            let leaf = &self.frames[i];
+            if leaf.state != State::LazyShared {
+                if missing_only {
                     return Err(EFAULT);
                 }
-                return Ok(pa);
+                if leaf.state == State::Cow && required == PROT_WRITE {
+                    return self.break_cow(i);
+                }
+                let pa = leaf.page.frame()?;
+                return self
+                    .root
+                    .as_ref()
+                    .unwrap()
+                    .permits(va, pa, required)
+                    .then_some(pa)
+                    .ok_or(EFAULT);
             }
-            Err(i) => i,
-        };
-        let page = UserPages::new(va, PAGE_SIZE).map_err(|_| EFAULT)?;
-        self.frames.try_reserve(1).map_err(|_| ENOMEM)?;
-        let root = self.root.as_mut().unwrap();
+        }
         #[cfg(feature = "selftest")]
         if core::mem::take(&mut self.fail_next_frame) {
             return Err(ENOMEM);
         }
-        let pa = with_phys(|p| {
-            let pa = p.allocate_zeroed(1).ok_or(ENOMEM)?;
-            if root.map(p, page, pa, prot).is_err() {
-                assert!(p.deallocate(pa, 1));
-                return Err(ENOMEM);
+        match found {
+            Ok(i) => {
+                let pa = self.frames[i].page.frame()?;
+                self.map_leaf(va, pa, prot)?;
+                self.frames[i].state = State::Shared;
+                Ok(pa)
             }
-            if !root.permits(va, pa, required) {
-                assert_eq!(root.unmap(p, page).expect("new user leaf"), 1);
-                assert!(p.deallocate(pa, 1));
-                return Err(EFAULT);
+            Err(i) => {
+                self.frames.try_reserve(1).map_err(|_| ENOMEM)?;
+                let page = Page::new()?;
+                let pa = page.frame()?;
+                self.map_leaf(va, pa, prot)?;
+                self.frames.insert(
+                    i,
+                    Leaf {
+                        va,
+                        page,
+                        state: State::Private,
+                    },
+                );
+                Ok(pa)
             }
-            Ok(pa)
-        })
-        .ok_or(ENOMEM)??;
-        self.frames.insert(index, (va, pa));
-        Ok(pa)
+        }
     }
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        with_phys(|p| {
-            self.root.take().unwrap().destroy(p);
-            for &(_, pa) in &self.frames {
-                assert!(p.deallocate(pa, 1));
-            }
-        })
-        .expect("address space teardown outside PHYS lock");
+        with_phys(|p| self.root.take().unwrap().destroy(p))
+            .expect("address space teardown outside PHYS lock");
+        // Leaf references drop after the page tables, outside PHYS.
     }
 }
 
@@ -252,5 +371,8 @@ pub fn selftest() -> crate::error::Result<()> {
     copy::exercise().map_err(|_| crate::error::Error::corrupt("user copy exercise"))?;
     assert_eq!(free(), before);
     crate::report!("vmem.user_copy", "ok");
+    cow::exercise().map_err(|_| crate::error::Error::corrupt("COW page exercise"))?;
+    assert_eq!(free(), before);
+    crate::report!("vmem.cow", "ok");
     Ok(())
 }

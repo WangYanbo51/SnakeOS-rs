@@ -8,8 +8,8 @@ use crate::{
 use snake_user_abi::{
     errno::{EFAULT, ENOMEM, ENOSYS},
     syscall::{
-        SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_GETPID, SYS_LSEEK, SYS_WAIT,
-        SYS_WRITE, SYS_YIELD,
+        SYS_BRK, SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETPID,
+        SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_READ, SYS_WAIT, SYS_WRITE, SYS_YIELD,
     },
     Errno,
 };
@@ -33,6 +33,10 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
     let f = &image.context.frame;
     let space = &mut image.space;
     match f.rax {
+        SYS_FORK => Outcome::Return(super::fork(pid, image, files)),
+        SYS_BRK => Outcome::Return(space.brk(f.rdi)),
+        SYS_MMAP => Outcome::Return(space.mmap(f.rdi, f.rsi, f.rdx as u32, f.r10 as u32)),
+        SYS_MUNMAP => Outcome::Return(space.replace(f.rdi, f.rsi, None).map(|_| 0)),
         SYS_GETPID => Outcome::Return(Ok(pid)),
         SYS_YIELD => {
             thread::yield_now();
@@ -51,6 +55,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
+        SYS_READ => user_copy(files.read(f.rdi as i32, space, f.rsi, f.rdx)),
         SYS_WRITE => user_copy(
             files
                 .writer(f.rdi as i32)

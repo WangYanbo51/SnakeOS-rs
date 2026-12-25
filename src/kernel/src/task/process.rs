@@ -20,7 +20,9 @@ pub(crate) fn blocked_waits() -> u64 {
 
 pub(crate) const SUPERVISOR: i64 = 0;
 const INIT: i64 = 1;
-type Runner = fn(i64, Image) -> i32;
+// A fork captures its inherited descriptors in this one-shot runner.
+// The scheduler need not know about the sys layer's resource types.
+type Runner = alloc::boxed::Box<dyn FnOnce(i64, Image) -> i32 + Send>;
 
 struct Binding {
     tid: u64,
@@ -64,7 +66,12 @@ pub(crate) fn assert_idle() {
     );
 }
 
-pub(crate) fn spawn(parent: i64, image: Image, run: Runner) -> Result<i64, Errno> {
+pub(crate) fn spawn(
+    parent: i64,
+    image: Image,
+    run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
+) -> Result<i64, Errno> {
+    let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
     // The table guard keeps IF clear until both the TID and image are
     // published. A failed stack allocation consumes neither PID nor slot.
     TABLE.lock().as_mut().unwrap().spawn(parent, || {
@@ -79,7 +86,11 @@ pub(crate) fn spawn(parent: i64, image: Image, run: Runner) -> Result<i64, Errno
 
 // PID 1 has no parent. Its boot joiner collects the status and powers
 // off, even when the exiting init had children. Never wait on PID 1.
-pub(crate) fn run_init(image: Image, run: Runner) -> Result<i32, Errno> {
+pub(crate) fn run_init(
+    image: Image,
+    run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
+) -> Result<i32, Errno> {
+    let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
     let tid = {
         let mut guard = TABLE.lock();
         let table = guard.as_mut().unwrap();
@@ -187,7 +198,10 @@ pub(crate) fn wait(
 
 /// The boot supervisor reaps reparented children as well as the foreground
 /// process. Never assert an empty table on a production exit.
-pub(crate) fn supervise(image: Image, run: Runner) -> Result<i32, Errno> {
+pub(crate) fn supervise(
+    image: Image,
+    run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
+) -> Result<i32, Errno> {
     let foreground = spawn(SUPERVISOR, image, run)?;
     let mut result = None;
     loop {

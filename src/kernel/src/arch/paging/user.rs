@@ -78,7 +78,7 @@ impl UserRoot {
         context.run(self.0);
     }
 
-    /// Caller supplies exclusively owned, initialized user frames. No implicit replacement.
+    /// Caller retains a reference to each initialized user frame. No implicit replacement.
     pub fn map(
         &mut self,
         phys: &mut dyn PageAlloc,
@@ -113,6 +113,19 @@ impl UserRoot {
 
     /// Change only RW and NX, preserving ownership, PAT and accessed/dirty bits.
     pub fn protect(&mut self, va: u64, prot: u32) -> Result<()> {
+        self.update(va, prot, None)
+    }
+
+    /// Replace one present 4 KiB leaf in an inactive root without allocating
+    /// or tearing down its parent tables. The caller owns both frame refs.
+    pub(crate) fn replace_frame(&mut self, va: u64, prot: u32, frame: u64) -> Result<()> {
+        if frame & !PTE_ADDR_MASK != 0 {
+            return Err(Error::invalid("unaligned user frame"));
+        }
+        self.update(va, prot, Some(frame))
+    }
+
+    fn update(&mut self, va: u64, prot: u32, frame: Option<u64>) -> Result<()> {
         UserPages::new(va, PAGE_SIZE)?;
         let MapFlags { write, exec, .. } = permissions(prot)?;
         let mut table = table_ptr(self.0);
@@ -134,6 +147,9 @@ impl UserRoot {
                 return Err(Error::missing("protect: missing user leaf"));
             }
             let mut entry = old & !(PTE_WRITABLE | PTE_NX);
+            if let Some(frame) = frame {
+                entry = (entry & !PTE_ADDR_MASK) | frame;
+            }
             if write {
                 entry |= PTE_WRITABLE;
             }

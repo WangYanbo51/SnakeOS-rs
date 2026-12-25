@@ -421,3 +421,23 @@ pub fn selftest() -> Result<()> {
     crate::report!("heap.live_bytes", "{}", churned.used_bytes);
     Ok(())
 }
+
+/// Stable Rust's Box::new aborts on OOM. Use the same global allocator
+/// but return failure before publishing the value to another thread.
+pub(crate) fn try_box<T>(value: T) -> Option<alloc::boxed::Box<T>> {
+    use alloc::boxed::Box;
+    let layout = core::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        return Some(Box::new(value));
+    }
+    // SAFETY: fresh nonzero T layout, initialized exactly once before Box
+    // takes ownership. A null allocation leaves value owned by the caller here.
+    unsafe {
+        let raw = alloc::alloc::alloc(layout).cast::<T>();
+        if raw.is_null() {
+            return None;
+        }
+        raw.write(value);
+        Some(Box::from_raw(raw))
+    }
+}

@@ -37,6 +37,42 @@ pub fn wait(pid: i64, status: Option<&mut i32>) -> Result<i64, Errno> {
     unsafe { call(syscall::SYS_WAIT, pid as u64, ptr, 0) }.map(|child| child as i64)
 }
 
+/// Duplicate the calling process. The child observes zero.
+pub fn fork() -> Result<i64, Errno> {
+    // SAFETY: single-threaded ABI, scalar result.
+    unsafe { call(syscall::SYS_FORK, 0, 0, 0) }.map(|v| v as i64)
+}
+
+/// # Safety
+/// Shrinking the break invalidates every pointer into the removed pages.
+pub unsafe fn brk(addr: u64) -> Result<u64, Errno> {
+    unsafe { call(syscall::SYS_BRK, addr, 0, 0) }
+}
+
+/// # Safety
+/// MAP_FIXED replaces any existing mappings in the requested interval.
+/// Synchronize access to shared memory across processes.
+pub unsafe fn mmap(addr: u64, len: u64, prot: u32, flags: u32) -> Result<u64, Errno> {
+    unsafe { call4(syscall::SYS_MMAP, addr, len, prot as u64, flags as u64) }
+}
+
+/// # Safety
+/// No outstanding references may point into the unmapped range.
+pub unsafe fn munmap(addr: u64, len: u64) -> Result<(), Errno> {
+    unsafe { call(syscall::SYS_MUNMAP, addr, len, 0) }.map(|_| ())
+}
+
+pub fn read(fd: i32, bytes: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: exclusive output buffer for the duration of the call.
+    unsafe { read_raw(fd, bytes.as_mut_ptr() as u64, bytes.len() as u64) }
+}
+
+/// # Safety
+/// The caller must permit writes to every accessible byte in the range.
+pub unsafe fn read_raw(fd: i32, addr: u64, len: u64) -> Result<usize, Errno> {
+    unsafe { call(syscall::SYS_READ, fd as u64, addr, len) }.map(|n| n as usize)
+}
+
 pub fn close(fd: i32) -> Result<(), Errno> {
     // SAFETY: scalar arguments only.
     unsafe { call(syscall::SYS_CLOSE, fd as u64, 0, 0) }.map(|_| ())

@@ -324,15 +324,7 @@ fn allocate_tcb(value: Thread) -> Result<Box<Thread>> {
     if FAIL_TCB.swap(false, Ordering::SeqCst) {
         return Err(Error::exhausted("thread: injected TCB allocation failure"));
     }
-    // SAFETY: nonzero Thread layout, initialized once before Box takes ownership.
-    unsafe {
-        let raw = alloc::alloc::alloc(core::alloc::Layout::new::<Thread>()).cast::<Thread>();
-        if raw.is_null() {
-            return Err(Error::exhausted("thread: out of memory for TCB"));
-        }
-        raw.write(value);
-        Ok(Box::from_raw(raw))
-    }
+    crate::mm::heap::try_box(value).ok_or(Error::exhausted("thread: out of memory for TCB"))
 }
 
 #[cfg(feature = "selftest")]
