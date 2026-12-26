@@ -1,0 +1,5 @@
+[package]
+name = "snake-font"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

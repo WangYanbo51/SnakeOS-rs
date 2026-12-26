@@ -2,6 +2,9 @@
 //! publishes it, either in full or one rectangle at a time.
 #![no_std]
 
+mod text;
+pub use snake_font::{GLYPH_H, GLYPH_W};
+
 use snake_user_libc::{
     self as sys,
     errno::{EINVAL, ENOTSUP},

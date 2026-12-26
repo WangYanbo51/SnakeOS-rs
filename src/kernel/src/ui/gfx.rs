@@ -12,9 +12,7 @@ use crate::arch::paging::phys_to_virt;
 use crate::arch::sync::IrqLock;
 use crate::error::{Error, Result};
 use crate::mm::mem::PhysAllocator;
-use crate::ui::font_data::{FIRST_CHAR, FONT, GLYPH_H, GLYPH_W};
-
-const LAST_CHAR: u8 = 126;
+use snake_font::{glyph_runs, GLYPH_W};
 
 /// Maximum number of physical chunks the back buffer may be split into when
 /// no single contiguous run is large enough. Each chunk is page-aligned and
@@ -324,34 +322,17 @@ impl Gfx {
 
     /// Draw one glyph, `scale` pixels per font pixel.
     pub fn draw_char(&mut self, x: i32, y: i32, ch: u8, scale: usize, rgb: u32) {
-        let ch = if (FIRST_CHAR..=LAST_CHAR).contains(&ch) {
-            ch
-        } else {
-            b'?'
-        };
-        let idx = usize::from(ch - FIRST_CHAR) * GLYPH_H;
         let color = self.native(rgb);
         let s = scale.max(1) as i32;
-        for row in 0..GLYPH_H {
-            let bits = FONT[idx + row];
-            if bits == 0 {
-                continue;
-            }
-            let py = y + row as i32 * s;
-            let mut col = 0usize;
-            while col < GLYPH_W {
-                if bits & (0x80 >> col) != 0 {
-                    let start = col;
-                    while col < GLYPH_W && bits & (0x80 >> col) != 0 {
-                        col += 1;
-                    }
-                    let run = (col - start) as i32;
-                    self.fill_native(x + start as i32 * s, py, run * s, s, color);
-                } else {
-                    col += 1;
-                }
-            }
-        }
+        glyph_runs(char::from(ch), |col, row, len| {
+            self.fill_native(
+                x + col as i32 * s,
+                y + row as i32 * s,
+                len as i32 * s,
+                s,
+                color,
+            );
+        });
     }
 
     pub fn draw_text(&mut self, x: usize, y: usize, scale: usize, rgb: u32, text: &str) {

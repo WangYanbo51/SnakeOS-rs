@@ -408,7 +408,11 @@ def check_graphics(mon, serial_log):
     w, h, rgb = snapshot("gfxtest")
     if w < 640 or h < 400:
         sys.exit("[run] FAILED: expected a 640x400 or larger framebuffer")
-    for x, y, color in [(389, 151, 0xffb383), (92, 59, 0xffffff), (88, 55, 0xffcb7d)]:
+    # Sun, partial update, scaled S, then foreground and background of E.
+    for x, y, color in [
+        (389, 151, 0xffb383), (92, 59, 0xffffff), (88, 55, 0xffcb7d),
+        (239, 26, 0xffedce), (227, 370, 0x101834), (226, 370, 0xffcb7d),
+    ]:
         pos = ((y + (h - 400) // 2) * w + x + (w - 640) // 2) * 3
         actual = int.from_bytes(rgb[pos:pos + 3], "big")
         if actual != color:
@@ -1031,19 +1035,22 @@ def main():
                 # Drive the keyboard through the QEMU monitor (HMP sendkey is
                 # routed to every keyboard, PS/2 and/or USB HID), then check
                 # the kernel's serial log for the decoded key events.
-                for k in ("left", "up", "down", "right"):
-                    mon.cmd(f"sendkey {k}")
-                    time.sleep(0.05)
+                # HMP schedules releases on the guest clock. A fixed host
+                # delay can overlap keys while a busy guest is writing scores.
                 wanted = ("Left", "Up", "Down", "Right")
-                key_events = []
-                key_deadline = time.time() + 3.0
-                while time.time() < key_deadline:
-                    log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
-                    _, key_events, _ = parse_reports(log_now)
-                    pressed_keys = {e["key"] for e in key_events if e["state"] == "down"}
-                    if all(k in pressed_keys for k in wanted):
-                        break
-                    time.sleep(0.05)
+                for key in wanted:
+                    mon.cmd(f"sendkey {key.lower()}")
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        with open(serial_log, "rb") as source:
+                            _, events, _ = parse_reports(source.read().decode("utf-8", "replace"))
+                        states = {e["state"] for e in events if e["key"] == key}
+                        if {"down", "up"} <= states:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        keys_ok = False
+                        print(f"[run] incomplete key events for {key}: {sorted(states)}")
                 time.sleep(0.2)
                 log_now = open(serial_log, "rb").read().decode("utf-8", "replace")
                 _, key_events, _ = parse_reports(log_now)

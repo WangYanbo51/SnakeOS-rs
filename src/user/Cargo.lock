@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "snake-font"
+version = "0.1.0"
+
+[[package]]
 name = "snake-game"
 version = "0.1.0"
 dependencies = [
@@ -46,5 +50,6 @@ dependencies = [
 name = "snake-user-libgfx"
 version = "0.1.0"
 dependencies = [
+ "snake-font",
  "snake-user-libc",
 ]

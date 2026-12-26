@@ -48,7 +48,7 @@ function Invoke-Lint {
         $env:SNAKE_CLIPPY_DRIVER = $clippy
         try {
             $r = Invoke-Capture -Exe $Cargo -LogPath (Join-Path $Baseline "lint-clippy.log") -Arguments @(
-                "check", "-p", "snake-kernel", "-p", "snake-demo", "-p", "snake-logic",
+                "check", "-p", "snake-kernel", "-p", "snake-demo", "-p", "snake-font", "-p", "snake-logic",
                 "-p", "snake-user-abi", "-p", "snake-bios", "-p", "snake-bios-mbr",
                 "--target", "x86_64-unknown-none", "--release",
                 "--features", "snake-kernel/selftest,snake-kernel/disk-write"
@@ -79,7 +79,7 @@ function Invoke-Lint {
     $rustfmt = Find-ToolchainTool -Root $Root -Name "rustfmt.exe"
     if ($rustfmt) {
         $files = @()
-        foreach ($dir in @("src\logic\src", "src\user-abi\src", "src\user", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios", "src\kernel\src")) {
+        foreach ($dir in @("src\font\src", "src\logic\src", "src\user-abi\src", "src\user", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios", "src\kernel\src")) {
             $full = Join-Path $Root $dir
             if (Test-Path $full) {
                 $files += Get-ChildItem -Path $full -Recurse -Filter "*.rs" | ForEach-Object { $_.FullName }

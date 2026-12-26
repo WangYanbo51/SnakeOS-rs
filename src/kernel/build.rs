@@ -37,6 +37,7 @@ fn build_smoke(user: &std::path::Path) {
         "libgfx",
         "user.ld",
         "../user-abi",
+        "../font",
     ] {
         println!("cargo:rerun-if-changed={}", user.join(path).display());
     }

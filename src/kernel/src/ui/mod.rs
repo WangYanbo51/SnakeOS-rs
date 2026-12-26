@@ -2,5 +2,4 @@
 //! the top-level `host` module).
 
 pub mod console;
-pub mod font_data;
 pub mod gfx;

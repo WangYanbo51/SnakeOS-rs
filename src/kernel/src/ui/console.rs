@@ -23,8 +23,8 @@
 //! never acquired recursively).
 
 use crate::arch::sync::IrqLock;
-use crate::ui::font_data::{GLYPH_H, GLYPH_W};
 use crate::ui::gfx::{self, Gfx};
+use snake_font::{GLYPH_H, GLYPH_W};
 
 /// Largest supported text grid (covers 1920x1200 at scale 1 or 4K at scale 2).
 const MAX_COLS: usize = 240;

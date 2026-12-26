@@ -5,4 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+snake-font = { path = "../../font" }
 snake-user-libc = { path = "../libc" }
