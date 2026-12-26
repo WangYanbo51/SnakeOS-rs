@@ -26,7 +26,7 @@ $pyArgs = $py.Args
 if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
 
 if ($AsInit -and (-not $UserElf -or $Gui -or $Keys)) {
-    Write-Error "-AsInit requires -UserElf and powers off before the interactive demo"
+    Write-Error "-AsInit requires -UserElf and powers off after init exits"
     exit 1
 }
 if ($UserElf) { $UserElf = (Resolve-Path -LiteralPath $UserElf -ErrorAction Stop).Path }

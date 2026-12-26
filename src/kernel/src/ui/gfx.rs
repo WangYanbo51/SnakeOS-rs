@@ -12,7 +12,7 @@ use crate::arch::paging::phys_to_virt;
 use crate::arch::sync::IrqLock;
 use crate::error::{Error, Result};
 use crate::mm::mem::PhysAllocator;
-use snake_font::{glyph_runs, GLYPH_W};
+use snake_font::glyph_runs;
 
 /// Maximum number of physical chunks the back buffer may be split into when
 /// no single contiguous run is large enough. Each chunk is page-aligned and
@@ -313,13 +313,6 @@ impl Gfx {
         }
     }
 
-    pub fn frame_rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, rgb: u32) {
-        self.fill_rect(x, y, w, t, rgb);
-        self.fill_rect(x, y + h - t, w, t, rgb);
-        self.fill_rect(x, y + t, t, h - 2 * t, rgb);
-        self.fill_rect(x + w - t, y + t, t, h - 2 * t, rgb);
-    }
-
     /// Draw one glyph, `scale` pixels per font pixel.
     pub fn draw_char(&mut self, x: i32, y: i32, ch: u8, scale: usize, rgb: u32) {
         let color = self.native(rgb);
@@ -333,14 +326,6 @@ impl Gfx {
                 color,
             );
         });
-    }
-
-    pub fn draw_text(&mut self, x: usize, y: usize, scale: usize, rgb: u32, text: &str) {
-        let mut cx = x;
-        for &b in text.as_bytes() {
-            self.draw_char(cx as i32, y as i32, b, scale, rgb);
-            cx += GLYPH_W * scale;
-        }
     }
 
     /// Stage a bounded row fragment from a checked user rectangle.
@@ -421,11 +406,11 @@ impl Gfx {
     }
 }
 
-/// Single owner of the kernel `Gfx` surface after boot. The console, the demo
-/// host proxy and the boot code all reach it through [`with_gfx`], which takes
+/// Single owner of the kernel `Gfx` surface after boot. The console and
+/// the framebuffer backend all reach it through [`with_gfx`], which takes
 /// the shared `IrqLock` cell with `try_lock` (IF=0, no spinning); no `&mut Gfx`
 /// ever escapes, so there is no raw-pointer aliasing between the console and
-/// the demo host.
+/// user framebuffer blits.
 static GFX: IrqLock<Option<Gfx>> = IrqLock::new(None);
 
 /// Install the kernel `Gfx` surface as the global render target and run

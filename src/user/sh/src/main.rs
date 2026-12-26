@@ -277,7 +277,7 @@ extern "C" fn main(_: *const u8) -> ! {
             "help" => {
                 say(b"ls [-l] [path]  cd [path]  pwd  mkdir [-p]  touch  rm\n");
                 say(b"echo cat sleep exit | < > >>\n");
-                say(b"Try ls /BIN, mkdir /tmp/test, gfxtest or myapp | cat\n")
+                say(b"Try ls /BIN, mkdir /tmp/test, snake, gfxtest or myapp | cat\n")
             }
             _ => {
                 let result = if text.split_ascii_whitespace().next() == Some("cd") {

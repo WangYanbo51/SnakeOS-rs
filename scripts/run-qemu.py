@@ -46,7 +46,7 @@ What it does
   5. takes two screenshots (before/after simulated arrow keys), converts them
      to PNG and checks that the play-field pixels actually changed.
 
-Exit code 0 only if the kernel reached the demo loop.
+Exit code 0 only if the kernel reached the diagnostic console.
 """
 import argparse
 import os
@@ -119,7 +119,7 @@ def stage_initrd(stage):
     user_dir = os.path.join(BUILD, "user")
     needed = [
         os.path.join(user_dir, name)
-        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF", "GFXTEST.ELF")
+        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF", "GFXTEST.ELF", "SNAKE.ELF")
     ]
     if any(not os.path.isfile(p) for p in needed):
         mkuser.build_user_workspace()
@@ -456,6 +456,52 @@ def check_graphics(mon, serial_log, args):
         sys.exit("[run] FAILED: console not restored")
 
 
+def check_snake(mon, serial_log, disk):
+    """Play a round, verify the idle screen, then load the saved best."""
+    def capture(name):
+        path = os.path.join(RUN_DIR, name + ".ppm")
+        mon.cmd(f'screendump "{path.replace(os.sep, "/")}"')
+        ppm2png.convert(path, os.path.join(RUN_DIR, name + ".png"))
+        return ppm2png.read_ppm(path)
+
+    with open(serial_log, "rb") as source:
+        prompts = source.read().count(b"[user] sh> ")
+    ready = b"snake: ready disk" if disk else b"snake: ready ram"
+    send_line(mon, "snake")
+    expect_user(serial_log, ready)
+    with open(serial_log, "rb") as source:
+        restored = source.read().count(b"[user] snake: best restored")
+    w, h, pixels = capture("snake")
+    x, y = (w - 640) // 2 + 290, (h - 448) // 2 + 250
+    pos = (y * w + x) * 3
+    if pixels[pos:pos+3] != bytes.fromhex("d8fc72"):
+        sys.exit("[run] FAILED: missing Snake head")
+    mon.cmd("sendkey spc")
+    expect_user(serial_log, b"snake: fruit")
+    mon.cmd("mouse_button 1")
+    expect_user(serial_log, b"snake: paused")
+    mon.cmd("mouse_button 0")
+    _, _, paused = capture("snake-paused")
+    time.sleep(0.25)
+    if paused == pixels or paused[pos:pos+3] == pixels[pos:pos+3] or capture("snake-idle")[2] != paused:
+        sys.exit("[run] FAILED: Snake movement or pause")
+    mon.cmd("sendkey spc")
+    expect_user(serial_log, b"snake: playing", 2)
+    mon.cmd("sendkey up")
+    expect_user(serial_log, b"snake: round over")
+    mon.cmd("sendkey ret")
+    expect_user(serial_log, b"snake: playing", 3)
+    mon.cmd("sendkey esc")
+    expect_user(serial_log, b"snake: bye")
+    expect_user(serial_log, b"sh> ", prompts + 1)
+    send_line(mon, "snake")
+    expect_user(serial_log, ready, 2)
+    expect_user(serial_log, b"snake: best restored", restored + 1)
+    mon.cmd("sendkey q")
+    expect_user(serial_log, b"snake: bye", 2)
+    expect_user(serial_log, b"sh> ", prompts + 2)
+
+
 def check_initrd_shell(mon, serial_log, args):
     """Drive the initramfs shell spawned by resident PID 1 in verify mode."""
     def enter(line):
@@ -501,6 +547,7 @@ def check_initrd_shell(mon, serial_log, args):
         if output:
             expect(output)
         expect(b"sh> ", prompt)
+    check_snake(mon, serial_log, bool(args.sata_disk or args.nvme))
     try:
         enter("exit")
     except (ConnectionError, OSError):
@@ -557,7 +604,7 @@ def main():
     ap.add_argument(
         "--console",
         action="store_true",
-        help="keep the boot log console on screen instead of sending Enter to start the demo",
+        help="keep the boot log console on screen instead of sending Enter to enable input diagnostics",
     )
     ap.add_argument(
         "--irq",
@@ -581,7 +628,7 @@ def main():
     ap.add_argument(
         "--interactive",
         action="store_true",
-        help="keep QEMU running after the kernel reaches the demo loop; wait until the window is closed or Ctrl+C",
+        help="keep QEMU running after the kernel reaches the diagnostic console; wait until the window is closed or Ctrl+C",
     )
     ap.add_argument(
         "--extra-device",
@@ -672,7 +719,7 @@ def main():
     if args.resident_shell and (args.action or args.user_elf):
         ap.error("--resident-shell cannot combine with --action or --user-elf")
     if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
-        ap.error("--as-init requires --user-elf and powers off before the interactive demo")
+        ap.error("--as-init requires --user-elf and powers off before the interactive console")
     if args.user_elf:
         if (args.action or args.nvme_disk or args.sata_disk not in (None, "@default")
                 or (args.nvme and args.sata_disk)):
@@ -879,7 +926,7 @@ def main():
         # default image is created as a 16 MiB MBR disk with a FAT32 data
         # partition (stage 6d); a custom PATH image is never formatted.
         if args.sata_disk == "@default":
-            sata_path = os.path.join(BUILD, "sata.img")
+            sata_path = os.path.join(RUN_DIR, "saves.img") if args.action == "initrd" else os.path.join(BUILD, "sata.img")
             action = mkdisk.ensure_disk(sata_path, "mbr")
             print(f"[run] sata: {sata_path} ({os.path.getsize(sata_path) // 1024} KiB, mbr+fat32, {action})")
         else:
@@ -1035,12 +1082,12 @@ def main():
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
                     ready_at = now
                     ok = True
-                    print(f"[run] kernel reached demo loop after {ready_at - started:.1f}s")
+                    print(f"[run] kernel reached diagnostic console after {ready_at - started:.1f}s")
                     break
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") != expected_source:
                     saw_ready = True
                 # Fast-fail: a panic/fatal marker means the run will never
-                # reach the demo loop; stop waiting for the full timeout.
+                # reach the diagnostic console; stop waiting for the full timeout.
                 if "[kernel] FATAL:" in data or "!!! PANIC !!!" in data:
                     fatal = True
                     print("[run] kernel reported a fatal error; stopping early")
@@ -1053,13 +1100,13 @@ def main():
                 break
             time.sleep(0.05)
         if saw_ready and not ok:
-            print(f"[run] kernel reached demo loop but reported boot.source={rep.get('boot.source')!r}, expected {expected_source!r}")
+            print(f"[run] kernel reached diagnostic console but reported boot.source={rep.get('boot.source')!r}, expected {expected_source!r}")
         if fatal and not ok:
             pass  # serial tail is printed below
 
         if ok and not initrd_powered_off:
             # The kernel stops on the boot-log console (Linux tty style) and
-            # waits for Enter before entering the demo; send one through the
+            # waits for Enter before enabling input diagnostics; send one through the
             # monitor, exactly like a user pressing Enter on a real machine.
             if mon is None:
                 mon = Monitor(args.monitor_port)
@@ -1228,11 +1275,11 @@ def main():
         sys.exit("[run] FAILED: resident shell did not start (boot.recovery fallback or failure)")
     if not ok:
         if stalled:
-            print(f"[run] FAILED: kernel did not reach the demo loop (no serial output progress for {stall_timeout:.0f}s)")
+            print(f"[run] FAILED: kernel did not reach the diagnostic console (no serial output progress for {stall_timeout:.0f}s)")
         elif timed_out:
-            print(f"[run] FAILED: kernel did not reach the demo loop within the {timeout:.0f}s safety ceiling")
+            print(f"[run] FAILED: kernel did not reach the diagnostic console within the {timeout:.0f}s safety ceiling")
         else:
-            print("[run] FAILED: kernel did not reach the demo loop")
+            print("[run] FAILED: kernel did not reach the diagnostic console")
         sys.exit(1)
     if args.user_elf:
         report = result["report"]

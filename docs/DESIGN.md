@@ -2,7 +2,7 @@
 
 ## 1. 全局前提
 
-- **G1** 单核；内核 ring 0 + 用户 ring 3（阶段 7 起，见 §5.7）；无 SMP、无 POSIX 兼容层（仅 §5.7 声明的子集）；`snake-demo` 在阶段 10 迁移前仍与内核同地址空间链接。
+- **G1** 单核；内核 ring 0 + 用户 ring 3（阶段 7 起，见 §5.7）；无 SMP、无 POSIX 兼容层（仅 §5.7 声明的子集）。Snake 以独立用户态 ELF 运行。
 - **G2** x86-64、4 KiB 页；内核加载在固定物理地址，启动早期建立直接映射；QEMU 为回归夹具，真机为补充验证。
 - **G3** 进入 `kmain` 时 IF=0；GDT/IDT、页表、ACPI 解析等只能在关中断下完成的初始化在开中断前结束。
 - **G4** 生产构建不带 `selftest` 特性；回归构建带 `selftest`。写盘策略必须与 `selftest` 正交（见 C-FS-1）。
@@ -42,7 +42,7 @@ UEFI 只从启动设备的 ESP 或对应 ISO 取内核，initrd 必须与内核�
 
 **C-LAYER-1 依赖方向**
 
-依赖白名单见 [check_layers.py](../scripts/check_layers.py)。`block.rs` 是驱动与文件系统共享的中立块设备接口层。`ui/` 是 UI 消费层，`host.rs` 是 `snake-demo` 的内核适配层，`diag.rs`（仅 `selftest` 构建）是诊断消费层。`input/` 不得依赖 `drivers/`。`ui/` 不依赖 `fs`/`block`/`host`。除 `host.rs`、`diag.rs` 与组装点外任何模块不得依赖 `ui/`。依赖图无环。违反即回归 FAIL。
+依赖白名单见 [check_layers.py](../scripts/check_layers.py)。`block.rs` 是驱动与文件系统共享的块设备接口。`input/` 不依赖 `drivers/`，`ui/` 不依赖 `fs` 或 `block`。`diag.rs` 仅用于自测。回归检查依赖边界和环。
 
 `sys` 驱动用户程序执行并分发系统调用，可依赖 `task`、`mm`、`fs` 和 `input`。`task::process` 管理线程绑定、等待和回收，`task::user` 负责恢复用户上下文并返回陷入原因。`task` 与 `fs` 均不可反向依赖 `sys`。用户页表经 `AddressSpace` 和 `UserRoot` 操作，只有 `arch` 内部能设置映射的用户位。
 
@@ -126,7 +126,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-1 写盘策略与测试特性正交**
 
-生产构建的 FAT32 只读，不写盘或 flush。`disk-write` 独立于 `selftest`。只读卷的写入、建目录和删除操作在内核路径 API 返回 `Kind::Unsupported`，用户态返回 `EROFS`，不得部分写入。演示经 `Host::fs_writable()` 检查。
+默认镜像只读挂载 FAT32。`disk-write` 独立于 `selftest`，可用 `make-iso.ps1 -EnableSaves` 开启。只读路径上的用户写操作返回 `EROFS`。
 
 **C-FS-2 修改卷的持久化语义一致**
 
@@ -134,7 +134,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-3 挂载与分区唯一事实来源**
 
-分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。路径解析拒绝相对路径、空路径、NUL 与超长路径。无 FAT32 卷时仍挂载 `/tmp`，demo 退回零初始值。
+分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。路径解析拒绝相对路径、空路径、NUL 与超长路径。无 FAT32 卷时仍挂载 `/tmp`，Snake 使用内存存档。
 
 **C-FS-4 块设备句柄稳定且锁不跨 I/O**
 
@@ -185,15 +185,16 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - `AddressSpace` 按虚拟地址跟踪页。共享匿名区提前建立每页的引用，首次访问才分配物理帧。`fork` 先准备子页表，再撤销父进程私有可写页的写权限。用户写故障和内核写回共用 COW 路径，最后一个持有者可直接恢复可写。
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
-- **C-IO-1.1–1.3**　挂载布局由 `runtime::MountRequest` 与引导策略显式选择：普通/生产启动（`fat_root=false`）把经 `snake_logic::initramfs` 全量校验的只读 initramfs 挂在 `/`（`fs.root=initramfs`），首个 FAT32 卷（若存在）挂在 `/mnt`（`fat_mount_point()`），`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null；显式 FAT32 ELF 测试（`post_action` 3/4）保持 FAT32 `/`（`fs.root=fat32`），有效 initramfs 另挂 `/initrd`。标准 FD 指向控制台。内核 FAT32 API、自测与 demo 存档经 `fat_mount_point()`/`fat_path()` 定位 FAT32 挂载点，用户态 FAT32 与 initramfs 一律只读（写操作返回 `EROFS`，`Kind::ReadOnly`），`/tmp` 可写，ramfs 掉电清空。`initrd.state` 区分 `ok`/`missing`/`corrupt`（含越界拒绝或 newc 解析失败），`fs.initramfs` 报告自检结果（`ok`/`absent`）。
-- 生产版 `post_action=0` 启动 `/init`，PID 1 用 `wait(-1)` 回收子进程和孤儿。Shell 正常退出立即重启，连续创建失败或异常退出依次等待 250、500、1000、2000 ms，第 5 次失败以状态 125 退出。内核报告 `initrd.pid1=failed` 和 `boot.recovery=demo` 并进入恢复界面。
+- **C-IO-1.1–1.3**　挂载布局由 `runtime::MountRequest` 与引导策略显式选择：普通/生产启动（`fat_root=false`）把经 `snake_logic::initramfs` 全量校验的只读 initramfs 挂在 `/`（`fs.root=initramfs`），首个 FAT32 卷（若存在）挂在 `/mnt`（`fat_mount_point()`），`/tmp` 为限额 ramfs，`/dev` 提供 console、input、null 和 fb0；显式 FAT32 ELF 测试（`post_action` 3/4）保持 FAT32 `/`（`fs.root=fat32`），有效 initramfs 另挂 `/initrd`。标准 FD 指向控制台。内核 FAT32 API与自测经 `fat_mount_point()`/`fat_path()` 定位 FAT32 挂载点，默认用户态 FAT32 与 initramfs 只读（写操作返回 `EROFS`，`Kind::ReadOnly`），`/tmp` 可写，ramfs 掉电清空。`initrd.state` 区分 `ok`/`missing`/`corrupt`（含越界拒绝或 newc 解析失败），`fs.initramfs` 报告自检结果（`ok`/`absent`）。
+- 生产版 `post_action=0` 启动 `/init`，PID 1 用 `wait(-1)` 回收子进程和孤儿。Shell 正常退出立即重启，连续创建失败或异常退出依次等待 250、500、1000、2000 ms，第 5 次失败以状态 125 退出。内核报告 `initrd.pid1=failed` 和 `boot.recovery=console` 并进入恢复界面。
 - `post_action=5` 运行 `/init verify`，要求回收状态 42 的孤儿且 Shell 正常退出两次。成功后 ACPI 关机。自测版 `post_action=0` 保留图形演示。
 - devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
 - `/dev/input` 可单独申请独占。FD 表按进程和打开文件记录持有者，其他读取者（包括 Shell 的 Ctrl+C 监听进程）等待释放。独占期间保留修饰键状态更新，暂停向终端写入新按键。图形程序自行处理退出快捷键，最后一个持有副本关闭、成功 `exec` 或进程终止后自动释放。
 - `/dev/fb0` 的显示权由进程 FD 表持有，绑定同一次打开的文件。启动时注入显示后端，`sys` 分块复制用户像素，完整复制后才刷新目标矩形。独占期间控制台继续维护文字网格，释放时重绘。用户态 `libgfx` 用借用切片或匿名映射作为后缓冲。
+- Snake 用 `libgfx::FrameClock` 计算输入等待超时，运行时目标为 30 FPS，暂停时阻塞等待输入。最高分交替写入 `SNAKE.A` 和 `SNAKE.B`，写后同步并读回校验，加载时取有效记录的最大值。
 - 内核控制台和 `libgfx` 共用 `snake-font` 的 Spleen 8×16 字形与扫描逻辑，各自绘制。字体由 `tools/gen_font.py` 从仓库内的 BDF 生成，覆盖 ASCII 32–126。
 - `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。 initramfs 为每次打开分配独立编号，关闭后即使重新打开同一文件，旧句柄仍无效。
-- 用户态写权限按规范化后的挂载点判断。FAT32 只读，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
+- 用户态写权限按规范化后的挂载点判断。FAT32 默认只读，启用 `disk-write` 时仅独立数据卷的 `/mnt/SAVES` 子树允许用户写入，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
 - `SYS_READDIR` 每次在挂载锁内读取目录并合并直接挂载点，释放锁后逐条复制 `Dirent`。按序号分批读取，目录变化时不保证跨批次快照一致。当前目录保存在 Shell 内，内核仍接收绝对路径。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。 管道容量 4096 字节，按打开文件描述跟踪两端。等待时释放队列锁，每个 tick 复查就绪状态。
 

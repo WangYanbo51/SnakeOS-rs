@@ -4,7 +4,7 @@
 //! Exposed to the log layer as a sink (`sink`), registered by `main.rs` right
 //! after `serial::init()`; `log` owns the critical section, this module only
 //! touches the UART. Runs at 115200 8N1 (divisor 1) so boot/report output and
-//! demo logging stay cheap in wall-clock time.
+//! diagnostic logging stay cheap in wall-clock time.
 
 use crate::arch::cpu::{inb, outb};
 

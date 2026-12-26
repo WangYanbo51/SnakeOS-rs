@@ -5,10 +5,9 @@
 # boot code (src/bios/mbr/src/lib.rs) + GPT ESP entry point at the same EFIBOOT.IMG
 # extent, so the same file can be written to a USB stick or hard disk and
 # booted by BIOS or UEFI (512-byte sectors).
-# This is the real-hardware build: no `selftest` or `disk-write` feature, so
-# no self-tests or driver write/flush tests run and the runtime filesystem is
-# strictly read-only (mounts FAT32 and reads files, never writes to disks).
-# Usage: scripts\make-iso.ps1
+# No selftests. Default builds keep disks read-only. -EnableSaves allows
+# writes in /mnt/SAVES on the first FAT32 data volume and names the ISO separately.
+param([switch]$EnableSaves)
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot "env.ps1")
@@ -22,7 +21,7 @@ $pyArgs = $py.Args
 
 Push-Location $root
 try {
-    Build-SnakeOS -Cargo $cargo
+    Build-SnakeOS -Cargo $cargo -EnableSaves:$EnableSaves
     & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -43,7 +42,8 @@ try {
     Copy-Item (Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel") `
         (Join-Path $stage "kernel.elf")
 
-    $iso = Join-Path $root "build\SnakeOS.iso"
+    $name = if ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
+    $iso = Join-Path $root "build\$name"
     & $pyExe @pyArgs (Join-Path $root "tools\mkiso.py") $stage $iso
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "ISO ready: $iso"

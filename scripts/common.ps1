@@ -56,9 +56,11 @@ function Show-Toolchain {
 
 # Run from the workspace root. Both entry points use the production profile.
 function Build-SnakeOS {
-    param([string]$Cargo)
+    param([string]$Cargo, [switch]$EnableSaves)
     & $Cargo build --release -p snake-loader --target x86_64-unknown-uefi
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $Cargo build --release -p snake-kernel --target x86_64-unknown-none
+    $kernelArgs = @()
+    if ($EnableSaves) { $kernelArgs += @("--features", "disk-write") }
+    & $Cargo build --release -p snake-kernel --target x86_64-unknown-none @kernelArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

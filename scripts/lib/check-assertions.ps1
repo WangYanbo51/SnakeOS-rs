@@ -19,7 +19,7 @@ function Add-ModeChecks {
     # ---- runner / boot ---------------------------------------------------
     Add-Check $checks "QEMU runner exit 0" ($ExitCode -eq 0)
     Add-Check $checks "structured report.json produced" ($null -ne $Sum)
-    Add-Check $checks "kernel reached demo loop (report kernel.ready)" (($null -ne $Sum) -and ($Sum.ready -eq $true))
+    Add-Check $checks "kernel reached diagnostic console (report kernel.ready)" (($null -ne $Sum) -and ($Sum.ready -eq $true))
     Add-Check $checks "no panic marker" (-not ($Text -match "!!! PANIC !!!|\[kernel\] FATAL:"))
     Add-Check $checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
     Add-Check $checks "boot ABI version 5" ((Rep $Rep "boot.abi") -eq "5")
@@ -235,25 +235,6 @@ function Add-ModeChecks {
             ((Rep $Rep "fs.present") -eq "0" -and (Rep $Rep "fs.volume") -eq "none" -and (Rep $Rep "fs.label") -eq "-" -and (Rep $Rep "fs.cluster_bytes") -eq "0" -and (Rep $Rep "fs.clusters") -eq "0" -and (Rep $Rep "fs.readdir") -eq "skipped" -and (Rep $Rep "fs.hello") -eq "skipped" -and (Rep $Rep "fs.subdir") -eq "skipped" -and (Rep $Rep "fs.write") -eq "skipped" -and (Rep $Rep "fs.mkdir") -eq "skipped" -and (Rep $Rep "fs.persist") -eq "skipped")
         Add-Check $checks "fs: runtime volume not mounted (fs.runtime=none, fs.api=skipped)" `
             ((Rep $Rep "fs.runtime") -eq "none" -and (Rep $Rep "fs.runtime.device") -eq "-" -and (Rep $Rep "fs.runtime.label") -eq "-" -and (Rep $Rep "fs.runtime.clusters") -eq "0" -and (Rep $Rep "fs.api") -eq "skipped")
-        Add-Check $checks "demo: no filesystem -> high score not persisted (loaded 0, best 0, saved none), boot log not saved (count 0)" `
-            ((Rep $Rep "fs.hiscore.loaded") -eq "0" -and (Rep $Rep "fs.hiscore.best") -eq "0" -and (Rep $Rep "fs.hiscore.saved") -eq "none" -and (Rep $Rep "fs.bootlog") -eq "0" -and (Rep $Rep "fs.bootlog.saved") -eq "failed")
-    } else {
-        $hiBest = RepNum $Rep "fs.hiscore.best"
-        $hiLoaded = RepNum $Rep "fs.hiscore.loaded"
-        $hiSaved = Rep $Rep "fs.hiscore.saved"
-        $hiConsistent = $false
-        if ($null -ne $hiBest -and $null -ne $hiLoaded) {
-            if ($hiSaved -eq "none") {
-                $hiConsistent = ($hiBest -eq $hiLoaded)
-            } else {
-                $savedNum = RepNum $Rep "fs.hiscore.saved"
-                $hiConsistent = ($null -ne $savedNum -and $savedNum -eq $hiBest -and $hiBest -gt $hiLoaded)
-            }
-        }
-        Add-Check $checks "demo: high score persisted to /SNAKE.HI (4 key presses scored, loaded/best/saved consistent)" `
-            ($null -ne $hiBest -and $hiBest -ge 4 -and $hiConsistent)
-        Add-Check $checks "demo: boot counter persisted to /SNAKE.LOG (count >= 1, saved ok)" `
-            ((RepNum $Rep "fs.bootlog") -ge 1 -and (Rep $Rep "fs.bootlog.saved") -eq "ok")
     }
 
     # ---- ACPI ------------------------------------------------------------
@@ -413,9 +394,9 @@ function Add-InitrdChecks {
     Add-Check $Checks "devfs: atomic input records" ((Rep $Rep "user.devices") -eq "ok")
 
     if ($Mode.InitrdCase) {
-        Add-Check $Checks "recovery: runner reached and entered demo fallback" (($null -ne $Sum) -and ($Sum.ready -eq $true))
-        Add-Check $Checks "recovery: kernel.ready=1 and boot.recovery=demo" `
-            ((Rep $Rep "kernel.ready") -eq "1" -and (Rep $Rep "boot.recovery") -eq "demo")
+        Add-Check $Checks "recovery: runner reached and entered console fallback" (($null -ne $Sum) -and ($Sum.ready -eq $true))
+        Add-Check $Checks "recovery: kernel.ready=1 and boot.recovery=console" `
+            ((Rep $Rep "kernel.ready") -eq "1" -and (Rep $Rep "boot.recovery") -eq "console")
         Add-Check $Checks "recovery: initrd.pid1=failed" ((Rep $Rep "initrd.pid1") -eq "failed")
         if ($Mode.InitrdCase -in @("no-shell", "shell-fault")) {
             Add-Check $Checks "recovery: bounded retries, PID 1 exited and reaped" (
@@ -469,6 +450,10 @@ function Add-InitrdChecks {
          ([regex]::Matches($Text, [regex]::Escape("[user] sh> "))).Count -ge 5)
     Add-Check $Checks "shell: mount listing, relative paths, directory and file commands" `
         ($Text.Contains("[user] tmp/") -and $Text.Contains("[user] /tmp/a") -and $Text.Contains("[user] -        5 msg") -and $Text.Contains("[user] ENOENT"))
+    Add-Check $Checks "Snake: user ELF, fruit, pause, restart, save and reload" `
+        ($Text.Contains("[user] snake: fruit") -and $Text.Contains("[user] snake: paused") -and
+         $Text.Contains("[user] snake: round over") -and $Text.Contains("[user] snake: best restored") -and
+         -not $Text.Contains("[user] snake: save failed"))
     Add-Check $Checks "gfx: mouse click and clean shell input after release" `
         ($Text.Contains("[user] gfx button down") -and $Text.Contains("[user] gfx button up") -and $Text.Contains("[user] clean"))
     Add-Check $Checks "gfx: ownership and console restore" `

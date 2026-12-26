@@ -22,6 +22,5 @@ disk-write = []
 [dependencies]
 snake-font = { path = "../font" }
 boot-abi = { path = "../boot-abi" }
-snake-demo = { path = "../demo" }
 snake-logic = { path = "../logic" }
 snake-user-abi = { path = "../user-abi" }

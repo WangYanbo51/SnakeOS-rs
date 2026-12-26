@@ -29,7 +29,7 @@ pub fn writable() -> bool {
 
 /// Human-readable write policy for logs / reports.
 pub fn mode_name() -> &'static str {
-    if WRITE_ENABLED {
+    if writable() {
         "read-write"
     } else {
         "read-only"
@@ -253,6 +253,12 @@ fn report_mount(info: Option<FsInfo>) {
     crate::report!("fs.runtime.mode", "{}", mode_name());
     match info {
         Some(i) => {
+            crate::kprintln!(
+                "[fs] {} cluster={} free={:?}",
+                i.device_id,
+                i.cluster_bytes,
+                i.free_clusters
+            );
             crate::report!("fs.runtime", "mounted");
             crate::report!("fs.runtime.device", "{}", i.device);
             crate::report!("fs.runtime.label", "{}", i.label);
@@ -345,13 +351,15 @@ pub fn mount(req: MountRequest) -> Result<bool> {
 }
 
 /// Mount point of the FAT32 volume (or preferred FAT32 path prefix), `"/"` or
-/// `"/mnt"` once mounted. Used by demo persistence and kernel self-tests.
-pub fn fat_mount_point() -> &'static str {
+/// `"/mnt"` once mounted. Used by filesystem self-tests.
+#[cfg(feature = "selftest")]
+fn fat_mount_point() -> &'static str {
     MOUNT.lock().as_ref().map(|m| m.fat_point).unwrap_or("/")
 }
 
 /// Prefix a FAT32-root-relative path with `fat_mount_point()`.
-pub fn fat_path(path: &str) -> alloc::string::String {
+#[cfg(feature = "selftest")]
+fn fat_path(path: &str) -> alloc::string::String {
     let point = fat_mount_point();
     if point == "/" {
         alloc::string::String::from(path)
@@ -369,7 +377,8 @@ pub fn initramfs_rooted() -> bool {
 }
 
 /// Whether a FAT32 volume is currently mounted.
-pub fn is_mounted() -> bool {
+#[cfg(feature = "selftest")]
+fn is_mounted() -> bool {
     MOUNT.lock().as_ref().is_some_and(|m| m.disk.is_some())
 }
 
@@ -400,13 +409,22 @@ impl Mounted {
     // Check the resolved mount, never the raw pathname prefix.
     fn writable_mount(&self, path: &str, kernel: bool) -> Result<u32> {
         let id = self.table.mount_id(path)?;
-        if id == self.tmp
-            || (kernel && WRITE_ENABLED && self.disk.as_ref().is_some_and(|d| d.mount_id == id))
-        {
+        if id == self.tmp {
             return Ok(id);
         }
-        // Keep the kernel path API's Unsupported contract. User descriptors
-        // need the more precise EROFS even in disk-write regression builds.
+        if WRITE_ENABLED && self.disk.as_ref().is_some_and(|d| d.mount_id == id) {
+            if kernel {
+                return Ok(id);
+            }
+            // Only the separate FAT data mount may hold user saves. Never
+            // grant writes to a disk-ELF root, even with disk-write enabled.
+            if self.fat_point == "/mnt" {
+                let canonical = super::vfs::normalize_path(path)?;
+                if snake_logic::path::is_under_mount(&canonical, "/mnt/SAVES") {
+                    return Ok(id);
+                }
+            }
+        }
         let kind = if kernel {
             Kind::Unsupported
         } else {
@@ -448,7 +466,12 @@ pub(crate) fn write_at(
     bytes: &[u8],
 ) -> Result<(u64, usize)> {
     with_mounted(|m| {
-        if handle.mount != m.tmp {
+        // The open description carries the write permission checked at open.
+        if handle.mount != m.tmp
+            && !(WRITE_ENABLED
+                && m.fat_point == "/mnt"
+                && m.disk.as_ref().is_some_and(|d| d.mount_id == handle.mount))
+        {
             return Err(Error::new(Kind::ReadOnly, "read-only mount"));
         }
         let start = if append {
@@ -463,15 +486,23 @@ pub(crate) fn write_at(
 
 pub(crate) fn user_mkdir(path: &str) -> Result<()> {
     with_mounted(|m| {
-        m.writable_mount(path, false)?;
-        m.table.mkdir(path)
+        let id = m.writable_mount(path, false)?;
+        m.table.mkdir(path)?;
+        if id != m.tmp {
+            m.table.flush(id)?;
+        }
+        Ok(())
     })
 }
 
 pub(crate) fn user_unlink(path: &str) -> Result<()> {
     with_mounted(|m| {
-        m.writable_mount(path, false)?;
-        m.table.unlink(path)
+        let id = m.writable_mount(path, false)?;
+        m.table.unlink(path)?;
+        if id != m.tmp {
+            m.table.flush(id)?;
+        }
+        Ok(())
     })
 }
 
@@ -485,7 +516,8 @@ pub(crate) fn close_file(handle: FileHandle) -> Result<()> {
 
 /// Read a whole file into `buf`; returns the number of bytes read (clamped
 /// to `buf.len()`). Returns `Error::missing` when unmounted or absent.
-pub fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
+#[cfg(feature = "selftest")]
+fn read_file(path: &str, buf: &mut [u8]) -> Result<usize> {
     with_mounted(|m| read_into(m, path, buf))
 }
 
@@ -540,7 +572,8 @@ pub(crate) fn read_bounded(path: &str, limit: u64) -> Result<BoundedFile> {
 
 /// Create or truncate `path`, write `data` and flush the volume.
 /// Production builds allow writes only on ramfs.
-pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
+#[cfg(feature = "selftest")]
+fn write_file(path: &str, data: &[u8]) -> Result<()> {
     with_mounted(|m| {
         let id = m.writable_mount(path, true)?;
         let handle = m.table.open(path, OpenFlags::CREATE_TRUNCATE)?;
@@ -576,7 +609,8 @@ pub(crate) fn list_dir(path: &str) -> Result<Vec<DirEntry>> {
 
 /// Create a directory and flush the volume. Requires a writable mount.
 #[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
-pub fn mkdir(path: &str) -> Result<()> {
+#[cfg(feature = "selftest")]
+fn mkdir(path: &str) -> Result<()> {
     with_mounted(|m| {
         let id = m.writable_mount(path, true)?;
         m.table.mkdir(path)?;
@@ -586,7 +620,8 @@ pub fn mkdir(path: &str) -> Result<()> {
 
 /// Remove a regular file and flush the volume. Requires a writable mount.
 #[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
-pub fn remove(path: &str) -> Result<()> {
+#[cfg(feature = "selftest")]
+fn remove(path: &str) -> Result<()> {
     with_mounted(|m| {
         let id = m.writable_mount(path, true)?;
         m.table.unlink(path)?;
@@ -595,7 +630,7 @@ pub fn remove(path: &str) -> Result<()> {
 }
 /// Exercise the runtime API against the mounted volume (selftest builds):
 /// read the fixture `HELLO.TXT`, then write/stat/read/list/unlink a 700-byte
-/// file through the same functions the demo uses.
+/// file through the kernel path API.
 #[cfg(feature = "selftest")]
 pub fn selftest_api() -> Result<()> {
     write_file("/tmp/probe", b"ramfs")?;
@@ -605,6 +640,13 @@ pub fn selftest_api() -> Result<()> {
     remove("/tmp/probe")?;
     assert_eq!(stat("/tmp/probe").unwrap_err().kind(), Kind::Missing);
     crate::report!("fs.ramfs", "ok");
+    if WRITE_ENABLED && fat_mount_point() == "/mnt" && is_mounted() {
+        for path in ["/mnt/SAVES/../ESC.TXT", "/mnt/SAVES2/X", "/mnt/HELLO.TXT"] {
+            assert!(
+                matches!(open_user(path,OpenFlags::CREATE_TRUNCATE),Err(e) if e.kind()==Kind::ReadOnly)
+            );
+        }
+    }
     selftest_initramfs()?;
     api_impl::run()
 }

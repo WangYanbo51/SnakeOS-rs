@@ -1,6 +1,6 @@
 # SnakeOS-rs
 
-[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。生产镜像默认从只读 initramfs 根启动常驻 PID 1（`/init`）并进入 Ring 3 Shell；当 initrd 缺失、损坏或 `/init` 无法运行时回退到内核图形演示。
+[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。生产镜像默认从只读 initramfs 根启动常驻 PID 1（`/init`）并进入 Ring 3 Shell；当 initrd 缺失、损坏或 `/init` 无法运行时回退到内核诊断控制台。
 
 ## 在 Windows 上运行
 
@@ -12,7 +12,7 @@
 .\scripts\run.ps1 -Iso -Keys   # UEFI 光盘，自动跑 Shell 冒烟、按键和截图
 .\scripts\run.ps1 -Bios -Keys  # BIOS 光盘 Shell 冒烟，也可改用 -Gui
 .\scripts\make-iso.ps1          # 生成生产只读镜像 build/SnakeOS.iso（默认进 Shell）
-.\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进内核 demo）
+.\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进诊断控制台）
 ```
 
 Shell 默认目录为 `/`。输入 `help` 查看命令，`exit` 后常驻 PID 1 会重新启动 Shell。
@@ -33,7 +33,12 @@ cd ..
 
 `ls -l` 显示类型、字节数和名称，目录带 `/` 后缀。`touch` 创建空文件，已有文件保留内容，暂不更新时间戳。`cd` 仅改变当前 Shell 的目录，省略路径返回根目录。重定向符两侧需留空格。
 
-根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+
+在 Shell 输入 `snake` 启动贪吃蛇。方向键或 WASD 转向，空格、Enter 或鼠标左键开始、暂停和重开，Esc、Q 或 Ctrl+C 返回 Shell。游戏需要至少 640×448 的显示区域。
+
+- **RAM** 模式把最高分保存在 `/tmp`，同一次开机内有效。
+- **DISK** 模式需用 `.\scripts\make-iso.ps1 -EnableSaves` 生成 `build/SnakeOS-saves.iso`。它允许用户程序读写首个 FAT32 数据卷的 `/SAVES` 目录。只在准备好的数据盘上使用。无法建立存档目录时回退到 RAM，写入或校验失败时显示 `SAVE ERROR`。
 
 在图形窗口的 Shell 中输入 `gfxtest`，可看到用户态 [libgfx](src/user/libgfx/src/lib.rs) 绘制的 640×400 日落风景、标题和按键提示。方向键或鼠标移动十字光标，按住鼠标左键变红。按 Enter、Esc 或 Ctrl+C 返回终端。示例源码见 [gfxtest.rs](src/user/smoke/src/bin/gfxtest.rs)。
 
@@ -94,7 +99,7 @@ python scripts/run-qemu.py --iso --action initrd --irq apic
 | 关注点 | 入口 |
 | --- | --- |
 | 启动交接 | [UEFI](src/loader)、[BIOS](src/bios)、[Boot ABI](src/boot-abi/src/lib.rs)、[内核初始化](src/kernel/src/boot.rs) |
-| 内核与演示 | [内核](src/kernel/src)、[纯逻辑](src/logic/src)、[Snake](src/demo)、[设计契约](docs/DESIGN.md) |
+| 内核与演示 | [内核](src/kernel/src)、[纯逻辑](src/logic/src)、[Snake](src/user/snake)、[设计契约](docs/DESIGN.md) |
 | 用户态 | [ABI 规范](docs/abi/README.md)、[编码定义](src/user-abi/src)、[用户程序](src/user) |
 | 下一步 | [路线图](docs/ROADMAP.md)、[Rust 自举验收](docs/BOOTSTRAP.md) |
 | 变更与评审 | [里程碑](docs/HISTORY.md)、[评审索引](docs/REVIEW.md) |

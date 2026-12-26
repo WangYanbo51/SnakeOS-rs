@@ -462,7 +462,7 @@ pub(crate) fn dump_input() {
 
 /// Print any raw HID reports sampled since the last call (first reports per
 /// endpoint, pointer-collection reports preferred). Lets the boot console
-/// (also in the demo, via F1) show what a mouse endpoint actually sends.
+/// show what a mouse endpoint actually sends.
 /// Cheap when nothing new arrived: one atomic swap, no controller lock.
 pub(crate) fn dump_new_samples() {
     if !SAMPLE_PENDING.swap(false, Ordering::Relaxed) {

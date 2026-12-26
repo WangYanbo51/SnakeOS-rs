@@ -95,6 +95,7 @@ impl OpenFlags {
         create: false,
         truncate: true,
     };
+    #[cfg(feature = "selftest")]
     pub const CREATE_TRUNCATE: Self = Self {
         read: true,
         write: true,

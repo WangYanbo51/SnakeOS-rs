@@ -9,4 +9,5 @@ name = "snake"
 path = "src/main.rs"
 
 [dependencies]
+snake-user-libgfx = { path = "../libgfx" }
 snake-user-libc = { path = "../libc" }

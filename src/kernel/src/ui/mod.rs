@@ -1,5 +1,3 @@
-//! Display and text console (rendering only; the kernel host adapter lives in
-//! the top-level `host` module).
-
+//! Framebuffer rendering and the diagnostic console.
 pub mod console;
 pub mod gfx;

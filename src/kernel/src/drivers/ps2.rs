@@ -324,7 +324,7 @@ pub fn init(ps2: bool) {
     drain_output();
 
     // Enable the aux port and start mouse data reporting (0xF4). Defaults
-    // (100 Hz, 4 counts/mm, 1:1 scaling) are fine for the demo.
+    // (100 Hz, 4 counts/mm, 1:1 scaling) are suitable for basic pointer input.
     let mouse_ok = kbd_write_cmd(0xA8) && mouse_command(0xF4);
     drain_output();
 

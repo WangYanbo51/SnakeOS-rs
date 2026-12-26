@@ -35,7 +35,7 @@ function Invoke-Lint {
     # the same rustc version can wrap workspace crates directly.
     $clippy = Find-ToolchainTool -Root $Root -Name "clippy-driver.exe"
     if ($clippy) {
-        Write-Host "[baseline] clippy: kernel/demo/logic/user-abi/bios/user (selftest,disk-write; x86_64-unknown-none)"
+        Write-Host "[baseline] clippy: kernel/logic/user-abi/bios/user (selftest,disk-write; x86_64-unknown-none)"
         # The pinned GNU toolchain has no clippy-driver, so clippy comes from
         # the MSVC toolchain; wrap it through scripts/lib/clippy-wrapper.cmd so
         # workspace build scripts (e.g. src/kernel/build.rs) still compile with
@@ -48,7 +48,7 @@ function Invoke-Lint {
         $env:SNAKE_CLIPPY_DRIVER = $clippy
         try {
             $r = Invoke-Capture -Exe $Cargo -LogPath (Join-Path $Baseline "lint-clippy.log") -Arguments @(
-                "check", "-p", "snake-kernel", "-p", "snake-demo", "-p", "snake-font", "-p", "snake-logic",
+                "check", "-p", "snake-kernel", "-p", "snake-font", "-p", "snake-logic",
                 "-p", "snake-user-abi", "-p", "snake-bios", "-p", "snake-bios-mbr",
                 "--target", "x86_64-unknown-none", "--release",
                 "--features", "snake-kernel/selftest,snake-kernel/disk-write"
@@ -79,7 +79,7 @@ function Invoke-Lint {
     $rustfmt = Find-ToolchainTool -Root $Root -Name "rustfmt.exe"
     if ($rustfmt) {
         $files = @()
-        foreach ($dir in @("src\font\src", "src\logic\src", "src\user-abi\src", "src\user", "src\boot-abi\src", "src\demo\src", "src\loader\src", "src\bios", "src\kernel\src")) {
+        foreach ($dir in @("src\font\src", "src\logic\src", "src\user-abi\src", "src\user", "src\boot-abi\src", "src\loader\src", "src\bios", "src\kernel\src")) {
             $full = Join-Path $Root $dir
             if (Test-Path $full) {
                 $files += Get-ChildItem -Path $full -Recurse -Filter "*.rs" | ForEach-Object { $_.FullName }

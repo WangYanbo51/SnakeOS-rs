@@ -242,21 +242,21 @@ function Get-CheckModes {
         $modes += @($mode, $stress, $tty)
     }
     # Initramfs root + resident PID 1 + shell verification (post_action = 5),
-    # plus recovery into the demo when initrd is missing/corrupt or lacks /init.
+    # plus recovery into the console when initrd is missing/corrupt or lacks /init.
     foreach ($spec in @(
         @{ Name = "initrd-uefi"; Label = "UEFI ISO initramfs root + resident PID 1 shell verify + poweroff";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2";
            RunArgs = @("--iso", "--action", "initrd", "--irq", "apic", "--usb-kbd", "--usb-mouse", "--no-ps2") },
         @{ Name = "initrd-bios"; Label = "BIOS ISO initramfs root + resident PID 1 shell verify + poweroff";
            Source = "BIOS"; Backend = "legacy"; Hint = "legacy"; IrqModeCode = "1";
-           RunArgs = @("--bios", "--action", "initrd", "--irq", "legacy") },
-        @{ Name = "initrd-missing"; Label = "initrd missing on custom ISO -> demo recovery";
+           RunArgs = @("--bios", "--action", "initrd", "--irq", "legacy", "--sata-disk") },
+        @{ Name = "initrd-missing"; Label = "initrd missing on custom ISO -> console recovery";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "missing";
            RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "missing", "--irq", "apic") },
-        @{ Name = "initrd-corrupt"; Label = "corrupt initrd on custom ISO -> demo recovery";
+        @{ Name = "initrd-corrupt"; Label = "corrupt initrd on custom ISO -> console recovery";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "corrupt";
            RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "corrupt", "--irq", "apic") },
-        @{ Name = "initrd-no-init"; Label = "initramfs without /init on custom ISO -> demo recovery";
+        @{ Name = "initrd-no-init"; Label = "initramfs without /init on custom ISO -> console recovery";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "no-init";
            RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "no-init", "--irq", "apic") },
         @{ Name = "initrd-no-shell"; Label = "UEFI initrd no-shell recovery";

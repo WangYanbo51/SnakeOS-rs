@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　已完成 10.1–10.4。下一步 10.5，为用户态图形程序实现帧同步。
+**当前**　阶段 10 已完成。下一步进入阶段 11，完善开发文件系统。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -60,8 +60,8 @@
 - [x] 9.12 BIOS、UEFI 加载 initrd。Boot ABI v5（`BootConfig` 136 B，追加 `initrd_base`/`initrd_size`）；UEFI 从 ESP 或 ISO 读取到 4 GiB 以下 `EFI_LOADER_DATA` 页，BIOS stage2 加载到固定 128 MiB 并按 E820 RAM 校验后切分为 LoaderData 内存描述符；打包进 `initrd.img` / ISO `INITRD.IMG;1`。
 - [x] 9.13 VFS 挂载只读内存根文件系统。`InitRamFs` 后端全量校验后零拷贝挂载：普通/生产启动挂 `/`、FAT32 挂 `/mnt`、`/tmp` ramfs 与 `/dev` devfs；显式 FAT32 ELF 测试保持 FAT32 `/` 并把 initramfs 挂 `/initrd`；无有效 initrd 时回退 FAT32 或空 ramfs 根。
 - [x] 9.14 正式的常驻 PID 1。`INITD.ELF` 打包为 initramfs `/init`，断言 PID 1，拉起并监督 `/BIN/SH.ELF`，回收孤儿与任意子进程，Shell 退出后重新拉起；`verify` 模式验证孤儿状态码与两轮 Shell 生命周期后退出 0。
-- [x] 9.15 生产版默认启动 Shell。无 `selftest` 生产构建 `post_action=0` 默认挂载 initramfs 根并运行常驻 `/init`（Shell）；`post_action=5`（fw_cfg `initrd`）运行 `init verify` 验收后 ACPI 关机。`selftest` 的 `post_action=0` 仍进入内核 demo 回归循环。
-- [x] 9.16 initrd 缺失、损坏或 `/init` 无法运行时进入内核图形演示，报告 `boot.recovery=demo`。
+- [x] 9.15 生产版默认启动 Shell。无 `selftest` 生产构建 `post_action=0` 默认挂载 initramfs 根并运行常驻 `/init`（Shell）；`post_action=5`（fw_cfg `initrd`）运行 `init verify` 验收后 ACPI 关机。`selftest` 的 `post_action=0` 仍进入内核诊断控制台。
+- [x] 9.16 initrd 缺失、损坏或 `/init` 无法运行时进入诊断控制台，报告 `boot.recovery=console`。
 - [x] 9.17–9.19 UEFI 绑定启动介质和根卷，分配前校验文件大小。BIOS 允许 initrd 读取失败，PID 1 对 Shell 异常退出限次退避。
 - [x] 9.20–9.21 initramfs 关闭后拒绝旧句柄。区分交互启动和键盘验收，补充双介质、读取失败、缺少 Shell 和 Shell 崩溃回归。
 
@@ -71,7 +71,9 @@
 - [x] 10.2 `libgfx` 支持软件双缓冲、点、线、填充矩形和裁剪。运行 `gfxtest` 查看示例，BIOS 和 UEFI 回归检查实际像素和控制台恢复。
 - [x] 10.3 `libgfx` 支持 8×16 位图字符、字符串、整数缩放和换行。`gfxtest` 展示标题和按键提示，回归检查字形及背景像素。
 - [x] 10.4 `libgfx` 接入独占原始键鼠事件，支持相对和绝对指针。BIOS 用 PS/2、UEFI 用 USB 验证移动、点击及退出后的终端输入。
-- [ ] 10.5–10.7 接入帧同步和存档，迁移 Snake，移除临时 `host.rs` 适配。验收两套输入后端下画面更新、空闲帧率和持久化。
+- [x] 10.5 `FrameClock` 用单调时钟和 `poll` 控制软件帧率、跳过过期帧，暂停时等待输入。
+- [x] 10.6 最高分双文件轮换，默认保存在 `/tmp`。启用 `-EnableSaves` 且数据卷可用时写入 `/mnt/SAVES`。
+- [x] 10.7 `snake` 作为 Ring 3 ELF 从 Shell 启动。移除内核游戏适配层，PS/2 和 USB 回归覆盖移动、得分、暂停、重开、退出及读档。
 
 ## 阶段 11–19：Rust 原生开发、自举与长期扩展
 

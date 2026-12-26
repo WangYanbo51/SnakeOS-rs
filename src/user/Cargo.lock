@@ -11,6 +11,7 @@ name = "snake-game"
 version = "0.1.0"
 dependencies = [
  "snake-user-libc",
+ "snake-user-libgfx",
 ]
 
 [[package]]

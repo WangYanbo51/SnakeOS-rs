@@ -22,7 +22,7 @@ Scans every `.rs` file under `src/kernel/src` and checks:
 the kernel source tree to a temporary directory and verifies that injected
 `super` escapes, alias escapes and cross-module/unowned assembly symbol
 references are rejected. Known remaining limits: checks top-level module
-granularity (not intra-module sibling files), and `ui`/`host`/`boot`/`main`
+granularity (not intra-module sibling files), and `ui`/`boot`/`main`
 have wide C-LAYER-1 allowances (see DESIGN §5.2).
 
 Exit code 0 = ok, 1 = violations (printed one per line).
@@ -46,7 +46,6 @@ MODULES = {
     "entry",
     "error",
     "fs",
-    "host",
     "input",
     "log",
     "main",
@@ -75,10 +74,6 @@ ALLOWED = {
     "serial": {"arch"},
     "diag": {"arch", "block", "drivers", "input", "error", "log"},
     "ui": {"arch", "diag", "drivers", "error", "input", "log", "mm", "task"},
-    "host": {
-        "arch", "block", "diag", "drivers", "error", "fs", "input", "log",
-        "mm", "task", "ui",
-    },
     "boot": None,
     "main": None,
 }

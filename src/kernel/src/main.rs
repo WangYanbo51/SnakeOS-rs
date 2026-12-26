@@ -17,9 +17,7 @@
 //!
 //! Production boot can run an explicitly selected disk ELF. Self-tests are a
 //! development tool: they are compiled only with `--features selftest` (used
-//! by `scripts/check.ps1`) and must never run in a normal boot. The demo is
-//! not kernel code either: `snake-demo` is a separate crate that only sees
-//! the `Host`/`Canvas` traits, through the temporary `host` adapter.
+//! by `scripts/check.ps1`) and must never run in a normal boot. Snake runs as a user ELF.
 
 #![no_std]
 #![no_main]
@@ -35,7 +33,6 @@ mod drivers;
 mod entry;
 mod error;
 mod fs;
-mod host;
 mod input;
 mod log;
 mod mm;

@@ -7,14 +7,8 @@
 //! `attach()`/`show()` replay it into the character grid. While visible each
 //! line is drawn incrementally into the back buffer and presented once per
 //! line; scrolling moves the back buffer up and clears the bottom text row.
-//! Rendering only happens while the console is visible: during the demo the
-//! ring keeps accumulating lines and `show()` rebuilds the screen on demand
-//! (F1 in the demo toggles it).
-//!
-//! The console never stores a pointer to the framebuffer: all drawing goes
-//! through `ui::gfx::with_gfx`, which owns the single `Gfx` instance inside an
-//! `irq_save` critical section. That keeps the console and the demo host from
-//! aliasing one `&mut Gfx`.
+//! User framebuffer access suspends drawing until the lease is released.
+//! All drawing goes through ui::gfx::with_gfx, which serializes Gfx access.
 //!
 //! All entry points are safe to call with interrupts enabled or disabled; the
 //! state is protected by the shared `arch::sync::IrqLock` critical section.
@@ -33,7 +27,7 @@ const MAX_ROWS: usize = 80;
 const BG: u32 = 0x000B0F14;
 const FG: u32 = 0x00D8DEE9;
 /// Software mouse pointer shown over the console grid so pointer input can be
-/// verified on the boot screen (the demo draws its own cursor). 11 x 18
+/// verified on the boot screen. 11 x 18
 /// pixels at scale 1, one bit per column (bit 10 = leftmost).
 const PTR_W: usize = 11;
 const PTR_H: usize = 18;
@@ -217,7 +211,7 @@ impl Console {
         }
     }
 
-    /// Repaint the entire grid from scratch (attach, or F1 toggling back).
+    /// Repaint the entire grid from scratch (attach, or F1 redraw).
     fn render_full(&mut self, g: &mut Gfx) {
         if self.cols == 0 || self.rows == 0 {
             return;
@@ -462,60 +456,50 @@ pub fn sink(s: &str) {
     write_str(s);
 }
 
-/// Hold on the boot log console (Linux-tty style) until the user presses
-/// Enter. Enter can come from PS/2 or USB HID; `drivers::poll()` drains xHCI
-/// event rings so USB keyboards work even without a working MSI/MSI-X
-/// interrupt. PS/2 is also polled here: if the 8042 raises OBF but IRQ1 never
-/// reaches the CPU, the scancode is still read, decoded and reported. Mouse
-/// events move a software pointer over the console so pointer input can be
-/// checked without entering the demo.
-pub fn run_boot_screen_until_enter() {
-    let mut mouse_seen = false;
-    let mut abs_seen = false;
+/// Standalone input diagnostics for recovery and kernel regression boots.
+pub(crate) fn diagnostics() -> ! {
+    use crate::input::{InputEvent, Key};
+    let mut last_buttons = 0;
+    let mut sampled = 0;
+    crate::task::thread::wait_until_us(crate::task::time::uptime_us() + 10000);
+    crate::report!("timer.alive", "{}", crate::task::time::ticks());
     loop {
         crate::drivers::poll();
-        // One-shot boot-console diagnostics (selftest builds): show PS/2
-        // bytes arriving on IRQ1 or only via polling, so a machine whose
-        // built-in keyboard fails can be diagnosed from the boot screen alone.
         #[cfg(feature = "selftest")]
-        crate::diag::watch_ps2();
-        #[cfg(feature = "selftest")]
-        crate::diag::poll();
+        {
+            crate::diag::watch_ps2();
+            crate::diag::poll();
+        }
         while let Some(ev) = crate::input::pop() {
             match ev {
-                crate::input::InputEvent::Key(k) => {
-                    if k.pressed && k.key == crate::input::Key::Enter {
-                        // Forward nothing: Enter just dismisses the console.
-                        // Swallow the matching release too by draining later.
-                        return;
+                InputEvent::Key(k) => {
+                    if k.key == Key::F1 && k.pressed {
+                        show();
                     }
+                    crate::report!(
+                        "input.key",
+                        "{:?},{},{}",
+                        k.key,
+                        if k.pressed { "down" } else { "up" },
+                        k.source.as_str()
+                    );
                 }
-                crate::input::InputEvent::Mouse(m) => {
-                    if !mouse_seen {
-                        mouse_seen = true;
-                        crate::kprintln!(
-                            "[input] mouse: dx {} dy {} buttons {} ({})",
+                InputEvent::Mouse(m) => {
+                    if sampled < 3 || last_buttons != m.buttons {
+                        crate::report!(
+                            "input.mouse",
+                            "{},{},{:#x},{}",
                             m.dx,
                             m.dy,
                             m.buttons,
                             m.source.as_str()
                         );
+                        last_buttons = m.buttons;
+                        sampled += 1;
                     }
                     pointer_move(m.dx as i32, m.dy as i32);
                 }
-                crate::input::InputEvent::PointerAbs(a) => {
-                    if !abs_seen {
-                        abs_seen = true;
-                        crate::kprintln!(
-                            "[input] pointer: x {} y {} buttons {} ({})",
-                            a.x,
-                            a.y,
-                            a.buttons,
-                            a.source.as_str()
-                        );
-                    }
-                    pointer_abs(a.x, a.y, a.x_max, a.y_max);
-                }
+                InputEvent::PointerAbs(a) => pointer_abs(a.x, a.y, a.x_max, a.y_max),
             }
         }
         crate::task::thread::sleep_ms(10);

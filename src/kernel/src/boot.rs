@@ -29,12 +29,11 @@ use crate::fs::runtime;
 use crate::fs::vfs;
 #[cfg(feature = "selftest")]
 use crate::fs::{block_cache, fat32};
-use crate::host::{Info, KernelHost};
 #[cfg(feature = "selftest")]
 use crate::input;
 use crate::log;
 use crate::mm::heap;
-use crate::mm::mem::{MapSummary, PhysAllocator};
+use crate::mm::mem::PhysAllocator;
 #[cfg(feature = "selftest")]
 use crate::mm::{dma, mem};
 use crate::serial;
@@ -52,14 +51,10 @@ use crate::{kprintln, report, selftest};
 /// handed from one initialization step to the next.
 pub struct BootContext {
     boot: BootConfig,
-    mem: MapSummary,
     paging: paging::PagingInfo,
     acpi: acpi::AcpiInfo,
     pci_devices: Vec<pci::PciDevice>,
-    back_buffer_pages: usize,
-    back_buffer_addr: u64,
     ps2: bool,
-    loop_note: &'static str,
     /// Initrd copied into kernel-owned permanent physical pages right after
     /// heap init (IF=0), so later physical/heap allocations cannot clobber it.
     initrd_copy: Option<&'static [u8]>,
@@ -162,7 +157,7 @@ fn stage_initrd(cfg: &BootConfig) -> (Option<&'static [u8]>, bool, &'static str)
 
 impl BootContext {
     /// Entry from `kmain`: validate the boot hand-off, bring up every
-    /// subsystem in the fixed order and enter the demo loop.
+    /// subsystem in the fixed order and enter the diagnostic console.
     pub fn boot(boot: *const BootConfig) -> ! {
         serial::init();
         // Log base wiring: IF=0 critical section from the arch layer, then the
@@ -437,14 +432,10 @@ impl BootContext {
         let boot_cfg = *cfg;
         let mut boot = BootContext {
             boot: boot_cfg,
-            mem: summary,
             paging,
             acpi: acpi_info,
             pci_devices: pci_devs,
-            back_buffer_pages,
-            back_buffer_addr,
             ps2,
-            loop_note: "",
             initrd_copy,
             initrd_corrupt_hint,
             initrd_check,
@@ -460,14 +451,14 @@ impl BootContext {
                 report!("user.disk", "error");
             }
             if init {
-                // Dedicated init boots never fall through to the kernel demo.
+                // Dedicated init boots never fall through to the kernel console.
                 report!("acpi.action", "poweroff");
                 acpi::poweroff(&boot.acpi);
             }
         } else if action == boot_abi::POST_ACTION_INITRD_SHELL {
             // Explicit initramfs PID 1 verification action: exercise shell
             // spawn/exit/respawn and orphan reaping, then power off. Any failure
-            // recovers into the interactive kernel demo instead of hanging.
+            // recovers into the interactive kernel console instead of hanging.
             let verified = runtime::initramfs_rooted()
                 && run_initrd_init(true).is_ok_and(|raw| {
                     snake_user_abi::status::is_exited(raw)
@@ -479,12 +470,12 @@ impl BootContext {
                 acpi::poweroff(&boot.acpi);
             }
             report!("initrd.pid1", "failed");
-            report!("boot.recovery", "demo");
-            kprintln!("[init] initrd PID 1 verification unavailable; entering demo");
+            report!("boot.recovery", "console");
+            kprintln!("[init] initrd PID 1 verification unavailable; entering console");
         } else if action == boot_abi::POST_ACTION_NONE && !cfg!(feature = "selftest") {
             // Production default: mount the initramfs root and run resident
             // PID 1 (which supervises the foreground shell). Reaching this
-            // point means PID 1 never ran or exited unexpectedly -> demo.
+            // point means PID 1 never ran or exited unexpectedly -> console.
             if runtime::initramfs_rooted() {
                 match run_initrd_init(false) {
                     Ok(raw) => {
@@ -494,9 +485,9 @@ impl BootContext {
                 }
             }
             report!("initrd.pid1", "failed");
-            report!("boot.recovery", "demo");
+            report!("boot.recovery", "console");
         }
-        boot.enter_demo()
+        boot.diagnostics()
     }
 
     /// Device model, input, interrupt hooks/controller and the optional
@@ -522,8 +513,7 @@ impl BootContext {
         // input, IRQ exit -> scheduler preemption point. `arch` only owns the
         // controllers, vector pool and EOI. Then bring up either the
         // APIC/IOAPIC/LAPIC-timer backend or the legacy PIC/PIT backend
-        // according to `BootConfig::irq_mode`, enable interrupts and enter the
-        // 60 fps loop.
+        // according to `BootConfig::irq_mode`, enable interrupts.
         crate::drivers::ps2::init(self.ps2);
         if let Err(e) = interrupts::set_timer_hook(on_timer_tick) {
             fatal(e);
@@ -558,24 +548,11 @@ impl BootContext {
             }
             _ => {}
         }
-
-        self.loop_note = match (interrupts::backend(), self.ps2) {
-            (interrupts::Backend::Apic, true) => {
-                "60 fps LAPIC timer, PS/2 via IOAPIC GSI1/GSI12, interrupts on"
-            }
-            (interrupts::Backend::Apic, false) => {
-                "60 fps LAPIC timer, PS/2 disabled (USB HID input only), interrupts on"
-            }
-            (interrupts::Backend::Pic, true) => "60 fps PIT timer, PS/2 IRQ1/IRQ12, interrupts on",
-            (interrupts::Backend::Pic, false) => {
-                "60 fps PIT timer, PS/2 disabled (USB HID input only), interrupts on"
-            }
-        };
     }
 
     /// Development self-tests (only compiled with `--features selftest`).
     /// They run with interrupts enabled once all subsystems are initialised,
-    /// before the demo program starts consuming time and events.
+    /// before the user program starts consuming time and events.
     fn run_selftests(&mut self) {
         cpu::sti();
         selftest!(crate::diag::selftest_log());
@@ -634,28 +611,48 @@ impl BootContext {
         selftest!(runtime::selftest_api());
     }
 
-    /// Publish the ready marker, wait for Enter on the boot console and hand
-    /// the framebuffer to the demo program.
-    fn enter_demo(&mut self) -> ! {
-        let info = Info {
-            descriptors: self.mem.descriptors,
-            conventional_bytes: self.mem.conventional_bytes,
-            back_buffer_kib: (self.back_buffer_pages * 4) as u64,
-            back_buffer_addr: self.back_buffer_addr,
-        };
-
+    /// No user image is required for the recovery and hardware test console.
+    fn diagnostics(&self) -> ! {
+        let h = heap::stats();
+        kprintln!(
+            "[memory] heap {}/{} bytes in {} segments, {} allocations, {} DMA buffers",
+            h.used_bytes,
+            h.total_bytes,
+            h.segments,
+            h.alloc_count,
+            crate::mm::dma::live_buffers()
+        );
+        let t = thread::stats();
+        kprintln!(
+            "[tasks] {} live, {} started, {} exited, {} switches, {} stack bytes",
+            t.live,
+            t.spawned,
+            t.exited,
+            t.switches,
+            t.stack_bytes_live
+        );
+        let d = device::stats();
+        kprintln!(
+            "[devices] {}/{} bound, {} MMIO, {} IO, {} vectors",
+            d.bound,
+            d.total,
+            d.mmio_regions,
+            d.io_regions,
+            d.vectors_in_use
+        );
+        let s = crate::task::sync::stats();
+        kprintln!(
+            "[sync] spin {} mutex {} semaphore {} completion {}",
+            s.spin_locks,
+            s.mutex_locks,
+            s.sem_acquires,
+            s.comp_waits
+        );
         report!("kernel.ready", "1");
-        kprintln!("[kernel] entering demo loop ({})", self.loop_note);
         #[cfg(feature = "selftest")]
         crate::diag::boot_summary(&self.acpi);
-        kprintln!();
-        kprintln!("[console] press ENTER to start the demo (F1 in the demo shows this log)");
-        ui::console::run_boot_screen_until_enter();
-        // The demo owns the framebuffer now; logs stay in the static ring and
-        // F1 in the demo replays the latest history back onto the screen.
-        ui::console::hide();
-        let mut host = KernelHost::new(&self.boot, &info);
-        snake_demo::run(&mut host)
+        kprintln!("[console] Input diagnostics. Press F1 to replay the boot log.");
+        ui::console::diagnostics()
     }
 }
 

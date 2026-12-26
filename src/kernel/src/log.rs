@@ -18,7 +18,7 @@
 //! output (no allocation; the oldest bytes are overwritten and counted in
 //! [`RingStats::lost`]). Consumers replay it oldest-to-newest with
 //! [`replay`]: the framebuffer console rebuilds its grid from it on `attach`
-//! and `show` (F1 in the demo), so the console keeps no duplicate history.
+//! and `show` (F1 in the diagnostic console), so the console keeps no duplicate history.
 //!
 //! Failure semantics: with no sink registered (before `log` is wired up, or
 //! if registration failed) lines are still recorded in the ring but counted

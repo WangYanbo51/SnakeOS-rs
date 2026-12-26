@@ -30,9 +30,6 @@ pub use crate::arch::interrupts::TICK_HZ;
 
 const US_PER_TICK: u64 = 1_000_000 / TICK_HZ;
 
-/// Main loop cadence: 60 frames per second.
-pub const FRAME_HZ: u64 = 60;
-
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Advance the monotonic tick counter once (called from the timer hook with
@@ -53,15 +50,6 @@ pub fn ticks() -> u64 {
 #[inline]
 pub fn uptime_us() -> u64 {
     ticks() * US_PER_TICK
-}
-
-/// Deadline of frame `frame` (1-based) for a fixed 60 Hz cadence, in
-/// microseconds since boot. Computed from the frame index rather than by
-/// adding a rounded frame period, so rounding error never accumulates (no
-/// drift): frame 60 lands exactly on 1_000_000 us.
-#[inline]
-pub fn frame_deadline_us(frame: u64) -> u64 {
-    frame.saturating_mul(1_000_000) / FRAME_HZ
 }
 
 /// Wall-clock value read from the platform RTC (local time, as firmware

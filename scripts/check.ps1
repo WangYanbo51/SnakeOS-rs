@@ -41,8 +41,8 @@ param(
 #     the pure logic crate (path normalization, FAT 8.3 names, HID report map,
 #     MBR/GPT parsing, ISO-9660 records, ELF64 validation) and the frozen ABI
 #     values (errno, syscall numbers, flags, struct layout, status encoding).
-#   - clippy over kernel/demo/logic/user-abi/bios/bios-mbr/user (x86_64-unknown-none)
-#     and `rustfmt --check` over kernel + user-abi + logic + boot-abi + demo +
+#   - clippy over kernel/logic/user-abi/bios/bios-mbr/user (x86_64-unknown-none)
+#     and `rustfmt --check` over kernel + user-abi + logic + boot-abi + font +
 #     loader + bios + src/user; see `scripts/lib/check-lint.ps1`.
 #   - `tools/mkuser.py --build`: compiles the src/user crates
 #     (libc/init/sh/snake/smoke) for x86_64-unknown-none and stages /BIN/*.ELF in
@@ -69,7 +69,7 @@ param(
 #  10. storage-sata : UEFI disk, APIC-only, SATA disk (MBR) on AHCI
 #                     (9-10 also cover stage 6c partition scan + VFS self-tests,
 #                      stage 6d FAT32 mount/read/write/persist on the disk and
-#                      stage 6e runtime filesystem API + demo high-score/boot-log
+#                      stage 6e runtime filesystem API
 #                      persistence on the mounted volume)
 #  11. bios-hdd     : BIOS SATA disk, hybrid ISO on AHCI ide.0 (MBR boot code +
 #                     512-byte stage 2 path), legacy PIC/PIT
@@ -84,11 +84,11 @@ param(
 #  17. tty-usb / tty-ps2 : interactive Ring 3 console and input events
 #  18. shell : FAT32 program, pipeline and Ctrl+C
 #  19. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
-#  20. user-init : FAT32 PID 1 exits and powers off without entering the demo
+#  20. user-init : FAT32 PID 1 exits and powers off without entering diagnostics
 #  21. initrd-uefi / initrd-bios : initramfs / root, resident PID 1 shell verify,
 #      orphan reaping, shell respawn and ACPI poweroff (post_action = 5)
 #  22. initrd-missing / initrd-corrupt / initrd-no-init : custom ISO with absent,
-#      malformed or /init-less initrd recovers into the interactive demo
+#      malformed or /init-less initrd recovers into the diagnostic console
 #  23. initrd-no-shell / shell-fault / two-media / read-error : bounded recovery
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
@@ -240,13 +240,13 @@ try {
     }
 
     $gfxTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-libgfx.log") -Arguments @(
-        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "--lib"
+        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "-p", "snake-game", "--lib"
     )
     if ($gfxTest.ExitCode -ne 0) {
         Write-Host $gfxTest.Text
         exit 1
     }
-    ($gfxTest.Text -split "\n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] libgfx $_" }
+    ($gfxTest.Text -split "\n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] user $_" }
 
     if (-not (Invoke-Lint -Root $root -Cargo $cargo -Baseline $baseline -PyExe $pyExe -PyArgs $pyArgs)) {
         Write-Host "[baseline] FAIL: lint checks failed (see above)"

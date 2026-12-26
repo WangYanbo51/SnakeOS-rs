@@ -2,6 +2,8 @@
 //! publishes it, either in full or one rectangle at a time.
 #![no_std]
 
+mod clock;
+pub use clock::{Frame, FrameClock};
 mod input;
 mod text;
 pub use input::{Input, Pointer};

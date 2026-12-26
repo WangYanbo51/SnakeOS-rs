@@ -13,7 +13,7 @@
 /// keys, function keys, navigation cluster, keypad and modifier keys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 // Complete HID usage-page key model: every decoded key is represented even
-// when the demo only reacts to a subset.
+// when an application only reacts to a subset.
 #[allow(dead_code)]
 #[repr(u8)]
 pub enum Key {
@@ -117,7 +117,7 @@ pub enum Key {
     Slash = 0x38,
 
     // Editing / whitespace (HID 0x28..=0x2C).
-    /// Enter/Return: starts the demo from the boot console.
+    /// Enter/Return.
     Enter = 0x28,
 
     Esc = 0x29,
@@ -136,7 +136,7 @@ pub enum Key {
     ScrollLock = 0x47,
 
     // Function keys (HID 0x3A..=0x45, 0x68..=0x73).
-    /// F1: toggles the boot console in the demo.
+    /// F1.
     F1 = 0x3A,
 
     F2 = 0x3B,
