@@ -24,6 +24,10 @@ mod tests {
 
     #[test]
     fn struct_layout_is_stable() {
+        assert_eq!(offset_of!(Dirent, size), 0);
+        assert_eq!(offset_of!(Dirent, kind), 8);
+        assert_eq!(offset_of!(Dirent, name_len), 12);
+        assert_eq!(offset_of!(Dirent, name), 16);
         assert_eq!(size_of::<Stat>(), 24);
         assert_eq!(align_of::<Stat>(), 8);
         assert_eq!(size_of::<TtySize>(), 4);

@@ -45,6 +45,7 @@
 | 25 | `SYS_FSTAT` | stable | `fstat(fd: I32, stat: Ptr)` | 0 | `EBADF` `EFAULT` |
 | 26 | `SYS_POLL` | stable | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` |
 | 27 | `SYS_FCNTL` | stable | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
+| 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
 
 ## 指针参数安全前提表
 
@@ -70,6 +71,7 @@
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
 | `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`（按 `u32` 取低 32 位），其他位 `EINVAL`；校验顺序 `flags` → `EMFILE` → `ENOMEM` → `EFAULT`，任一失败不安装任何 fd | `EFAULT` `EINVAL` |
 | `SYS_IOCTL` | `arg` | 按请求 | TTY 写出 `TtySize`，input 获取独占权，fb0 写出 `FbInfo`、获取显示权或读入 `FbPresent` 和像素 | `EFAULT` `ENOTTY` `EINVAL` |
+| `SYS_READDIR` | `path`、`entries` | 路径输入、目录项输出 | 按完整 `Dirent` 写出，最多 64 项 | `EFAULT` |
 | `SYS_POLL` | `fds`（`nfds` 个 `PollFd`，每项 8 B；`nfds` 按完整 `u64` 判定） | 用户 → 内核读 `fd`/`events`；内核 → 用户只写 `revents` | `nfds <= MAX_FDS`；内核先整体拷入内核缓冲，等待结束后只把每项的 `revents` 写回（`fd`/`events` 保持原值）；`nfds == 0` 时 `fds` 可为 0 | `EFAULT` |
 
 ## `/dev/console` 字符语义
@@ -331,4 +333,13 @@
 - **Args**：`fd`（低 32 位按 `i32` 解释）、`cmd`（`u32` 取低 32 位，取 `F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`，数值见 `structs.md`）、`arg`（`u32` 取低 32 位，仅 `F_SETFD`/`F_SETFL` 使用；`F_GETFD`/`F_GETFL` 忽略）。
 - **Returns**：`F_GETFD` 返回描述符标志（当前仅 `O_CLOEXEC` 位有效，其余位为 0）；`F_SETFD` 仅取 `arg` 的 `O_CLOEXEC` 位写入描述符（其余位忽略），返回 0；`F_GETFL` 返回打开文件的访问模式（`O_RDONLY`/`O_WRONLY`/`O_RDWR`，可用 `O_ACCMODE` 掩码取出）与状态位（含 `O_APPEND`/`O_NONBLOCK` 等已设置状态位，不含 `O_CREATE`/`O_TRUNC`，也不含描述符标志 `O_CLOEXEC`）；`F_SETFL` 仅取 `arg` 的 `O_NONBLOCK` 位更新打开文件（其余 `arg` 位忽略，访问模式与 `O_APPEND` 不变），返回 0。`F_SETFL` 改的是底层打开文件，因此同一打开文件的其他 fd（如 `dup2`/`fork` 共享者）同步看到 `O_NONBLOCK` 变化；`F_SETFD` 只改当前进程的单个 FD 表项。
 - **Errors**：`EBADF`（`fd` 无效或未打开）、`EINVAL`（`cmd` 不在 `1..=4` 内）。
+- **Stability**：stable。
+
+### 28. `SYS_READDIR` — readdir
+
+- **What**：按目录顺序枚举直接子项，包含直接挂载点，省略 `.` 和 `..`。
+- **Args**：`path` 和 `path_len` 指定绝对路径，`start` 是从 0 开始的条目序号，`entries` 指向容量为 `count` 的 `Dirent` 数组。
+- **Returns**：本次写出的条目数，最多 64。容量为 0 或到达末尾时返回 0。下次按返回值推进序号，跨调用修改目录可能造成遗漏或重复。
+- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
+- **Safety**：逐条验证整个输出范围，首条地址无效返回 `EFAULT`，后续地址无效返回已写条目数。用户页物化失败按通用规则处理。
 - **Stability**：stable。

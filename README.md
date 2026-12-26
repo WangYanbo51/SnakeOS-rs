@@ -15,7 +15,25 @@
 .\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进内核 demo）
 ```
 
-Shell 中可用 `cat /HELLO.TXT`（读到 `Hello from initramfs root!`）、`myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg`、`help` 和 `exit`（退出后由常驻 PID 1 自动重拉新 Shell）。文件系统布局：根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+Shell 默认目录为 `/`。输入 `help` 查看命令，`exit` 后常驻 PID 1 会重新启动 Shell。
+
+```sh
+ls
+ls /BIN
+mkdir -p /tmp/demo/src
+cd /tmp/demo
+pwd
+touch notes
+echo hello > notes
+ls -l
+cat notes
+rm notes
+cd ..
+```
+
+`ls -l` 显示类型、字节数和名称，目录带 `/` 后缀。`touch` 创建空文件，已有文件保留内容，暂不更新时间戳。`cd` 仅改变当前 Shell 的目录，省略路径返回根目录。重定向符两侧需留空格。
+
+根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
 在图形窗口的 Shell 中输入 `gfxtest`，可看到用户态 [libgfx](src/user/libgfx/src/lib.rs) 绘制的 640×400 日落风景、标题和按键提示。方向键或鼠标移动十字光标，按住鼠标左键变红。按 Enter、Esc 或 Ctrl+C 返回终端。示例源码见 [gfxtest.rs](src/user/smoke/src/bin/gfxtest.rs)。
 
@@ -38,7 +56,7 @@ python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
-- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 27 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 28 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
 - [TTY.ELF](src/user/smoke/src/bin/tty.rs) 在 QEMU 窗口回显一行 ASCII 输入，按回车后显示键盘来源并退出。它从标准输入读取字符，用 `read_event` 从 `/dev/input` 读取原始事件。
 - [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道，重定向符两侧需留空格。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。

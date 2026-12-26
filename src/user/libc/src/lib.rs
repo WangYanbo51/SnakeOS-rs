@@ -12,9 +12,13 @@ unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Result<u64, Errno> {
 }
 
 unsafe fn call4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64, Errno> {
+    unsafe { call5(nr, a, b, c, d, 0) }
+}
+
+unsafe fn call5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> Result<u64, Errno> {
     let result: i64;
     core::arch::asm!("syscall", inlateout("rax") nr=>result,
-        in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,
+        in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,in("r8") e,
         lateout("rcx") _,lateout("r11") _,options(nostack));
     errno::check(result)
 }
@@ -110,6 +114,21 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, Errno> {
         )
     }
     .map(|fd| fd as i32)
+}
+
+pub fn readdir(path: &[u8], start: u64, entries: &mut [types::Dirent]) -> Result<usize, Errno> {
+    // SAFETY: path and the output slice remain valid for the call.
+    unsafe {
+        call5(
+            syscall::SYS_READDIR,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            start,
+            entries.as_mut_ptr() as u64,
+            entries.len() as u64,
+        )
+    }
+    .map(|n| n as usize)
 }
 
 pub fn mkdir(path: &[u8]) -> Result<(), Errno> {

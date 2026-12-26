@@ -52,7 +52,7 @@ function Add-ModeChecks {
                 ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
-            Add-Check $checks "ABI: all 27 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "27")
+            Add-Check $checks "ABI: all 28 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "28")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
             Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))
@@ -467,6 +467,8 @@ function Add-InitrdChecks {
     Add-Check $Checks "shell: two shells exited and prompts advanced" `
         (([regex]::Matches($Text, [regex]::Escape("[user] shell exit"))).Count -ge 2 -and
          ([regex]::Matches($Text, [regex]::Escape("[user] sh> "))).Count -ge 5)
+    Add-Check $Checks "shell: mount listing, relative paths, directory and file commands" `
+        ($Text.Contains("[user] tmp/") -and $Text.Contains("[user] /tmp/a") -and $Text.Contains("[user] -        5 msg") -and $Text.Contains("[user] ENOENT"))
     Add-Check $Checks "gfx: mouse click and clean shell input after release" `
         ($Text.Contains("[user] gfx button down") -and $Text.Contains("[user] gfx button up") -and $Text.Contains("[user] clean"))
     Add-Check $Checks "gfx: ownership and console restore" `

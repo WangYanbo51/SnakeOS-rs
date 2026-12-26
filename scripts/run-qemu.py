@@ -348,6 +348,9 @@ HMP_KEYS = {
     "\n": "ret",
     "/": "slash",
     ".": "dot",
+    "-": "minus",
+    ">": "shift-dot",
+    "<": "shift-comma",
 }
 
 
@@ -481,6 +484,23 @@ def check_initrd_shell(mon, serial_log, args):
     enter("echo clean")
     expect(b"clean")
     expect(b"sh> ", 7)
+    for prompt, (command, output) in enumerate([
+        ("ls", b"tmp/"),
+        ("mkdir -p /tmp/a/b", None),
+        ("cd /tmp/a", None),
+        ("pwd", b"/tmp/a"),
+        ("touch msg", None),
+        ("echo test > msg", None),
+        ("ls -l", b"-        5 msg"),
+        ("ls | cat", b"b/"),
+        ("cat msg", b"test"),
+        ("rm msg", None),
+        ("cat msg", b"ENOENT"),
+    ], start=8):
+        enter(command)
+        if output:
+            expect(output)
+        expect(b"sh> ", prompt)
     try:
         enter("exit")
     except (ConnectionError, OSError):

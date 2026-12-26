@@ -55,7 +55,7 @@
 - [x] 9.3 devfs 提供 `/dev/console`、`/dev/input`、`/dev/null`。标准 FD 接入控制台，`TTY.ELF` 验证 PS/2 和 USB 输入。
 - [x] 9.4–9.5 文件、设备、时钟、`dup2` 和 `fcntl`。验证共享偏移、溢出回滚及描述符标志。
 - [x] 9.6–9.7 匿名管道和 `poll`。覆盖短传输、跨页故障、非阻塞、就绪竞争、EOF、EPIPE 和中断等待。
-- [x] 9.8–9.10 libc 覆盖 ABI v1 全部 27 项调用。`DISK.ELF` 检查调用覆盖和错误路径，`SH.ELF` 验证磁盘程序、管道、Ctrl+C 与回收。
+- [x] 9.8–9.10 libc 覆盖 ABI v1 初始 27 项调用。`DISK.ELF` 检查调用覆盖和错误路径，`SH.ELF` 验证磁盘程序、管道、Ctrl+C 与回收。
 - [x] 9.11 initramfs 格式与打包工具。`snake-logic::initramfs` 严格解析未压缩 cpio `newc`（无压缩、`TRAILER!!!` 收尾、拒绝越界/重复/非法路径与 `..`），`tools/mkinitramfs.py` 确定性打包并配跨语言 fixture 守卫。
 - [x] 9.12 BIOS、UEFI 加载 initrd。Boot ABI v5（`BootConfig` 136 B，追加 `initrd_base`/`initrd_size`）；UEFI 从 ESP 或 ISO 读取到 4 GiB 以下 `EFI_LOADER_DATA` 页，BIOS stage2 加载到固定 128 MiB 并按 E820 RAM 校验后切分为 LoaderData 内存描述符；打包进 `initrd.img` / ISO `INITRD.IMG;1`。
 - [x] 9.13 VFS 挂载只读内存根文件系统。`InitRamFs` 后端全量校验后零拷贝挂载：普通/生产启动挂 `/`、FAT32 挂 `/mnt`、`/tmp` ramfs 与 `/dev` devfs；显式 FAT32 ELF 测试保持 FAT32 `/` 并把 initramfs 挂 `/initrd`；无有效 initrd 时回退 FAT32 或空 ramfs 根。
@@ -77,7 +77,7 @@
 
 | 阶段 | 交付和验收 |
 | --- | --- |
-| 11 开发文件系统 | 保留 FAT32，评估 ext2，支持长文件名、多挂载、链接、目录枚举、原子重命名、文件锁和文件映射。完整保存 Rust 源码树。 |
+| 11 开发文件系统 | 已提前实现 `readdir` 和 Shell 目录命令。保留 FAT32，评估 ext2，支持长文件名、多挂载、链接、原子重命名、文件锁和文件映射。完整保存 Rust 源码树。 |
 | 12 用户运行环境 | 用户线程、TLS、同步等待、环境变量、工作目录、随机源和可扩展资源限制。运行多线程文件处理程序。 |
 | 13 Rust 目标与标准库 | 早期可先用 `no_std + alloc`，再移植 `x86_64-unknown-snakeos`、libc 和 std。通过文件、线程和子进程测试。 |
 | 14 SMP 与大内存 | 审计单核锁假设，启动 AP，建立每核 GDT/TSS、IPI、TLB shootdown 与多核调度。在四核和超过 4 GiB 内存下压测。 |

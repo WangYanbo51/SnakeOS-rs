@@ -488,6 +488,14 @@ mod selftest_impl {
             return Err(Error::corrupt("vfs selftest: /mnt mount readback wrong"));
         }
         table.close(h)?;
+        let parent = table.readdir("/mnt/./")?;
+        assert_eq!(
+            parent
+                .iter()
+                .filter(|e| e.name == "data" && e.kind == FileKind::Directory)
+                .count(),
+            1
+        );
         let de = table.readdir("/mnt/data")?;
         if de.len() != 1 || de[0].name != "a.bin" || de[0].size != 4 {
             return Err(Error::corrupt("vfs selftest: nested readdir wrong"));

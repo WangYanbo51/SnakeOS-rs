@@ -7,6 +7,8 @@ use snake_user_libc::{
     types::*,
     *,
 };
+mod files;
+use files::Path;
 snake_user_libc::entry!(main);
 
 fn send(fd: i32, mut bytes: &[u8]) -> Result<(), Errno> {
@@ -35,7 +37,7 @@ fn cat(fd: i32) -> Result<(), Errno> {
     }
 }
 
-fn command(line: &str) -> Result<(), Errno> {
+fn command(line: &str, cwd: &Path) -> Result<(), Errno> {
     let mut words = [&b""[..]; layout::MAX_ARGS - 1];
     let mut n = 0;
     for word in line.split_ascii_whitespace() {
@@ -50,7 +52,7 @@ fn command(line: &str) -> Result<(), Errno> {
             b"<" => (0, O_RDONLY),
             _ => break,
         };
-        let fd = open(path, flags)?;
+        let fd = open(cwd.resolve(path)?.bytes(), flags)?;
         dup2(fd, dest)?;
         close(fd)?;
         args = rest;
@@ -67,9 +69,8 @@ fn command(line: &str) -> Result<(), Errno> {
             send(1, b"\n")
         }
         [b"cat"] => cat(0),
-        [b"cat", path] => cat(open(path, O_RDONLY)?),
-        [b"mkdir", path] => mkdir(path),
-        [b"rm", path] => unlink(path),
+        [b"cat", path] => cat(open(cwd.resolve(path)?.bytes(), O_RDONLY)?),
+        [cmd @ (b"ls" | b"pwd" | b"mkdir" | b"rm" | b"touch"), rest @ ..] => cwd.files(cmd, rest),
         [b"sleep", ms] => {
             let ms = core::str::from_utf8(ms)
                 .unwrap()
@@ -78,7 +79,7 @@ fn command(line: &str) -> Result<(), Errno> {
             say(b"sleeping\n");
             sleep_ms(ms)
         }
-        [name, ..] if name.starts_with(b"/") => exec(name, args),
+        [name, ..] if name.contains(&b'/') => exec(cwd.resolve(name)?.bytes(), args),
         [name, ..] => {
             let mut path = [0; 21];
             let suffix = if name.contains(&b'.') {
@@ -99,7 +100,7 @@ fn command(line: &str) -> Result<(), Errno> {
     }
 }
 
-fn child(line: &str, input: Option<i32>, next: Option<PipeFds>) -> Result<(), Errno> {
+fn child(line: &str, cwd: &Path, input: Option<i32>, next: Option<PipeFds>) -> Result<(), Errno> {
     if let Some(r) = input {
         dup2(r, 0)?;
         close(r)?;
@@ -109,7 +110,7 @@ fn child(line: &str, input: Option<i32>, next: Option<PipeFds>) -> Result<(), Er
         dup2(w, 1)?;
         close(w)?;
     }
-    command(line)
+    command(line, cwd)
 }
 
 // wait() is blocking in ABI v1. Watch the independent key stream so a
@@ -147,7 +148,7 @@ fn watch(raw: i32, children: &[i64]) -> ! {
     exit(1)
 }
 
-fn pipeline(line: &str, raw: i32) -> Result<(), Errno> {
+fn pipeline(line: &str, raw: i32, cwd: &Path) -> Result<(), Errno> {
     let mut children = [0; 8];
     if line.split('|').count() > children.len() || line.split('|').any(|s| s.trim().is_empty()) {
         return Err(EINVAL);
@@ -165,7 +166,7 @@ fn pipeline(line: &str, raw: i32) -> Result<(), Errno> {
             };
             let spawned = fork();
             if spawned == Ok(0) {
-                match child(part, input, next) {
+                match child(part, cwd, input, next) {
                     Ok(()) => exit(0),
                     Err(e) => {
                         say(errno::errno_name(e).as_bytes());
@@ -218,6 +219,7 @@ fn pipeline(line: &str, raw: i32) -> Result<(), Errno> {
 extern "C" fn main(_: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
     say(b"SnakeOS sh - type help\n");
+    let mut cwd = Path::root();
     let mut line = [0; 256];
     loop {
         say(b"sh> ");
@@ -273,10 +275,17 @@ extern "C" fn main(_: *const u8) -> ! {
                 exit(0)
             }
             "help" => {
-                say(b"echo cat mkdir rm sleep exit | < > >>\nTry gfxtest, myapp | cat or cat /HELLO.TXT\n")
+                say(b"ls [-l] [path]  cd [path]  pwd  mkdir [-p]  touch  rm\n");
+                say(b"echo cat sleep exit | < > >>\n");
+                say(b"Try ls /BIN, mkdir /tmp/test, gfxtest or myapp | cat\n")
             }
             _ => {
-                if let Err(e) = pipeline(text, raw) {
+                let result = if text.split_ascii_whitespace().next() == Some("cd") {
+                    cwd.cd(&text[2..])
+                } else {
+                    pipeline(text, raw, &cwd)
+                };
+                if let Err(e) = result {
                     say(errno::errno_name(e).as_bytes());
                     say(b"\n");
                 }

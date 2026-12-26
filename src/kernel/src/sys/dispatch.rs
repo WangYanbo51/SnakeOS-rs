@@ -154,19 +154,12 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         }),
         SYS_IOCTL => io(files.ioctl(f.rdi as i32, f.rsi as u32, f.rdx, space)),
         SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
+        SYS_READDIR => with_path(space, f.rdi, f.rsi, |path, space| {
+            readdir(space, path, f.rdx, f.r10, f.r8)
+        }),
         SYS_STAT => with_path(space, f.rdi, f.rsi, |path, space| {
-            use crate::fs::{runtime, vfs::FileKind};
-            let info = runtime::stat(path)
-                .map(|s| {
-                    (
-                        s.size,
-                        match s.kind {
-                            FileKind::Directory => FT_DIR,
-                            FileKind::Device(_) => FT_CHARDEV,
-                            FileKind::File => FT_FILE,
-                        },
-                    )
-                })
+            let info = crate::fs::runtime::stat(path)
+                .map(|s| (s.size, file_type(s.kind)))
                 .map_err(|e| fs_errno(e.kind()));
             stat(space, f.rdx, info)
         }),
@@ -183,6 +176,53 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Outcome::Return(Err(ENOSYS))
         }
     }
+}
+
+fn file_type(kind: crate::fs::vfs::FileKind) -> u32 {
+    use crate::fs::vfs::FileKind;
+    match kind {
+        FileKind::Directory => FT_DIR,
+        FileKind::Device(_) => FT_CHARDEV,
+        FileKind::File => FT_FILE,
+    }
+}
+
+fn readdir(space: &mut AddressSpace, path: &str, start: u64, out: u64, count: u64) -> Outcome {
+    if count == 0 {
+        return Outcome::Return(Ok(0));
+    }
+    let entries = match crate::fs::runtime::list_dir(path) {
+        Ok(entries) => entries,
+        Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
+    };
+    let mut done = 0;
+    for entry in entries
+        .iter()
+        .skip(start as usize)
+        .take(count.min(64) as usize)
+    {
+        let mut record = [0u8; core::mem::size_of::<Dirent>()];
+        let n = entry.name.len();
+        if n > 255 {
+            return Outcome::Return(Err(ENAMETOOLONG));
+        }
+        record[..8].copy_from_slice(&entry.size.to_le_bytes());
+        record[8..12].copy_from_slice(&file_type(entry.kind).to_le_bytes());
+        record[12..16].copy_from_slice(&(n as u32).to_le_bytes());
+        record[16..16 + n].copy_from_slice(entry.name.as_bytes());
+        let result = out
+            .checked_add(done * record.len() as u64)
+            .ok_or(EFAULT)
+            .and_then(|addr| space.write_record(addr, &record));
+        if let Err(e) = result {
+            if done == 0 || e == ENOMEM {
+                return user_copy(Err(e));
+            }
+            break;
+        }
+        done += 1;
+    }
+    Outcome::Return(Ok(done as i64))
 }
 
 fn stat(space: &mut AddressSpace, out: u64, info: Result<(u64, u32), Errno>) -> Outcome {

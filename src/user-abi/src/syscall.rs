@@ -118,6 +118,7 @@ define_syscalls! {
     25 => SYS_FSTAT, "fstat", Stable, (fd: I32, stat: Ptr);
     26 => SYS_POLL, "poll", Stable, (fds: Ptr, nfds: U64, timeout_ms: I64);
     27 => SYS_FCNTL, "fcntl", Stable, (fd: I32, cmd: U32, arg: U32);
+    28 => SYS_READDIR, "readdir", Stable, (path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -250,7 +251,7 @@ mod tests {
     /// same change (guarded by `scripts/check_abi_docs.py`).
     #[test]
     fn every_defined_syscall_has_a_stability() {
-        for nr in 1..=SYS_FCNTL {
+        for nr in 1..=SYSCALL_MAX {
             assert_eq!(syscall_stability(nr), Some(Stability::Stable));
         }
         assert_eq!(syscall_stability(0), None);
@@ -296,6 +297,6 @@ mod tests {
             (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
         );
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
-        assert_eq!((SYSCALL_MAX, SYSCALL_ARG_COUNT), (27, 6));
+        assert_eq!((SYS_READDIR, SYSCALL_MAX, SYSCALL_ARG_COUNT), (28, 28, 6));
     }
 }

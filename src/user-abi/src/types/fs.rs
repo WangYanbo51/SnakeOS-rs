@@ -80,6 +80,36 @@ const _: () = {
     assert!(align_of::<Stat>() == 8);
 };
 
+/// A direct child of a directory. Name bytes after name_len are zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dirent {
+    pub size: u64,
+    pub kind: u32,
+    pub name_len: u32,
+    pub name: [u8; 256],
+}
+
+impl Dirent {
+    pub const fn empty() -> Self {
+        Self {
+            size: 0,
+            kind: FT_UNKNOWN,
+            name_len: 0,
+            name: [0; 256],
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(self.name.len())]
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Dirent>() == 272);
+    assert!(align_of::<Dirent>() == 8);
+};
+
 /// Two pipe descriptors written by `SYS_PIPE`: `[read_end, write_end]`.
 pub type PipeFds = [i32; 2];
 

@@ -2,8 +2,12 @@
 use snake_user_libc::{errno::*, layout::*, syscall::*, types::*, *};
 
 unsafe fn raw(n: u64, a: u64, b: u64, c: u64) -> Result<u64, Errno> {
+    raw5(n, a, b, c, 0, 0)
+}
+
+unsafe fn raw5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> Result<u64, Errno> {
     let result: i64;
-    core::arch::asm!("syscall",inlateout("rax") n=>result,in("rdi")a,in("rsi")b,in("rdx")c,lateout("rcx") _,lateout("r11") _,options(nostack));
+    core::arch::asm!("syscall",inlateout("rax") n=>result,in("rdi")a,in("rsi")b,in("rdx")c,in("r10")d,in("r8")e,lateout("rcx") _,lateout("r11") _,options(nostack));
     errno::check(result)
 }
 
@@ -94,6 +98,23 @@ pub fn check() {
     // SAFETY: reserve a private page, with no mapping immediately after it.
     unsafe {
         let p = mmap(0, PAGE_SIZE, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS).unwrap();
+        // Directory entries, unlike byte streams, must never be torn.
+        let dir = b"/dev".as_ptr() as u64;
+        let edge = p + PAGE_SIZE - 8;
+        (edge as *mut u64).write(u64::MAX);
+        assert_eq!(raw5(SYS_READDIR, dir, 4, 0, edge, 1), Err(EFAULT));
+        assert_eq!(
+            raw5(
+                SYS_READDIR,
+                dir,
+                4,
+                0,
+                edge - core::mem::size_of::<Dirent>() as u64,
+                2
+            ),
+            Ok(1)
+        );
+        assert_eq!((edge as *const u64).read(), u64::MAX);
         assert_eq!(read_raw(r, 0, 1), Err(EFAULT));
         assert_eq!(read_raw(r, p + PAGE_SIZE - 1, 3), Ok(1));
         assert_eq!(*((p + PAGE_SIZE - 1) as *const u8), b'a');

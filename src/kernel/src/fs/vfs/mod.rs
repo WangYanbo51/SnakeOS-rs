@@ -320,6 +320,34 @@ impl MountTable {
             .fs
             .readdir(&rel, &mut out)
             .map_err(|e| with_path(e, path))?;
+        // A mount may have no backing entry in its parent filesystem.
+        let parent = normalize_path(path)?;
+        for mount in &self.mounts {
+            if mount.point == "/" {
+                continue;
+            }
+            let (dir, name) = split_parent(&mount.point)?;
+            if dir != parent {
+                continue;
+            }
+            if let Some(entry) = out.iter_mut().find(|e| e.name == name) {
+                entry.kind = FileKind::Directory;
+                entry.size = 0;
+            } else {
+                let mut label = String::new();
+                label
+                    .try_reserve(name.len())
+                    .map_err(|_| Error::exhausted("mount name"))?;
+                label.push_str(name);
+                out.try_reserve(1)
+                    .map_err(|_| Error::exhausted("mount listing"))?;
+                out.push(DirEntry {
+                    name: label,
+                    kind: FileKind::Directory,
+                    size: 0,
+                });
+            }
+        }
         Ok(out)
     }
 

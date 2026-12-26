@@ -569,15 +569,9 @@ pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
 }
 
-/// List a directory, appending entries to `out`. Compiled in every build.
-#[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
-pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
-    with_mounted(|m| {
-        let entries = m.table.readdir(path)?;
-        let n = entries.len();
-        out.extend(entries);
-        Ok(n)
-    })
+/// Return an owned listing so the mount lock is released before user copy.
+pub(crate) fn list_dir(path: &str) -> Result<Vec<DirEntry>> {
+    with_mounted(|m| m.table.readdir(path))
 }
 
 /// Create a directory and flush the volume. Requires a writable mount.
@@ -657,8 +651,7 @@ fn selftest_initramfs() -> Result<()> {
     assert!(matches!(user_mkdir(&mkdir_path), Err(e) if e.kind() == Kind::ReadOnly));
     assert!(matches!(user_unlink(&hello_path), Err(e) if e.kind() == Kind::ReadOnly));
     let dir_path = alloc::format!("{prefix}/BIN");
-    let mut dir_entries = Vec::new();
-    if list_dir(&dir_path, &mut dir_entries).is_ok() {
+    if let Ok(dir_entries) = list_dir(&dir_path) {
         let shell = alloc::format!("{dir_path}/SH.ELF");
         assert_eq!(
             dir_entries.iter().any(|e| e.name == "SH.ELF"),
@@ -732,8 +725,7 @@ mod api_impl {
         let st = stat(&api_path)?;
         let mut back = alloc::vec![0u8; 700];
         let rn = read_file(&api_path, &mut back)?;
-        let mut root = Vec::new();
-        list_dir(fat_mount_point(), &mut root)?;
+        let root = list_dir(fat_mount_point())?;
         let listed = root
             .iter()
             .any(|e| e.name.eq_ignore_ascii_case("API.TXT") && e.kind == FileKind::File);

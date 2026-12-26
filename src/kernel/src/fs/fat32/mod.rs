@@ -967,6 +967,8 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
                 continue;
             }
             let is_dir = e[11] & ATTR_DIRECTORY != 0;
+            out.try_reserve(1)
+                .map_err(|_| Error::exhausted("fat32: listing"))?;
             out.push(DirEntry {
                 name: decode_display(&e),
                 kind: if is_dir {

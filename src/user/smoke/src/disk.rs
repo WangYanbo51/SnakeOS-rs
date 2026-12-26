@@ -69,7 +69,7 @@ fn check_devices() {
 fn check_tmp() {
     use snake_user_libc::{
         layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_BYTES},
-        mkdir, unlink,
+        mkdir, readdir, unlink,
     };
     let rw = O_CREATE | O_RDWR;
     let path = b"/tmp/dir/data";
@@ -79,7 +79,18 @@ fn check_tmp() {
     );
     assert_eq!(open(b"/tmpx/file", rw), Err(errno::EROFS));
     assert_eq!(open(path, rw), Err(errno::ENOENT));
+    let mut entries = [Dirent::empty(); 2];
+    assert_eq!(readdir(b"/dev", 0, &mut entries), Ok(2));
+    assert_eq!(entries[0].kind, FT_CHARDEV);
+    assert_eq!(readdir(b"/dev", 2, &mut entries), Ok(2));
+    assert_eq!(readdir(b"/dev", 4, &mut entries), Ok(0));
+    assert_eq!(readdir(b"/", 0, &mut entries), Ok(2));
+    assert_eq!(
+        readdir(b"/tmp/missing", 0, &mut entries),
+        Err(errno::ENOENT)
+    );
     mkdir(b"/tmp/dir").unwrap();
+    assert_eq!(readdir(b"/tmp/dir", 0, &mut entries), Ok(0));
     assert_eq!(mkdir(b"/tmp/dir"), Err(errno::EEXIST));
     assert_eq!(unlink(b"/tmp/dir"), Err(errno::EISDIR));
     let a = open(path, rw).unwrap();
@@ -89,6 +100,11 @@ fn check_tmp() {
     assert_eq!(write(a, &[0xff]), Ok(1));
     assert_eq!(write(b, b"B"), Ok(1));
     assert_eq!(lseek(a, 0, SEEK_END), Ok(4));
+    assert_eq!(readdir(path, 0, &mut entries), Err(errno::ENOTDIR));
+    assert_eq!(readdir(b"/tmp/dir", 0, &mut entries), Ok(1));
+    assert_eq!(entries[0].name(), b"data");
+    assert_eq!((entries[0].kind, entries[0].size), (FT_FILE, 4));
+    assert_eq!(readdir(b"/tmp/dir", u64::MAX, &mut entries), Ok(0));
     lseek(a, 0, SEEK_SET).unwrap();
     let mut buf = [1; 4];
     assert_eq!(read(a, &mut buf), Ok(4));
