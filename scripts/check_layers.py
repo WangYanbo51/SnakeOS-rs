@@ -28,6 +28,7 @@ have wide C-LAYER-1 allowances (see DESIGN §5.2).
 Exit code 0 = ok, 1 = violations (printed one per line).
 """
 
+import argparse
 import os
 import pathlib
 import re
@@ -750,16 +751,29 @@ def selftest(repo_src):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    root = ROOT
-    if "--root" in argv:
-        idx = argv.index("--root")
-        if idx + 1 >= len(argv):
-            print("[layers] FAIL: --root requires a path")
-            return 1
-        root = os.path.abspath(argv[idx + 1])
+    parser = argparse.ArgumentParser(
+        description=(
+            "Layering guard for the SnakeOS-rs kernel module graph. Scans "
+            "src/kernel/src for cross-module paths/imports, assembly symbol "
+            "escapes and C-LAYER-1 dependency cycles."
+        ),
+        epilog="Exit code: 0 = ok, 1 = layering violations (or selftest failure).",
+    )
+    parser.add_argument(
+        "--root",
+        metavar="PATH",
+        default=None,
+        help=f"repository root to check (default: this checkout, {ROOT})",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="copy the kernel sources to a temp dir and verify injected layering violations are rejected",
+    )
+    args = parser.parse_args(argv)
+    root = os.path.abspath(args.root) if args.root else ROOT
     src_dir = os.path.join(root, "src", "kernel", "src")
-    if "--selftest" in argv:
+    if args.selftest:
         return selftest(src_dir)
 
     violations, file_count, edge_count, mod_count = run_guard(src_dir, root)

@@ -9,6 +9,7 @@ identical inputs (sorted component order, ino 1..N, uid/gid/mtime/check = 0).
 
 CLI: python tools/mkinitramfs.py OUT [--user-dir DIR]
 """
+import argparse
 import os
 import sys
 
@@ -221,20 +222,41 @@ def selftest() -> None:
         raise AssertionError("mkinitramfs selftest accepted malformed archive")
 
 
-def main(argv: list) -> int:
-    args = list(argv)
-    if "--selftest" in args:
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build a deterministic uncompressed cpio newc initramfs. Contains "
+            "/init, shell/utilities from the staged user build, text samples "
+            "and fonts; read back and verified before writing."
+        ),
+    )
+    parser.add_argument(
+        "out",
+        nargs="?",
+        metavar="OUT",
+        default=None,
+        help="output initramfs image path (required unless --selftest is given)",
+    )
+    parser.add_argument(
+        "--user-dir",
+        metavar="DIR",
+        default=None,
+        help="directory of user ELFs staged by mkuser.py (default: build/user)",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="run in-memory roundtrip and malformed-archive rejection tests and exit",
+    )
+    args = parser.parse_args(argv)
+    if args.selftest:
         selftest()
         print("mkinitramfs: selftest ok")
         return 0
-    if not args:
-        sys.exit("usage: mkinitramfs.py OUT [--user-dir DIR] | --selftest")
-    out = args.pop(0)
-    user_dir = None
-    if args:
-        if len(args) != 2 or args[0] != "--user-dir":
-            sys.exit("usage: mkinitramfs.py OUT [--user-dir DIR] | --selftest")
-        user_dir = args[1]
+    if not args.out:
+        parser.error("OUT is required unless --selftest is given")
+    out = args.out
+    user_dir = args.user_dir
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     data = build(default_entries(user_dir))
     parsed = parse(data)
@@ -247,4 +269,4 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

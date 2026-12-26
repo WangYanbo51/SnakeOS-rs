@@ -37,6 +37,7 @@ Hybrid image (the same file can be written to a USB stick or hard disk):
 
 Usage: mkiso.py <staging_dir> <out.iso> [esp_mib]
 """
+import argparse
 import os
 import struct
 import sys
@@ -481,11 +482,28 @@ def build_iso(stage: str, out_path: str, esp_total_sectors: int = ESP_TOTAL_SECT
     }
 
 
-def main():
-    if len(sys.argv) < 3:
-        sys.exit("usage: mkiso.py <staging_dir> <out.iso> [esp_mib]")
-    stage, out = sys.argv[1], sys.argv[2]
-    esp_sectors = int(float(sys.argv[3]) * 1024 * 1024 // 512) if len(sys.argv) > 3 else ESP_TOTAL_SECTORS
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build a dual-boot hybrid ISO-9660 image (legacy BIOS El Torito "
+            "no-emulation + UEFI FAT12 ESP image + MBR/GPT hybrid partitions). "
+            "Staging dir must contain kernel.elf and EFI/BOOT/BOOTX64.EFI. "
+            "Also writes BIOSBOOT.IMG next to OUT and compiles stage 2/MBR."
+        ),
+    )
+    parser.add_argument("stage", metavar="staging_dir", help="staging directory holding kernel.elf and EFI/BOOT/BOOTX64.EFI")
+    parser.add_argument("out", metavar="out.iso", help="output ISO image path")
+    parser.add_argument(
+        "esp_mib",
+        nargs="?",
+        type=float,
+        default=None,
+        metavar="esp_mib",
+        help="size of the embedded FAT12 ESP image in MiB (default: built-in 1.44 MiB layout)",
+    )
+    args = parser.parse_args(argv)
+    stage, out = args.stage, args.out
+    esp_sectors = int(args.esp_mib * 1024 * 1024 // 512) if args.esp_mib is not None else ESP_TOTAL_SECTORS
     bios_img_path = os.path.join(os.path.dirname(os.path.abspath(out)), "BIOSBOOT.IMG")
     bios_image = mkbios.build_image(bios_img_path)
     info = build_iso(stage, out, esp_sectors, bios_image=bios_image)
@@ -496,7 +514,8 @@ def main():
           f"BIOS image lba {info['bios_lba']} (saved to {bios_img_path})")
     print(f"  hybrid: MBR + GPT, ESP lba {info['esp_lba_512']} (512 B sectors), "
           f"image {info['total_512']} x 512 B sectors")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

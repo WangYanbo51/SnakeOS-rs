@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Minimal PPM (P6) -> PNG converter using only the standard library."""
+import argparse
 import struct
 import sys
 import zlib
@@ -50,6 +51,17 @@ def convert(src, dst):
     return w, h
 
 
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Convert a binary PPM (P6, 8-bit RGB) screenshot to a PNG using only the standard library."
+    )
+    parser.add_argument("src", metavar="in.ppm", help="input PPM (P6) file from QEMU screendump")
+    parser.add_argument("dst", metavar="out.png", help="output PNG path")
+    args = parser.parse_args(argv)
+    w, h = convert(args.src, args.dst)
+    print(f"{args.dst}: {w}x{h}")
+    return 0
+
+
 if __name__ == "__main__":
-    w, h = convert(sys.argv[1], sys.argv[2])
-    print(f"{sys.argv[2]}: {w}x{h}")
+    sys.exit(main())

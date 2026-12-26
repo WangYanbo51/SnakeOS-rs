@@ -980,7 +980,31 @@ def check_initrd_shell(mon, serial_log, args):
 
 def main():
     global RUN_DIR
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description=(
+            "Boot SnakeOS-rs under QEMU from staged build artifacts. Without "
+            "special flags it expects a selftest+disk-write kernel, checks the "
+            "kernel report assertions and exits once ready."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  py -3.15 scripts/run-qemu.py --resident-shell\n"
+            "      Production kernel: verify it mounts initramfs and reaches sh>.\n"
+            "  py -3.15 scripts/run-qemu.py --resident-shell --serial-stdio\n"
+            "      Stream COM1 live to this terminal, type into the guest shell, Ctrl-] quits.\n"
+            "  py -3.15 scripts/run-qemu.py --resident-shell --gui --interactive\n"
+            "      Open a QEMU window and stay until it is closed (or Ctrl+C).\n"
+            "  py -3.15 scripts/run-qemu.py --bios --iso --keys\n"
+            "      Legacy SeaBIOS boot from ISO-9660 with screenshot key verification.\n"
+            "  py -3.15 scripts/run-qemu.py --prepare-images\n"
+            "      Only stage and pack esp.img + SnakeOS.iso from the current target artifacts.\n\n"
+            "Notes:\n"
+            "  scripts\\run.ps1 -Help wraps the common production cases and builds for you.\n"
+            "  build/SnakeOS.iso and esp.img are cached by content hash; --run-dir DIR keeps\n"
+            "  serial.log / report.json / screenshots in DIR instead of build/."
+        ),
+    )
     ap.add_argument("--gui", action="store_true", help="show the QEMU window (needs a desktop)")
     # 0 = auto: only a safety ceiling. The wait loop stops as soon as the
     # kernel is ready, and a stalled serial log fails early, so a tight fixed
@@ -990,8 +1014,10 @@ def main():
     ap.add_argument("--stall-timeout", type=float, default=30.0,
                     help="fail early when the serial log shows no progress for this many seconds; 0 disables")
     ap.add_argument("--mem", default="512M", help="guest RAM size passed to QEMU -m (e.g. 512M, 5G)")
-    ap.add_argument("--qemu", default=DEFAULT_QEMU)
-    ap.add_argument("--no-capture", action="store_true")
+    ap.add_argument("--qemu", default=DEFAULT_QEMU, metavar="PATH",
+                    help=f"qemu-system-x86_64 executable (default: {DEFAULT_QEMU})")
+    ap.add_argument("--no-capture", action="store_true",
+                    help="skip before/after PPM screenshots and screen pixel-diff capture")
     ap.add_argument("--iso", action="store_true", help="pack build/SnakeOS.iso and boot from CD-ROM")
     ap.add_argument(
         "--usb-iso",

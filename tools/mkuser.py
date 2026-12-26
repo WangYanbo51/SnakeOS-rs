@@ -17,6 +17,7 @@ toolchain. Standard library only.
 
 Usage: mkuser.py [--build] [--out DIR]
 """
+import argparse
 from contextlib import contextmanager
 import os
 import struct
@@ -247,25 +248,33 @@ def build_user_workspace(out_dir: str = DEFAULT_OUT) -> list:
     return staged
 
 
-def main(argv) -> int:
-    out_dir = DEFAULT_OUT
-    build = False
-    args = list(argv[1:])
-    while args:
-        a = args.pop(0)
-        if a == "--build":
-            build = True
-        elif a == "--out" and args:
-            out_dir = args.pop(0)
-        else:
-            sys.exit("usage: mkuser.py [--build] [--out DIR]")
-    path, size = write_placeholder(out_dir)
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build and stage SnakeOS user-space ELFs. Always writes the "
+            f"placeholder HELLO.ELF fixture into OUT (default {DEFAULT_OUT}); "
+            "with --build also cross-compiles and ELF-validates the src/user crates."
+        ),
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="cross-compile the src/user programs for x86_64-unknown-none and validate their ELFs",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="DIR",
+        default=DEFAULT_OUT,
+        help=f"output directory for staged user ELFs (default: {DEFAULT_OUT})",
+    )
+    args = parser.parse_args(argv)
+    path, size = write_placeholder(args.out)
     print(f"mkuser: {path} ({size} bytes, placeholder ELF64 ET_EXEC at {USER_BASE:#x})")
-    if build:
-        for dst, size in build_user_workspace(out_dir):
+    if args.build:
+        for dst, size in build_user_workspace(args.out):
             print(f"mkuser: {dst} ({size} bytes, built from src/user)")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

@@ -22,8 +22,10 @@ partition table rewritten and the FAT32 volume added. Custom paths passed via
 
 Both layouts are deterministic (fixed GUIDs). Standard library only.
 """
+import argparse
 import os
 import struct
+import sys
 import zlib
 
 import mkfat
@@ -245,13 +247,33 @@ def ensure_disk(path: str, scheme: str, size: int = DEFAULT_SIZE) -> str:
     return action
 
 
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Create/rewrite the partition table of a raw data-disk image (MBR "
+            "FAT32-LBA or protective MBR + GPT) without formatting its FAT32 "
+            "data volume. Note: unlike ensure_disk(), the CLI rewrites the "
+            "partition table unconditionally. Prefer scripts/run-qemu.py for "
+            "test disks, which formats missing FAT32 volumes automatically."
+        ),
+    )
+    parser.add_argument("image", metavar="image", help="raw disk image path (created zero-filled with size_bytes if missing)")
+    parser.add_argument("scheme", choices=("mbr", "gpt"), help="partition table scheme")
+    parser.add_argument(
+        "size_bytes",
+        nargs="?",
+        type=int,
+        default=DEFAULT_SIZE,
+        metavar="size_bytes",
+        help=f"image size in bytes used when creating a missing image (default: {DEFAULT_SIZE})",
+    )
+    args = parser.parse_args(argv)
+    if not os.path.exists(args.image):
+        _create_zero(args.image, args.size_bytes)
+    info = format_mbr(args.image, args.size_bytes) if args.scheme == "mbr" else format_gpt(args.image, args.size_bytes)
+    print(f"mkdisk: {args.image} {info}")
+    return 0
+
+
 if __name__ == "__main__":
-    import sys
-    if len(sys.argv) < 3 or sys.argv[2] not in ("mbr", "gpt"):
-        sys.exit("usage: mkdisk.py <image> mbr|gpt [size_bytes]")
-    sz = int(sys.argv[3]) if len(sys.argv) > 3 else DEFAULT_SIZE
-    p = sys.argv[1]
-    if not os.path.exists(p):
-        _create_zero(p, sz)
-    info = format_mbr(p, sz) if sys.argv[2] == "mbr" else format_gpt(p, sz)
-    print(f"mkdisk: {p} {info}")
+    sys.exit(main())

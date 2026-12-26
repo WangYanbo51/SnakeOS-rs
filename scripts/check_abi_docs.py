@@ -37,6 +37,7 @@ constant type, key drift, signature drift, missing overflow or repr(C))
 and asserts that the guard rejects each one.
 """
 
+import argparse
 import pathlib
 import re
 import shutil
@@ -275,18 +276,29 @@ def selftest() -> int:
 
 
 def main(argv=None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    selftest_mode = False
-    while args:
-        arg = args.pop(0)
-        if arg == "--root" and args:
-            set_root(pathlib.Path(args.pop(0)).resolve())
-        elif arg == "--selftest":
-            selftest_mode = True
-        else:
-            print(f"[abi-docs] FAIL: unknown argument: {arg}")
-            return 1
-    if selftest_mode:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Guard docs/abi/ against src/user-abi: constants, syscall numbers, "
+            "signatures, stability, struct layout assertions and KEY_* values "
+            "must match the crate. Run from scripts/check.ps1."
+        ),
+        epilog="Exit code: 0 = ok, 1 = documentation/ABI drift (or selftest failure).",
+    )
+    parser.add_argument(
+        "--root",
+        metavar="PATH",
+        default=None,
+        help=f"repository root to check (default: this checkout, {ROOT})",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="copy ABI inputs to a temp dir and verify injected ABI/doc corruptions are rejected",
+    )
+    args = parser.parse_args(argv)
+    if args.root:
+        set_root(pathlib.Path(args.root).resolve())
+    if args.selftest:
         return selftest()
     errors = []
     try:

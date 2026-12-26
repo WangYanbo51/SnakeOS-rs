@@ -20,6 +20,7 @@ Run from `scripts/check.ps1` before the QEMU chains.
 known corruptions and asserts that the guard rejects each one.
 """
 
+import argparse
 import ast
 import pathlib
 import re
@@ -404,18 +405,29 @@ def selftest():
 
 
 def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    selftest_mode = False
-    while args:
-        arg = args.pop(0)
-        if arg == "--root" and args:
-            set_root(pathlib.Path(args.pop(0)).resolve())
-        elif arg == "--selftest":
-            selftest_mode = True
-        else:
-            print(f"[fixtures] FAIL: unknown argument: {arg}")
-            return 1
-    if selftest_mode:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Check that fixture constants shared between host tools (mkfat.py, "
+            "mkuser.py, mkinitramfs.py), user.ld and kernel selftests agree. "
+            "Run from scripts/check.ps1 before the QEMU chains."
+        ),
+        epilog="Exit code: 0 = ok, 1 = mismatch (or selftest failure).",
+    )
+    parser.add_argument(
+        "--root",
+        metavar="PATH",
+        default=None,
+        help=f"repository root to check (default: this checkout, {ROOT})",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="copy fixture inputs to a temp dir and verify injected corruptions are rejected",
+    )
+    args = parser.parse_args(argv)
+    if args.root:
+        set_root(pathlib.Path(args.root).resolve())
+    if args.selftest:
         return selftest()
     errors = []
     try:

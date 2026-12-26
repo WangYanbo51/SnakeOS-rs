@@ -16,6 +16,7 @@ partition table.
 
 Usage: mkbios.py <out.img>
 """
+import argparse
 import os
 import struct
 import subprocess
@@ -158,12 +159,20 @@ def patch_mbr(code: bytes, bios_lba: int, bios_sectors: int) -> bytes:
     return bytes(out)
 
 
-def main():
-    if len(sys.argv) < 2:
-        sys.exit("usage: mkbios.py <out.img>")
-    info = build_image(sys.argv[1])
-    print(f"mkbios: {sys.argv[1]} ({len(info)} bytes, no-emulation boot image)")
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Assemble the legacy-BIOS El Torito no-emulation boot image (stage 2) "
+            "using the project-local rustc, rust-lld and rust-objcopy (no external "
+            "assembler required). Output is padded to a 2048-byte CD sector."
+        ),
+    )
+    parser.add_argument("out", metavar="out.img", help="output BIOS boot image path")
+    args = parser.parse_args(argv)
+    info = build_image(args.out)
+    print(f"mkbios: {args.out} ({len(info)} bytes, no-emulation boot image)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

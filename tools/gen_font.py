@@ -14,6 +14,7 @@ Also writes tools/font_preview.png (grid + sample text, 4x magnified).
 
 Usage: python tools/gen_font.py
 """
+import argparse
 import os
 import sys
 
@@ -167,12 +168,21 @@ def write_preview(glyphs):
     os.remove(ppm)
 
 
-def main():
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate src/font/src/font_data.rs (ASCII 32..=126, 8x16) and a "
+            f"magnified preview {OUT_PNG} from {BDF}. Takes no arguments; both "
+            "outputs are committed so normal builds do not run this script."
+        )
+    )
+    parser.parse_args(argv)
     glyphs = parse_bdf(BDF)
     total = write_rust(glyphs)
     write_preview(glyphs)
     print(f"wrote {OUT_RS} ({total} bytes) and {OUT_PNG}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

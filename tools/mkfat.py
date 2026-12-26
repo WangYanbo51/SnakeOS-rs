@@ -26,6 +26,7 @@ name only, no LFN).
 
 Usage: mkfat.py <staging_dir> <out.img>
 """
+import argparse
 import os
 import struct
 import sys
@@ -504,7 +505,22 @@ def build_fat32_volume_bytes(total_sectors: int, spc: int = FAT32_SPC,
     return bytes(b.img), b.cluster_count
 
 
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build a bootable MBR + FAT16 disk image from a staging directory "
+            "(build(stage, out): EFI/BOOT/BOOTX64.EFI and optional kernel/initrd). "
+            "Other builders in this module (build_volume, FAT32) are used by "
+            "mkiso.py and mkdisk.py."
+        ),
+    )
+    parser.add_argument("stage", metavar="staging_dir", help="directory tree to place on the FAT filesystem")
+    parser.add_argument("out", metavar="out.img", help="output raw disk image path")
+    args = parser.parse_args(argv)
+    clusters = build(args.stage, args.out)
+    print(f"mkfat: {args.out} ({os.path.getsize(args.out)} bytes, {clusters} clusters)")
+    return 0
+
+
 if __name__ == "__main__":
-    stage, out = sys.argv[1], sys.argv[2]
-    clusters = build(stage, out)
-    print(f"mkfat: {out} ({os.path.getsize(out)} bytes, {clusters} clusters)")
+    sys.exit(main())
