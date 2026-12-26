@@ -1099,7 +1099,9 @@ def main():
     ap.add_argument(
         "--serial-stdio",
         action="store_true",
-        help="stream COM1 output to this terminal in real time and forward typed "
+        help="stream COM1 output to this terminal in real time (pure interactive "
+             "mode uses raw TTY bytes via opt/snakeos/serial=raw: native ANSI colours, "
+             "no [user] tags; automated checks keep tagged output) and forward typed "
              "keys to the guest keyboard (via the monitor); implies --interactive "
              "unless an action runs, Ctrl-] quits",
     )
@@ -1333,6 +1335,14 @@ def main():
         cmd += ["-fw_cfg", f"name=opt/snakeos/action,string={action}"]
     if args.no_ps2:
         cmd += ["-fw_cfg", "name=opt/snakeos/ps2,string=none"]
+    # Raw user output intentionally omits the [user] tag that keeps user bytes
+    # from being parsed as report keys; only enable it when no automated shell
+    # or action assertions will run.
+    raw_serial = args.serial_stdio and not (
+        args.action or args.user_elf or args.keys or args.shell_test or args.tty_test
+    )
+    if raw_serial:
+        cmd += ["-fw_cfg", "name=opt/snakeos/serial,string=raw"]
     if args.bios:
         print("[run] firmware: SeaBIOS (legacy BIOS boot, El Torito no-emulation)")
     else:
@@ -1498,6 +1508,7 @@ def main():
     initrd_interactive_done = False
     initrd_powered_off = False
     resident_shell_ok = False
+    shell_prompt = "snakeos:" if raw_serial else "[user] snakeos:"
     try:
         started = time.time()
         deadline = started + timeout
@@ -1542,7 +1553,7 @@ def main():
                     for key in ("shift-a", "b", "ret"):
                         mon.cmd(f"sendkey {key}")
                 if (args.resident_shell and not resident_shell_ok
-                        and "[user] snakeos:" in data and rep.get("boot.source") == expected_source):
+                        and shell_prompt in data and rep.get("boot.source") == expected_source):
                     if mon is None:
                         mon = Monitor(args.monitor_port)
                     if not args.interactive or args.keys:
@@ -1718,24 +1729,27 @@ def main():
                     w3, h3, mchanged = screen_diff(base_ppm, ppm3)
                     result["mouse_diff"] = mchanged
                     print(f"[run] screen-3.png {w3}x{h3}, mouse pixels changed: {mchanged}")
-            if args.interactive:
-                if args.serial_stdio:
-                    input_relay = SerialInput(mon)
-                    input_relay.start()
-                    print(
-                        "[run] serial-stdio: COM1 is streaming here; typed keys go to the guest keyboard.\n"
-                        "[run] Press Ctrl-] to close QEMU.",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        "[run] QEMU is still running in the interactive window.\n"
-                        "[run] Close the window (or press Ctrl+C here) when you are done.",
-                        flush=True,
-                    )
-                while proc.poll() is None:
-                    time.sleep(0.2)
-                print(f"[run] QEMU closed (exit code {proc.returncode})")
+        if ok and not initrd_powered_off and args.interactive:
+            # Keep the interactive loop outside the `not no_capture` block:
+            # --serial-stdio forces no_capture to skip screenshots, but must
+            # still start SerialInput and stay alive until the user quits.
+            if args.serial_stdio:
+                input_relay = SerialInput(mon)
+                input_relay.start()
+                print(
+                    "[run] serial-stdio: COM1 is streaming here; typed keys go to the guest keyboard.\n"
+                    "[run] Press Ctrl-] to close QEMU.",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[run] QEMU is still running in the interactive window.\n"
+                    "[run] Close the window (or press Ctrl+C here) when you are done.",
+                    flush=True,
+                )
+            while proc.poll() is None:
+                time.sleep(0.2)
+            print(f"[run] QEMU closed (exit code {proc.returncode})")
     except KeyboardInterrupt:
         print("\n[run] interrupted, closing QEMU...")
     finally:

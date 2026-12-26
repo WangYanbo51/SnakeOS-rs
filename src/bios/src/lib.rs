@@ -50,8 +50,9 @@ use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
 
 use boot_abi::{
-    BootConfig, BIOS_INITRD_BASE, BOOT_ABI_VERSION, BOOT_MAGIC, BOOT_SOURCE_BIOS, INITRD_MAX_SIZE,
-    IRQ_MODE_AUTO, KERNEL_BASE, PHYS_MAP_BASE, POST_ACTION_NONE, PS2_MODE_AUTO,
+    BootConfig, BIOS_INITRD_BASE, BOOT_ABI_VERSION, BOOT_FLAG_RAW_SERIAL, BOOT_MAGIC,
+    BOOT_SOURCE_BIOS, INITRD_MAX_SIZE, IRQ_MODE_AUTO, KERNEL_BASE, PHYS_MAP_BASE, POST_ACTION_NONE,
+    PS2_MODE_AUTO,
 };
 
 // The asm below receives these as `const` operands, so changing boot-abi
@@ -87,6 +88,7 @@ const OFF_KERNEL_ENTRY: u32 = offset_of!(BootConfig, kernel_entry) as u32;
 const OFF_IRQ_MODE: u32 = offset_of!(BootConfig, irq_mode) as u32;
 const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
 const OFF_PS2_MODE: u32 = offset_of!(BootConfig, ps2_mode) as u32;
+const OFF_FLAGS: u32 = offset_of!(BootConfig, flags) as u32;
 const OFF_INITRD_BASE: u32 = offset_of!(BootConfig, initrd_base) as u32;
 const OFF_INITRD_SIZE: u32 = offset_of!(BootConfig, initrd_size) as u32;
 const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
@@ -101,6 +103,8 @@ const _: () = {
     assert!(OFF_IRQ_MODE == 104);
     assert!(OFF_POST_ACTION == 108);
     assert!(OFF_PS2_MODE == 112);
+    assert!(OFF_FLAGS == 116);
+    assert!(BOOT_FLAG_RAW_SERIAL == 1);
     assert!(OFF_INITRD_BASE == 120);
     assert!(OFF_INITRD_SIZE == 128);
     assert!(size_of::<BootConfig>() == 136);
@@ -1126,6 +1130,7 @@ read_fwcfg_hints:
     mov byte ptr [boot_irq_mode], 0
     mov byte ptr [boot_post_action], 0
     mov byte ptr [boot_ps2_mode], 0
+    mov byte ptr [boot_serial_raw], 0
 
     mov dx, 0x510
     xor ax, ax
@@ -1207,12 +1212,26 @@ read_fwcfg_hints:
     mov cx, 16
     call fc_find
     test ax, ax
-    jz .Lfc_done
+    jz .Lfc_serial
     call fc_read_entry
     mov al, byte ptr [0x5640]
     cmp al, 'n'
-    jne .Lfc_done
+    jne .Lfc_serial
     mov byte ptr [boot_ps2_mode], 1
+.Lfc_serial:
+    mov si, offset str_fw_serial
+    mov cx, 19
+    call fc_find
+    test ax, ax
+    jz .Lfc_done
+    call fc_read_entry
+    cmp dword ptr [fc_size], 3
+    jne .Lfc_done
+    cmp word ptr [0x5640], 0x6172        # "ra"
+    jne .Lfc_done
+    cmp byte ptr [0x5642], 'w'
+    jne .Lfc_done
+    mov byte ptr [boot_serial_raw], 1
 .Lfc_done:
     popad
     ret
@@ -1459,6 +1478,8 @@ lm64_entry:
     mov dword ptr [0x6000 + {OFF_POST_ACTION}], eax
     movzx eax, byte ptr [rip + boot_ps2_mode]
     mov dword ptr [0x6000 + {OFF_PS2_MODE}], eax
+    movzx eax, byte ptr [rip + boot_serial_raw]
+    mov dword ptr [0x6000 + {OFF_FLAGS}], eax
     mov rax, qword ptr [rip + initrd_base]
     mov qword ptr [0x6000 + {OFF_INITRD_BASE}], rax
     mov rax, qword ptr [rip + initrd_size]
@@ -1714,6 +1735,7 @@ boot_drive: .byte 0
 boot_irq_mode: .byte 0
 boot_post_action: .byte 0
 boot_ps2_mode: .byte 0
+boot_serial_raw: .byte 0
 fc_count: .word 0
 fc_index: .word 0
 fc_namelen: .word 0
@@ -1724,6 +1746,7 @@ fc_size: .long 0
 str_fw_mode: .asciz "opt/snakeos/mode"
 str_fw_action: .asciz "opt/snakeos/action"
 str_fw_ps2: .asciz "opt/snakeos/ps2"
+str_fw_serial: .asciz "opt/snakeos/serial"
 e820_count: .word 0
 mode_ptr: .word 0
 mode_list_seg: .word 0
@@ -1823,6 +1846,7 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     POST_ACTION_USER_INIT = const boot_abi::POST_ACTION_USER_INIT,
     POST_ACTION_USER_ELF = const boot_abi::POST_ACTION_USER_ELF,
     OFF_PS2_MODE = const OFF_PS2_MODE,
+    OFF_FLAGS = const OFF_FLAGS,
     OFF_INITRD_BASE = const OFF_INITRD_BASE,
     OFF_INITRD_SIZE = const OFF_INITRD_SIZE,
     BIOS_INITRD_BASE_U32 = const BIOS_INITRD_BASE_U32,

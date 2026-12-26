@@ -53,6 +53,11 @@ pub const PS2_MODE_AUTO: u32 = 0;
 /// leave IRQ1/IRQ12 unrouted (simulates a machine without PS/2 devices).
 pub const PS2_MODE_NONE: u32 = 1;
 
+/// [`BootConfig::flags`] bit: mirror user stdout/stderr to COM1 as raw TTY
+/// bytes (native ANSI escapes, no `[user]` line tags) instead of tagged log
+/// lines. Interactive host terminals opt in via fw_cfg `opt/snakeos/serial=raw`.
+pub const BOOT_FLAG_RAW_SERIAL: u32 = 1 << 0;
+
 /// Physical address the kernel is linked at and loaded to (64 MiB).
 ///
 /// The kernel is a non-PIE `ET_EXEC` whose `PT_LOAD` segments live in the
@@ -176,8 +181,9 @@ pub struct BootConfig {
     pub post_action: u32,
     /// One of [`PS2_MODE_AUTO`] / [`PS2_MODE_NONE`].
     pub ps2_mode: u32,
-    /// Explicit padding; must be zero.
-    pub reserved: u32,
+    /// Bitmask of `BOOT_FLAG_*`; 0 = default behaviour. Previously explicit
+    /// zero padding, so offset and total size are unchanged.
+    pub flags: u32,
     /// Physical base of the initramfs loaded by the loader below 4 GiB and
     /// typed `EFI_LOADER_DATA` (never reused by the frame allocator).
     /// `0` when no initrd was found or loaded.
@@ -198,7 +204,7 @@ const _: () = {
     assert!(core::mem::offset_of!(BootConfig, irq_mode) == 104);
     assert!(core::mem::offset_of!(BootConfig, post_action) == 108);
     assert!(core::mem::offset_of!(BootConfig, ps2_mode) == 112);
-    assert!(core::mem::offset_of!(BootConfig, reserved) == 116);
+    assert!(core::mem::offset_of!(BootConfig, flags) == 116);
     assert!(core::mem::offset_of!(BootConfig, initrd_base) == 120);
     assert!(core::mem::offset_of!(BootConfig, initrd_size) == 128);
     assert!(core::mem::size_of::<BootConfig>() == 136);

@@ -6,7 +6,11 @@
 //! touches the UART. Runs at 115200 8N1 (divisor 1) so boot/report output and
 //! diagnostic logging stay cheap in wall-clock time.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::arch::cpu::{inb, outb};
+
+static RAW_USER: AtomicBool = AtomicBool::new(false);
 
 const COM1: u16 = 0x3F8;
 
@@ -42,6 +46,23 @@ fn write_byte(byte: u8) {
 /// `log` sink: write one formatted piece to COM1 (LF expanded to CRLF).
 pub fn sink(s: &str) {
     for &b in s.as_bytes() {
+        write_byte(b);
+    }
+}
+
+pub fn set_raw_user(enabled: bool) {
+    RAW_USER.store(enabled, Ordering::Relaxed);
+}
+
+pub fn raw_user() -> bool {
+    RAW_USER.load(Ordering::Relaxed)
+}
+
+/// Mirror user stdout/stderr to COM1 as a real serial TTY: original bytes
+/// (including ESC sequences and cursor control) with LF expanded to CRLF,
+/// no `[user]` tags and no extra per-write line breaks.
+pub fn user_raw(bytes: &[u8]) {
+    for &b in bytes {
         write_byte(b);
     }
 }

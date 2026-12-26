@@ -4,8 +4,8 @@
 //! the default (`auto` / no action).
 //!
 //! The result is published to the kernel as explicit `BootConfig` fields
-//! (`irq_mode`, `post_action`, `ps2_mode`); the kernel never touches fw_cfg
-//! itself.
+//! (`irq_mode`, `post_action`, `ps2_mode`, `flags`); the kernel never touches
+//! fw_cfg itself.
 
 use core::arch::asm;
 
@@ -147,6 +147,19 @@ pub fn name_ps2_mode(mode: u32) -> &'static str {
     match mode {
         boot_abi::PS2_MODE_NONE => "none",
         _ => "auto",
+    }
+}
+
+/// Interactive serial console hint: `opt/snakeos/serial=raw` asks the kernel
+/// to stream raw TTY bytes to COM1 (ANSI colours preserved, no `[user]` tags).
+pub fn boot_flags() -> u32 {
+    let mut buf = [0u8; 32];
+    let Some(n) = read_file("opt/snakeos/serial", &mut buf) else {
+        return 0;
+    };
+    match core::str::from_utf8(&buf[..n]).map(str::trim) {
+        Ok("raw") => boot_abi::BOOT_FLAG_RAW_SERIAL,
+        _ => 0,
     }
 }
 

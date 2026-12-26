@@ -211,6 +211,11 @@ impl BootContext {
         report!("boot.irq_mode", "{}", cfg.irq_mode);
         report!("boot.post_action", "{}", cfg.post_action);
         report!("boot.ps2_mode", "{}", cfg.ps2_mode);
+        let raw_serial = cfg.flags & boot_abi::BOOT_FLAG_RAW_SERIAL != 0;
+        serial::set_raw_user(raw_serial);
+        if raw_serial {
+            report!("serial.raw", "1");
+        }
         report!("initrd.base", "0x{:x}", cfg.initrd_base);
         report!("initrd.size", "{}", cfg.initrd_size);
         let ps2 = cfg.ps2_mode != boot_abi::PS2_MODE_NONE;
@@ -725,9 +730,13 @@ fn run_initrd_init(verify: bool) -> error::Result<i32> {
     }
 }
 
-// The framebuffer gets the raw character stream. Keep the serial mirror
-// line-tagged so a program cannot inject machine-readable report keys.
+// The framebuffer gets the raw character stream. By default the serial
+// mirror is line-tagged so a program cannot inject machine-readable report
+// keys; BOOT_FLAG_RAW_SERIAL switches it to a plain TTY byte stream instead.
 fn user_output(bytes: &[u8]) {
+    if serial::raw_user() {
+        serial::user_raw(bytes);
+    }
     static UTF8: crate::arch::sync::IrqLock<snake_font::Utf8> =
         crate::arch::sync::IrqLock::new(snake_font::Utf8::new());
     let mut stream = UTF8.lock();
@@ -750,6 +759,9 @@ fn user_output(bytes: &[u8]) {
 }
 fn render_output(text: &str) {
     ui::console::tty(text);
+    if serial::raw_user() {
+        return;
+    }
     for line in text.split_terminator(['\r', '\n']) {
         serial::sink("[user] ");
         // Never forward terminal control sequences to a host terminal.

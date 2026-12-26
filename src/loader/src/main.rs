@@ -213,7 +213,7 @@ fn run() -> Result<(), LoaderError> {
             irq_mode,
             post_action,
             ps2_mode,
-            reserved: 0,
+            flags: fwcfg::boot_flags(),
             initrd_base,
             initrd_size,
         });
