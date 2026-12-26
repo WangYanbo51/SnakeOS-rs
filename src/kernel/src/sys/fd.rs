@@ -1,7 +1,7 @@
 //! Each running process owns one table independently of its ELF image.
 //! Cloning copies slots and shares open descriptions. Never hold the file
 //! metadata lock while copying user memory or calling a backend.
-use super::{dispatch::fs_errno, Output};
+use super::{dispatch::fs_errno, framebuffer, Output};
 use crate::arch::sync::IrqLock;
 use crate::{
     fs::{
@@ -97,17 +97,30 @@ impl Drop for Descriptor {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct FdTable {
+    display: Option<(&'static Slot, framebuffer::Lease)>,
     output: Output,
     pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
     slots: [Option<Descriptor>; MAX_FDS],
 }
 
+impl Clone for FdTable {
+    fn clone(&self) -> Self {
+        Self {
+            display: None,
+            output: self.output,
+            geometry: self.geometry,
+            poll: self.poll,
+            slots: self.slots.clone(),
+        }
+    }
+}
+
 impl FdTable {
     pub(super) fn standard(output: Output) -> Self {
         let mut table = Self {
+            display: None,
             output,
             poll: || {},
             geometry: (0, 0),
@@ -230,7 +243,53 @@ impl FdTable {
         }
     }
 
-    pub(super) fn tty(&self, fd: i32, request: u32) -> Result<[u8; 4], Errno> {
+    pub(super) fn ioctl(
+        &mut self,
+        fd: i32,
+        request: u32,
+        arg: u64,
+        space: &mut crate::mm::address_space::AddressSpace,
+    ) -> Result<i64, IoError> {
+        use snake_user_abi::errno::{ENOTTY, EPERM};
+        let file = self.get(fd)?.file;
+        if !matches!(self.target(fd)?, Target::Device(Device::Framebuffer)) {
+            let bytes = self.tty(fd, request)?;
+            space.write_record(arg, &bytes).map_err(IoError::UserCopy)?;
+            return Ok(0);
+        }
+        match request {
+            IOCTL_FB_GETINFO => framebuffer::info(space, arg),
+            IOCTL_FB_ACQUIRE => {
+                if file.state.lock().as_ref().unwrap().status & O_ACCMODE == O_RDONLY {
+                    return Err(EBADF.into());
+                }
+                if self.owns(file) {
+                    return Ok(0);
+                }
+                self.display = Some((file, framebuffer::Lease::acquire()?));
+                Ok(0)
+            }
+            IOCTL_FB_PRESENT if self.owns(file) => {
+                self.display.as_ref().unwrap().1.present(space, arg)
+            }
+            IOCTL_FB_PRESENT => Err(EPERM.into()),
+            _ => Err(ENOTTY.into()),
+        }
+    }
+
+    fn owns(&self, file: &Slot) -> bool {
+        self.display
+            .as_ref()
+            .is_some_and(|(owner, _)| core::ptr::eq(*owner, file))
+    }
+
+    fn release_if_closed(&mut self) {
+        if self.display.is_some() && !self.slots.iter().flatten().any(|d| self.owns(d.file)) {
+            self.display = None;
+        }
+    }
+
+    fn tty(&self, fd: i32, request: u32) -> Result<[u8; 4], Errno> {
         if !matches!(self.target(fd)?, Target::Device(Device::Console))
             || request != IOCTL_TTY_GETSIZE
         {
@@ -268,6 +327,7 @@ impl FdTable {
             .get_mut(fd as usize)
             .and_then(Option::take)
             .ok_or(EBADF)?;
+        self.release_if_closed();
         Ok(0)
     }
 
@@ -277,6 +337,7 @@ impl FdTable {
             let mut copy = source.clone();
             copy.flags = 0;
             *self.slots.get_mut(new as usize).ok_or(EBADF)? = Some(copy);
+            self.release_if_closed();
         }
         Ok(new as i64)
     }
@@ -416,6 +477,9 @@ impl FdTable {
             drop(_io);
             return end.transfer(pid, status & O_NONBLOCK != 0, space, addr, len as usize);
         }
+        if matches!(target, Target::Device(Device::Framebuffer)) {
+            return Err(EBADF.into());
+        }
         let mut buf = [0; 512];
         let limit = if matches!(target, Target::Device(Device::Console)) {
             128
@@ -445,12 +509,15 @@ impl FdTable {
                 Ok(n as i64)
             }
             Target::Device(Device::Null) => Ok(n as i64),
-            Target::Pipe(_) | Target::Device(Device::Input) | Target::Bytes(_) => Err(EBADF.into()),
+            Target::Pipe(_)
+            | Target::Device(Device::Input | Device::Framebuffer)
+            | Target::Bytes(_) => Err(EBADF.into()),
         }
     }
 
     // Called only after a replacement image has been prepared successfully.
     pub(super) fn close_on_exec(&mut self) {
+        self.display = None;
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|d| d.flags & O_CLOEXEC != 0) {
                 *slot = None;

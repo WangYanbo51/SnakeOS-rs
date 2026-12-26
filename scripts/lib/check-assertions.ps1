@@ -465,6 +465,8 @@ function Add-InitrdChecks {
     Add-Check $Checks "shell: two shells exited and prompts advanced" `
         (([regex]::Matches($Text, [regex]::Escape("[user] shell exit"))).Count -ge 2 -and
          ([regex]::Matches($Text, [regex]::Escape("[user] sh> "))).Count -ge 5)
+    Add-Check $Checks "gfx: ownership and console restore" `
+        ($Text.Contains("[user] gfx ownership ok") -and $Text.Contains("[user] gfx console restored"))
     Add-Check $Checks "PID 1: respawned first shell, reaped orphan, finished verify" `
         ($Text.Contains("[user] init: respawning shell") -and $Text.Contains("[user] init: resident verify ok"))
 }

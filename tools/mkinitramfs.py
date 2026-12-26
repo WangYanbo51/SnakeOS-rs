@@ -151,6 +151,7 @@ def default_entries(user_dir: str = None) -> dict:
     required = {
         "init": "INITD.ELF",
         "BIN/SH.ELF": "SH.ELF",
+        "BIN/GFXTEST.ELF": "GFXTEST.ELF",
         "BIN/MYAPP.ELF": "MYAPP.ELF",
         # Friendly greeting name in the shell; runs the small greeting ELF.
         "BIN/HELLO.ELF": "MYAPP.ELF",

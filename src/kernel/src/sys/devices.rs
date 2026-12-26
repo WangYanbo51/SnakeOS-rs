@@ -144,6 +144,9 @@ pub(super) fn ready(device: Device, events: u16, poll: fn()) -> u16 {
     if device == Device::Null {
         return events & (POLLIN | POLLOUT);
     }
+    if device == Device::Framebuffer {
+        return 0;
+    }
     let mut streams = STREAMS.lock();
     pump(&mut streams, poll);
     let (count, output) = if device == Device::Input {
@@ -165,6 +168,9 @@ pub(super) fn read(
 ) -> Result<i64, IoError> {
     if device == Device::Null {
         return Ok(0);
+    }
+    if device == Device::Framebuffer {
+        return Err(snake_user_abi::errno::EBADF.into());
     }
     let limit = if device == Device::Input {
         input_read_capacity(len)?

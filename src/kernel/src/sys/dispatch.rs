@@ -152,10 +152,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
                 .ok_or(ENOSYS),
             _ => Err(EINVAL),
         }),
-        SYS_IOCTL => match files.tty(f.rdi as i32, f.rsi as u32) {
-            Err(e) => Outcome::Return(Err(e)),
-            Ok(bytes) => user_copy(space.write_record(f.rdx, &bytes).map(|_| 0)),
-        },
+        SYS_IOCTL => io(files.ioctl(f.rdi as i32, f.rsi as u32, f.rdx, space)),
         SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
         SYS_STAT => with_path(space, f.rdi, f.rsi, |path, space| {
             use crate::fs::{runtime, vfs::FileKind};

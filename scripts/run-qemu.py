@@ -119,7 +119,7 @@ def stage_initrd(stage):
     user_dir = os.path.join(BUILD, "user")
     needed = [
         os.path.join(user_dir, name)
-        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF")
+        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF", "GFXTEST.ELF")
     ]
     if any(not os.path.isfile(p) for p in needed):
         mkuser.build_user_workspace()
@@ -392,6 +392,35 @@ def check_shell(mon, serial_log):
     expect(b"shell exit")
 
 
+def check_graphics(mon, serial_log):
+    """Check hardware pixels independently of the guest's success messages."""
+    def snapshot(name):
+        path = os.path.join(RUN_DIR, name + ".ppm")
+        mon.cmd(f'screendump "{path.replace(os.sep, "/")}"')
+        ppm2png.convert(path, os.path.join(RUN_DIR, name + ".png"))
+        return ppm2png.read_ppm(path)
+
+    with open(serial_log, "rb") as source:
+        prompts = source.read().count(b"[user] sh> ")
+    send_line(mon, "gfxtest check")
+    expect_user(serial_log, b"gfx ownership ok")
+    expect_user(serial_log, b"gfx frame ready")
+    w, h, rgb = snapshot("gfxtest")
+    if w < 640 or h < 400:
+        sys.exit("[run] FAILED: expected a 640x400 or larger framebuffer")
+    for x, y, color in [(389, 151, 0xffb383), (92, 59, 0xffffff), (88, 55, 0xffcb7d)]:
+        pos = ((y + (h - 400) // 2) * w + x + (w - 640) // 2) * 3
+        actual = int.from_bytes(rgb[pos:pos + 3], "big")
+        if actual != color:
+            sys.exit(f"[run] FAILED: pixel ({x},{y}) {actual:06x} != {color:06x}")
+    mon.cmd("sendkey ret")
+    expect_user(serial_log, b"gfx console restored")
+    expect_user(serial_log, b"sh> ", prompts + 1)
+    _, _, tty = snapshot("gfx-restored")
+    if tty == rgb or max(tty) < 128:
+        sys.exit("[run] FAILED: console not restored")
+
+
 def check_initrd_shell(mon, serial_log):
     """Drive the initramfs shell spawned by resident PID 1 in verify mode."""
     def enter(line):
@@ -416,6 +445,7 @@ def check_initrd_shell(mon, serial_log):
     expect(b"shell exit", 1)
     expect(b"init: respawning shell", 1)
     expect(b"sh> ", 5)
+    check_graphics(mon, serial_log)
     try:
         enter("exit")
     except (ConnectionError, OSError):

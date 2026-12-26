@@ -4,6 +4,8 @@ mod devices;
 mod dispatch;
 mod exec;
 mod fd;
+mod framebuffer;
+pub(crate) use framebuffer::{install as install_display, Backend as DisplayBackend};
 #[cfg(feature = "selftest")]
 mod fixtures;
 mod pipe;

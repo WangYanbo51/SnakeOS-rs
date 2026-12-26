@@ -34,6 +34,7 @@ fn build_smoke(user: &std::path::Path) {
         "smoke/src/fork.rs",
         "smoke/src/kill.rs",
         "libc",
+        "libgfx",
         "user.ld",
         "../user-abi",
     ] {

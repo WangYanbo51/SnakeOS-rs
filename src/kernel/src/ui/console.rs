@@ -445,8 +445,14 @@ pub fn show() {
     gfx::with_gfx(|g| c.render_full(g));
 }
 
-/// Hide the console: logs keep entering the grid, but nothing is drawn until
-/// `show()` is called again.
+/// Restore the live TTY grid (including user output absent from the log ring).
+pub(crate) fn resume_tty() {
+    let mut c = CONSOLE.lock();
+    c.visible = true;
+    gfx::with_gfx(|g| c.render_full(g));
+}
+
+/// Suspend console drawing without discarding the live grid.
 pub fn hide() {
     CONSOLE.lock().visible = false;
 }

@@ -10,15 +10,14 @@ Two responsibilities:
   8.3 short name; ``scripts/check_fixtures.py`` verifies the volume and the
   ELF header/layout against ``src/user-abi/src/layout.rs``.
 * ``build_user_workspace()`` (``--build``) compiles the user crates under
-  ``src/user`` (``libc``, ``smoke``, ``init``, ``sh``, ``snake``) for
-  ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages them as
-  ``{RUSTHEL,RUSTBAD,WAIT,TTY,STRESS,DISK,EXEC,INIT,SH,SNAKE}.ELF`` in ``build/user``. The host checks staged programs with the kernel's
-  SnakeOS ELF parser in snake-logic.
+  ``src/user`` for ``x86_64-unknown-none`` with ``src/user/user.ld`` and stages
+  USER_BINARIES in ``build/user`` after validation by the kernel ELF parser.
 The default run (no ``--build``) writes ``build/user/HELLO.ELF`` and needs no
 toolchain. Standard library only.
 
 Usage: mkuser.py [--build] [--out DIR]
 """
+from contextlib import contextmanager
 import os
 import struct
 import subprocess
@@ -55,6 +54,7 @@ STUB_CODE = b"\xEB\xFE"
 # (package, cargo output binary, staged /BIN name) for --build.
 USER_BINARIES = (
     ("snake-smoke", "tty", "TTY.ELF"),
+    ("snake-smoke", "gfxtest", "GFXTEST.ELF"),
     ("snake-smoke", "rust-stress", "STRESS.ELF"),
     ("snake-smoke", "disk-hello", "DISK.ELF"),
     ("snake-smoke", "exec-child", "EXEC.ELF"),
@@ -79,16 +79,36 @@ def abi_note() -> bytes:
     )
 
 
+@contextmanager
+def _checker_lock():
+    # Cargo releases its build lock before running the example. Windows
+    # forbids the next cargo run from replacing a still-running .exe.
+    if os.name != "nt":
+        yield
+        return
+    import msvcrt
+    folder = os.path.join(ROOT, "build")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "check_user_elf.lock"), "a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def validate_user_elf(data: bytes, label: str = "user ELF") -> None:
     """Use the kernel parser directly. Cargo reuses the offline host build."""
     env = _toolchain_env()
     for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
         env.pop(key, None)
-    check = subprocess.run(
-        ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "snake-logic",
-         "--example", "check_user_elf"],
-        cwd=ROOT, env=env, input=data, capture_output=True,
-    )
+    with _checker_lock():
+        check = subprocess.run(
+            ["cargo", "run", "--quiet", "--locked", "--offline", "-p", "snake-logic",
+             "--example", "check_user_elf"],
+            cwd=ROOT, env=env, input=data, capture_output=True,
+        )
     if check.returncode:
         reason = check.stderr.decode("utf-8", "replace").strip()
         raise ValueError(f"{label}: {reason or 'ELF validator failed'}")

@@ -284,6 +284,28 @@ impl BootContext {
         // Install the single render target and hand it explicitly to the
         // console (early logs are replayed from the static log ring now).
         ui::gfx::install(gfx, ui::console::attach);
+        crate::sys::install_display(crate::sys::DisplayBackend {
+            info: snake_user_abi::types::FbInfo {
+                width: video.width,
+                height: video.height,
+                format: snake_user_abi::types::FB_XRGB8888,
+                bytes_per_pixel: 4,
+            },
+            enter: || {
+                ui::console::hide();
+                ui::gfx::with_gfx(|g| {
+                    g.clear(0);
+                    g.present();
+                });
+            },
+            leave: ui::console::resume_tty,
+            stage: |x, y, pixels| {
+                ui::gfx::with_gfx(|g| g.stage_rgb(x, y, pixels));
+            },
+            present: |x, y, w, h| {
+                ui::gfx::with_gfx(|g| g.present_rect(x, y, w, h));
+            },
+        });
         report!("gfx.back_buffer_kib", "{}", back_buffer_pages * 4);
         report!("gfx.back_buffer_addr", "{:#x}", back_buffer_addr);
         report!("gfx.back_buffer_segments", "{}", back_buffer_segments);

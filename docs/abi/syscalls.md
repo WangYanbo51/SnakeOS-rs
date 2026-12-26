@@ -35,7 +35,7 @@
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
-| 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 0 | `EBADF` `EFAULT` `ENOTTY` |
+| 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 0 | `EBADF` `EFAULT` `ENOTTY` `EBUSY` `EPERM` `EINVAL` `ENOTSUP` |
 | 19 | `SYS_TIME_MS` | stable | `time_ms(clock_id: U32)` | 毫秒数 | `EINVAL` `ENOSYS` |
 | 20 | `SYS_DUP2` | stable | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
 | 21 | `SYS_LSEEK` | stable | `lseek(fd: I32, offset: I64, whence: U32)` | 新文件偏移 | `EBADF` `EINVAL` `ESPIPE` `EOVERFLOW` |
@@ -69,7 +69,7 @@
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc` 按完整 `u64` 判定且 `argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `EINVAL` `E2BIG` |
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
 | `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`（按 `u32` 取低 32 位），其他位 `EINVAL`；校验顺序 `flags` → `EMFILE` → `ENOMEM` → `EFAULT`，任一失败不安装任何 fd | `EFAULT` `EINVAL` |
-| `SYS_IOCTL` | `arg`（按 `request` 解释） | 双向（按请求） | `IOCTL_TTY_GETSIZE` 时指向 `TtySize`（4 B）；未知请求或非 TTY fd 返回 `ENOTTY` | `EFAULT` `ENOTTY` |
+| `SYS_IOCTL` | `arg` | 按请求 | TTY 写出 `TtySize`，fb0 写出 `FbInfo`、获取显示权或读入 `FbPresent` 和像素 | `EFAULT` `ENOTTY` `EINVAL` |
 | `SYS_POLL` | `fds`（`nfds` 个 `PollFd`，每项 8 B；`nfds` 按完整 `u64` 判定） | 用户 → 内核读 `fd`/`events`；内核 → 用户只写 `revents` | `nfds <= MAX_FDS`；内核先整体拷入内核缓冲，等待结束后只把每项的 `revents` 写回（`fd`/`events` 保持原值）；`nfds == 0` 时 `fds` 可为 0 | `EFAULT` |
 
 ## `/dev/console` 字符语义
@@ -249,11 +249,11 @@
 
 ### 18. `SYS_IOCTL` — ioctl
 
-- **What**：设备控制；阶段 7 仅定义 `IOCTL_TTY_GETSIZE`（`arg` 指向 `TtySize`）。
+- **What**：`IOCTL_TTY_GETSIZE` 查询终端行列数。`/dev/fb0` 支持查询、独占和矩形提交，见 [请求表](structs.md)。
 - **Args**：`fd`、`request`、`arg`。
-- **Returns**：0（`IOCTL_TTY_GETSIZE` 写入控制台行列数）。
-- **Errors**：`EBADF`、`EFAULT`（`arg` 非法）、`ENOTTY`（未知请求或非 TTY 描述符）。
-- **Safety**：`arg` 按 `request` 解释，内核按请求校验并写入 `TtySize`（见上表）。
+- **Returns**：0。获取显示权需可写 fd，同一进程的同一打开文件及其副本可重复获取。`fork` 不继承显示权，最后一个持有者副本关闭、成功 `exec` 或进程终止时恢复终端。
+- **Errors**：`EBADF`（无效 fd 或只读获取）、`EFAULT`（非法地址）、`ENOTTY`（请求不适用）、`EBUSY`（已占用）、`EPERM`（无权提交）、`EINVAL`（矩形或步长非法）、`ENOTSUP`（无显示后端）。
+- **Safety**：内核复制全部有效行后才更新屏幕，失败不会显示部分矩形。`/dev/fb0` 不支持流式读写，非空读写返回 `EBADF`。
 - **Stability**：stable。
 
 ### 19. `SYS_TIME_MS` — time_ms

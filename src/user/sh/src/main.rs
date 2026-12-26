@@ -273,7 +273,7 @@ extern "C" fn main(_: *const u8) -> ! {
                 exit(0)
             }
             "help" => {
-                say(b"echo cat mkdir rm sleep exit | < > >>\nTry myapp | cat or cat /HELLO.TXT\n")
+                say(b"echo cat mkdir rm sleep exit | < > >>\nTry gfxtest, myapp | cat or cat /HELLO.TXT\n")
             }
             _ => {
                 if let Err(e) = pipeline(text, raw) {

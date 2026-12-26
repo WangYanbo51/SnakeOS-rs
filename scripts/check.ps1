@@ -239,6 +239,15 @@ try {
         exit 1
     }
 
+    $gfxTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-libgfx.log") -Arguments @(
+        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "--lib"
+    )
+    if ($gfxTest.ExitCode -ne 0) {
+        Write-Host $gfxTest.Text
+        exit 1
+    }
+    ($gfxTest.Text -split "\n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] libgfx $_" }
+
     if (-not (Invoke-Lint -Root $root -Cargo $cargo -Baseline $baseline -PyExe $pyExe -PyArgs $pyArgs)) {
         Write-Host "[baseline] FAIL: lint checks failed (see above)"
         exit 1

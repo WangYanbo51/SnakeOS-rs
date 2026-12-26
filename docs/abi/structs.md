@@ -27,6 +27,33 @@ struct snake_stat {
 
 `kind` 取 `FT_UNKNOWN`/`FT_FILE`/`FT_DIR`/`FT_CHARDEV`/`FT_PIPE`；`mode` 由 `kind` 固定（`FT_FILE` → `MODE_FILE`，`FT_DIR` → `MODE_DIR`，`FT_CHARDEV` → `MODE_CHARDEV`，`FT_PIPE` → `MODE_PIPE`，`FT_UNKNOWN` → 0）。
 
+### `FbInfo`
+
+- 大小: 16 B，对齐: 4
+- 只报告逻辑尺寸与用户像素格式，不暴露物理地址。
+
+| 偏移 | 大小 | 字段 | 类型 |
+| ---: | ---: | --- | --- |
+| 0 | 4 | `width` | `u32` |
+| 4 | 4 | `height` | `u32` |
+| 8 | 4 | `format` | `u32` |
+| 12 | 4 | `bytes_per_pixel` | `u32` |
+
+### `FbPresent`
+
+- 大小: 32 B，对齐: 8
+- `pixels` 指向首个源像素，`stride` 是相邻源行首之间的像素数，至少为 `width`。`x,y` 为屏幕左上角起算的目标坐标。宽高非零，矩形须完全位于屏幕内，`reserved` 必须为零。
+
+| 偏移 | 大小 | 字段 | 类型 |
+| ---: | ---: | --- | --- |
+| 0 | 8 | `pixels` | `u64` |
+| 8 | 4 | `x` | `u32` |
+| 12 | 4 | `y` | `u32` |
+| 16 | 4 | `width` | `u32` |
+| 20 | 4 | `height` | `u32` |
+| 24 | 4 | `stride` | `u32` |
+| 28 | 4 | `reserved` | `u32` |
+
 ### `TtySize`
 
 - 大小: 4 B，对齐: 2
@@ -187,6 +214,10 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
+| `IOCTL_FB_GETINFO` | 0x4600 | 查询屏幕，写出 `FbInfo` |
+| `IOCTL_FB_ACQUIRE` | 0x4601 | 独占显示，`arg` 传 0 |
+| `IOCTL_FB_PRESENT` | 0x4602 | 读取 `FbPresent` 与源像素 |
+| `FB_XRGB8888` | 1 | 每像素 4 B，数值 0x00RRGGBB，高字节忽略 |
 
 ### `SYS_POLL` 事件位（`PollFd.events` / `PollFd.revents`）
 

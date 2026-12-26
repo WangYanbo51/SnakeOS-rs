@@ -15,7 +15,9 @@
 .\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进内核 demo）
 ```
 
-Shell 中可用 `cat /HELLO.TXT`（读到 `Hello from initramfs root!`）、`myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg`、`help` 和 `exit`（退出后由常驻 PID 1 自动重拉新 Shell）。文件系统布局：根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+Shell 中可用 `cat /HELLO.TXT`（读到 `Hello from initramfs root!`）、`myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg`、`help` 和 `exit`（退出后由常驻 PID 1 自动重拉新 Shell）。文件系统布局：根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+
+在图形窗口的 Shell 中输入 `gfxtest`，可看到用户态 [libgfx](src/user/libgfx/src/lib.rs) 绘制的 640×400 日落风景。按 Enter 返回原终端。示例源码见 [gfxtest.rs](src/user/smoke/src/bin/gfxtest.rs)。
 
 ## 从 FAT32 运行 Rust ELF
 

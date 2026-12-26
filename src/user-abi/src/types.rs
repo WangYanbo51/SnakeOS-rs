@@ -1,6 +1,7 @@
 //! `#[repr(C)]` argument/result structs and flag constants shared by the
 //! kernel and user-mode programs.
 
+mod framebuffer;
 mod fs;
 mod input;
 mod memory;
@@ -8,6 +9,7 @@ mod poll;
 mod time;
 mod tty;
 
+pub use framebuffer::*;
 pub use fs::*;
 pub use input::*;
 pub use memory::*;

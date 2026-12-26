@@ -5,11 +5,13 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     Console,
+    Framebuffer,
     Input,
     Null,
 }
 
-const NODES: [(&str, Device); 3] = [
+const NODES: [(&str, Device); 4] = [
+    ("/fb0", Device::Framebuffer),
     ("/console", Device::Console),
     ("/input", Device::Input),
     ("/null", Device::Null),

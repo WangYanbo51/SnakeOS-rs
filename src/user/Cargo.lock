@@ -28,6 +28,7 @@ name = "snake-smoke"
 version = "0.1.0"
 dependencies = [
  "snake-user-libc",
+ "snake-user-libgfx",
 ]
 
 [[package]]
@@ -39,4 +40,11 @@ name = "snake-user-libc"
 version = "0.1.0"
 dependencies = [
  "snake-user-abi",
+]
+
+[[package]]
+name = "snake-user-libgfx"
+version = "0.1.0"
+dependencies = [
+ "snake-user-libc",
 ]

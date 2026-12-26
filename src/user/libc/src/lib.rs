@@ -359,3 +359,61 @@ pub fn time_ms(clock: u32) -> Result<u64, Errno> {
     // SAFETY: scalar argument.
     unsafe { call(syscall::SYS_TIME_MS, clock as u64, 0, 0) }
 }
+
+/// # Safety
+/// All mapped bytes reached by the request, including nested buffers,
+/// must permit the corresponding reads or exclusive writes for the call.
+/// Unmapped addresses may be used to probe kernel EFAULT handling.
+pub unsafe fn ioctl_raw(fd: i32, request: u32, arg: u64) -> Result<(), Errno> {
+    unsafe { call(syscall::SYS_IOCTL, fd as u64, request as u64, arg) }.map(|_| ())
+}
+
+pub fn fb_info(fd: i32) -> Result<types::FbInfo, Errno> {
+    let mut info = core::mem::MaybeUninit::uninit();
+    // SAFETY: successful GETINFO initializes all four integer fields.
+    unsafe {
+        ioctl_raw(fd, types::IOCTL_FB_GETINFO, info.as_mut_ptr() as u64)?;
+        Ok(info.assume_init())
+    }
+}
+
+pub fn fb_acquire(fd: i32) -> Result<(), Errno> {
+    // SAFETY: ACQUIRE takes no pointers.
+    unsafe { ioctl_raw(fd, types::IOCTL_FB_ACQUIRE, 0) }
+}
+
+/// Submit a strided pixel slice. The first pixel lands at (x,y).
+pub fn fb_present(
+    fd: i32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: &[u32],
+) -> Result<(), Errno> {
+    if width == 0
+        || height == 0
+        || stride < width
+        || u64::from(height - 1) * u64::from(stride) + u64::from(width) > pixels.len() as u64
+    {
+        return Err(errno::EINVAL);
+    }
+    let rect = types::FbPresent {
+        pixels: pixels.as_ptr() as u64,
+        x,
+        y,
+        width,
+        height,
+        stride,
+        reserved: 0,
+    };
+    // SAFETY: the checked slice and record live through this synchronous call.
+    unsafe {
+        ioctl_raw(
+            fd,
+            types::IOCTL_FB_PRESENT,
+            core::ptr::from_ref(&rect) as u64,
+        )
+    }
+}

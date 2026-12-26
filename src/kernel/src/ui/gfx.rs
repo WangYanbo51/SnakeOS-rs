@@ -362,6 +362,21 @@ impl Gfx {
         }
     }
 
+    /// Stage a bounded row fragment from a checked user rectangle.
+    pub(crate) fn stage_rgb(&mut self, x: usize, y: usize, pixels: &[[u8; 4]]) {
+        assert!(y < self.height && x <= self.width && pixels.len() <= self.width - x);
+        let mut native = [0; 256];
+        for (i, chunk) in pixels.chunks(native.len()).enumerate() {
+            for (out, bytes) in native.iter_mut().zip(chunk) {
+                *out = self.native(u32::from_le_bytes(*bytes));
+            }
+            self.write_pixels(
+                y * self.width + x + i * native.len(),
+                &native[..chunk.len()],
+            );
+        }
+    }
+
     /// Scroll the back buffer up by `pixel_rows` scanlines and fill the newly
     /// exposed rows at the bottom with `rgb` (used by the text console).
     pub fn scroll_up(&mut self, pixel_rows: usize, rgb: u32) {
@@ -397,10 +412,16 @@ impl Gfx {
     pub fn present_rows(&self, y0: usize, y1: usize) {
         let y0 = y0.min(self.height);
         let y1 = y1.min(self.height);
-        for row in y0..y1 {
+        self.present_rect(0, y0, self.width, y1.saturating_sub(y0));
+    }
+
+    pub(crate) fn present_rect(&self, x: usize, y: usize, width: usize, height: usize) {
+        assert!(x <= self.width && width <= self.width - x);
+        assert!(y <= self.height && height <= self.height - y);
+        for row in y..y + height {
             let row_start = row * self.width;
-            let row_end = row_start + self.width;
-            let mut pos = row_start;
+            let row_end = row_start + x + width;
+            let mut pos = row_start + x;
             while pos < row_end {
                 let si = self.segment_of(pos);
                 let seg = self.segments[si];

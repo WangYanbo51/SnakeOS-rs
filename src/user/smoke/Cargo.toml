@@ -37,4 +37,5 @@ name = "rust-stress"
 path = "src/stress.rs"
 
 [dependencies]
+snake-user-libgfx = { path = "../libgfx" }
 snake-user-libc = { path = "../libc" }
