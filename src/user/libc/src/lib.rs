@@ -286,3 +286,76 @@ macro_rules! placeholder {
         }
     };
 }
+
+pub fn stat(path: &[u8]) -> Result<types::Stat, Errno> {
+    let mut value = core::mem::MaybeUninit::uninit();
+    let out = value.as_mut_ptr() as u64;
+    // SAFETY: all buffers live until return. Success initializes the entire record.
+    unsafe {
+        call(
+            syscall::SYS_STAT,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out,
+        )?;
+        Ok(value.assume_init())
+    }
+}
+
+pub fn fstat(fd: i32) -> Result<types::Stat, Errno> {
+    let mut value = core::mem::MaybeUninit::uninit();
+    let out = value.as_mut_ptr() as u64;
+    // SAFETY: all buffers live until return. Success initializes the entire record.
+    unsafe {
+        call(syscall::SYS_FSTAT, fd as u64, out, 0)?;
+        Ok(value.assume_init())
+    }
+}
+
+pub fn pipe(flags: u32) -> Result<types::PipeFds, Errno> {
+    let mut value = core::mem::MaybeUninit::uninit();
+    let out = value.as_mut_ptr() as u64;
+    // SAFETY: all buffers live until return. Success initializes the entire record.
+    unsafe {
+        call(syscall::SYS_PIPE, out, flags as u64, 0)?;
+        Ok(value.assume_init())
+    }
+}
+
+pub fn tty_size(fd: i32) -> Result<types::TtySize, Errno> {
+    let mut value = core::mem::MaybeUninit::uninit();
+    let out = value.as_mut_ptr() as u64;
+    // SAFETY: all buffers live until return. Success initializes the entire record.
+    unsafe {
+        call(
+            syscall::SYS_IOCTL,
+            fd as u64,
+            types::IOCTL_TTY_GETSIZE as u64,
+            out,
+        )?;
+        Ok(value.assume_init())
+    }
+}
+
+pub fn poll(fds: &mut [types::PollFd], timeout_ms: i64) -> Result<usize, Errno> {
+    // SAFETY: the array remains exclusively borrowed during the call.
+    unsafe {
+        call(
+            syscall::SYS_POLL,
+            fds.as_mut_ptr() as u64,
+            fds.len() as u64,
+            timeout_ms as u64,
+        )
+    }
+    .map(|n| n as usize)
+}
+
+pub fn fsync(fd: i32) -> Result<(), Errno> {
+    // SAFETY: scalar argument.
+    unsafe { call(syscall::SYS_FSYNC, fd as u64, 0, 0) }.map(|_| ())
+}
+
+pub fn time_ms(clock: u32) -> Result<u64, Errno> {
+    // SAFETY: scalar argument.
+    unsafe { call(syscall::SYS_TIME_MS, clock as u64, 0, 0) }
+}

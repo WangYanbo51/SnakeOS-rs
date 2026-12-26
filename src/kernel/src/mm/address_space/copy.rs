@@ -84,10 +84,14 @@ impl AddressSpace {
     /// Fixed records must never be partially written. Under exclusive
     /// ownership the second pass cannot fault or allocate after preflight.
     pub fn write_record(&mut self, addr: u64, src: &[u8]) -> Result<(), Errno> {
-        if self.walk_buffer(addr, src.len(), Access::Write, |_, _, _| {})? != src.len() {
+        self.check_output(addr, src.len())?;
+        if self.copy_to_user(addr, src)? != src.len() {
             return Err(EFAULT);
         }
-        if self.copy_to_user(addr, src)? != src.len() {
+        Ok(())
+    }
+    pub(crate) fn check_output(&mut self, addr: u64, len: usize) -> Result<(), Errno> {
+        if self.walk_buffer(addr, len, Access::Write, |_, _, _| {})? != len {
             return Err(EFAULT);
         }
         Ok(())

@@ -345,6 +345,16 @@ pub(crate) fn open_user(path: &str, flags: OpenFlags) -> Result<FileHandle> {
     })
 }
 
+pub(crate) fn sync_file(handle: FileHandle) -> Result<()> {
+    #[cfg(feature = "disk-write")]
+    return with_mounted(|m| m.table.flush(handle.mount));
+    #[cfg(not(feature = "disk-write"))]
+    {
+        let _ = handle;
+        Ok(())
+    }
+}
+
 pub(crate) fn size(handle: FileHandle) -> Result<u64> {
     with_mounted(|m| m.table.size(handle))
 }

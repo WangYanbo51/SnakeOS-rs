@@ -15,11 +15,8 @@ use snake_user_abi::{
         ENOTDIR, EROFS,
     },
     layout::MAX_PATH,
-    syscall::{
-        SYS_BRK, SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETPID,
-        SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_SLEEP_MS,
-        SYS_UNLINK, SYS_WAIT, SYS_WRITE, SYS_YIELD,
-    },
+    syscall::*,
+    types::*,
     Errno,
 };
 
@@ -80,7 +77,7 @@ fn with_path(
     space: &mut AddressSpace,
     addr: u64,
     len: u64,
-    action: impl FnOnce(&str) -> Result<i64, Errno>,
+    action: impl FnOnce(&str, &mut AddressSpace) -> Outcome,
 ) -> Outcome {
     if len > MAX_PATH as u64 {
         return Outcome::Return(Err(ENAMETOOLONG));
@@ -96,13 +93,15 @@ fn with_path(
     let Ok(path) = core::str::from_utf8(path) else {
         return Outcome::Return(Err(EINVAL));
     };
-    Outcome::Return(action(path))
+    action(path, space)
 }
 
 pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
     assert!(crate::task::sync::blocking_allowed());
     let f = &image.context.frame;
     let space = &mut image.space;
+    #[cfg(feature = "selftest")]
+    super::fixtures::record(f.rax);
     match f.rax {
         SYS_KILL => Outcome::Return(process::kill(f.rdi as i64)),
         SYS_SLEEP_MS => Outcome::Return(process::sleep_ms(pid, f.rdi as i64)),
@@ -131,17 +130,48 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Ok(None) => Outcome::Killed,
             Err(e) => user_copy(Err(e)),
         },
-        SYS_OPEN => with_path(space, f.rdi, f.rsi, |path| {
-            files.open(path, f.rdx as u32).map(i64::from)
+        SYS_OPEN => with_path(space, f.rdi, f.rsi, |path, _| {
+            Outcome::Return(files.open(path, f.rdx as u32).map(i64::from))
         }),
-        SYS_MKDIR | SYS_UNLINK => with_path(space, f.rdi, f.rsi, |path| {
+        SYS_MKDIR | SYS_UNLINK => with_path(space, f.rdi, f.rsi, |path, _| {
             use crate::fs::runtime;
             let op = if f.rax == SYS_MKDIR {
                 runtime::user_mkdir
             } else {
                 runtime::user_unlink
             };
-            op(path).map(|_| 0).map_err(|e| fs_errno(e.kind()))
+            Outcome::Return(op(path).map(|_| 0).map_err(|e| fs_errno(e.kind())))
+        }),
+        SYS_PIPE => io(files.pipe(f.rsi as u32, space, f.rdi)),
+        SYS_POLL => poll(pid, files, space, f.rdi, f.rsi, f.rdx as i64),
+        SYS_FSYNC => Outcome::Return(files.sync(f.rdi as i32)),
+        SYS_TIME_MS => Outcome::Return(match f.rdi as u32 {
+            CLOCK_MONOTONIC => Ok((crate::task::time::uptime_us() / 1000) as i64),
+            CLOCK_REALTIME => crate::task::time::unix_seconds()
+                .map(|t| t * 1000)
+                .ok_or(ENOSYS),
+            _ => Err(EINVAL),
+        }),
+        SYS_IOCTL => match files.tty(f.rdi as i32, f.rsi as u32) {
+            Err(e) => Outcome::Return(Err(e)),
+            Ok(bytes) => user_copy(space.write_record(f.rdx, &bytes).map(|_| 0)),
+        },
+        SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
+        SYS_STAT => with_path(space, f.rdi, f.rsi, |path, space| {
+            use crate::fs::{runtime, vfs::FileKind};
+            let info = runtime::stat(path)
+                .map(|s| {
+                    (
+                        s.size,
+                        match s.kind {
+                            FileKind::Directory => FT_DIR,
+                            FileKind::Device(_) => FT_CHARDEV,
+                            FileKind::File => FT_FILE,
+                        },
+                    )
+                })
+                .map_err(|e| fs_errno(e.kind()));
+            stat(space, f.rdx, info)
         }),
         SYS_CLOSE => Outcome::Return(files.close(f.rdi as i32)),
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
@@ -149,11 +179,84 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
         SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
-        SYS_WRITE => io(files.write(f.rdi as i32, space, f.rsi, f.rdx)),
+        SYS_WRITE => io(files.write(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {
             #[cfg(feature = "selftest")]
             super::fixtures::unknown();
             Outcome::Return(Err(ENOSYS))
+        }
+    }
+}
+
+fn stat(space: &mut AddressSpace, out: u64, info: Result<(u64, u32), Errno>) -> Outcome {
+    let (size, kind) = match info {
+        Ok(v) => v,
+        Err(e) => return Outcome::Return(Err(e)),
+    };
+    let mode = match kind {
+        FT_FILE => MODE_FILE,
+        FT_DIR => MODE_DIR,
+        FT_CHARDEV => MODE_CHARDEV,
+        FT_PIPE => MODE_PIPE,
+        _ => 0,
+    };
+    // VFS currently exposes no modification time. ABI v1 uses zero for unknown.
+    let mut bytes = [0; 24];
+    bytes[..8].copy_from_slice(&size.to_le_bytes());
+    bytes[16..20].copy_from_slice(&kind.to_le_bytes());
+    bytes[20..].copy_from_slice(&mode.to_le_bytes());
+    user_copy(space.write_record(out, &bytes).map(|_| 0))
+}
+
+fn poll(
+    pid: i64,
+    files: &FdTable,
+    space: &mut AddressSpace,
+    addr: u64,
+    n: u64,
+    timeout: i64,
+) -> Outcome {
+    use crate::task::time;
+    use snake_user_abi::layout::MAX_FDS;
+    if n > MAX_FDS as u64 || timeout < -1 || (n == 0 && timeout < 0) {
+        return Outcome::Return(Err(EINVAL));
+    }
+    let mut bytes = [0; MAX_FDS * 8];
+    let bytes = &mut bytes[..n as usize * 8];
+    if n != 0 {
+        if let Err(outcome) = read_user(space, addr, bytes) {
+            return outcome;
+        }
+        if let Err(e) = space.check_output(addr, bytes.len()) {
+            return user_copy(Err(e));
+        }
+    }
+    let entries = bytes.as_chunks_mut::<8>().0;
+    let start = time::uptime_us() / 1000;
+    loop {
+        let mut count = 0;
+        for entry in &mut *entries {
+            let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
+            let events = u16::from_le_bytes([entry[4], entry[5]]);
+            let ready = files.ready(fd, events);
+            entry[6..].copy_from_slice(&ready.to_le_bytes());
+            count += i64::from(ready != 0);
+        }
+        let remaining = (timeout as u64).saturating_sub(time::uptime_us() / 1000 - start);
+        if count != 0 || remaining == 0 {
+            for (i, entry) in entries.iter().enumerate() {
+                if let Err(e) = space.write_record(addr + 8 * i as u64 + 6, &entry[6..]) {
+                    return user_copy(Err(e));
+                }
+            }
+            return Outcome::Return(Ok(count));
+        }
+        if process::killed(pid) {
+            return Outcome::Killed;
+        }
+        let delay = if n == 0 { remaining.min(600_000) } else { 1 };
+        if let Err(e) = process::sleep_ms(pid, delay as i64) {
+            return Outcome::Return(Err(e));
         }
     }
 }

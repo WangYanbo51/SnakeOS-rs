@@ -17,7 +17,7 @@
 //!   For example, `ioctl.arg` is a pointer, while `fcntl.arg` is a `U32`.
 //! - user copies check VMA permissions, resolve demand-zero and COW, then
 //!   check effective user access. See the short transfer rules in syscalls.md.
-//! - every defined syscall is [`Stability::Testing`] in stage 7
+//! - ABI v1 calls used by libc are [`Stability::Stable`]
 //!   (`docs/abi/README.md` gives the promotion rules).
 
 /// Number of arguments the calling convention carries in registers.
@@ -91,33 +91,33 @@ macro_rules! define_syscalls {
 
 // Numbers are explicit so reordering a line cannot renumber the ABI.
 define_syscalls! {
-    1 => SYS_YIELD, "yield", Testing, ();
-    2 => SYS_EXIT, "exit", Testing, (code: U8);
-    3 => SYS_GETPID, "getpid", Testing, ();
-    4 => SYS_SLEEP_MS, "sleep_ms", Testing, (ms: I64);
-    5 => SYS_WRITE, "write", Testing, (fd: I32, buf: Ptr, len: U64);
-    6 => SYS_READ, "read", Testing, (fd: I32, buf: Ptr, len: U64);
-    7 => SYS_OPEN, "open", Testing, (path: Ptr, path_len: U64, flags: U32);
-    8 => SYS_CLOSE, "close", Testing, (fd: I32);
-    9 => SYS_STAT, "stat", Testing, (path: Ptr, path_len: U64, stat: Ptr);
-    10 => SYS_BRK, "brk", Testing, (addr: Ptr);
-    11 => SYS_MMAP, "mmap", Testing, (addr: Ptr, len: U64, prot: U32, flags: U32);
-    12 => SYS_MUNMAP, "munmap", Testing, (addr: Ptr, len: U64);
-    13 => SYS_FORK, "fork", Testing, ();
-    14 => SYS_EXEC, "exec", Testing, (path: Ptr, path_len: U64, argv: Ptr, argc: U64);
-    15 => SYS_WAIT, "wait", Testing, (pid: I64, status: Ptr);
-    16 => SYS_KILL, "kill", Testing, (pid: I64);
-    17 => SYS_PIPE, "pipe", Testing, (fds: Ptr, flags: U32);
-    18 => SYS_IOCTL, "ioctl", Testing, (fd: I32, request: U32, arg: Ptr);
-    19 => SYS_TIME_MS, "time_ms", Testing, (clock_id: U32);
-    20 => SYS_DUP2, "dup2", Testing, (oldfd: I32, newfd: I32);
-    21 => SYS_LSEEK, "lseek", Testing, (fd: I32, offset: I64, whence: U32);
-    22 => SYS_FSYNC, "fsync", Testing, (fd: I32);
-    23 => SYS_UNLINK, "unlink", Testing, (path: Ptr, path_len: U64);
-    24 => SYS_MKDIR, "mkdir", Testing, (path: Ptr, path_len: U64);
-    25 => SYS_FSTAT, "fstat", Testing, (fd: I32, stat: Ptr);
-    26 => SYS_POLL, "poll", Testing, (fds: Ptr, nfds: U64, timeout_ms: I64);
-    27 => SYS_FCNTL, "fcntl", Testing, (fd: I32, cmd: U32, arg: U32);
+    1 => SYS_YIELD, "yield", Stable, ();
+    2 => SYS_EXIT, "exit", Stable, (code: U8);
+    3 => SYS_GETPID, "getpid", Stable, ();
+    4 => SYS_SLEEP_MS, "sleep_ms", Stable, (ms: I64);
+    5 => SYS_WRITE, "write", Stable, (fd: I32, buf: Ptr, len: U64);
+    6 => SYS_READ, "read", Stable, (fd: I32, buf: Ptr, len: U64);
+    7 => SYS_OPEN, "open", Stable, (path: Ptr, path_len: U64, flags: U32);
+    8 => SYS_CLOSE, "close", Stable, (fd: I32);
+    9 => SYS_STAT, "stat", Stable, (path: Ptr, path_len: U64, stat: Ptr);
+    10 => SYS_BRK, "brk", Stable, (addr: Ptr);
+    11 => SYS_MMAP, "mmap", Stable, (addr: Ptr, len: U64, prot: U32, flags: U32);
+    12 => SYS_MUNMAP, "munmap", Stable, (addr: Ptr, len: U64);
+    13 => SYS_FORK, "fork", Stable, ();
+    14 => SYS_EXEC, "exec", Stable, (path: Ptr, path_len: U64, argv: Ptr, argc: U64);
+    15 => SYS_WAIT, "wait", Stable, (pid: I64, status: Ptr);
+    16 => SYS_KILL, "kill", Stable, (pid: I64);
+    17 => SYS_PIPE, "pipe", Stable, (fds: Ptr, flags: U32);
+    18 => SYS_IOCTL, "ioctl", Stable, (fd: I32, request: U32, arg: Ptr);
+    19 => SYS_TIME_MS, "time_ms", Stable, (clock_id: U32);
+    20 => SYS_DUP2, "dup2", Stable, (oldfd: I32, newfd: I32);
+    21 => SYS_LSEEK, "lseek", Stable, (fd: I32, offset: I64, whence: U32);
+    22 => SYS_FSYNC, "fsync", Stable, (fd: I32);
+    23 => SYS_UNLINK, "unlink", Stable, (path: Ptr, path_len: U64);
+    24 => SYS_MKDIR, "mkdir", Stable, (path: Ptr, path_len: U64);
+    25 => SYS_FSTAT, "fstat", Stable, (fd: I32, stat: Ptr);
+    26 => SYS_POLL, "poll", Stable, (fds: Ptr, nfds: U64, timeout_ms: I64);
+    27 => SYS_FCNTL, "fcntl", Stable, (fd: I32, cmd: U32, arg: U32);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -245,13 +245,13 @@ mod tests {
         assert_eq!(Stability::Deprecated.name(), "deprecated");
     }
 
-    /// Stage 7 policy: every defined syscall is `Testing`, undefined numbers
+    /// ABI v1 calls are stable. Undefined numbers
     /// have no stability. Promoting a syscall must update `docs/abi/` in the
     /// same change (guarded by `scripts/check_abi_docs.py`).
     #[test]
     fn every_defined_syscall_has_a_stability() {
-        for nr in 1..=SYSCALL_MAX {
-            assert_eq!(syscall_stability(nr), Some(Stability::Testing));
+        for nr in 1..=SYS_FCNTL {
+            assert_eq!(syscall_stability(nr), Some(Stability::Stable));
         }
         assert_eq!(syscall_stability(0), None);
         assert_eq!(syscall_stability(SYSCALL_MAX + 1), None);

@@ -62,6 +62,17 @@ pub(super) fn sample_wait() {
     }
 }
 
+static CALLS: AtomicU64 = AtomicU64::new(0);
+pub(super) fn record(nr: u64) {
+    if (1..=snake_user_abi::syscall::SYSCALL_MAX).contains(&nr) {
+        CALLS.fetch_or(1 << (nr - 1), SeqCst);
+    }
+}
+
+pub(super) fn take_coverage() -> u32 {
+    CALLS.swap(0, SeqCst).count_ones()
+}
+
 pub(super) fn unknown() {
     UNKNOWN.fetch_add(1, SeqCst);
 }
@@ -111,7 +122,7 @@ snake_program_start:
     syscall
     cmp rax,{enosys}
     jne 3f
-    mov eax,{pending}
+    mov rax,{wide}
     syscall
     cmp rax,{enosys}
     jne 3f
@@ -143,7 +154,7 @@ snake_program_end:
     .section .text
 "#,
 length=const MESSAGE.len(),
-pending=const snake_user_abi::syscall::SYS_POLL,
+wide=const (1u64<<32)|SYS_GETPID,
 getpid=const SYS_GETPID,write=const SYS_WRITE,exit=const SYS_EXIT,
 yield_nr=const SYS_YIELD,unknown=const snake_user_abi::syscall::SYSCALL_MAX+1,enosys=const neg(ENOSYS));
 

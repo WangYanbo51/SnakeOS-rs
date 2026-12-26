@@ -132,6 +132,28 @@ impl Streams {
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams::new());
 
+fn pump(streams: &mut Streams, poll: fn()) {
+    poll();
+    for _ in 0..64 {
+        let Some(ev) = input::pop() else { break };
+        streams.feed(ev);
+    }
+}
+
+pub(super) fn ready(device: Device, events: u16, poll: fn()) -> u16 {
+    if device == Device::Null {
+        return events & (POLLIN | POLLOUT);
+    }
+    let mut streams = STREAMS.lock();
+    pump(&mut streams, poll);
+    let (count, output) = if device == Device::Input {
+        (streams.events.count, 0)
+    } else {
+        (streams.console.count, POLLOUT)
+    };
+    events & (output | if count != 0 { POLLIN } else { 0 })
+}
+
 pub(super) fn read(
     pid: i64,
     device: Device,
@@ -152,12 +174,7 @@ pub(super) fn read(
     loop {
         let done = {
             let mut streams = STREAMS.lock();
-            poll();
-            // Bound the work per read even if interrupts keep refilling the ring.
-            for _ in 0..64 {
-                let Some(ev) = input::pop() else { break };
-                streams.feed(ev);
-            }
+            pump(&mut streams, poll);
             if device == Device::Input {
                 streams.events.deliver(space, addr, limit)?
             } else {

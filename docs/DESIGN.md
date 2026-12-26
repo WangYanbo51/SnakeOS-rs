@@ -187,7 +187,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
 - `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。
 - 用户态写权限按规范化后的挂载点判断。FAT32 只读，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
-- **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。
+- **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。 管道容量 4096 字节，按打开文件描述跟踪两端。等待时释放队列锁，每个 tick 复查就绪状态。
 
 ## 6. 契约状态汇总
 
@@ -237,13 +237,13 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。`user.fork` 覆盖 COW 写回 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity`、`user.devices`、`DISK.ELF` 与 `TTY.ELF` | 部分强制 |
 | C-SYS-1.5 | 内存调用与写时复制 | `vma` 宿主测试、`vmem.cow`、`user.fork`、`proc.fork_rollback` | 已强制 |
-| C-SYS-1.6 | 文件、设备与时间调用语义 | `seek_position` 宿主测试 + 阶段 9 devfs/ramfs/VFS selftest 与链路 + `docs/abi/` 守卫 | 未强制 |
+| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=27` 与 ABI 守卫 | 部分强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | `DISK.ELF`、`tty-usb`、`tty-ps2` | 已强制 |
 | C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.devices`、`DISK.ELF` 和 `TTY.ELF` 验证文件偏移、设备读写与回收 | 部分强制 |
 | C-IO-1.3 | ramfs 与只读策略 | `fs.ramfs`、`DISK.ELF` 验证无盘挂载、配额、延迟释放和 FAT32 写保护 | 已强制 |
-| C-IPC-1 | 管道语义 | 阶段 9.9 pipe/shell 链路 + selftest + `docs/abi/` 守卫 + `sh.*` 报告键 | 未强制 |
+| C-IPC-1 | 管道语义 | `DISK.ELF` 验证端点及就绪竞争，`shell` 链路验证管道、前台终止和 `proc.disk_reaped` | 部分强制 |
 
 ## 7. 范围与限制
 

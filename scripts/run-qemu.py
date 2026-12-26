@@ -240,6 +240,33 @@ def check_tty_erase(mon):
     print("[run] TTY: Backspace and Ctrl+H restored the original pixels")
 
 
+def check_shell(mon, serial_log):
+    def expect(message, count=1):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with open(serial_log, "rb") as source:
+                if source.read().count(b"[user] " + message) >= count:
+                    return
+            time.sleep(0.05)
+        sys.exit(f"[run] FAILED: shell did not print {message!r}")
+
+    def enter(line):
+        keys = {"|": "shift-backslash", " ": "spc", "\n": "ret"}
+        for char in line + "\n":
+            mon.cmd(f"sendkey {keys.get(char, char)}")
+
+    enter("myapp|cat")
+    expect(b"Hello, from my app!")
+    expect(b"sh> ", 2)
+    enter("sleep 30000")
+    expect(b"sleeping")
+    mon.cmd("sendkey ctrl-c")
+    expect(b"interrupted")
+    expect(b"sh> ", 3)
+    enter("exit")
+    expect(b"shell exit")
+
+
 def main():
     global RUN_DIR
     ap = argparse.ArgumentParser()
@@ -268,6 +295,7 @@ def main():
              "on AHCI ide.0 (write-to-hard-disk path, 512-byte sectors)",
     )
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
+    ap.add_argument("--shell-test", action="store_true", help="exercise SH.ELF via the QEMU keyboard")
     ap.add_argument("--tty-test", action="store_true", help="check erasure and key translation at the TTY.ELF prompt")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
@@ -381,6 +409,8 @@ def main():
         return
     RUN_DIR = os.path.abspath(args.run_dir) if args.run_dir else BUILD
     os.makedirs(RUN_DIR, exist_ok=True)
+    if args.shell_test and (not args.user_elf or args.as_init or args.tty_test):
+        ap.error("--shell-test requires --user-elf without --as-init or --tty-test")
     if args.tty_test and (not args.user_elf or args.as_init):
         ap.error("--tty-test requires --user-elf without --as-init")
     if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
@@ -395,7 +425,15 @@ def main():
             if len(program) > mkuser.MAX_USER_IMAGE:
                 raise ValueError("user ELF exceeds the boot fixture file limit")
             mkuser.validate_user_elf(program, args.user_elf)
-            # Only the project's DISK fixture needs a second executable.
+            shell = os.path.join(ROOT, "build", "user", "SH.ELF")
+            app = None
+            if os.path.isfile(shell) and os.path.samefile(args.user_elf, shell):
+                path = os.path.join(os.path.dirname(shell), "MYAPP.ELF")
+                with open(path, "rb") as source:
+                    app = source.read(mkuser.MAX_USER_IMAGE + 1)
+                mkuser.validate_user_elf(app, path)
+            elif args.shell_test:
+                ap.error("--shell-test requires build/user/SH.ELF")
             fixture = os.path.join(ROOT, "build", "user", "DISK.ELF")
             exec_target = None
             if not args.as_init and os.path.isfile(fixture) and os.path.samefile(args.user_elf, fixture):
@@ -407,7 +445,7 @@ def main():
             program_dir = tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="elf-")
             disk = os.path.join(program_dir.name, "program.img")
             mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program, init=args.as_init,
-                                       exec_target=exec_target)
+                                       exec_target=exec_target, app=app)
         except (OSError, ValueError) as error:
             ap.error(str(error))
         if args.sata_disk:
@@ -596,6 +634,8 @@ def main():
     expected_source = "BIOS" if args.bios else "UEFI"
     timeout = args.timeout if args.timeout > 0 else (120.0 if args.action else 300.0)
     stall_timeout = args.stall_timeout
+    if args.interactive and args.user_elf and not args.timeout:
+        timeout, stall_timeout = float("inf"), 0
     if args.action or args.as_init:
         # ACPI shutdown/reset test: the kernel powers off or resets right after
         # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
@@ -662,6 +702,9 @@ def main():
                     last_progress = now
                 data = open(serial_log, "rb").read().decode("utf-8", "replace")
                 rep, _, _ = parse_reports(data)
+                if args.shell_test and mon is None and "[user] sh> " in data:
+                    mon = Monitor(args.monitor_port)
+                    check_shell(mon, serial_log)
                 if args.tty_test and mon is None and "[user] Type a line, then press Enter:" in data:
                     mon = Monitor(args.monitor_port)
                     check_tty_erase(mon)

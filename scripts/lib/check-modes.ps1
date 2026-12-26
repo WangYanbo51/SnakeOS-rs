@@ -230,6 +230,14 @@ function Get-CheckModes {
             $tty.RunArgs += @("--usb-kbd", "--usb-mouse", "--no-ps2")
         }
         $tty.RunArgs += @("--tty-test", "--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\TTY.ELF"))
+        if ($mode.Nvme) {
+            $shell = $mode.Clone()
+            $shell.Shell = $true
+            $shell.Name = "shell"
+            $shell.Label = "UEFI shell, external pipeline and foreground kill"
+            $shell.RunArgs += @("--shell-test", "--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\SH.ELF"))
+            $modes += $shell
+        }
         $mode.RunArgs += @("--user-elf", $program)
         $modes += @($mode, $stress, $tty)
     }

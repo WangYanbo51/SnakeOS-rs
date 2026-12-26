@@ -41,11 +41,11 @@ param(
 #     the pure logic crate (path normalization, FAT 8.3 names, HID report map,
 #     MBR/GPT parsing, ISO-9660 records, ELF64 validation) and the frozen ABI
 #     values (errno, syscall numbers, flags, struct layout, status encoding).
-#   - clippy over kernel/demo/logic/user-abi/bios/bios-mbr (x86_64-unknown-none)
+#   - clippy over kernel/demo/logic/user-abi/bios/bios-mbr/user (x86_64-unknown-none)
 #     and `rustfmt --check` over kernel + user-abi + logic + boot-abi + demo +
 #     loader + bios + src/user; see `scripts/lib/check-lint.ps1`.
-#   - `tools/mkuser.py --build`: compiles the src/user skeleton crates
-#     (libc/init/sh/snake) for x86_64-unknown-none and stages /BIN/*.ELF in
+#   - `tools/mkuser.py --build`: compiles the src/user crates
+#     (libc/init/sh/snake/smoke) for x86_64-unknown-none and stages /BIN/*.ELF in
 #     build/user (stage 7.0; the FAT32 data-disk fixture uses the placeholder
 #     HELLO.ELF from the same tool). Every built image is validated against
 #     the C-USER-1 window (ELF64 ET_EXEC, non-W+X PT_LOADs) before staging.
@@ -82,8 +82,9 @@ param(
 #  15. elf-nvme / elf-sata : external Rust ELF from disposable FAT32 disks
 #  16. stress-nvme / stress-sata : Ring 3 lifecycle and resource recovery
 #  17. tty-usb / tty-ps2 : interactive Ring 3 console and input events
-#  18. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
-#  19. user-init : FAT32 PID 1 exits and powers off without entering the demo
+#  18. shell : FAT32 program, pipeline and Ctrl+C
+#  19. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  20. user-init : FAT32 PID 1 exits and powers off without entering the demo
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint
@@ -239,7 +240,7 @@ try {
     }
 
     if (-not $SkipBuild) {
-        Write-Host "[baseline] building user programs (src/user skeleton, x86_64-unknown-none)..."
+        Write-Host "[baseline] building user programs (src/user, x86_64-unknown-none)..."
         $userScript = Join-Path $root "tools\mkuser.py"
         $u = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "build-user.log") -Arguments @($userScript, "--build")
         if ($u.ExitCode -ne 0) {

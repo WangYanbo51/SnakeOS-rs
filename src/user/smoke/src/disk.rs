@@ -14,6 +14,7 @@ use snake_user_libc::{
 snake_user_libc::entry!(main);
 
 mod exec_stack;
+mod io;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 static BSS: AtomicU64 = AtomicU64::new(0);
 static DATA: AtomicU64 = AtomicU64::new(1234);
@@ -234,6 +235,7 @@ fn initial_stage() -> ! {
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     say(1, b"exec errors preserved\n");
 
+    io::check();
     check_devices();
     check_tmp();
     check_file();

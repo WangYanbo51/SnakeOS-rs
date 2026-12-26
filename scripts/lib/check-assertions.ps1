@@ -26,7 +26,10 @@ function Add-ModeChecks {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
         Add-Check $checks "disk process resources restored" ((Rep $Rep "proc.disk_reaped") -eq "ok")
-        if ($Mode.Tty) {
+        if ($Mode.Shell) {
+            Add-Check $checks "shell: external pipeline" ($Text.Contains("[user] Hello, from my app!") -and (Rep $Rep "user.exec") -eq "ok")
+            Add-Check $checks "shell: Ctrl+C and exit" ($Text.Contains("[user] interrupted") -and $Text.Contains("[user] shell exit"))
+        } elseif ($Mode.Tty) {
             Add-Check $checks "devfs: translated keys echoed by stdin" ($Text -cmatch '\[user\] A[\r\n]+\[user\] b[\r\n]+')
             $source = if ($Mode.NoPs2) { "USB" } else { "PS/2" }
             Add-Check $checks "devfs: raw key source" ($Text.Contains("[user] Enter from $source"))
@@ -43,6 +46,8 @@ function Add-ModeChecks {
                 ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
+            Add-Check $checks "ABI: all 27 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "27")
+            Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
             Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))
             Add-Check $checks "ramfs: limits, unlink and descriptor lifetime" ($Text.Contains("[user] ramfs quotas and unlink ok"))

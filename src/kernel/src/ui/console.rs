@@ -515,3 +515,8 @@ pub fn run_boot_screen_until_enter() {
         crate::task::thread::sleep_ms(10);
     }
 }
+
+pub(crate) fn geometry() -> (u16, u16) {
+    let c = CONSOLE.lock();
+    (c.rows as u16, c.cols as u16)
+}

@@ -6,6 +6,7 @@ mod exec;
 mod fd;
 #[cfg(feature = "selftest")]
 mod fixtures;
+mod pipe;
 #[cfg(feature = "selftest")]
 pub(crate) use fixtures::selftest;
 
@@ -105,9 +106,13 @@ pub(crate) unsafe fn run_disk(
     init: bool,
     output: Output,
     poll: fn(),
+    geometry: (u16, u16),
 ) -> Result<i32> {
     #[cfg(feature = "selftest")]
-    let before = fixtures::resources();
+    let before = {
+        fixtures::take_coverage();
+        fixtures::resources()
+    };
     let image = Image::load(bytes, &[path.as_bytes()]).map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("disk ELF mapping")
@@ -119,6 +124,7 @@ pub(crate) unsafe fn run_disk(
     let run = move |pid, image| {
         let mut files = fd::FdTable::standard(output);
         files.poll = poll;
+        files.geometry = geometry;
         execute(pid, image, files, |_, image| {
             interrupts::irq_dispatch(&mut image.context.frame)
         })
@@ -140,6 +146,7 @@ pub(crate) unsafe fn run_disk(
         process::assert_idle();
         fd::assert_idle();
         assert_eq!(before, fixtures::resources());
+        crate::report!("syscall.disk_coverage", "{}", fixtures::take_coverage());
         crate::report!("proc.disk_reaped", "ok");
     }
     if init {

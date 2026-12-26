@@ -33,6 +33,7 @@ impl From<Errno> for IoError {
 #[derive(Clone, Copy)]
 enum Target {
     File(FileHandle),
+    Pipe(super::pipe::End),
     Device(Device),
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Bytes(&'static [u8]),
@@ -86,6 +87,9 @@ impl Drop for Descriptor {
             let target = file.target;
             *slot = None;
             drop(slot);
+            if let Target::Pipe(end) = target {
+                end.close();
+            }
             if let Target::File(handle) = target {
                 runtime::close_file(handle).expect("live VFS handle");
             }
@@ -96,6 +100,7 @@ impl Drop for Descriptor {
 #[derive(Clone)]
 pub(super) struct FdTable {
     output: Output,
+    pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
     slots: [Option<Descriptor>; MAX_FDS],
 }
@@ -105,6 +110,7 @@ impl FdTable {
         let mut table = Self {
             output,
             poll: || {},
+            geometry: (0, 0),
             slots: [const { None }; MAX_FDS],
         };
         for mode in [O_RDONLY, O_WRONLY, O_WRONLY] {
@@ -177,6 +183,79 @@ impl FdTable {
         })
     }
 
+    pub(super) fn pipe(
+        &mut self,
+        flags: u32,
+        space: &mut crate::mm::address_space::AddressSpace,
+        out: u64,
+    ) -> Result<i64, IoError> {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL.into());
+        }
+        if self.slots.iter().filter(|d| d.is_none()).count() < 2 {
+            return Err(EMFILE.into());
+        }
+        let [r, w] = super::pipe::create()?;
+        // The global description pool covers every slot of every process.
+        let a = self
+            .install(Target::Pipe(r), flags | O_RDONLY)
+            .expect("reserved reader");
+        let b = self
+            .install(Target::Pipe(w), flags | O_WRONLY)
+            .expect("reserved writer");
+        let mut pair = [0; 8];
+        pair[..4].copy_from_slice(&a.to_le_bytes());
+        pair[4..].copy_from_slice(&b.to_le_bytes());
+        if let Err(e) = space.write_record(out, &pair) {
+            self.close(a)?;
+            self.close(b)?;
+            return Err(IoError::UserCopy(e));
+        }
+        Ok(0)
+    }
+
+    fn target(&self, fd: i32) -> Result<Target, Errno> {
+        Ok(self.get(fd)?.file.state.lock().as_ref().unwrap().target)
+    }
+
+    pub(super) fn ready(&self, fd: i32, events: u16) -> u16 {
+        if fd < 0 {
+            return 0;
+        }
+        match self.target(fd) {
+            Err(_) => POLLNVAL,
+            Ok(Target::Pipe(end)) => end.ready(events),
+            Ok(Target::Device(d)) => super::devices::ready(d, events, self.poll),
+            Ok(_) => events & (POLLIN | POLLOUT),
+        }
+    }
+
+    pub(super) fn tty(&self, fd: i32, request: u32) -> Result<[u8; 4], Errno> {
+        if !matches!(self.target(fd)?, Target::Device(Device::Console))
+            || request != IOCTL_TTY_GETSIZE
+        {
+            return Err(snake_user_abi::errno::ENOTTY);
+        }
+        let (rows, cols) = self.geometry;
+        Ok((u32::from(rows) | (u32::from(cols) << 16)).to_le_bytes())
+    }
+
+    pub(super) fn sync(&self, fd: i32) -> Result<i64, Errno> {
+        if let Target::File(h) = self.target(fd)? {
+            runtime::sync_file(h).map_err(|e| fs_errno(e.kind()))?;
+        }
+        Ok(0)
+    }
+
+    pub(super) fn metadata(&self, fd: i32) -> Result<(u64, u32), Errno> {
+        Ok(match self.target(fd)? {
+            Target::Pipe(_) => (0, FT_PIPE),
+            Target::Device(_) => (0, FT_CHARDEV),
+            Target::Bytes(b) => (b.len() as u64, FT_FILE),
+            Target::File(h) => (runtime::size(h).map_err(|e| fs_errno(e.kind()))?, FT_FILE),
+        })
+    }
+
     fn get(&self, fd: i32) -> Result<&Descriptor, Errno> {
         self.slots
             .get(fd as usize)
@@ -234,7 +313,7 @@ impl FdTable {
             (file.target, file.offset)
         };
         let size = match target {
-            Target::Device(_) => return Err(ESPIPE),
+            Target::Pipe(_) | Target::Device(_) => return Err(ESPIPE),
             Target::Bytes(bytes) => bytes.len() as u64,
             Target::File(h) if whence == SEEK_END => {
                 runtime::size(h).map_err(|e| fs_errno(e.kind()))?
@@ -276,6 +355,10 @@ impl FdTable {
         addr.checked_add(len).ok_or(EFAULT)?;
         let mut buf = [0; 512];
         let bytes = match target {
+            Target::Pipe(end) => {
+                drop(io);
+                return end.transfer(pid, status & O_NONBLOCK != 0, space, addr, len as usize);
+            }
             Target::File(handle) => {
                 let limit = buf.len().min(len as usize);
                 let n = runtime::read_at(handle, offset, &mut buf[..limit])
@@ -309,6 +392,7 @@ impl FdTable {
 
     pub(super) fn write(
         &self,
+        pid: i64,
         fd: i32,
         space: &mut crate::mm::address_space::AddressSpace,
         addr: u64,
@@ -328,6 +412,10 @@ impl FdTable {
             return Ok(0);
         }
         addr.checked_add(len).ok_or(snake_user_abi::errno::EFAULT)?;
+        if let Target::Pipe(end) = target {
+            drop(_io);
+            return end.transfer(pid, status & O_NONBLOCK != 0, space, addr, len as usize);
+        }
         let mut buf = [0; 512];
         let limit = if matches!(target, Target::Device(Device::Console)) {
             128
@@ -357,7 +445,7 @@ impl FdTable {
                 Ok(n as i64)
             }
             Target::Device(Device::Null) => Ok(n as i64),
-            Target::Device(Device::Input) | Target::Bytes(_) => Err(EBADF.into()),
+            Target::Pipe(_) | Target::Device(Device::Input) | Target::Bytes(_) => Err(EBADF.into()),
         }
     }
 
@@ -423,5 +511,6 @@ pub(super) fn counts() -> (usize, usize) {
 
 #[cfg(feature = "selftest")]
 pub(super) fn assert_idle() {
+    super::pipe::assert_idle();
     assert_eq!(counts(), (0, 0));
 }

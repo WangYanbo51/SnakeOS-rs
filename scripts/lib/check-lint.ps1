@@ -35,7 +35,7 @@ function Invoke-Lint {
     # the same rustc version can wrap workspace crates directly.
     $clippy = Find-ToolchainTool -Root $Root -Name "clippy-driver.exe"
     if ($clippy) {
-        Write-Host "[baseline] clippy: kernel/demo/logic/user-abi/bios (selftest,disk-write; x86_64-unknown-none)"
+        Write-Host "[baseline] clippy: kernel/demo/logic/user-abi/bios/user (selftest,disk-write; x86_64-unknown-none)"
         # The pinned GNU toolchain has no clippy-driver, so clippy comes from
         # the MSVC toolchain; wrap it through scripts/lib/clippy-wrapper.cmd so
         # workspace build scripts (e.g. src/kernel/build.rs) still compile with
@@ -53,6 +53,12 @@ function Invoke-Lint {
                 "--target", "x86_64-unknown-none", "--release",
                 "--features", "snake-kernel/selftest,snake-kernel/disk-write"
             )
+            if ($r.ExitCode -eq 0 -and $r.Text -notmatch '(?m)^warning: ') {
+                $r = Invoke-Capture -Exe $Cargo -LogPath (Join-Path $Baseline "lint-clippy-user.log") -Arguments @(
+                    "check", "--manifest-path", "src/user/Cargo.toml", "--workspace", "--locked", "--offline",
+                    "--target", "x86_64-unknown-none", "--release"
+                )
+            }
         } finally {
             Remove-Item Env:RUSTC_WORKSPACE_WRAPPER -ErrorAction SilentlyContinue
             Remove-Item Env:SNAKE_CLIPPY_PY -ErrorAction SilentlyContinue
@@ -60,7 +66,7 @@ function Invoke-Lint {
             Remove-Item Env:SNAKE_CLIPPY_DRIVER -ErrorAction SilentlyContinue
         }
         if ($r.ExitCode -ne 0 -or $r.Text -match '(?m)^warning: ') {
-            Write-Host "[baseline] FAIL: clippy reported warnings/errors (see lint-clippy.log)"
+            Write-Host "[baseline] FAIL: clippy reported warnings/errors (see lint-clippy*.log)"
             ($r.Text -split "`n" | Select-Object -Last 25) | ForEach-Object { Write-Host ("  " + $_) }
             $ok = $false
         } else {

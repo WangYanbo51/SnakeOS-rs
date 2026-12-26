@@ -26,20 +26,22 @@
 python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/DISK.ELF
 .\scripts\run.ps1 -Gui -UserElf build/user/TTY.ELF
+.\scripts\run.ps1 -Gui -UserElf build/user/SH.ELF
 .\scripts\run.ps1 -UserElf build/user/STRESS.ELF
 .\scripts\run.ps1 -UserElf build/user/RUSTHEL.ELF
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
-- [DISK.ELF](src/user/smoke/src/disk.rs) 验证 `/tmp` 配额、删除后继续读写、FAT32 共享偏移和 `exec` 回滚。子进程执行 [EXEC.ELF](src/user/smoke/src/exec_child.rs) 继续读取文件头。脚本仅为 `build/user/DISK.ELF` 配套第二个程序 `/BIN/INIT.ELF`。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 27 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
 - [TTY.ELF](src/user/smoke/src/bin/tty.rs) 在 QEMU 窗口回显一行 ASCII 输入，按回车后显示键盘来源并退出。它从标准输入读取字符，用 `read_event` 从 `/dev/input` 读取原始事件。
+- [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道，重定向符两侧需留空格。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
 - [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready`。退出后内核回收剩余子进程并关机。尚未启动 Shell。
 
 磁盘启动时，`argv[0]` 是镜像内路径，子进程为 `/BIN/HELLO.ELF`，PID 1 为 `/BIN/INIT.ELF`。环境变量为空。
 
-仅运行可信的 SnakeOS 静态 ELF。普通启动不会执行磁盘文件。内核不再按五秒时限终止程序，QEMU 脚本仍有超时保护。复用已有内核可用 `python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console`。加 `--bios --sata-disk` 切换到 BIOS 和 SATA。
+仅运行可信的 SnakeOS 静态 ELF。普通启动不会执行磁盘文件。内核不再按五秒时限终止程序，交互式 ELF 默认可一直等待输入，指定 `-Timeout` 可限时。复用已有内核可用 `python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console`。加 `--bios --sata-disk` 切换到 BIOS 和 SATA。
 
 ## 验证与排错
 

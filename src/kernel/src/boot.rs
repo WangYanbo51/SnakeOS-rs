@@ -519,8 +519,16 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     };
     report!("user.disk.bytes", "{}", bytes.len());
     // SAFETY: requested via the emulator's trusted test-image action.
-    let raw =
-        unsafe { crate::sys::run_disk(&bytes, path, init, user_output, crate::drivers::poll) }?;
+    let raw = unsafe {
+        crate::sys::run_disk(
+            &bytes,
+            path,
+            init,
+            user_output,
+            crate::drivers::poll,
+            ui::console::geometry(),
+        )
+    }?;
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())

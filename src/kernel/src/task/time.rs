@@ -76,6 +76,38 @@ pub struct WallClock {
     pub second: u8,
 }
 
+/// ABI realtime treats the platform RTC as UTC.
+pub(crate) fn unix_seconds() -> Option<i64> {
+    let dt = wall_now()?;
+    let y = i64::from(dt.year);
+    let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let before = |year: i64| {
+        let n = year - 1;
+        365 * n + n / 4 - n / 100 + n / 400
+    };
+    let mut months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if leap(y) {
+        months[1] = 29;
+    }
+    let m = usize::from(dt.month.checked_sub(1)?);
+    if y < 1970
+        || dt.day == 0
+        || dt.day > *months.get(m)?
+        || dt.hour > 23
+        || dt.minute > 59
+        || dt.second > 59
+    {
+        return None;
+    }
+    let days = before(y) - before(1970)
+        + months[..m].iter().copied().map(i64::from).sum::<i64>()
+        + i64::from(dt.day)
+        - 1;
+    Some(
+        days * 86400 + i64::from(dt.hour) * 3600 + i64::from(dt.minute) * 60 + i64::from(dt.second),
+    )
+}
+
 type WallClockReader = fn() -> Option<WallClock>;
 
 /// Injected wall-clock reader (`drivers::rtc::read_datetime`). Kept as a
