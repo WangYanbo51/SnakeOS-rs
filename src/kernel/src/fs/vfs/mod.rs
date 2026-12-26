@@ -363,6 +363,8 @@ impl MountTable {
 mod devfs;
 pub(super) use devfs::DevFs;
 pub use devfs::Device;
+mod initramfs;
+pub(super) use initramfs::InitRamFs;
 mod ramfs;
 #[cfg(feature = "selftest")]
 mod selftest;

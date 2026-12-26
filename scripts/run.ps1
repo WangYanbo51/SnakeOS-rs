@@ -35,6 +35,7 @@ try {
     Build-SnakeOS -Cargo $cargo
     $runArgs = @((Join-Path $root "scripts\run-qemu.py"), "--timeout", $Timeout)
     if ($UserElf) { $runArgs += @("--user-elf", $UserElf) }
+    else { $runArgs += "--resident-shell" }  # production kernel boots initramfs PID 1 + Shell
     if ($AsInit) { $runArgs += "--as-init" }
     if ($Gui) { $runArgs += @("--gui", "--interactive") }
     if ($Keys) { $runArgs += "--keys" }

@@ -12,6 +12,10 @@ function Add-ModeChecks {
         [string]$Baseline
     )
     $name = $Mode.Name
+    if ($Mode.Initrd) {
+        Add-InitrdChecks -Checks $Checks -Mode $Mode -Rep $Rep -Sum $Sum -ExitCode $ExitCode -Text $Text
+        return
+    }
     # ---- runner / boot ---------------------------------------------------
     Add-Check $checks "QEMU runner exit 0" ($ExitCode -eq 0)
     Add-Check $checks "structured report.json produced" ($null -ne $Sum)
@@ -24,6 +28,8 @@ function Add-ModeChecks {
     Add-Check $checks "ramfs: mounted at /tmp" ((Rep $Rep "fs.ramfs") -eq "ok")
     if ($Mode.DiskElf) {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
+        Add-Check $checks "initramfs: FAT32 kept at / and initramfs attached at /initrd" `
+            ((Rep $Rep "fs.root") -eq "fat32" -and (Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.initramfs") -eq "ok")
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
         Add-Check $checks "disk process resources restored" ((Rep $Rep "proc.disk_reaped") -eq "ok")
         if ($Mode.Shell) {
@@ -58,6 +64,8 @@ function Add-ModeChecks {
         }
     } else {
         Add-Check $checks "boot: disk ELF not requested" ((Rep $Rep "boot.post_action") -eq "0" -and $null -eq (Rep $Rep "user.disk"))
+        Add-Check $checks "initramfs: read-only root mounted (FAT32 at /mnt, fs.initramfs=ok)" `
+            ((Rep $Rep "fs.root") -eq "initramfs" -and (Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.initramfs") -eq "ok")
     }
     $ps2Code = "0"
     if ($Mode.NoPs2) { $ps2Code = "1" }
@@ -375,4 +383,78 @@ function Add-ModeChecks {
     Add-Check $checks "frame changed (pixels > 500, got $diffVal)" ($diffVal -gt 500)
     Add-Check $checks "screen-1/2 PNG saved" `
         ((Test-Path (Join-Path $Baseline "$name-screen-1.png")) -and (Test-Path (Join-Path $Baseline "$name-screen-2.png")))
+}
+
+function Add-InitrdChecks {
+    param(
+        [System.Collections.ArrayList]$Checks,
+        [hashtable]$Mode,
+        $Rep,
+        $Sum,
+        [int]$ExitCode,
+        [string]$Text
+    )
+    $name = $Mode.Name
+    Add-Check $Checks "QEMU runner exit 0" ($ExitCode -eq 0)
+    Add-Check $Checks "structured report.json produced" ($null -ne $Sum)
+    Add-Check $Checks "no panic marker" (-not ($Text -match "!!! PANIC !!!|\[kernel\] FATAL:"))
+    Add-Check $Checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
+    Add-Check $Checks "boot ABI version 5" ((Rep $Rep "boot.abi") -eq "5")
+    Add-Check $Checks "boot.post_action = 5 (initrd PID 1 action)" ((Rep $Rep "boot.post_action") -eq "5")
+    Add-Check $Checks "boot ps2_mode = 0" ((Rep $Rep "boot.ps2_mode") -eq "0")
+    $expectedBackend = if ($Mode.Backend -eq "legacy") { "pic" } else { "apic" }
+    Add-Check $Checks "irq backend = $expectedBackend" ((Rep $Rep "irq.backend") -eq $expectedBackend)
+    Add-Check $Checks "core kernel self-tests passed" `
+        ((Rep $Rep "paging.selftest") -eq "ok" -and (Rep $Rep "heap.selftest") -eq "ok" -and
+         (Rep $Rep "thread.selftest") -eq "ok" -and (Rep $Rep "proc.table") -eq "ok")
+    Add-Check $Checks "ramfs: mounted at /tmp" ((Rep $Rep "fs.ramfs") -eq "ok")
+    Add-Check $Checks "devfs: atomic input records" ((Rep $Rep "user.devices") -eq "ok")
+
+    if ($Mode.InitrdCase) {
+        Add-Check $Checks "recovery: runner reached and entered demo fallback" (($null -ne $Sum) -and ($Sum.ready -eq $true))
+        Add-Check $Checks "recovery: kernel.ready=1 and boot.recovery=demo" `
+            ((Rep $Rep "kernel.ready") -eq "1" -and (Rep $Rep "boot.recovery") -eq "demo")
+        Add-Check $Checks "recovery: initrd.pid1=failed and init never reported exit" `
+            ((Rep $Rep "initrd.pid1") -eq "failed" -and $null -eq (Rep $Rep "user.init.status"))
+        Add-Check $Checks "recovery: no ACPI poweroff claimed" ($null -eq (Rep $Rep "acpi.action"))
+        switch ($Mode.InitrdCase) {
+            "missing" {
+                Add-Check $Checks "initrd missing: initrd.state=missing, base/size zero" `
+                    ((Rep $Rep "initrd.state") -eq "missing" -and (RepNum $Rep "initrd.size") -eq 0 -and (Rep $Rep "initrd.base") -eq "0x0")
+                Add-Check $Checks "fallback root: fs.root=empty (no FAT32 data disk), fs.initramfs=absent" `
+                    ((Rep $Rep "fs.root") -eq "empty" -and (Rep $Rep "fs.initramfs") -eq "absent")
+            }
+            "corrupt" {
+                Add-Check $Checks "initrd corrupt: initrd.state=corrupt, bytes were loaded (< 4 GiB)" `
+                    ((Rep $Rep "initrd.state") -eq "corrupt" -and (RepNum $Rep "initrd.size") -gt 0 -and
+                     (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
+                Add-Check $Checks "fallback root: fs.root=empty (no FAT32 data disk), fs.initramfs=absent" `
+                    ((Rep $Rep "fs.root") -eq "empty" -and (Rep $Rep "fs.initramfs") -eq "absent")
+            }
+            "no-init" {
+                Add-Check $Checks "initramfs valid without /init: initrd.state=ok, fs.root=initramfs, fs.initramfs=ok" `
+                    ((Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.root") -eq "initramfs" -and (Rep $Rep "fs.initramfs") -eq "ok")
+            }
+        }
+        return
+    }
+
+    # Positive shell verification chains (`initrd-uefi` / `initrd-bios`).
+    Add-Check $Checks "initrd loaded below 4 GiB (<= 32 MiB)" `
+        ((RepNum $Rep "initrd.size") -gt 0 -and (RepNum $Rep "initrd.size") -le 33554432 -and
+         (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
+    Add-Check $Checks "initramfs mounted as /, initrd.state=ok, fs.root=initramfs, fs.initramfs=ok" `
+        ((Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.root") -eq "initramfs" -and (Rep $Rep "fs.initramfs") -eq "ok")
+    Add-Check $Checks "resident PID 1 verify ok and init exited 0" `
+        ((Rep $Rep "initrd.pid1") -eq "ok" -and (Rep $Rep "user.init.status") -eq "0" -and (Rep $Rep "proc.init_reaped") -eq "ok")
+    Add-Check $Checks "QEMU powered off via ACPI after verify (exit 0, runner flag set)" `
+        ((Rep $Rep "acpi.action") -eq "poweroff" -and $null -ne $Sum -and $Sum.qemu_exit -eq 0 -and $Sum.initrd_shell -eq $true)
+    Add-Check $Checks "shell: cat /HELLO.TXT read initramfs root file" ($Text.Contains("[user] Hello from initramfs root!"))
+    Add-Check $Checks "shell: myapp|cat pipeline executed from /BIN" ($Text.Contains("[user] Hello, from my app!"))
+    Add-Check $Checks "shell: foreground sleep interrupted by Ctrl+C" ($Text.Contains("[user] interrupted"))
+    Add-Check $Checks "shell: two shells exited and prompts advanced" `
+        (([regex]::Matches($Text, [regex]::Escape("[user] shell exit"))).Count -ge 2 -and
+         ([regex]::Matches($Text, [regex]::Escape("[user] sh> "))).Count -ge 5)
+    Add-Check $Checks "PID 1: respawned first shell, reaped orphan, finished verify" `
+        ($Text.Contains("[user] init: respawning shell") -and $Text.Contains("[user] init: resident verify ok"))
 }

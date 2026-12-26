@@ -116,7 +116,10 @@ def stage_initrd(stage):
     """Write `initrd.img` into the staging root (only when bytes change, so
     image freshness mtimes stay stable across parallel QEMU runs)."""
     user_dir = os.path.join(BUILD, "user")
-    needed = [os.path.join(user_dir, name) for name in ("SH.ELF", "MYAPP.ELF")]
+    needed = [
+        os.path.join(user_dir, name)
+        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF")
+    ]
     if any(not os.path.isfile(p) for p in needed):
         mkuser.build_user_workspace()
     data = mkinitramfs.build(mkinitramfs.default_entries(user_dir))
@@ -154,6 +157,22 @@ def pack_custom_iso(stage_dir):
     iso_out = os.path.join(RUN_DIR, "case.iso")
     mkiso.build_iso(stage_dir, iso_out)
     return iso_out
+
+
+def build_initrd_case_iso(case, stage_dir):
+    """Build a private ISO whose initrd is missing, corrupt or lacks `/init`."""
+    os.makedirs(os.path.join(stage_dir, "EFI", "BOOT"), exist_ok=True)
+    shutil.copyfile(LOADER_EFI, os.path.join(stage_dir, "EFI", "BOOT", "BOOTX64.EFI"))
+    shutil.copyfile(KERNEL_ELF, os.path.join(stage_dir, "kernel.elf"))
+    if case == "corrupt":
+        with open(os.path.join(stage_dir, "initrd.img"), "wb") as f:
+            f.write(b"not a newc initramfs archive\n" * 128)
+    elif case == "no-init":
+        archive = mkinitramfs.build({"HELLO.TXT": mkinitramfs.INITRAMFS_HELLO})
+        with open(os.path.join(stage_dir, "initrd.img"), "wb") as f:
+            f.write(archive)
+    # case == "missing": deliberately omit initrd.img from the staging tree.
+    return pack_custom_iso(stage_dir)
 
 
 def pack_image(iso=False):
@@ -275,20 +294,59 @@ def check_tty_erase(mon):
     print("[run] TTY: Backspace and Ctrl+H restored the original pixels")
 
 
+def check_resident_shell(mon, serial_log):
+    """Exercise a production-default resident shell (non-verify PID 1)."""
+    expect_user(serial_log, b"sh> ", 1)
+    send_line(mon, "cat /HELLO.TXT")
+    expect_user(serial_log, b"Hello from initramfs root!")
+    expect_user(serial_log, b"sh> ", 2)
+    send_line(mon, "myapp|cat")
+    expect_user(serial_log, b"Hello, from my app!")
+    expect_user(serial_log, b"sh> ", 3)
+    send_line(mon, "exit")
+    expect_user(serial_log, b"shell exit")
+    expect_user(serial_log, b"init: respawning shell")
+    expect_user(serial_log, b"sh> ", 4)
+    print("[run] resident shell: cat, pipeline, exit and PID 1 respawn OK")
+
+
+HMP_KEYS = {
+    "|": "shift-backslash",
+    " ": "spc",
+    "\n": "ret",
+    "/": "slash",
+    ".": "dot",
+}
+
+
+def send_line(mon, line):
+    for char in line + "\n":
+        if char in HMP_KEYS:
+            key = HMP_KEYS[char]
+        elif "A" <= char <= "Z":
+            key = "shift-" + char.lower()
+        else:
+            key = char
+        mon.cmd(f"sendkey {key}")
+
+
+def expect_user(serial_log, message, count=1):
+    deadline = time.monotonic() + 10
+    needle = b"[user] " + message
+    while time.monotonic() < deadline:
+        with open(serial_log, "rb") as source:
+            if source.read().count(needle) >= count:
+                return
+        time.sleep(0.05)
+    sys.exit(f"[run] FAILED: user output did not contain {message!r} x{count}")
+
+
 def check_shell(mon, serial_log):
     def expect(message, count=1):
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            with open(serial_log, "rb") as source:
-                if source.read().count(b"[user] " + message) >= count:
-                    return
-            time.sleep(0.05)
-        sys.exit(f"[run] FAILED: shell did not print {message!r}")
+        expect_user(serial_log, message, count)
 
     def enter(line):
-        keys = {"|": "shift-backslash", " ": "spc", "\n": "ret"}
-        for char in line + "\n":
-            mon.cmd(f"sendkey {keys.get(char, char)}")
+        send_line(mon, line)
 
     enter("myapp|cat")
     expect(b"Hello, from my app!")
@@ -300,6 +358,40 @@ def check_shell(mon, serial_log):
     expect(b"sh> ", 3)
     enter("exit")
     expect(b"shell exit")
+
+
+def check_initrd_shell(mon, serial_log):
+    """Drive the initramfs shell spawned by resident PID 1 in verify mode."""
+    def enter(line):
+        send_line(mon, line)
+
+    def expect(msg, count=1):
+        expect_user(serial_log, msg, count)
+
+    expect(b"sh> ", 1)
+    enter("cat /HELLO.TXT")
+    expect(b"Hello from initramfs root!")
+    expect(b"sh> ", 2)
+    enter("myapp|cat")
+    expect(b"Hello, from my app!")
+    expect(b"sh> ", 3)
+    enter("sleep 30000")
+    expect(b"sleeping")
+    mon.cmd("sendkey ctrl-c")
+    expect(b"interrupted")
+    expect(b"sh> ", 4)
+    enter("exit")
+    expect(b"shell exit", 1)
+    expect(b"init: respawning shell", 1)
+    expect(b"sh> ", 5)
+    try:
+        enter("exit")
+    except (ConnectionError, OSError):
+        # ACPI poweroff right after the final newline closes the monitor socket.
+        pass
+    expect(b"shell exit", 2)
+    expect(b"init: resident verify ok", 1)
+    print("[run] initrd shell: cat, pipeline, Ctrl+C, respawn and verify exit OK")
 
 
 def main():
@@ -331,6 +423,19 @@ def main():
     )
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
     ap.add_argument("--shell-test", action="store_true", help="exercise SH.ELF via the QEMU keyboard")
+    ap.add_argument(
+        "--resident-shell",
+        action="store_true",
+        help="expect the production default (post_action=0) to boot initramfs "
+             "PID 1 and a resident shell; exercise it, capture screenshots and exit",
+    )
+    ap.add_argument(
+        "--initrd-case",
+        choices=["missing", "corrupt", "no-init"],
+        default=None,
+        help="with --action initrd: boot a private custom ISO whose initrd is "
+             "missing, corrupt or has no /init, expecting fallback to the demo",
+    )
     ap.add_argument("--tty-test", action="store_true", help="check erasure and key translation at the TTY.ELF prompt")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
@@ -352,10 +457,10 @@ def main():
     )
     ap.add_argument(
         "--action",
-        choices=["poweroff", "reboot"],
+        choices=["poweroff", "reboot", "initrd"],
         default=None,
-        help="ask the kernel (via fw_cfg) to power off or reboot through ACPI "
-             "right after init, then check that QEMU exits cleanly",
+        help="ask the kernel (via fw_cfg) to power off, reboot or run the "
+             "initramfs PID 1 verify boot, then check the result",
     )
     ap.add_argument(
         "--interactive",
@@ -448,6 +553,8 @@ def main():
         ap.error("--shell-test requires --user-elf without --as-init or --tty-test")
     if args.tty_test and (not args.user_elf or args.as_init):
         ap.error("--tty-test requires --user-elf without --as-init")
+    if args.resident_shell and (args.action or args.user_elf):
+        ap.error("--resident-shell cannot combine with --action or --user-elf")
     if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
         ap.error("--as-init requires --user-elf and powers off before the interactive demo")
     if args.user_elf:
@@ -495,6 +602,12 @@ def main():
         sys.exit("--iso, --usb-iso and --hdd-iso are mutually exclusive")
     if args.bios and not (args.usb_iso or args.hdd_iso):
         args.iso = True
+    if args.initrd_case:
+        if args.action != "initrd" or args.user_elf:
+            ap.error("--initrd-case requires --action initrd and no --user-elf")
+        if args.usb_iso or args.hdd_iso:
+            ap.error("--initrd-case boots a private custom ISO via --iso")
+        args.iso = True
     if args.usb_iso and args.no_xhci:
         sys.exit("--usb-iso needs the qemu-xhci controller (drop --no-xhci)")
     if args.hdd_iso and args.sata_disk:
@@ -518,6 +631,7 @@ def main():
         "sata": bool(args.sata_disk),
         "qemu_exit": None,
         "ready": False,
+        "initrd_shell": False,
         "keys_ok": True,
         "mouse_ok": True,
         "key_events": [],
@@ -535,7 +649,12 @@ def main():
     os.makedirs(RUN_DIR, exist_ok=True)
 
     hybrid = args.usb_iso or args.hdd_iso
-    img = pack_image(iso=args.iso or hybrid)
+    case_stage = None
+    if args.initrd_case:
+        case_stage = tempfile.TemporaryDirectory(dir=RUN_DIR, prefix="initrd-case-")
+        img = build_initrd_case_iso(args.initrd_case, case_stage.name)
+    else:
+        img = pack_image(iso=args.iso or hybrid)
     if not args.iso and not hybrid:
         pass  # pack_image already printed the image path
 
@@ -667,11 +786,13 @@ def main():
     mouse_ok = True
     mon = None
     expected_source = "BIOS" if args.bios else "UEFI"
-    timeout = args.timeout if args.timeout > 0 else (120.0 if args.action else 300.0)
+    timeout = args.timeout if args.timeout > 0 else (
+        240.0 if args.action == "initrd" else (120.0 if args.action else 300.0)
+    )
     stall_timeout = args.stall_timeout
     if args.interactive and args.user_elf and not args.timeout:
         timeout, stall_timeout = float("inf"), 0
-    if args.action or args.as_init:
+    if (args.action and args.action != "initrd") or args.as_init:
         # ACPI shutdown/reset test: the kernel powers off or resets right after
         # init; QEMU should exit cleanly (ACPI powerdown -> exit code 0).
         try:
@@ -711,6 +832,10 @@ def main():
             return
         print("[run] FAILED: ACPI action test")
         sys.exit(1)
+    initrd_mode = args.action == "initrd"
+    initrd_interactive_done = False
+    initrd_powered_off = False
+    resident_shell_ok = False
     try:
         started = time.time()
         deadline = started + timeout
@@ -728,7 +853,16 @@ def main():
                 timed_out = True
                 break
             if proc.poll() is not None:
-                print(f"[run] QEMU exited early with code {proc.returncode}")
+                if initrd_mode and os.path.exists(serial_log):
+                    data = open(serial_log, "rb").read().decode("utf-8", "replace")
+                    rep, _, _ = parse_reports(data)
+                    if rep.get("initrd.pid1") == "ok" and proc.returncode == 0:
+                        initrd_powered_off = True
+                        ok = True
+                if initrd_powered_off:
+                    print(f"[run] initrd PID 1 verify passed; QEMU ACPI poweroff exit={proc.returncode}")
+                else:
+                    print(f"[run] QEMU exited early with code {proc.returncode}")
                 break
             if os.path.exists(serial_log):
                 size = os.path.getsize(serial_log)
@@ -745,6 +879,29 @@ def main():
                     check_tty_erase(mon)
                     for key in ("shift-a", "b", "ret"):
                         mon.cmd(f"sendkey {key}")
+                if (args.resident_shell and not resident_shell_ok
+                        and "[user] sh> " in data and rep.get("boot.source") == expected_source):
+                    if mon is None:
+                        mon = Monitor(args.monitor_port)
+                    check_resident_shell(mon, serial_log)
+                    resident_shell_ok = True
+                    ok = True
+                    break
+                if (initrd_mode and args.initrd_case is None and not initrd_interactive_done
+                        and "[user] sh> " in data):
+                    if mon is None:
+                        mon = Monitor(args.monitor_port)
+                    check_initrd_shell(mon, serial_log)
+                    initrd_interactive_done = True
+                if initrd_mode and rep.get("initrd.pid1") == "ok":
+                    try:
+                        rc = proc.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                    initrd_powered_off = rc == 0
+                    ok = initrd_powered_off
+                    print(f"[run] initrd PID 1 reported ok; QEMU exit={rc}")
+                    break
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
                     ready_at = now
                     ok = True
@@ -770,19 +927,19 @@ def main():
         if fatal and not ok:
             pass  # serial tail is printed below
 
-        if ok:
+        if ok and not initrd_powered_off:
             # The kernel stops on the boot-log console (Linux tty style) and
             # waits for Enter before entering the demo; send one through the
             # monitor, exactly like a user pressing Enter on a real machine.
             if mon is None:
                 mon = Monitor(args.monitor_port)
-            if not args.console:
+            if not args.console and not args.resident_shell:
                 mon.cmd("sendkey ret")
                 time.sleep(0.3)
             else:
-                print("[run] boot console left on screen (--console)")
+                print("[run] boot console left on screen" if args.console else "[run] resident shell left running on console")
 
-        if ok and not args.no_capture:
+        if ok and not initrd_powered_off and not args.no_capture:
             time.sleep(0.9)
             if mon is None:
                 mon = Monitor(args.monitor_port)
@@ -929,9 +1086,13 @@ def main():
         print("--------------------")
     result["qemu_exit"] = proc.returncode
     result["ready"] = bool(ok)
+    result["initrd_shell"] = bool(initrd_powered_off)
+    result["resident_shell"] = bool(resident_shell_ok)
     result["keys_ok"] = bool(keys_ok)
     result["mouse_ok"] = bool(mouse_ok)
     write_summary(result)
+    if args.resident_shell and not resident_shell_ok:
+        sys.exit("[run] FAILED: resident shell did not start (boot.recovery fallback or failure)")
     if not ok:
         if stalled:
             print(f"[run] FAILED: kernel did not reach the demo loop (no serial output progress for {stall_timeout:.0f}s)")

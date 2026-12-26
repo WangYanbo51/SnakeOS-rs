@@ -158,9 +158,6 @@ def default_entries(user_dir: str = None) -> dict:
     entries = {"HELLO.TXT": INITRAMFS_HELLO}
     for dest, src_name in required.items():
         src = os.path.join(user_dir, src_name)
-        if not os.path.isfile(src) and dest == "init":
-            # 9.12 packs shell/user programs before INITD.ELF lands in 9.14.
-            continue
         with open(src, "rb") as f:
             entries[dest] = f.read()
     return entries
@@ -235,7 +232,7 @@ def main(argv: list) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     data = build(default_entries(user_dir))
     parsed = parse(data)
-    if "BIN/SH.ELF" not in parsed:
+    if "init" not in parsed or "BIN/SH.ELF" not in parsed:
         raise RuntimeError("initramfs verification failed")
     with open(out, "wb") as f:
         f.write(data)

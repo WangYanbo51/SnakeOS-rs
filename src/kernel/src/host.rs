@@ -465,14 +465,15 @@ impl StorageHost for KernelHost<'_> {
     // Raw byte-block file I/O only: the demo owns its file names, text
     // format and session bookkeeping; the host reports what happened.
     fn read_file(&mut self, path: &str, buf: &mut [u8]) -> Option<usize> {
-        runtime::read_file(path, buf).ok()
+        runtime::read_file(&runtime::fat_path(path), buf).ok()
     }
 
     fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
-        match runtime::write_file(path, data) {
+        let full = runtime::fat_path(path);
+        match runtime::write_file(&full, data) {
             Ok(()) => true,
             Err(e) => {
-                crate::kprintln!("[kernel] fs: write {} failed: {}", path, e);
+                crate::kprintln!("[kernel] fs: write {} failed: {}", full, e);
                 false
             }
         }

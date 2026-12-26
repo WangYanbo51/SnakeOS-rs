@@ -154,3 +154,47 @@ pub(crate) unsafe fn run_disk(
     }
     Ok(raw)
 }
+
+/// Run `/init` from the mounted initramfs root as PID 1 and join it.
+///
+/// `argv` is chosen by the boot policy (normal resident mode or `verify`).
+/// PID 1's lifecycle (`process::run_init`) drains any remaining children
+/// before returning, so callers can safely decide on ACPI poweroff/fallback.
+///
+/// # Safety
+/// The boot caller must explicitly select the trusted initramfs image.
+pub(crate) unsafe fn run_initrd_init(
+    bytes: &[u8],
+    argv: &[&[u8]],
+    output: Output,
+    poll: fn(),
+    geometry: (u16, u16),
+) -> Result<i32> {
+    let image = Image::load(bytes, argv).map_err(|e| {
+        if e == ENOMEM {
+            Error::exhausted("initrd init ELF mapping")
+        } else {
+            Error::invalid("unsupported initrd init ELF")
+        }
+    })?;
+    process::ensure_supervisor().map_err(|_| Error::exhausted("process table"))?;
+    let run = move |pid, image| {
+        let mut files = fd::FdTable::standard(output);
+        files.poll = poll;
+        files.geometry = geometry;
+        execute(pid, image, files, |_, image| {
+            interrupts::irq_dispatch(&mut image.context.frame)
+        })
+    };
+    let raw = process::run_init(image, run).map_err(|e| {
+        if e == ENOMEM {
+            Error::exhausted("initrd init worker")
+        } else {
+            Error::corrupt("initrd init process lifecycle")
+        }
+    })?;
+    #[cfg(feature = "selftest")]
+    fd::assert_idle();
+    crate::report!("user.init.status", "{}", raw);
+    Ok(raw)
+}

@@ -1,4 +1,5 @@
-//! Minimal PID 1 smoke program until the shell can be spawned.
+//! Explicit FAT32 disk-init (`POST_ACTION_USER_INIT`) PID 1 lifecycle smoke test.
+//! The initramfs resident PID 1 lives in `initd.rs` (`INITD.ELF`).
 #![no_std]
 #![no_main]
 

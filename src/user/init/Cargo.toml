@@ -8,5 +8,9 @@ rust-version.workspace = true
 name = "init"
 path = "src/main.rs"
 
+[[bin]]
+name = "initd"
+path = "src/initd.rs"
+
 [dependencies]
 snake-user-libc = { path = "../libc" }

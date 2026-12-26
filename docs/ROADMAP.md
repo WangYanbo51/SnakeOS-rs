@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　阶段 9 已完成。下一步 10.1，定义受控 framebuffer 接口。
+**当前**　阶段 9 已完成（含 9.11–9.16 initramfs 根、常驻 PID 1 与生产默认 Shell）。下一步 10.1，定义受控 framebuffer 接口。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -56,6 +56,12 @@
 - [x] 9.4–9.5 文件、设备、时钟、`dup2` 和 `fcntl`。验证共享偏移、溢出回滚及描述符标志。
 - [x] 9.6–9.7 匿名管道和 `poll`。覆盖短传输、跨页故障、非阻塞、就绪竞争、EOF、EPIPE 和中断等待。
 - [x] 9.8–9.10 libc 覆盖 ABI v1 全部 27 项调用。`DISK.ELF` 检查调用覆盖和错误路径，`SH.ELF` 验证磁盘程序、管道、Ctrl+C 与回收。
+- [x] 9.11 initramfs 格式与打包工具。`snake-logic::initramfs` 严格解析未压缩 cpio `newc`（无压缩、`TRAILER!!!` 收尾、拒绝越界/重复/非法路径与 `..`），`tools/mkinitramfs.py` 确定性打包并配跨语言 fixture 守卫。
+- [x] 9.12 BIOS、UEFI 加载 initrd。Boot ABI v5（`BootConfig` 136 B，追加 `initrd_base`/`initrd_size`）；UEFI 从 ESP 或 ISO 读取到 4 GiB 以下 `EFI_LOADER_DATA` 页，BIOS stage2 加载到固定 128 MiB 并按 E820 RAM 校验后切分为 LoaderData 内存描述符；打包进 `initrd.img` / ISO `INITRD.IMG;1`。
+- [x] 9.13 VFS 挂载只读内存根文件系统。`InitRamFs` 后端全量校验后零拷贝挂载：普通/生产启动挂 `/`、FAT32 挂 `/mnt`、`/tmp` ramfs 与 `/dev` devfs；显式 FAT32 ELF 测试保持 FAT32 `/` 并把 initramfs 挂 `/initrd`；无有效 initrd 时回退 FAT32 或空 ramfs 根。
+- [x] 9.14 正式的常驻 PID 1。`INITD.ELF` 打包为 initramfs `/init`，断言 PID 1，拉起并监督 `/BIN/SH.ELF`，回收孤儿与任意子进程，Shell 退出后重新拉起；`verify` 模式验证孤儿状态码与两轮 Shell 生命周期后退出 0。
+- [x] 9.15 生产版默认启动 Shell。无 `selftest` 生产构建 `post_action=0` 默认挂载 initramfs 根并运行常驻 `/init`（Shell）；`post_action=5`（fw_cfg `initrd`）运行 `init verify` 验收后 ACPI 关机。`selftest` 的 `post_action=0` 仍进入内核 demo 回归循环。
+- [x] 9.16 启动失败恢复与完整回归。initrd 缺失（`missing`）、越界或解析失败（`corrupt`）、缺少 `/init` 或验收失败时报告 `initrd.state`/`initrd.pid1`/`boot.recovery=demo` 并回退交互 demo；回归新增 `initrd-uefi`、`initrd-bios` 与三种回退链路。
 
 ## 阶段 10：用户态图形与 Snake
 

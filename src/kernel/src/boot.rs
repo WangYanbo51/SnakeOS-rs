@@ -333,8 +333,9 @@ impl BootContext {
         boot.init_devices_and_interrupts();
         boot.run_selftests();
         boot.start_storage();
-        let init = boot.boot.post_action == boot_abi::POST_ACTION_USER_INIT;
-        if init || boot.boot.post_action == boot_abi::POST_ACTION_USER_ELF {
+        let action = boot.boot.post_action;
+        let init = action == boot_abi::POST_ACTION_USER_INIT;
+        if init || action == boot_abi::POST_ACTION_USER_ELF {
             if let Err(e) = run_disk_elf(init) {
                 kprintln!("[user] disk ELF unavailable: {}", e);
                 report!("user.disk", "error");
@@ -344,6 +345,36 @@ impl BootContext {
                 report!("acpi.action", "poweroff");
                 acpi::poweroff(&boot.acpi);
             }
+        } else if action == boot_abi::POST_ACTION_INITRD_SHELL {
+            // Explicit initramfs PID 1 verification action: exercise shell
+            // spawn/exit/respawn and orphan reaping, then power off. Any failure
+            // recovers into the interactive kernel demo instead of hanging.
+            let verified = runtime::initramfs_rooted()
+                && run_initrd_init(true).is_ok_and(|raw| {
+                    snake_user_abi::status::is_exited(raw)
+                        && snake_user_abi::status::exit_code(raw) == Some(0)
+                });
+            if verified {
+                report!("initrd.pid1", "ok");
+                report!("acpi.action", "poweroff");
+                acpi::poweroff(&boot.acpi);
+            }
+            report!("initrd.pid1", "failed");
+            report!("boot.recovery", "demo");
+            kprintln!("[init] initrd PID 1 verification unavailable; entering demo");
+        } else if action == boot_abi::POST_ACTION_NONE && !cfg!(feature = "selftest") {
+            // Production default: mount the initramfs root and run resident
+            // PID 1 (which supervises the foreground shell). Reaching this
+            // point means PID 1 never ran or exited unexpectedly -> demo.
+            if runtime::initramfs_rooted() {
+                match run_initrd_init(false) {
+                    Ok(raw) => {
+                        kprintln!("[init] resident PID 1 exited unexpectedly (raw {raw:#x})")
+                    }
+                    Err(e) => kprintln!("[init] resident PID 1 failed to start: {e}"),
+                }
+            }
+            report!("boot.recovery", "demo");
         }
         boot.enter_demo()
     }
@@ -464,13 +495,55 @@ impl BootContext {
         // FAT32 runtime read/write exercise on the data disk (stage 6d).
         selftest!(fat32::selftest_disk());
 
-        // Runtime filesystem (stage 6e): keep the first FAT32 volume mounted so
-        // the demo loop can read/write files, then exercise the path-based API
-        // (selftest builds only).
-        if let Err(e) = runtime::mount() {
+        // Runtime filesystem: read-only initramfs root in normal/production
+        // boots (FAT32 at `/mnt` when present), FAT32 `/` in explicit disk-ELF
+        // test boots, and FAT32/empty `/` fallback when no valid initrd exists.
+        let (initrd, corrupt_hint) = self.initrd_archive();
+        let fat_root = matches!(
+            self.boot.post_action,
+            boot_abi::POST_ACTION_USER_ELF | boot_abi::POST_ACTION_USER_INIT
+        );
+        if let Err(e) = runtime::mount(runtime::MountRequest {
+            initrd,
+            corrupt_hint,
+            fat_root,
+        }) {
             kprintln!("[fs] runtime mount failed: {}", e);
         }
         selftest!(runtime::selftest_api());
+    }
+
+    /// Borrow the loader-supplied initrd through the direct map after checking
+    /// that `[base, base + size)` lies inside one `EFI_LOADER_DATA` descriptor
+    /// below 4 GiB. Returns `(None, false)` when absent, `(None, true)` when
+    /// rejected as malformed/out of range.
+    fn initrd_archive(&self) -> (Option<&'static [u8]>, bool) {
+        let base = self.boot.initrd_base;
+        let size = self.boot.initrd_size;
+        if base == 0 && size == 0 {
+            return (None, false);
+        }
+        if base == 0 || size == 0 || size > boot_abi::INITRD_MAX_SIZE {
+            return (None, true);
+        }
+        let Some(end) = base.checked_add(size) else {
+            return (None, true);
+        };
+        if end > 0x1_0000_0000 {
+            return (None, true);
+        }
+        // SAFETY: memory map descriptors remain valid in loader-owned memory
+        // after ExitBootServices and were validated at paging initialization.
+        let covered = unsafe { self.boot.memory_map.descriptors() }
+            .any(|d| d.ty == boot_abi::EFI_LOADER_DATA && d.phys_start <= base && end <= d.end());
+        if !covered {
+            return (None, true);
+        }
+        let va = boot_abi::PHYS_MAP_BASE + base;
+        // SAFETY: covered by an EFI_LOADER_DATA descriptor that the physical
+        // allocator excludes from reuse, and mapped by the direct map.
+        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, size as usize) };
+        (Some(bytes), false)
     }
 
     /// Publish the ready marker, wait for Enter on the boot console and hand
@@ -534,6 +607,30 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())
+}
+
+fn run_initrd_init(verify: bool) -> error::Result<i32> {
+    let path = "/init";
+    let runtime::BoundedFile::Bytes(bytes) =
+        runtime::read_bounded(path, snake_user_abi::layout::MAX_USER_IMAGE)?
+    else {
+        return Err(error::Error::invalid("initramfs /init size or type"));
+    };
+    let argv: &[&[u8]] = if verify {
+        &[b"/init", b"verify"]
+    } else {
+        &[b"/init"]
+    };
+    // SAFETY: loaded from the verified initramfs root selected by boot policy.
+    unsafe {
+        crate::sys::run_initrd_init(
+            &bytes,
+            argv,
+            user_output,
+            crate::drivers::poll,
+            ui::console::geometry(),
+        )
+    }
 }
 
 // The framebuffer gets the raw character stream. Keep the serial mirror

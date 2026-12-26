@@ -117,9 +117,12 @@ impl core::fmt::Display for VolumeLabel {
 }
 
 struct Mounted {
-    /// Shared namespace with optional FAT32 at `/`.
+    /// Shared namespace: initramfs root (FAT32 at `/mnt`) in normal/production
+    /// boots, or FAT32 `/` in explicit disk-ELF tests and fallback boots.
     table: MountTable,
     tmp: u32,
+    fat_point: &'static str,
+    root_name: &'static str,
     disk: Option<Disk>,
 }
 
@@ -174,7 +177,7 @@ fn looks_like_fat32(sector: &[u8; block::SECTOR_SIZE]) -> bool {
         && fat32 != 0
 }
 
-fn find_and_mount(mounts: &mut MountTable) -> Result<Option<Disk>> {
+fn find_and_mount(mounts: &mut MountTable, mount_point: &str) -> Result<Option<Disk>> {
     let devices = block::count();
     for index in 0..devices {
         let Some(id) = block::id_at(index) else {
@@ -232,7 +235,7 @@ fn find_and_mount(mounts: &mut MountTable) -> Result<Option<Disk>> {
             if WRITE_ENABLED {
                 fs.flush()?;
             }
-            let mount_id = mounts.mount("/", Box::new(fs))?;
+            let mount_id = mounts.mount(mount_point, Box::new(fs))?;
             return Ok(Some(Disk {
                 mount_id,
                 device: name,
@@ -264,21 +267,74 @@ fn report_mount(info: Option<FsInfo>) {
     }
 }
 
-/// Mount the first FAT32 volume found on the registered block devices.
-/// Returns `true` when a volume is mounted. Runs once at boot (both the
-/// selftest and the production build); calling it again keeps the existing
-/// mount and just re-reports its keys.
-pub fn mount() -> Result<bool> {
+/// Namespace layout inputs chosen by the boot orchestrator.
+pub struct MountRequest {
+    /// Raw initramfs bytes when a range-checked `EFI_LOADER_DATA` archive is
+    /// available; `None` when absent or out of range.
+    pub initrd: Option<&'static [u8]>,
+    /// Set when the boot config claimed an initrd whose physical range failed
+    /// checks (reported as `initrd.state=corrupt` even with `initrd=None`).
+    pub corrupt_hint: bool,
+    /// Keep FAT32 at `/` (explicit `POST_ACTION_USER_ELF`/`USER_INIT` tests)
+    /// and attach a valid initramfs at `/initrd` instead of `/`.
+    pub fat_root: bool,
+}
+
+/// Mount the namespace once: `/tmp` ramfs, `/dev` devfs, and either the
+/// read-only initramfs root (with FAT32 at `/mnt`) or a FAT32/empty root
+/// depending on `req`. Returns `true` when a FAT32 volume is mounted.
+pub fn mount(req: MountRequest) -> Result<bool> {
     if MOUNT.lock().is_none() {
         let mut table = MountTable::new();
         let tmp = table.mount("/tmp", Box::new(super::vfs::RamFs::default()))?;
         table.mount("/dev", Box::new(super::vfs::DevFs))?;
-        let disk = find_and_mount(&mut table);
-        let (disk, error) = match disk {
+        let initramfs = match req.initrd {
+            Some(bytes) => super::vfs::InitRamFs::new(bytes).ok(),
+            None => None,
+        };
+        let initrd_state = if initramfs.is_some() {
+            "ok"
+        } else if req.corrupt_hint || req.initrd.is_some() {
+            // Either the physical range was rejected (`corrupt_hint`) or bytes
+            // were delivered but failed newc parsing.
+            "corrupt"
+        } else {
+            "missing"
+        };
+
+        let (fat_point, disk_res) = if req.fat_root {
+            if let Some(fs) = initramfs {
+                table.mount("/initrd", Box::new(fs))?;
+            }
+            ("/", find_and_mount(&mut table, "/"))
+        } else if let Some(fs) = initramfs {
+            table.mount("/", Box::new(fs))?;
+            ("/mnt", find_and_mount(&mut table, "/mnt"))
+        } else {
+            ("/", find_and_mount(&mut table, "/"))
+        };
+        let (disk, error) = match disk_res {
             Ok(volume) => (volume, None),
             Err(e) => (None, Some(e)),
         };
-        *MOUNT.lock() = Some(Mounted { table, tmp, disk });
+        let root_name = if fat_point == "/mnt" {
+            "initramfs"
+        } else if disk.is_some() {
+            "fat32"
+        } else {
+            // Keep `/` valid as a directory even with neither initrd nor FAT32.
+            table.mount("/", Box::new(super::vfs::RamFs::default()))?;
+            "empty"
+        };
+        *MOUNT.lock() = Some(Mounted {
+            table,
+            tmp,
+            fat_point,
+            root_name,
+            disk,
+        });
+        crate::report!("initrd.state", "{}", initrd_state);
+        crate::report!("fs.root", "{}", root_name);
         if let Some(e) = error {
             return Err(e);
         }
@@ -286,6 +342,30 @@ pub fn mount() -> Result<bool> {
     let disk = info();
     report_mount(disk);
     Ok(disk.is_some())
+}
+
+/// Mount point of the FAT32 volume (or preferred FAT32 path prefix), `"/"` or
+/// `"/mnt"` once mounted. Used by demo persistence and kernel self-tests.
+pub fn fat_mount_point() -> &'static str {
+    MOUNT.lock().as_ref().map(|m| m.fat_point).unwrap_or("/")
+}
+
+/// Prefix a FAT32-root-relative path with `fat_mount_point()`.
+pub fn fat_path(path: &str) -> alloc::string::String {
+    let point = fat_mount_point();
+    if point == "/" {
+        alloc::string::String::from(path)
+    } else {
+        alloc::format!("{point}{path}")
+    }
+}
+
+/// True when `/` is the read-only initramfs (so `/init` lives at `/init`).
+pub fn initramfs_rooted() -> bool {
+    MOUNT
+        .lock()
+        .as_ref()
+        .is_some_and(|m| m.root_name == "initramfs")
 }
 
 /// Whether a FAT32 volume is currently mounted.
@@ -531,7 +611,68 @@ pub fn selftest_api() -> Result<()> {
     remove("/tmp/probe")?;
     assert_eq!(stat("/tmp/probe").unwrap_err().kind(), Kind::Missing);
     crate::report!("fs.ramfs", "ok");
+    selftest_initramfs()?;
     api_impl::run()
+}
+
+#[cfg(feature = "selftest")]
+fn selftest_initramfs() -> Result<()> {
+    use crate::fs::vfs::FileKind;
+    let root_name = MOUNT.lock().as_ref().map_or("", |m| m.root_name);
+    let base: Option<&str> = match root_name {
+        "initramfs" => Some(""),
+        "fat32" | "empty" => {
+            // Explicit disk-ELF test mode attaches a valid initramfs at /initrd.
+            let candidate = "/initrd/HELLO.TXT";
+            if stat(candidate).is_ok() {
+                Some("/initrd")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(prefix) = base else {
+        crate::report!("fs.initramfs", "absent");
+        return Ok(());
+    };
+    let hello_path = alloc::format!("{prefix}/HELLO.TXT");
+    let mut buf = [0u8; 64];
+    let n = read_file(&hello_path, &mut buf)?;
+    assert_eq!(&buf[..n], snake_logic::initramfs::INITRD_HELLO);
+    let st = stat(&hello_path)?;
+    assert!(st.readonly && st.kind == FileKind::File && st.size == n as u64);
+    let root_path = if prefix.is_empty() { "/" } else { prefix };
+    assert_eq!(stat(root_path).unwrap().kind, FileKind::Directory);
+    assert!(matches!(
+        open_user(&hello_path, OpenFlags::WRITE_ONLY),
+        Err(e) if e.kind() == Kind::ReadOnly
+    ));
+    let new_path = alloc::format!("{prefix}/NEW.TXT");
+    assert!(matches!(
+        open_user(&new_path, OpenFlags::CREATE_TRUNCATE),
+        Err(e) if e.kind() == Kind::ReadOnly
+    ));
+    let mkdir_path = alloc::format!("{prefix}/NEWDIR");
+    assert!(matches!(user_mkdir(&mkdir_path), Err(e) if e.kind() == Kind::ReadOnly));
+    assert!(matches!(user_unlink(&hello_path), Err(e) if e.kind() == Kind::ReadOnly));
+    let dir_path = alloc::format!("{prefix}/BIN");
+    let mut dir_entries = Vec::new();
+    if list_dir(&dir_path, &mut dir_entries).is_ok() {
+        assert!(dir_entries.iter().any(|e| e.name == "SH.ELF"));
+        assert!(dir_entries.iter().any(|e| e.name == "MYAPP.ELF"));
+    }
+    let handle = open_user(&hello_path, OpenFlags::READ_ONLY)?;
+    assert_eq!(size(handle)?, st.size);
+    close_file(handle)?;
+    if stat(&dir_path).is_ok() {
+        assert!(matches!(
+            open_user(&dir_path, OpenFlags::READ_ONLY),
+            Err(e) if e.kind() == Kind::IsDirectory
+        ));
+    }
+    crate::report!("fs.initramfs", "ok");
+    Ok(())
 }
 
 #[cfg(feature = "selftest")]
@@ -549,7 +690,8 @@ mod api_impl {
         // Only the SnakeOS fixture volume is exercised. On a real machine
         // `mount()` may have picked another FAT32 partition (e.g. the EFI
         // system partition); never fail the boot or write to it.
-        let hello_ok = match read_file(HELLO_NAME, &mut hello) {
+        let hello_path = fat_path(HELLO_NAME);
+        let hello_ok = match read_file(&hello_path, &mut hello) {
             Ok(n) => n == HELLO_CONTENT.len() && &hello[..n] == HELLO_CONTENT,
             Err(_) => false,
         };
@@ -571,27 +713,29 @@ mod api_impl {
         for i in 0..700usize {
             pattern.push((i as u8).wrapping_mul(13).wrapping_add(5));
         }
-        write_file("/API.TXT", &pattern)?;
-        let st = stat("/API.TXT")?;
+        let api_path = fat_path("/API.TXT");
+        let dir_path = fat_path("/APIDIR");
+        write_file(&api_path, &pattern)?;
+        let st = stat(&api_path)?;
         let mut back = alloc::vec![0u8; 700];
-        let rn = read_file("/API.TXT", &mut back)?;
+        let rn = read_file(&api_path, &mut back)?;
         let mut root = Vec::new();
-        list_dir("/", &mut root)?;
+        list_dir(fat_mount_point(), &mut root)?;
         let listed = root
             .iter()
             .any(|e| e.name.eq_ignore_ascii_case("API.TXT") && e.kind == FileKind::File);
         // Fixture disks persist across boots. FAT32 unlink removes files only,
         // so a successful first run leaves this directory on the volume.
-        match stat("/APIDIR") {
-            Err(e) if e.kind() == Kind::Missing => mkdir("/APIDIR")?,
+        match stat(&dir_path) {
+            Err(e) if e.kind() == Kind::Missing => mkdir(&dir_path)?,
             Err(e) => return Err(e),
             Ok(st) if st.kind == FileKind::Directory => {}
-            Ok(_) => return Err(Error::conflict("fs: /APIDIR is not a directory")),
+            Ok(_) => return Err(Error::conflict("fs: APIDIR is not a directory")),
         }
-        let dir_ok = stat("/APIDIR")?.kind == FileKind::Directory
-            && matches!(mkdir("/APIDIR"), Err(e) if e.kind() == Kind::Conflict);
-        remove("/API.TXT")?;
-        let gone = matches!(stat("/API.TXT"), Err(e) if e.kind() == Kind::Missing);
+        let dir_ok = stat(&dir_path)?.kind == FileKind::Directory
+            && matches!(mkdir(&dir_path), Err(e) if e.kind() == Kind::Conflict);
+        remove(&api_path)?;
+        let gone = matches!(stat(&api_path), Err(e) if e.kind() == Kind::Missing);
 
         let ok = hello_ok
             && st.kind == FileKind::File

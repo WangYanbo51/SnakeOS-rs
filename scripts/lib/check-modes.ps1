@@ -241,6 +241,42 @@ function Get-CheckModes {
         $mode.RunArgs += @("--user-elf", $program)
         $modes += @($mode, $stress, $tty)
     }
+    # Initramfs root + resident PID 1 + shell verification (post_action = 5),
+    # plus recovery into the demo when initrd is missing/corrupt or lacks /init.
+    foreach ($spec in @(
+        @{ Name = "initrd-uefi"; Label = "UEFI ISO initramfs root + resident PID 1 shell verify + poweroff";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2";
+           RunArgs = @("--iso", "--action", "initrd", "--irq", "apic") },
+        @{ Name = "initrd-bios"; Label = "BIOS ISO initramfs root + resident PID 1 shell verify + poweroff";
+           Source = "BIOS"; Backend = "legacy"; Hint = "legacy"; IrqModeCode = "1";
+           RunArgs = @("--bios", "--action", "initrd", "--irq", "legacy") },
+        @{ Name = "initrd-missing"; Label = "initrd missing on custom ISO -> demo recovery";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "missing";
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "missing", "--irq", "apic") },
+        @{ Name = "initrd-corrupt"; Label = "corrupt initrd on custom ISO -> demo recovery";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "corrupt";
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "corrupt", "--irq", "apic") },
+        @{ Name = "initrd-no-init"; Label = "initramfs without /init on custom ISO -> demo recovery";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "no-init";
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "no-init", "--irq", "apic") }
+    )) {
+        $args = @($spec.RunArgs) + @("--timeout", $timeoutText)
+        $m = @{
+            Name = $spec.Name
+            Label = $spec.Label
+            Source = $spec.Source
+            Kind = $spec.Source
+            Backend = $spec.Backend
+            Hint = $spec.Hint
+            IrqModeCode = $spec.IrqModeCode
+            X2Apic = $false
+            HighMem = $false
+            Initrd = $true
+            RunArgs = $args
+        }
+        if ($spec.ContainsKey("Case")) { $m.InitrdCase = $spec.Case }
+        $modes += $m
+    }
     return $modes
 }
 

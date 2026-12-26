@@ -1,6 +1,6 @@
 # SnakeOS-rs
 
-[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。默认进入内核图形演示，也可在 QEMU 中显式启动 FAT32 上的 Ring 3 程序。
+[SnakeOS](https://github.com/WangYanbo51/SnakeOS) 的 Rust 重写版。UEFI 和 BIOS 通过同一份 `BootConfig` 启动 x86-64 内核。生产镜像默认从只读 initramfs 根启动常驻 PID 1（`/init`）并进入 Ring 3 Shell；当 initrd 缺失、损坏或 `/init` 无法运行时回退到内核图形演示。
 
 ## 在 Windows 上运行
 
@@ -8,14 +8,14 @@
 
 ```powershell
 .\scripts\env.ps1               # 当前 PowerShell 会话加载仓库 Rust 工具链
-.\scripts\run.ps1 -Gui          # UEFI 磁盘，方向键操作，关窗口退出
-.\scripts\run.ps1 -Iso -Keys    # UEFI 光盘，自动按键和截图
-.\scripts\run.ps1 -Bios -Keys   # BIOS 光盘，也可改用 -Gui
-.\scripts\make-iso.ps1          # 只生成生产镜像 build/SnakeOS.iso
-.\scripts\check.ps1             # 完整回归
+.\scripts\run.ps1 -Gui          # UEFI 磁盘，进入常驻 Shell 交互，关窗口退出
+.\scripts\run.ps1 -Iso -Keys   # UEFI 光盘，自动跑 Shell 冒烟、按键和截图
+.\scripts\run.ps1 -Bios -Keys  # BIOS 光盘 Shell 冒烟，也可改用 -Gui
+.\scripts\make-iso.ps1          # 生成生产只读镜像 build/SnakeOS.iso（默认进 Shell）
+.\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进内核 demo）
 ```
 
-生产镜像的 FAT32 只读。用户程序可读写 `/tmp`，重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录。回归开启 `selftest,disk-write`，会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+Shell 中可用 `cat /HELLO.TXT`（读到 `Hello from initramfs root!`）、`myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg`、`help` 和 `exit`（退出后由常驻 PID 1 自动重拉新 Shell）。文件系统布局：根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null。生产 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
 ## 从 FAT32 运行 Rust ELF
 
@@ -37,11 +37,26 @@ python tools/mkuser.py --build
 - [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道，重定向符两侧需留空格。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
-- [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready`。退出后内核回收剩余子进程并关机。尚未启动 Shell。
+- [INIT.ELF](src/user/init/src/main.rs) 是 FAT32 磁盘 PID 1 冒烟测试（需 `-AsInit`），验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready` 后退出关机。它只服务显式 FAT32 测试链路，不是默认根上的常驻 `/init`。
 
 磁盘启动时，`argv[0]` 是镜像内路径，子进程为 `/BIN/HELLO.ELF`，PID 1 为 `/BIN/INIT.ELF`。环境变量为空。
 
 仅运行可信的 SnakeOS 静态 ELF。普通启动不会执行磁盘文件。内核不再按五秒时限终止程序，交互式 ELF 默认可一直等待输入，指定 `-Timeout` 可限时。复用已有内核可用 `python scripts/run-qemu.py --user-elf build/user/DISK.ELF --console`。加 `--bios --sata-disk` 切换到 BIOS 和 SATA。
+
+## initramfs 打包与常驻 PID 1 验收
+
+`tools/mkinitramfs.py` 把 `mkuser.py --build` 生成的 `INITD.ELF`（作为 `/init`）与 `/BIN/*.ELF`、`HELLO.TXT` 打包成确定性的 cpio `newc` 归档；内核通过 `snake-logic::initramfs` 全量校验后挂载。常驻 PID 1 实现见 [initd.rs](src/user/init/src/initd.rs)。
+
+```powershell
+# 构建生产只读镜像并验证默认直接进入 Shell（含命令执行和 PID 1 重拉验证）
+.\scripts\make-iso.ps1
+python scripts/run-qemu.py --iso --resident-shell
+
+# 显式验收动作（fw_cfg action=initrd，post_action=5）：verify 模式自动验证后 ACPI 关机
+python scripts/run-qemu.py --iso --action initrd --irq apic
+```
+
+完整回归还会覆盖 BIOS/UEFI 两条正向 initrd 链路，以及自定义 ISO 下 initrd 缺失、损坏、缺少 `/init` 三种恢复链路（断言 `initrd.state`、`initrd.pid1=failed` 和 `boot.recovery=demo`）。
 
 ## 验证与排错
 
