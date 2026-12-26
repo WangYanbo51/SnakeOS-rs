@@ -59,3 +59,6 @@ dependencies = [
 [[package]]
 name = "snake-user-libline"
 version = "0.1.0"
+dependencies = [
+ "snake-font",
+]

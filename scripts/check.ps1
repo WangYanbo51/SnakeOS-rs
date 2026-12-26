@@ -223,7 +223,7 @@ try {
 
     Write-Host "[baseline] running host unit tests (snake-logic, snake-user-abi)..."
     $hostTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-logic.log") `
-        -Arguments @("test", "-p", "snake-logic")
+        -Arguments @("test", "-p", "snake-logic", "-p", "snake-font")
     ($hostTest.Text -split "`n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] $_" }
     if ($hostTest.ExitCode -ne 0) {
         Write-Host "[baseline] FAIL: snake-logic host tests failed (exit $($hostTest.ExitCode))"

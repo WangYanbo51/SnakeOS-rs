@@ -18,7 +18,7 @@
 
 use crate::arch::sync::IrqLock;
 use crate::ui::gfx::{self, Gfx};
-use snake_font::{GLYPH_H, GLYPH_W};
+use snake_font::{columns, Glyph, GLYPH_H, GLYPH_W};
 
 /// Largest supported text grid (covers 1920x1200 at scale 1 or 4K at scale 2).
 const MAX_COLS: usize = 240;
@@ -42,7 +42,12 @@ const COLORS: [u32; 17] = [
     FG, 0x161b22, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, 0x707b8c,
     0xff8585, 0xb5ed96, 0xffdc93, 0x85caff, 0xe196ff, 0x78e6eb, 0xffffff,
 ];
+const TAIL: char = '\x01';
+pub(crate) fn install_font(font: &'static [u8]) {
+    CONSOLE.lock().font = font;
+}
 struct Console {
+    font: &'static [u8],
     decoder: Decoder,
     cursor: bool,
     fg: u8,
@@ -54,7 +59,7 @@ struct Console {
     scale: usize,
     cx: usize,
     cy: usize,
-    cells: [[u8; MAX_COLS]; MAX_ROWS],
+    cells: [[char; MAX_COLS]; MAX_ROWS],
     visible: bool,
     /// Dirty scanline range (pixel rows, `top == usize::MAX` means empty)
     /// accumulated since the last present, so each log line only copies the
@@ -71,6 +76,7 @@ struct Console {
 /// another console entry point (rendering never logs), so the cell is never
 /// acquired recursively.
 static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
+    font: &[],
     decoder: Decoder::new(),
     cursor: false,
     fg: 0,
@@ -81,7 +87,7 @@ static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
     scale: 1,
     cx: 0,
     cy: 0,
-    cells: [[0u8; MAX_COLS]; MAX_ROWS],
+    cells: [['\0'; MAX_COLS]; MAX_ROWS],
     visible: false,
     dirty_top: usize::MAX,
     dirty_bottom: 0,
@@ -137,12 +143,23 @@ impl Console {
         };
         // draw_char only paints foreground pixels. Replace the entire cell
         // so spaces and narrower glyphs also erase the previous contents.
+        let x = if self.cells[y][x] == TAIL {
+            x.saturating_sub(1)
+        } else {
+            x
+        };
+        let ch = self.cells[y][x];
         let (w, h) = (self.char_w(), self.line_h());
         let (px, py) = ((x * w) as i32, (y * h) as i32);
-        g.fill_rect(px, py, w as i32, h as i32, BG);
-        let ch = self.cells[y][x];
-        if ch != 0 && ch != b' ' {
-            g.draw_char(px, py, ch, self.scale, COLORS[self.colors[y][x] as usize]);
+        g.fill_rect(px, py, (columns(ch) * w) as i32, h as i32, BG);
+        if ch != '\0' && ch != ' ' {
+            g.draw_char(
+                px,
+                py,
+                Glyph::lookup(ch, self.font),
+                self.scale,
+                COLORS[self.colors[y][x] as usize],
+            );
         }
         self.mark_dirty(y * h, (y + 1) * h);
     }
@@ -169,7 +186,7 @@ impl Console {
         self.cx = 0;
         if self.cy + 1 < self.rows {
             self.cy += 1;
-            self.cells[self.cy] = [0u8; MAX_COLS];
+            self.cells[self.cy] = ['\0'; MAX_COLS];
             self.clear_row(self.cy, g);
         } else {
             // Scroll one text row up.
@@ -178,7 +195,7 @@ impl Console {
                 self.cells[r - 1] = self.cells[r];
                 self.colors[r - 1] = self.colors[r];
             }
-            self.cells[rows - 1] = [0u8; MAX_COLS];
+            self.cells[rows - 1] = ['\0'; MAX_COLS];
             if self.visible {
                 if let Some(g) = g {
                     g.scroll_up(self.line_h(), BG);
@@ -205,7 +222,7 @@ impl Console {
         );
         self.mark_dirty(end - 2 * self.scale, end);
     }
-    fn output(&mut self, b: u8, mut g: Option<&mut Gfx>, user: bool) {
+    fn output(&mut self, b: char, mut g: Option<&mut Gfx>, user: bool) {
         if !user {
             let fg = self.fg;
             self.fg = 0;
@@ -213,8 +230,13 @@ impl Console {
             self.fg = fg;
             return;
         }
-        match self.decoder.feed(b) {
-            Action::Print(ch) => self.put(ch, g),
+        if !b.is_ascii() {
+            self.decoder = Decoder::new();
+            self.put(b, g);
+            return;
+        }
+        match self.decoder.feed(b as u8) {
+            Action::Print(ch) => self.put(char::from(ch), g),
             Action::Color(index) => self.fg = index,
             Action::Cursor(on) => self.cursor = on,
             Action::Move(dir, n) => match dir {
@@ -228,56 +250,79 @@ impl Console {
                 self.cy = y.min(self.rows - 1);
             }
             Action::EraseLine => {
-                for x in self.cx..self.cols {
-                    self.cells[self.cy][x] = 0;
+                let from = self.lead(self.cx);
+                for x in from..self.cols {
+                    self.cells[self.cy][x] = '\0';
                     self.draw_cell(x, self.cy, g.as_deref_mut());
                 }
             }
             Action::Clear => {
                 for y in 0..self.rows {
-                    self.cells[y].fill(0);
+                    self.cells[y].fill('\0');
                     self.clear_row(y, g.as_deref_mut());
                 }
             }
             Action::Ignore => {}
         }
     }
-    fn put(&mut self, byte: u8, mut g: Option<&mut Gfx>) {
-        match byte {
-            b'\n' => self.newline(g),
-            b'\r' => self.cx = 0,
-            8 | 127 => {
-                if self.cx != 0 {
-                    self.cx -= 1;
-                    self.cells[self.cy][self.cx] = b' ';
-                    self.draw_cell(self.cx, self.cy, g);
-                }
-            }
-            b'\t' => {
-                let target = (self.cx + 8) & !7;
-                while self.cx < target && self.cx < self.cols {
-                    self.cells[self.cy][self.cx] = b' ';
-                    self.draw_cell(self.cx, self.cy, g.as_deref_mut());
-                    self.cx += 1;
-                }
-            }
-            _ => {
-                let ch = if (0x20..0x7F).contains(&byte) {
-                    byte
-                } else {
-                    b'?'
-                };
-                if self.cx >= self.cols {
-                    self.newline(g.as_deref_mut());
-                }
-                self.cells[self.cy][self.cx] = ch;
-                self.colors[self.cy][self.cx] = self.fg;
-                self.draw_cell(self.cx, self.cy, g);
-                self.cx += 1;
+    fn lead(&self, x: usize) -> usize {
+        if x < self.cols && self.cells[self.cy][x] == TAIL {
+            x.saturating_sub(1)
+        } else {
+            x
+        }
+    }
+    // Editing either half must remove both cells before drawing its replacement.
+    fn erase_wide(&mut self, x: usize, mut g: Option<&mut Gfx>) {
+        let start = self.lead(x);
+        if columns(self.cells[self.cy][start]) == 2 {
+            for i in start..start + 2 {
+                self.cells[self.cy][i] = '\0';
+                self.draw_cell(i, self.cy, g.as_deref_mut());
             }
         }
     }
-
+    fn put(&mut self, ch: char, mut g: Option<&mut Gfx>) {
+        match ch {
+            '\n' => self.newline(g),
+            '\r' => self.cx = 0,
+            '\x08' | '\x7f' => {
+                if self.cx != 0 {
+                    self.cx = self.lead(self.cx - 1);
+                    self.erase_wide(self.cx, g.as_deref_mut());
+                    self.cells[self.cy][self.cx] = ' ';
+                    self.draw_cell(self.cx, self.cy, g);
+                }
+            }
+            '\t' => {
+                let end = ((self.cx + 8) & !7).min(self.cols);
+                while self.cx < end {
+                    self.put(' ', g.as_deref_mut())
+                }
+            }
+            _ => {
+                let ch = if ch.is_control() || columns(ch) > self.cols {
+                    '?'
+                } else {
+                    ch
+                };
+                let width = columns(ch);
+                if self.cx + width > self.cols {
+                    self.newline(g.as_deref_mut())
+                }
+                for i in self.cx..self.cx + width {
+                    self.erase_wide(i, g.as_deref_mut())
+                }
+                self.cells[self.cy][self.cx] = ch;
+                self.colors[self.cy][self.cx] = self.fg;
+                if width == 2 {
+                    self.cells[self.cy][self.cx + 1] = TAIL
+                }
+                self.draw_cell(self.cx, self.cy, g);
+                self.cx += width;
+            }
+        }
+    }
     /// Repaint the entire grid from scratch (attach, or F1 redraw).
     fn render_full(&mut self, g: &mut Gfx) {
         if self.cols == 0 || self.rows == 0 {
@@ -287,11 +332,11 @@ impl Console {
         for y in 0..self.rows {
             for x in 0..self.cols {
                 let ch = self.cells[y][x];
-                if ch != 0 {
+                if ch != '\0' && ch != TAIL {
                     g.draw_char(
                         (x * self.char_w()) as i32,
                         (y * self.line_h()) as i32,
-                        ch,
+                        Glyph::lookup(ch, self.font),
                         self.scale,
                         COLORS[self.colors[y][x] as usize],
                     );
@@ -375,7 +420,7 @@ impl Console {
     fn replay_ring(&mut self) {
         crate::log::replay(|chunk| {
             for &b in chunk {
-                self.put(b, None);
+                self.put(char::from(b), None);
             }
         });
     }
@@ -397,7 +442,9 @@ pub fn attach(g: &mut Gfx) {
     c.rows = (h / lh).clamp(1, MAX_ROWS);
     c.cx = 0;
     c.cy = 0;
-    c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
+    for row in &mut c.cells {
+        row.fill('\0');
+    }
     c.gfx_ready = true;
     c.visible = false;
     c.ptr_on = false;
@@ -424,7 +471,7 @@ fn write_stream(s: &str, user: bool) {
     // surface is busy (re-entrant call) only the grid is updated; the next
     // full render repaints it.
     if !c.visible {
-        for &b in s.as_bytes() {
+        for b in s.chars() {
             c.output(b, None, user);
         }
         return;
@@ -435,7 +482,7 @@ fn write_stream(s: &str, user: bool) {
             let (x, y) = (c.cx.min(c.cols - 1), c.cy);
             c.draw_cell(x, y, Some(g));
         }
-        for &b in s.as_bytes() {
+        for b in s.chars() {
             c.output(b, Some(&mut *g), user);
         }
         if c.visible {
@@ -446,7 +493,7 @@ fn write_stream(s: &str, user: bool) {
     })
     .is_some();
     if !drew {
-        for &b in s.as_bytes() {
+        for b in s.chars() {
             c.output(b, None, user);
         }
     }
@@ -514,7 +561,9 @@ pub fn show() {
     // duplicate history.
     c.cx = 0;
     c.cy = 0;
-    c.cells = [[0u8; MAX_COLS]; MAX_ROWS];
+    for row in &mut c.cells {
+        row.fill('\0');
+    }
     c.visible = false;
     c.replay_ring();
     c.visible = true;

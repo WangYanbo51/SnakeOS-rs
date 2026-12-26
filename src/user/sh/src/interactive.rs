@@ -28,7 +28,18 @@ impl Display {
     fn start(sh: &Shell) -> Self {
         let cols = tty_size(2).map_or(80, |t| usize::from(t.cols).max(1));
         let path = sh.cwd.bytes();
-        let path = &path[path.len().saturating_sub(cols.saturating_sub(14))..];
+        let path = core::str::from_utf8(path).unwrap_or("?");
+        let mut width = 0;
+        let mut start = path.len();
+        for (i, ch) in path.char_indices().rev() {
+            let w = snake_user_libline::columns(ch);
+            if width + w > cols.saturating_sub(14) {
+                break;
+            }
+            start = i;
+            width += w;
+        }
+        let path = &path.as_bytes()[start..];
         say(b"\x1b[0m\x1b[?25h\x1b[96m");
         say(b"snakeos:");
         say(b"\x1b[94m");
@@ -36,13 +47,14 @@ impl Display {
         say(b"\x1b[0m$ ");
         Self {
             cols,
-            prompt: 10 + path.len(),
+            prompt: 10 + width,
             cursor: 0,
             len: 0,
         }
     }
     fn paint(&mut self, line: &Line, pos: usize) {
-        let n = line.bytes().len();
+        let n = line.visual(self.prompt, self.cols, line.bytes().len());
+        let pos = line.visual(self.prompt, self.cols, pos);
         let row = |p| (self.prompt + p) / self.cols;
         say(b"\r");
         motion(row(self.cursor), b'A');
@@ -98,7 +110,8 @@ pub(super) fn read_line(sh: &Shell) -> Option<Line> {
                 }
             }
             Event::Edit => {
-                if (b[0].is_ascii_graphic() || b[0] == b' ')
+                if e.line.bytes().is_ascii()
+                    && (b[0].is_ascii_graphic() || b[0] == b' ')
                     && d.cursor == d.len
                     && e.line.pos == d.len + 1
                     && !(d.prompt + e.line.pos).is_multiple_of(d.cols)
@@ -135,9 +148,10 @@ fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
     let mut add = |name: &[u8], dir: bool| {
         if !name.starts_with(prefix)
             || name.len() > LIMIT
-            || !name
-                .iter()
-                .all(|c| c.is_ascii_graphic() && !b"'\"\\|;&<>".contains(c))
+            || !core::str::from_utf8(name).is_ok_and(|s| {
+                s.chars()
+                    .all(|c| !c.is_control() && !c.is_whitespace() && !"'\"\\|;&<>".contains(c))
+            })
         {
             return;
         }
@@ -190,6 +204,13 @@ fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
         }
     }
     if count > 0 && !list {
+        // A shared byte prefix can end inside a multibyte scalar.
+        if let Err(e) = core::str::from_utf8(&common[..len]) {
+            len = e.valid_up_to()
+        }
+        if len < prefix.len() || len - prefix.len() > LIMIT - line.bytes().len() {
+            return false;
+        }
         line.insert(&common[prefix.len()..len]);
         if count == 1 && line.pos == line.bytes().len() {
             line.insert(if directory { b"/" } else { b" " })

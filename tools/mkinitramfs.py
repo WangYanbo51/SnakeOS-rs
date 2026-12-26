@@ -157,7 +157,11 @@ def default_entries(user_dir: str = None) -> dict:
         # Friendly greeting name in the shell; runs the small greeting ELF.
         "BIN/HELLO.ELF": "MYAPP.ELF",
     }
-    entries = {"HELLO.TXT": INITRAMFS_HELLO}
+    entries = {"HELLO.TXT": INITRAMFS_HELLO,
+               "UTF8.TXT": "\u4f60\u597d\uff0cSnakeOS\uff01\n\u4e2d\u6587\u663e\u793a\u6d4b\u8bd5 ABC 123\n".encode()}
+    for name in ("SnakeCJK.bin", "SnakeCJK-LICENSE.txt"):
+        with open(os.path.join(ROOT, "tools", "fonts", name), "rb") as f:
+            entries["share/fonts/" + name] = f.read()
     for dest, src_name in required.items():
         src = os.path.join(user_dir, src_name)
         with open(src, "rb") as f:

@@ -3,3 +3,6 @@ name="snake-user-libline"
 version.workspace=true
 edition.workspace=true
 rust-version.workspace=true
+
+[dependencies]
+snake-font = { path = "../../font" }

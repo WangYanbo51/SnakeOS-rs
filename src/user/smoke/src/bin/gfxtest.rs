@@ -343,6 +343,13 @@ extern "C" fn main(stack: *const u8) -> ! {
     dusk(&mut canvas);
     canvas.draw_text(238, 22, "SnakeOS", 3, 0x15132d);
     canvas.draw_text(236, 20, "SnakeOS", 3, 0xffedce);
+    canvas.draw_text(
+        280,
+        76,
+        "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}",
+        1,
+        0xffedce,
+    );
     canvas.fill_rect(216, 362, 208, 28, 0x101834);
     canvas.fill_rect(221, 367, 50, 18, 0xffcb7d);
     canvas.draw_text(226, 368, "ENTER", 1, 0x101834);

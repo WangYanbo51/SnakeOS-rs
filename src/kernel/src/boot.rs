@@ -129,7 +129,14 @@ fn stage_initrd(cfg: &BootConfig) -> (Option<&'static [u8]>, bool, &'static str)
     let bytes: &'static [u8] =
         unsafe { core::slice::from_raw_parts(dst as *const u8, size as usize) };
     match snake_logic::initramfs::parse(bytes) {
-        Ok(_) => (Some(bytes), false, "ok"),
+        Ok(entries) => {
+            if let Some(entry) = entries.iter().find(|e| {
+                e.path == "share/fonts/SnakeCJK.bin" && e.data.len() == snake_font::FONT_BYTES
+            }) {
+                ui::console::install_font(entry.data);
+            }
+            (Some(bytes), false, "ok")
+        }
         Err(e) => {
             let label = match e {
                 ParseError::TooLarge => "parse-too-large",
@@ -721,8 +728,27 @@ fn run_initrd_init(verify: bool) -> error::Result<i32> {
 // The framebuffer gets the raw character stream. Keep the serial mirror
 // line-tagged so a program cannot inject machine-readable report keys.
 fn user_output(bytes: &[u8]) {
-    let text = core::str::from_utf8(bytes).expect("filtered ASCII");
-    let enabled = cpu::irq_save();
+    static UTF8: crate::arch::sync::IrqLock<snake_font::Utf8> =
+        crate::arch::sync::IrqLock::new(snake_font::Utf8::new());
+    let mut stream = UTF8.lock();
+    for chunk in bytes.chunks(128) {
+        // A bad byte expands to U+FFFD; up to three pending bytes from the
+        // previous chunk can each do the same. 3 * (128 + 3) is the worst case.
+        let mut buf = [0; 3 * 132];
+        let mut used = 0;
+        for &b in chunk {
+            stream.feed(b, |ch| {
+                if !matches!(ch, '\u{80}'..='\u{9f}') {
+                    used += ch.encode_utf8(&mut buf[used..]).len()
+                }
+            });
+        }
+        if let Ok(text) = core::str::from_utf8(&buf[..used]) {
+            render_output(text)
+        }
+    }
+}
+fn render_output(text: &str) {
     ui::console::tty(text);
     for line in text.split_terminator(['\r', '\n']) {
         serial::sink("[user] ");
@@ -735,5 +761,4 @@ fn user_output(bytes: &[u8]) {
         }
         serial::sink("\n");
     }
-    cpu::irq_restore(enabled);
 }

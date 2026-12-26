@@ -12,7 +12,7 @@ use crate::arch::paging::phys_to_virt;
 use crate::arch::sync::IrqLock;
 use crate::error::{Error, Result};
 use crate::mm::mem::PhysAllocator;
-use snake_font::glyph_runs;
+use snake_font::Glyph;
 
 /// Maximum number of physical chunks the back buffer may be split into when
 /// no single contiguous run is large enough. Each chunk is page-aligned and
@@ -314,10 +314,10 @@ impl Gfx {
     }
 
     /// Draw one glyph, `scale` pixels per font pixel.
-    pub fn draw_char(&mut self, x: i32, y: i32, ch: u8, scale: usize, rgb: u32) {
+    pub fn draw_char(&mut self, x: i32, y: i32, ch: Glyph<'_>, scale: usize, rgb: u32) {
         let color = self.native(rgb);
         let s = scale.max(1) as i32;
-        glyph_runs(char::from(ch), |col, row, len| {
+        ch.runs(|col, row, len| {
             self.fill_native(
                 x + col as i32 * s,
                 y + row as i32 * s,

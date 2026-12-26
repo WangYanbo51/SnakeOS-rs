@@ -400,6 +400,37 @@ def check_shell(mon, serial_log):
     expect(b"shell exit")
 
 
+def check_hanzi(frame, x, y, text, color):
+    """Compare the rendered ink with the packed rows, including the right cell."""
+    width, height, rgb = frame
+    with open(os.path.join(ROOT, "tools", "fonts", "SnakeCJK.bin"), "rb") as font:
+        for ch in text:
+            assert 0x3000 <= ord(ch) < 0xa000
+            font.seek((ord(ch) - 0x3000) * 32)
+            for row in range(16):
+                bits = int.from_bytes(font.read(2), "big")
+                for col in range(16):
+                    pos = ((y + row) * width + x + col) * 3
+                    ink = int.from_bytes(rgb[pos:pos+3], "big") == color
+                    if ink != bool(bits & (0x8000 >> col)):
+                        sys.exit(f"[run] FAILED: U+{ord(ch):04X} at ({x+col},{y+row})")
+            x += 16
+
+
+def check_utf8(mon, serial_log):
+    with open(serial_log, "rb") as f:
+        prompts = f.read().count(b"[user] snakeos:")
+    send_line(mon, "clear;cat /UTF8.TXT")
+    expect_user(serial_log, "\u4f60\u597d\uff0cSnakeOS\uff01".encode())
+    expect_user(serial_log, b"snakeos:", prompts + 1)
+    path = os.path.join(RUN_DIR, "utf8.ppm")
+    mon.cmd(f'screendump "{path.replace(os.sep, "/")}"')
+    ppm2png.convert(path, os.path.join(RUN_DIR, "utf8.png"))
+    frame = ppm2png.read_ppm(path)
+    check_hanzi(frame, 0, 0, "\u4f60\u597d", 0xd8dee9)
+    check_hanzi(frame, 0, 16, "\u4e2d\u6587\u663e\u793a\u6d4b\u8bd5", 0xd8dee9)
+
+
 def check_graphics(mon, serial_log, args):
     """Check hardware pixels independently of the guest's success messages."""
     def snapshot(name):
@@ -416,6 +447,7 @@ def check_graphics(mon, serial_log, args):
     w, h, rgb = snapshot("gfxtest")
     if w < 640 or h < 400:
         sys.exit("[run] FAILED: expected a 640x400 or larger framebuffer")
+    check_hanzi((w, h, rgb), (w - 640) // 2 + 280, (h - 400) // 2 + 76, "\u4f60\u597d", 0xffedce)
     # Sun, partial update, scaled S, then foreground and background of E.
     for x, y, color in [
         (389, 151, 0xffb383), (92, 59, 0xffffff), (88, 55, 0xffcb7d),
@@ -571,6 +603,7 @@ def check_initrd_shell(mon, serial_log, args):
         log = source.read().splitlines()
     if b"[user] bad" in log or b"[user] syntaxguard" in log:
         sys.exit("[run] FAILED: unexpected shell side effects")
+    check_utf8(mon, serial_log)
     check_snake(mon, serial_log, bool(args.sata_disk or args.nvme))
     try:
         enter("exit")

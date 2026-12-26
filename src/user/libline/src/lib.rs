@@ -1,5 +1,6 @@
-//! Allocation-free ASCII line editing for byte-stream terminals.
+//! Allocation-free UTF-8 line editing for byte-stream terminals.
 #![no_std]
+pub use snake_font::columns;
 pub const LIMIT: usize = 256;
 const DEPTH: usize = 16;
 #[derive(Clone, Copy)]
@@ -17,7 +18,27 @@ impl Line {
     pub fn bytes(&self) -> &[u8] {
         &self.data[..self.len]
     }
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(self.bytes()).expect("line UTF-8 invariant")
+    }
+    pub fn visual(&self, prompt: usize, cols: usize, pos: usize) -> usize {
+        let mut cells = 0;
+        for (i, ch) in self.text().char_indices() {
+            let w = columns(ch);
+            if w == 2 && (prompt + cells) % cols == cols - 1 {
+                cells += 1
+            }
+            if i == pos {
+                break;
+            }
+            cells += w;
+        }
+        cells
+    }
     pub fn insert(&mut self, s: &[u8]) {
+        if core::str::from_utf8(s).is_err() || !self.text().is_char_boundary(self.pos) {
+            return;
+        }
         if s.len() > LIMIT - self.len {
             return;
         }
@@ -79,6 +100,7 @@ pub struct Editor {
     index: usize,
     escape: u8,
     tab: bool,
+    utf8: snake_font::Utf8,
 }
 impl Editor {
     pub fn new(history: &History) -> Self {
@@ -88,11 +110,23 @@ impl Editor {
             index: history.len,
             escape: 0,
             tab: false,
+            utf8: snake_font::Utf8::new(),
         }
     }
     pub fn feed(&mut self, mut b: u8, h: &History) -> Event {
         use Event::*;
         let repeat = core::mem::replace(&mut self.tab, b == 9);
+        let mut changed = false;
+        self.utf8.feed(b, |ch| {
+            if !ch.is_ascii() && !ch.is_control() {
+                self.line.insert(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                changed = true
+            }
+        });
+        if !b.is_ascii() {
+            self.escape = 0;
+            return if changed { Edit } else { Ignore };
+        }
         if b == 27 {
             self.escape = 1;
             return Ignore;
@@ -130,10 +164,10 @@ impl Editor {
             12 => return Clear,
             1 => l.pos = 0,
             5 => l.pos = l.len,
-            2 => l.pos = l.pos.saturating_sub(1),
-            6 => l.pos = (l.pos + 1).min(l.len),
-            0 | 4 if l.pos < l.len => l.cut(l.pos, l.pos + 1),
-            8 | 127 if l.pos > 0 => l.cut(l.pos - 1, l.pos),
+            2 => l.pos = l.text().floor_char_boundary(l.pos.saturating_sub(1)),
+            6 => l.pos = l.text().ceil_char_boundary(l.pos + 1),
+            0 | 4 if l.pos < l.len => l.cut(l.pos, l.text().ceil_char_boundary(l.pos + 1)),
+            8 | 127 if l.pos > 0 => l.cut(l.text().floor_char_boundary(l.pos - 1), l.pos),
             21 => l.cut(0, l.pos),
             11 => l.len = l.pos,
             23 => {
@@ -218,6 +252,18 @@ mod tests {
         assert_eq!(e.feed(9, &h), Event::Complete(false));
         assert_eq!(e.feed(9, &h), Event::Complete(true));
         assert_eq!(e.feed(3, &h), Event::Cancel);
+    }
+    #[test]
+    fn wide_edit() {
+        let h = History::EMPTY;
+        let mut e = Editor::new(&h);
+        feed(&mut e, &h, "a\u{4e2d}\u{6587}b".as_bytes());
+        assert_eq!(e.line.visual(6, 8, 1), 2);
+        assert_eq!(e.line.visual(6, 8, e.line.pos), 7);
+        feed(&mut e, &h, b"\x1b[D\x7f\x1b[D\x1b[3~");
+        assert_eq!(e.line.bytes(), b"ab");
+        e.line.insert(&[0xe4]);
+        assert_eq!(e.line.bytes(), b"ab");
     }
     #[test]
     fn bounded() {
