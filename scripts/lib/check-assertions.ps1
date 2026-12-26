@@ -414,11 +414,21 @@ function Add-InitrdChecks {
         Add-Check $Checks "recovery: runner reached and entered demo fallback" (($null -ne $Sum) -and ($Sum.ready -eq $true))
         Add-Check $Checks "recovery: kernel.ready=1 and boot.recovery=demo" `
             ((Rep $Rep "kernel.ready") -eq "1" -and (Rep $Rep "boot.recovery") -eq "demo")
-        Add-Check $Checks "recovery: initrd.pid1=failed and init never reported exit" `
-            ((Rep $Rep "initrd.pid1") -eq "failed" -and $null -eq (Rep $Rep "user.init.status"))
+        Add-Check $Checks "recovery: initrd.pid1=failed" ((Rep $Rep "initrd.pid1") -eq "failed")
+        if ($Mode.InitrdCase -in @("no-shell", "shell-fault")) {
+            Add-Check $Checks "recovery: bounded retries, PID 1 exited and reaped" (
+                (Rep $Rep "user.init.status") -eq "125" -and (Rep $Rep "proc.init_reaped") -eq "ok" -and
+                [regex]::Matches($Text, '\[user\] init: abnormal shell exit').Count -eq 5 -and
+                $Text.Contains("[user] init: shell failure limit reached"))
+            if ($Mode.InitrdCase -eq "shell-fault") {
+                Add-Check $Checks "recovery: shell actually faulted" ($Text.Contains("vector=6") -and -not $Text.Contains("init: exec /BIN/SH.ELF failed"))
+            }
+        } else {
+            Add-Check $Checks "recovery: init never reported exit" ($null -eq (Rep $Rep "user.init.status"))
+        }
         Add-Check $Checks "recovery: no ACPI poweroff claimed" ($null -eq (Rep $Rep "acpi.action"))
         switch ($Mode.InitrdCase) {
-            "missing" {
+            { $_ -in @("missing", "two-media", "read-error") } {
                 Add-Check $Checks "initrd missing: initrd.state=missing, base/size zero" `
                     ((Rep $Rep "initrd.state") -eq "missing" -and (RepNum $Rep "initrd.size") -eq 0 -and (Rep $Rep "initrd.base") -eq "0x0")
                 Add-Check $Checks "fallback root: fs.root=empty (no FAT32 data disk), fs.initramfs=absent" `

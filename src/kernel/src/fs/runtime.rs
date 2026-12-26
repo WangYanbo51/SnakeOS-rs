@@ -659,12 +659,25 @@ fn selftest_initramfs() -> Result<()> {
     let dir_path = alloc::format!("{prefix}/BIN");
     let mut dir_entries = Vec::new();
     if list_dir(&dir_path, &mut dir_entries).is_ok() {
-        assert!(dir_entries.iter().any(|e| e.name == "SH.ELF"));
+        let shell = alloc::format!("{dir_path}/SH.ELF");
+        assert_eq!(
+            dir_entries.iter().any(|e| e.name == "SH.ELF"),
+            stat(&shell).is_ok()
+        );
         assert!(dir_entries.iter().any(|e| e.name == "MYAPP.ELF"));
     }
     let handle = open_user(&hello_path, OpenFlags::READ_ONLY)?;
     assert_eq!(size(handle)?, st.size);
+    let other = open_user(&hello_path, OpenFlags::READ_ONLY)?;
     close_file(handle)?;
+    let reopened = open_user(&hello_path, OpenFlags::READ_ONLY)?;
+    assert!(size(handle).is_err());
+    assert!(read_at(handle, 0, &mut buf).is_err());
+    assert!(close_file(handle).is_err());
+    assert_eq!(size(other)?, st.size);
+    assert_eq!(size(reopened)?, st.size);
+    close_file(other)?;
+    close_file(reopened)?;
     if stat(&dir_path).is_ok() {
         assert!(matches!(
             open_user(&dir_path, OpenFlags::READ_ONLY),

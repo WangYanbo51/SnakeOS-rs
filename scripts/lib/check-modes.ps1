@@ -258,7 +258,19 @@ function Get-CheckModes {
            RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "corrupt", "--irq", "apic") },
         @{ Name = "initrd-no-init"; Label = "initramfs without /init on custom ISO -> demo recovery";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "no-init";
-           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "no-init", "--irq", "apic") }
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "no-init", "--irq", "apic") },
+        @{ Name = "initrd-no-shell"; Label = "UEFI initrd no-shell recovery";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "no-shell";
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "no-shell", "--irq", "apic") },
+        @{ Name = "initrd-shell-fault"; Label = "BIOS initrd shell-fault recovery";
+           Source = "BIOS"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "shell-fault";
+           RunArgs = @("--bios", "--action", "initrd", "--initrd-case", "shell-fault", "--irq", "apic") },
+        @{ Name = "initrd-two-media"; Label = "UEFI initrd two-media recovery";
+           Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "two-media";
+           RunArgs = @("--iso", "--action", "initrd", "--initrd-case", "two-media", "--irq", "apic") },
+        @{ Name = "initrd-read-error"; Label = "BIOS initrd read-error recovery";
+           Source = "BIOS"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2"; Case = "read-error";
+           RunArgs = @("--bios", "--action", "initrd", "--initrd-case", "read-error", "--irq", "apic") }
     )) {
         $args = @($spec.RunArgs) + @("--timeout", $timeoutText)
         $m = @{

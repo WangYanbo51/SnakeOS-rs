@@ -33,16 +33,15 @@ use boot_abi::{
 use core::fmt;
 use core::ptr;
 use uefi::boot::{self, AllocateType, MemoryType};
-use uefi::fs::FileSystem;
 use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat as GopPixelFormat};
+use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode};
 use uefi::table::cfg::ConfigTableEntry;
-use uefi::{println, CStr16, CString16};
+use uefi::{cstr16, println, CStr16};
 
 enum LoaderError {
     Uefi(uefi::Error),
-    Fs(uefi::fs::Error),
     Elf(elf::ElfError),
     Iso(iso9660::IsoError),
     Message(&'static str),
@@ -51,12 +50,6 @@ enum LoaderError {
 impl From<uefi::Error> for LoaderError {
     fn from(e: uefi::Error) -> Self {
         Self::Uefi(e)
-    }
-}
-
-impl From<uefi::fs::Error> for LoaderError {
-    fn from(e: uefi::fs::Error) -> Self {
-        Self::Fs(e)
     }
 }
 
@@ -76,7 +69,6 @@ impl fmt::Display for LoaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Uefi(e) => write!(f, "UEFI error ({e:?})"),
-            Self::Fs(e) => write!(f, "file system error ({e})"),
             Self::Elf(e) => write!(f, "ELF rejected: {}", e.describe()),
             Self::Iso(e) => write!(f, "ISO-9660 error: {}", e.describe()),
             Self::Message(m) => f.write_str(m),
@@ -112,7 +104,10 @@ fn run() -> Result<(), LoaderError> {
     );
 
     // --- kernel: read, validate, load -------------------------------------
-    let kernel_file = read_kernel_file()?;
+    let BootFiles {
+        kernel: kernel_file,
+        initrd,
+    } = read_boot_files()?;
     let entry = {
         let image = elf::parse(&kernel_file)?;
         println!(
@@ -168,7 +163,8 @@ fn run() -> Result<(), LoaderError> {
     drop(kernel_file);
 
     // --- initrd: optional; absence or load failure never aborts boot --------
-    let (initrd_base, initrd_size) = load_initrd();
+    let (initrd_base, initrd_size) = initrd.as_deref().map(load_initrd).unwrap_or_default();
+    drop(initrd);
 
     let acpi_rsdp = find_acpi_rsdp();
     println!("[loader] acpi rsdp: {acpi_rsdp:#x}");
@@ -387,70 +383,56 @@ fn configure_video() -> Result<VideoConfig, LoaderError> {
     })
 }
 
-/// Read `\kernel.elf` from the volume the loader was started from.
-///
-/// Disk boots keep the kernel in the FAT volume (ESP); ISO-9660 boots keep it
-/// once in the ISO tree (`/KERNEL.ELF`) and the ESP image only holds the
-/// loader, so fall back to reading the ISO-9660 volume through BlockIO.
-fn read_kernel_file() -> Result<Vec<u8>, LoaderError> {
-    match read_esp_kernel() {
-        Ok(data) => Ok(data),
-        Err(e) => {
-            println!(
-                "[loader] \\kernel.elf not in the ESP image ({e}); reading /KERNEL.ELF from ISO-9660"
-            );
-            iso9660::read_kernel_from_iso().map_err(LoaderError::from)
+struct BootFiles {
+    kernel: Vec<u8>,
+    initrd: Option<Vec<u8>>,
+}
+
+// Once the kernel is found, a missing initrd must never trigger another
+// device search. Only an absent ESP kernel permits the hybrid ISO path.
+fn read_boot_files() -> Result<BootFiles, LoaderError> {
+    let mut fs = boot::get_image_file_system(boot::image_handle())?;
+    let mut root = fs.open_volume()?;
+    let kernel = match read_esp_file(
+        &mut root,
+        cstr16!("\\kernel.elf"),
+        snake_logic::iso9660::MAX_KERNEL_BYTES as u64,
+    ) {
+        Ok(data) => data,
+        Err(LoaderError::Uefi(e)) if e.status() == Status::NOT_FOUND => {
+            drop(root);
+            drop(fs);
+            return Ok(iso9660::read_boot_files()?);
         }
+        Err(e) => return Err(e),
+    };
+    let initrd = read_esp_file(&mut root, cstr16!("\\initrd.img"), INITRD_MAX_SIZE)
+        .inspect_err(|e| println!("[loader] ESP initrd unavailable: {e}"))
+        .ok();
+    Ok(BootFiles { kernel, initrd })
+}
+
+fn read_esp_file(root: &mut Directory, name: &CStr16, limit: u64) -> Result<Vec<u8>, LoaderError> {
+    let mut file = root
+        .open(name, FileMode::Read, FileAttribute::empty())?
+        .into_regular_file()
+        .ok_or(LoaderError::Message("expected a regular boot file"))?;
+    let size = file.get_boxed_info::<FileInfo>()?.file_size();
+    if size == 0 || size > limit {
+        return Err(LoaderError::Message("invalid boot file size"));
     }
-}
-
-fn read_esp_kernel() -> Result<Vec<u8>, LoaderError> {
-    read_esp_file("\\kernel.elf")
-}
-
-fn read_esp_file(name: &str) -> Result<Vec<u8>, LoaderError> {
-    let fs = boot::get_image_file_system(boot::image_handle())?;
-    let mut fs = FileSystem::new(fs);
-    let path = CString16::try_from(name)
-        .map_err(|_| LoaderError::Message("static path is not valid UCS-2"))?;
-    let path: &CStr16 = path.as_ref();
-    let data = fs.read(path)?;
-    if data.is_empty() {
-        return Err(LoaderError::Message("ESP file is empty"));
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize)
+        .map_err(|_| LoaderError::Message("boot file allocation failed"))?;
+    data.resize(size as usize, 0);
+    if file.read(&mut data)? != data.len() {
+        return Err(LoaderError::Message("short boot file read"));
     }
     Ok(data)
 }
 
-/// Read `initrd.img` from the ESP (FAT boots) or `/INITRD.IMG` from the
-/// ISO-9660 volume (CD boots) and copy it into `EFI_LOADER_DATA` pages below
-/// 4 GiB. The pages stay reserved for the whole kernel lifetime (the frame
-/// allocator only takes `EFI_CONVENTIONAL_MEMORY`), so the kernel can borrow
-/// the archive in place. Returns `(0, 0)` when absent, oversized or on error
-/// so the kernel's recovery path can mount a fallback root.
-fn load_initrd() -> (u64, u64) {
-    let data = match read_esp_file("\\initrd.img") {
-        Ok(data) => data,
-        Err(e) => {
-            println!("[loader] \\initrd.img not in ESP ({e}); trying /INITRD.IMG on ISO-9660");
-            match iso9660::read_initrd_from_iso() {
-                Ok(data) => data,
-                Err(iso_err) => {
-                    println!(
-                        "[loader] initrd unavailable ({}); continuing without initrd",
-                        iso_err.describe()
-                    );
-                    return (0, 0);
-                }
-            }
-        }
-    };
-    if data.is_empty() || data.len() as u64 > INITRD_MAX_SIZE {
-        println!(
-            "[loader] initrd size {} rejected; continuing without initrd",
-            data.len()
-        );
-        return (0, 0);
-    }
+/// Reserve pages below 4 GiB for the lifetime of the mounted root.
+fn load_initrd(data: &[u8]) -> (u64, u64) {
     let pages = (data.len() + boot_abi::PAGE_SIZE as usize - 1) / boot_abi::PAGE_SIZE as usize;
     let alloc = match boot::allocate_pages(
         AllocateType::MaxAddress(0xFFFF_F000),

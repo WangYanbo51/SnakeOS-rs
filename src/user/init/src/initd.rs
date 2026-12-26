@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 
-use snake_user_libc::{errno::ECHILD, exec, exit, fork, getpid, sleep_ms, status, wait, write};
+use snake_user_libc::{exec, exit, fork, getpid, sleep_ms, status, wait, write};
 
 snake_user_libc::entry!(main);
 
@@ -67,55 +67,70 @@ fn spawn_orphan_helper() -> i64 {
     }
 }
 
+// The kernel resumes its recovery console when PID 1 exits. Never wait for
+// unrelated adopted children after a failed fork: they may live indefinitely.
+fn retry(failures: &mut u32) {
+    *failures += 1;
+    if *failures >= 5 {
+        say(b"init: shell failure limit reached\n");
+        exit(125)
+    }
+    let _ = sleep_ms(250_i64 << (*failures - 1));
+}
+
 extern "C" fn main(initial_stack: *const u8) -> ! {
     assert_eq!(getpid(), Ok(1));
     let verify = wants_verify(initial_stack);
-    let helper_pid = if verify { spawn_orphan_helper() } else { -1 };
+    let helper = if verify { spawn_orphan_helper() } else { -1 };
+    if verify && helper < 0 {
+        exit(103)
+    }
     let mut helper_reaped = false;
     let mut orphan_reaped = false;
-    let mut shell_pid: i64 = 0;
-    let mut shells_exited = 0u32;
-
+    let mut completed = 0;
+    let mut shell = 0;
+    let mut failures = 0;
     loop {
-        // In resident mode the shell is kept alive forever; in verify mode at
-        // most two shells are spawned and the second one is not replaced.
-        if shell_pid == 0 && (!verify || shells_exited < 2) {
-            shell_pid = spawn_shell();
-            if shell_pid < 0 {
-                let _ = sleep_ms(500);
+        if shell == 0 && (!verify || completed < 2) {
+            shell = spawn_shell();
+            if shell < 0 {
+                say(b"init: shell fork failed\n");
+                shell = 0;
+                retry(&mut failures);
+                continue;
             }
         }
-
-        let mut raw = 0i32;
-        match wait(-1, Some(&mut raw)) {
-            Ok(pid) => {
-                if pid == helper_pid {
-                    helper_reaped = true;
+        let mut raw = 0;
+        let Ok(pid) = wait(-1, Some(&mut raw)) else {
+            // At least the shell or the verification helper must still exist.
+            say(b"init: wait failed\n");
+            exit(104)
+        };
+        if pid == shell {
+            shell = 0;
+            if raw == status::exited(0) {
+                failures = 0;
+                if verify {
+                    completed += 1;
                 }
-                if verify && raw == status::exited(42) {
-                    orphan_reaped = true;
-                }
-                if pid == shell_pid {
-                    shell_pid = 0;
-                    shells_exited += 1;
-                    if !verify || shells_exited < 2 {
-                        say(b"init: respawning shell\n");
-                    }
-                }
+            } else {
+                say(b"init: abnormal shell exit\n");
+                retry(&mut failures);
             }
-            Err(ECHILD) => {
-                // No live or zombie children exist, so no shell can be running.
-                shell_pid = 0;
-                if !verify || !helper_reaped || !orphan_reaped {
-                    let _ = sleep_ms(20);
-                }
+            if !verify || completed < 2 {
+                say(b"init: respawning shell\n");
             }
-            Err(_) => {
-                let _ = sleep_ms(10);
+        } else if verify {
+            if pid == helper {
+                if raw != status::exited(0) {
+                    exit(103)
+                }
+                helper_reaped = true;
+            } else if raw == status::exited(42) {
+                orphan_reaped = true;
             }
         }
-
-        if verify && helper_reaped && orphan_reaped && shells_exited >= 2 && shell_pid == 0 {
+        if verify && helper_reaped && orphan_reaped && completed == 2 {
             say(b"init: resident verify ok\n");
             exit(0);
         }

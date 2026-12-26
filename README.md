@@ -8,7 +8,7 @@
 
 ```powershell
 .\scripts\env.ps1               # 当前 PowerShell 会话加载仓库 Rust 工具链
-.\scripts\run.ps1 -Gui          # UEFI 磁盘，进入常驻 Shell 交互，关窗口退出
+.\scripts\run.ps1 -Gui          # 直接进入 Shell，等待输入，不注入测试命令
 .\scripts\run.ps1 -Iso -Keys   # UEFI 光盘，自动跑 Shell 冒烟、按键和截图
 .\scripts\run.ps1 -Bios -Keys  # BIOS 光盘 Shell 冒烟，也可改用 -Gui
 .\scripts\make-iso.ps1          # 生成生产只读镜像 build/SnakeOS.iso（默认进 Shell）
@@ -56,7 +56,7 @@ python scripts/run-qemu.py --iso --resident-shell
 python scripts/run-qemu.py --iso --action initrd --irq apic
 ```
 
-完整回归还会覆盖 BIOS/UEFI 两条正向 initrd 链路，以及自定义 ISO 下 initrd 缺失、损坏、缺少 `/init` 三种恢复链路（断言 `initrd.state`、`initrd.pid1=failed` 和 `boot.recovery=demo`）。
+完整回归包含 BIOS 和 UEFI 启动、双介质隔离、initrd 损坏或读取失败、缺少 `/init` 或 Shell、Shell 崩溃等场景。正常 `exit` 会立即重启 Shell，连续 5 次启动失败或异常退出则进入内核演示恢复界面。
 
 ## 验证与排错
 

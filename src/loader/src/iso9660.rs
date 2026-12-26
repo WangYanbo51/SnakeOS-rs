@@ -47,22 +47,51 @@ impl IsoError {
     }
 }
 
-/// Read `/KERNEL.ELF` from the first ISO-9660 block device that has it.
-pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
-    read_root_file(is_kernel_ident, MAX_KERNEL_BYTES)
+// Match only the loaded image device or its physical parent. Firmware
+// appends media nodes for the El Torito image or GPT ESP partition.
+fn boot_medium(handle: uefi::Handle, device: uefi::Handle) -> bool {
+    use uefi::proto::device_path::{DevicePath, DeviceType};
+    if handle == device {
+        return true;
+    }
+    let path = |h| {
+        // SAFETY: GetProtocol only borrows the firmware-owned device path
+        // while boot services remain active. No protocol is uninstalled.
+        unsafe {
+            boot::open_protocol::<DevicePath>(
+                OpenProtocolParams {
+                    handle: h,
+                    agent: boot::image_handle(),
+                    controller: None,
+                },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        }
+    };
+    let (Ok(candidate), Ok(source)) = (path(handle), path(device)) else {
+        return false;
+    };
+    let mut nodes = source.node_iter();
+    candidate.node_iter().next().is_some()
+        && candidate.node_iter().all(|node| Some(node) == nodes.next())
+        && nodes.all(|node| node.device_type() == DeviceType::MEDIA)
 }
 
-/// Read `/INITRD.IMG` from the first ISO-9660 block device that has it.
-pub fn read_initrd_from_iso() -> Result<Vec<u8>, IsoError> {
-    read_root_file(is_initrd_ident, INITRD_MAX_SIZE as usize)
-}
-
-fn read_root_file(ident_match: fn(&[u8]) -> bool, max_bytes: usize) -> Result<Vec<u8>, IsoError> {
+pub(super) fn read_boot_files() -> Result<super::BootFiles, IsoError> {
+    let device = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(
+        boot::image_handle(),
+    )
+    .map_err(|_| IsoError::NoBlockDevice)?
+    .device()
+    .ok_or(IsoError::NoBlockDevice)?;
     let handles = boot::locate_handle_buffer(SearchType::from_proto::<BlockIO>())
         .map_err(|_| IsoError::NoBlockDevice)?;
 
     let mut saw_iso = false;
     for &handle in handles.iter() {
+        if !boot_medium(handle, device) {
+            continue;
+        }
         // SAFETY: the handle and its BlockIO interface stay valid for the
         // lifetime of the ScopedProtocol below (boot services are still
         // active), and GetProtocol does not disturb the firmware's drivers.
@@ -106,16 +135,24 @@ fn read_root_file(ident_match: fn(&[u8]) -> bool, max_bytes: usize) -> Result<Ve
         };
         saw_iso = true;
 
-        match find_file(
-            &mut bio,
-            media_id,
-            unit,
-            pvd.root_extent,
-            pvd.root_size,
-            (ident_match, max_bytes),
-        )? {
-            Some(data) => return Ok(data),
-            None => continue,
+        let mut read = |spec| {
+            find_file(
+                &mut bio,
+                media_id,
+                unit,
+                pvd.root_extent,
+                pvd.root_size,
+                spec,
+            )
+        };
+        if let Some(kernel) = read((is_kernel_ident as fn(&[u8]) -> bool, MAX_KERNEL_BYTES))? {
+            let initrd = read((is_initrd_ident, INITRD_MAX_SIZE as usize))
+                .inspect_err(|e| {
+                    uefi::println!("[loader] ISO initrd unavailable: {}", e.describe())
+                })
+                .ok()
+                .flatten();
+            return Ok(super::BootFiles { kernel, initrd });
         }
     }
 
@@ -175,7 +212,10 @@ fn read_file(
     size: usize,
 ) -> Result<Vec<u8>, IsoError> {
     let blocks = (size + ISO_BLOCK - 1) / ISO_BLOCK;
-    let mut data = vec![0u8; blocks * ISO_BLOCK];
+    let mut data = Vec::new();
+    data.try_reserve_exact(blocks * ISO_BLOCK)
+        .map_err(|_| IsoError::TooLarge)?;
+    data.resize(blocks * ISO_BLOCK, 0);
     let mut done = 0usize;
     while done < blocks {
         let n = (blocks - done).min(READ_CHUNK_BLOCKS);

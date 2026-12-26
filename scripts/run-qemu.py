@@ -52,6 +52,7 @@ import argparse
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -143,6 +144,10 @@ def image_is_fresh(img, stage=None):
         if stage is not None:
             refs.append(os.path.getmtime(os.path.join(stage, "initrd.img")))
         refs.append(os.path.getmtime(os.path.join(ROOT, "tools", "mkinitramfs.py")))
+        if img.lower().endswith(".iso"):
+            for source in ("src/bios/src/lib.rs", "src/bios/mbr/src/lib.rs",
+                           "tools/mkbios.py", "tools/mkiso.py"):
+                refs.append(os.path.getmtime(os.path.join(ROOT, source)))
         return os.path.getmtime(img) >= max(refs)
     except OSError:
         return False
@@ -160,7 +165,7 @@ def pack_custom_iso(stage_dir):
 
 
 def build_initrd_case_iso(case, stage_dir):
-    """Build a private ISO whose initrd is missing, corrupt or lacks `/init`."""
+    """Fault-injection images stay in the per-run directory."""
     os.makedirs(os.path.join(stage_dir, "EFI", "BOOT"), exist_ok=True)
     shutil.copyfile(LOADER_EFI, os.path.join(stage_dir, "EFI", "BOOT", "BOOTX64.EFI"))
     shutil.copyfile(KERNEL_ELF, os.path.join(stage_dir, "kernel.elf"))
@@ -171,8 +176,35 @@ def build_initrd_case_iso(case, stage_dir):
         archive = mkinitramfs.build({"HELLO.TXT": mkinitramfs.INITRAMFS_HELLO})
         with open(os.path.join(stage_dir, "initrd.img"), "wb") as f:
             f.write(archive)
-    # case == "missing": deliberately omit initrd.img from the staging tree.
-    return pack_custom_iso(stage_dir)
+    elif case in ("no-shell", "shell-fault", "read-error", "two-media"):
+        user = os.path.join(BUILD, "user")
+        entries = mkinitramfs.default_entries(user)
+        if case == "no-shell":
+            del entries["BIN/SH.ELF"]
+        elif case == "shell-fault":
+            with open(os.path.join(user, "RUSTBAD.ELF"), "rb") as f:
+                entries["BIN/SH.ELF"] = f.read()
+        if case == "two-media":
+            # A second, non-bootable ISO must not supply the missing initrd.
+            with tempfile.TemporaryDirectory(dir=RUN_DIR) as other:
+                with open(os.path.join(other, "initrd.img"), "wb") as f:
+                    f.write(mkinitramfs.build(entries))
+                mkiso.build_iso(other, os.path.join(RUN_DIR, "second.iso"))
+        else:
+            with open(os.path.join(stage_dir, "initrd.img"), "wb") as f:
+                f.write(mkinitramfs.build(entries))
+    image = pack_custom_iso(stage_dir)
+    if case == "read-error":
+        # Point only the initrd directory entry past the medium's last sector.
+        with open(image, "r+b") as f:
+            f.seek(16 * 2048 + 158)
+            root = int.from_bytes(f.read(4), "little") * 2048
+            f.seek(root)
+            record = f.read(2048).index(b"INITRD.IMG;1") - 33
+            f.seek(root + record + 2)
+            lba = os.path.getsize(image) // 2048 + 64
+            f.write(struct.pack("<I", lba) + struct.pack(">I", lba))
+    return image
 
 
 def pack_image(iso=False):
@@ -427,14 +459,13 @@ def main():
         "--resident-shell",
         action="store_true",
         help="expect the production default (post_action=0) to boot initramfs "
-             "PID 1 and a resident shell; exercise it, capture screenshots and exit",
+             "PID 1 and a resident shell; --interactive leaves the prompt untouched unless --keys is set",
     )
     ap.add_argument(
         "--initrd-case",
-        choices=["missing", "corrupt", "no-init"],
+        choices=["missing", "corrupt", "no-init", "no-shell", "shell-fault", "two-media", "read-error"],
         default=None,
-        help="with --action initrd: boot a private custom ISO whose initrd is "
-             "missing, corrupt or has no /init, expecting fallback to the demo",
+        help="with --action initrd: boot a private recovery test image",
     )
     ap.add_argument("--tty-test", action="store_true", help="check erasure and key translation at the TTY.ELF prompt")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
@@ -776,6 +807,10 @@ def main():
             "-drive", f"id=sata0,if=none,format=raw,file={sata_path}",
             "-device", "ide-hd,drive=sata0,bus=ide.0",
         ]
+    if args.initrd_case == "two-media":
+        other = os.path.join(RUN_DIR, "second.iso")
+        cmd += ["-drive", f"id=cd1,if=none,media=cdrom,format=raw,file={other}",
+                "-device", "ide-cd,bus=ide.1,drive=cd1,bootindex=3"]
     for spec in args.extra_device:
         cmd += ["-device", spec]
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
@@ -883,7 +918,17 @@ def main():
                         and "[user] sh> " in data and rep.get("boot.source") == expected_source):
                     if mon is None:
                         mon = Monitor(args.monitor_port)
-                    check_resident_shell(mon, serial_log)
+                    if not args.interactive or args.keys:
+                        check_resident_shell(mon, serial_log)
+                        if args.keys:
+                            # The resident Shell owns input. Check translated
+                            # escape sequences do not pollute command text.
+                            for key in ("left", "up", "down", "right"):
+                                mon.cmd(f"sendkey {key}")
+                            send_line(mon, "echo keysok")
+                            expect_user(serial_log, b"keysok")
+                            expect_user(serial_log, b"sh> ", 5)
+                            print("[run] shell keyboard check passed")
                     resident_shell_ok = True
                     ok = True
                     break
@@ -952,7 +997,7 @@ def main():
             if os.path.exists(ppm1):
                 w, h = ppm2png.convert(ppm1, os.path.join(RUN_DIR, "screen-1.png"))
                 print(f"[run] screen-1.png {w}x{h}")
-            if args.keys:
+            if args.keys and not args.resident_shell:
                 # Drive the keyboard through the QEMU monitor (HMP sendkey is
                 # routed to every keyboard, PS/2 and/or USB HID), then check
                 # the kernel's serial log for the decoded key events.
@@ -1037,7 +1082,7 @@ def main():
                     if os.path.exists(ppm3) and os.path.getsize(ppm3) > 1024:
                         break
                     time.sleep(0.05)
-                base_ppm = os.path.join(RUN_DIR, "screen-2.ppm") if args.keys else ppm1
+                base_ppm = os.path.join(RUN_DIR, "screen-2.ppm") if args.keys and not args.resident_shell else ppm1
                 if os.path.exists(ppm3) and os.path.exists(base_ppm):
                     ppm2png.convert(ppm3, os.path.join(RUN_DIR, "screen-3.png"))
                     w3, h3, mchanged = screen_diff(base_ppm, ppm3)
@@ -1045,7 +1090,7 @@ def main():
                     print(f"[run] screen-3.png {w3}x{h3}, mouse pixels changed: {mchanged}")
             if args.interactive:
                 print(
-                    "[run] QEMU is still running - play with the arrow keys / WASD in the QEMU window.\n"
+                    "[run] QEMU is still running in the interactive window.\n"
                     "[run] Close the window (or press Ctrl+C here) when you are done.",
                     flush=True,
                 )

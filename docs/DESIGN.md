@@ -26,7 +26,9 @@
 
 **C-ABI-1 引导交接布局与版本固定**
 
-引导层写入 `#[repr(C)] BootConfig`，内核只读。`BOOT_MAGIC` 或 `BOOT_ABI_VERSION` 不匹配时停机。布局变化须提升版本并同步引导与内核的大小、偏移断言。当前为 v5（136 字节）：在偏移 120/128 追加 `initrd_base`/`initrd_size`（未加载时为 `0/0`）。initrd 由加载器在 `ExitBootServices` 前装入：UEFI 从 ESP `\initrd.img` 或 ISO `/INITRD.IMG` 读取并用 `MaxAddress(<4 GiB)` 分配 `EFI_LOADER_DATA` 页；BIOS stage2 从 ISO `/INITRD.IMG;1` 加载到 `BIOS_INITRD_BASE`（128 MiB），要求大小 `<= INITRD_MAX_SIZE`（32 MiB）、不覆盖内核且被 E820 type-1 内存覆盖，并在转换后的内存映射中切分为 `LoaderData` 段（物理分配器只回收 `ConventionalMemory`，因此永不复用 initrd 页）。内核仅接受完整落在单个 `EFI_LOADER_DATA` 描述符内、低于 4 GiB 且不超过 `INITRD_MAX_SIZE` 的区间，并通过 `PHYS_MAP_BASE + base` 直映射借用。
+引导层写入 `#[repr(C)] BootConfig`，内核核对魔数与版本。当前 v5 共 136 字节，偏移 120/128 存放 `initrd_base`/`initrd_size`，未加载时为 `0/0`。布局变化须提升版本并同步两端断言。
+
+UEFI 只从启动设备的 ESP 或对应 ISO 取内核，initrd 必须与内核同卷。BIOS 从启动盘读取并检查 128 MiB 起的目标区域位于可用 E820 内存且不与内核重叠。两者先检查 32 MiB 上限，再装入低于 4 GiB 的 `EFI_LOADER_DATA` 页。内核只借用完整落在一个此类描述符内的区间。initrd 读取失败时跳过它，内核读取失败则停机。
 
 **C-ABI-2 自持运行时**
 
@@ -184,9 +186,10 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
 - **C-IO-1.1–1.3**　挂载布局由 `runtime::MountRequest` 与引导策略显式选择：普通/生产启动（`fat_root=false`）把经 `snake_logic::initramfs` 全量校验的只读 initramfs 挂在 `/`（`fs.root=initramfs`），首个 FAT32 卷（若存在）挂在 `/mnt`（`fat_mount_point()`），`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null；显式 FAT32 ELF 测试（`post_action` 3/4）保持 FAT32 `/`（`fs.root=fat32`），有效 initramfs 另挂 `/initrd`。标准 FD 指向控制台。内核 FAT32 API、自测与 demo 存档经 `fat_mount_point()`/`fat_path()` 定位 FAT32 挂载点，用户态 FAT32 与 initramfs 一律只读（写操作返回 `EROFS`，`Kind::ReadOnly`），`/tmp` 可写，ramfs 掉电清空。`initrd.state` 区分 `ok`/`missing`/`corrupt`（含越界拒绝或 newc 解析失败），`fs.initramfs` 报告自检结果（`ok`/`absent`）。
-- 常驻 PID 1 与默认 Shell：生产构建（无 `selftest`）`post_action=0` 默认在 initramfs 根上启动 `/init`（`INITD.ELF`，参数 `["/init"]`）作为常驻 PID 1；`initd` 拉起并监督 `/BIN/SH.ELF`，通过 `wait(-1)` 回收所有子进程与重挂孤儿，当前 Shell 退出后打印 `init: respawning shell` 并重新拉起，PID 1 本身不主动退出。`post_action=5`（fw_cfg `initrd`）以 `["/init","verify"]` 启动：额外验证一个退出码为 42 的孤儿孙进程与两轮 Shell 退出/重拉，完成后打印 `init: resident verify ok` 并 `exit(0)`，内核回收后报告 `initrd.pid1=ok`、`acpi.action=poweroff` 并关机。`selftest` 构建的 `post_action=0` 保持进入内核图形 demo 回归循环。回退规则：initrd 缺失/损坏导致 `/` 非 initramfs、或 `/init` 读取/装载失败、或 PID 1 异常退出时，内核报告 `boot.recovery=demo` 并进入 `enter_demo()`（不 panic、不挂死）；`post_action=5` 验收失败另报告 `initrd.pid1=failed`。
+- 生产版 `post_action=0` 启动 `/init`，PID 1 用 `wait(-1)` 回收子进程和孤儿。Shell 正常退出立即重启，连续创建失败或异常退出依次等待 250、500、1000、2000 ms，第 5 次失败以状态 125 退出。内核报告 `initrd.pid1=failed` 和 `boot.recovery=demo` 并进入恢复界面。
+- `post_action=5` 运行 `/init verify`，要求回收状态 42 的孤儿且 Shell 正常退出两次。成功后 ACPI 关机。自测版 `post_action=0` 保留图形演示。
 - devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
-- `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。
+- `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。 initramfs 为每次打开分配独立编号，关闭后即使重新打开同一文件，旧句柄仍无效。
 - 用户态写权限按规范化后的挂载点判断。FAT32 只读，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。 管道容量 4096 字节，按打开文件描述跟踪两端。等待时释放队列锁，每个 tick 复查就绪状态。
 

@@ -374,6 +374,7 @@ impl BootContext {
                     Err(e) => kprintln!("[init] resident PID 1 failed to start: {e}"),
                 }
             }
+            report!("initrd.pid1", "failed");
             report!("boot.recovery", "demo");
         }
         boot.enter_demo()

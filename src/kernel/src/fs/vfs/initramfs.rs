@@ -3,7 +3,7 @@
 //! The archive is fully parsed and validated by `snake_logic::initramfs::parse`
 //! before `InitRamFs` is constructed, so a malformed archive can never be
 //! mounted halfway. Entries borrow the archive bytes in place (zero copy) and
-//! handles are immutable entry indices; file offsets live in `OpenFile`.
+//! each open has its own non-reused handle; file offsets live in `OpenFile`.
 //! Every path and handle operation enforces `readonly` metadata and rejects
 //! writes, creation, truncation, directory opens and unlink/mkdir.
 
@@ -13,6 +13,8 @@ use snake_logic::initramfs::{parse, Entry, EntryKind};
 
 pub(in crate::fs) struct InitRamFs {
     entries: Vec<Entry<'static>>,
+    handles: Vec<(u64, usize)>,
+    next_id: u64,
 }
 
 fn oom(_: alloc::collections::TryReserveError) -> Error {
@@ -33,7 +35,11 @@ fn key_of(path: &str) -> &str {
 impl InitRamFs {
     pub(in crate::fs) fn new(archive: &'static [u8]) -> Result<Self> {
         let entries = parse(archive).map_err(|_| Error::corrupt("initramfs archive"))?;
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            handles: Vec::new(),
+            next_id: 0,
+        })
     }
 
     fn find(&self, key: &str) -> Option<usize> {
@@ -92,7 +98,11 @@ impl InitRamFs {
     }
 
     fn file_at(&self, handle: FileHandle) -> Result<&'static [u8]> {
-        let idx = usize::try_from(handle.id).map_err(|_| Error::invalid("initramfs handle"))?;
+        let &(_, idx) = self
+            .handles
+            .iter()
+            .find(|(id, _)| *id == handle.id)
+            .ok_or(Error::invalid("closed initramfs handle"))?;
         let entry = self
             .entries
             .get(idx)
@@ -120,11 +130,15 @@ impl Vfs for InitRamFs {
         if self.stat_key(key)?.kind == FileKind::Directory {
             return Err(Error::new(Kind::IsDirectory, "initramfs directory"));
         }
-        let index = self.find(key).ok_or(Error::missing("initramfs file"))? as u64;
-        Ok(FileHandle {
-            mount: 0,
-            id: index,
-        })
+        let index = self.find(key).ok_or(Error::missing("initramfs file"))?;
+        let id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(Error::exhausted("initramfs handle id"))?;
+        self.handles.try_reserve(1).map_err(oom)?;
+        self.handles.push((id, index));
+        self.next_id = id;
+        Ok(FileHandle { mount: 0, id })
     }
 
     fn read(&mut self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -145,12 +159,13 @@ impl Vfs for InitRamFs {
     }
 
     fn close(&mut self, handle: FileHandle) -> Result<()> {
-        let idx = usize::try_from(handle.id).map_err(|_| Error::invalid("initramfs handle"))?;
-        if idx < self.entries.len() {
-            Ok(())
-        } else {
-            Err(Error::invalid("initramfs handle"))
-        }
+        let i = self
+            .handles
+            .iter()
+            .position(|(id, _)| *id == handle.id)
+            .ok_or(Error::invalid("closed initramfs handle"))?;
+        self.handles.swap_remove(i);
+        Ok(())
     }
 
     fn readdir(&mut self, path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {

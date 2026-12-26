@@ -1,6 +1,6 @@
 # SnakeOS-rs 路线图
 
-**当前**　阶段 9 已完成（含 9.11–9.16 initramfs 根、常驻 PID 1 与生产默认 Shell）。下一步 10.1，定义受控 framebuffer 接口。
+**当前**　阶段 9 已完成，含 9.17–9.21 启动可靠性修复。下一步 10.1，定义受控 framebuffer 接口。
 
 阶段 0–6 已建立双引导、中断与时钟、物理内存和页表、内核线程、设备模型、键鼠及存储基线。7.0–7.1 完成用户 ABI 与模块重构。早期编号对照见 [里程碑](HISTORY.md)。
 
@@ -61,7 +61,9 @@
 - [x] 9.13 VFS 挂载只读内存根文件系统。`InitRamFs` 后端全量校验后零拷贝挂载：普通/生产启动挂 `/`、FAT32 挂 `/mnt`、`/tmp` ramfs 与 `/dev` devfs；显式 FAT32 ELF 测试保持 FAT32 `/` 并把 initramfs 挂 `/initrd`；无有效 initrd 时回退 FAT32 或空 ramfs 根。
 - [x] 9.14 正式的常驻 PID 1。`INITD.ELF` 打包为 initramfs `/init`，断言 PID 1，拉起并监督 `/BIN/SH.ELF`，回收孤儿与任意子进程，Shell 退出后重新拉起；`verify` 模式验证孤儿状态码与两轮 Shell 生命周期后退出 0。
 - [x] 9.15 生产版默认启动 Shell。无 `selftest` 生产构建 `post_action=0` 默认挂载 initramfs 根并运行常驻 `/init`（Shell）；`post_action=5`（fw_cfg `initrd`）运行 `init verify` 验收后 ACPI 关机。`selftest` 的 `post_action=0` 仍进入内核 demo 回归循环。
-- [x] 9.16 启动失败恢复与完整回归。initrd 缺失（`missing`）、越界或解析失败（`corrupt`）、缺少 `/init` 或验收失败时报告 `initrd.state`/`initrd.pid1`/`boot.recovery=demo` 并回退交互 demo；回归新增 `initrd-uefi`、`initrd-bios` 与三种回退链路。
+- [x] 9.16 initrd 缺失、损坏或 `/init` 无法运行时进入内核图形演示，报告 `boot.recovery=demo`。
+- [x] 9.17–9.19 UEFI 绑定启动介质和根卷，分配前校验文件大小。BIOS 允许 initrd 读取失败，PID 1 对 Shell 异常退出限次退避。
+- [x] 9.20–9.21 initramfs 关闭后拒绝旧句柄。区分交互启动和键盘验收，补充双介质、读取失败、缺少 Shell 和 Shell 崩溃回归。
 
 ## 阶段 10：用户态图形与 Snake
 

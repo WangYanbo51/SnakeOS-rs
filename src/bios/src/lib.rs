@@ -534,6 +534,7 @@ iso_init:
     mov si, offset msg_medium_cd
     call puts
     popad
+    clc
     ret
 .Linit_disk:
     mov byte ptr [dev_is_disk], 1
@@ -554,11 +555,12 @@ iso_init:
     mov si, offset msg_medium_disk
     call puts
     popad
+    clc
     ret
 .Linit_bad:
-    mov si, offset msg_isobad
-    call puts
-    jmp halt
+    popad
+    stc
+    ret
 
 # ---------------------------------------------------------------------------
 # ISO-9660 root directory lookup by 10-byte name stored in [lookup_name].
@@ -585,12 +587,15 @@ iso_find_kernel:
 iso_lookup:
     pushad
     call iso_init                        # medium probed, PVD at 0x20000
+    jc .Liso_notfound
     mov ax, 0x2000
     mov es, ax
     cmp word ptr es:[128], 2048          # logical block size (both-endian u16)
     jne .Liso_notfound
     cmp byte ptr es:[156], 34            # root directory record length
     jb .Liso_notfound
+    mov eax, dword ptr es:[80]           # volume size in 2048-byte blocks
+    mov dword ptr [iso_blocks], eax
     mov eax, dword ptr es:[158]          # root extent (LE)
     mov dword ptr [iso_dir_lba], eax
     mov eax, dword ptr es:[166]          # root data length (LE)
@@ -604,10 +609,13 @@ iso_lookup:
     jae .Liso_notfound
     shr eax, 11
     add eax, dword ptr [iso_dir_lba]
+    jc .Liso_notfound
+    cmp eax, dword ptr [iso_blocks]
+    jae .Liso_notfound
     mov edi, 0x20000
     mov ecx, 1
     call iso_read
-    jc disk_err
+    jc .Liso_notfound
     mov ax, 0x2000
     mov es, ax
     xor bx, bx
@@ -659,6 +667,19 @@ iso_lookup:
     mov dword ptr [file_size], eax
     test eax, eax
     jz .Liso_notfound
+    # Some firmware returns zeroes and success beyond the end of a CD.
+    # Validate the inclusive last logical sector before reading any file.
+    dec eax
+    shr eax, 11
+    add eax, dword ptr [file_lba]
+    jc .Liso_notfound
+    cmp eax, dword ptr [iso_blocks]
+    jae .Liso_notfound
+    cmp byte ptr [dev_is_disk], 0
+    je .Lextent_valid
+    cmp eax, 0x3fffffff                 # avoid overflow converting to 512-byte units
+    ja .Liso_notfound
+.Lextent_valid:
     push ax
     xor ax, ax
     mov es, ax
@@ -796,6 +817,7 @@ load_kernel_elf:
     xor ax, ax
     mov es, ax
     call load_segment
+    jc disk_err
 .Lph_next:
     inc word ptr [ph_index]
     jmp .Lph_loop
@@ -854,7 +876,7 @@ load_segment:
     mov edi, 0x20000
     mov ecx, ebx
     call iso_read
-    jc disk_err
+    jc .Lls_failed
     mov esi, dword ptr [cur_insec]
     add esi, 0x20000
     mov edi, dword ptr [cur_dst]
@@ -875,6 +897,11 @@ load_segment:
     call high_op
 .Lls_done:
     popad
+    clc
+    ret
+.Lls_failed:
+    popad
+    stc
     ret
 
 # ---------------------------------------------------------------------------
@@ -912,6 +939,8 @@ load_initrd:
     mov eax, dword ptr [di]
     cmp eax, {BIOS_INITRD_BASE_U32}
     ja .Lird_e820_next
+    cmp dword ptr [di + 12], 0
+    jne .Lird_ram_ok
     mov ebx, eax
     add ebx, dword ptr [di + 8]
     jc .Lird_ram_ok                      # region runs past 4 GiB -> covers range
@@ -930,6 +959,7 @@ load_initrd:
     mov dword ptr [seg_filesz], eax
     mov dword ptr [seg_memsz], eax
     call load_segment
+    jc .Lird_skip
     mov eax, {BIOS_INITRD_BASE_U32}
     mov dword ptr [initrd_base], eax
     mov eax, dword ptr [file_size]
@@ -960,7 +990,7 @@ load_initrd:
 # address, ECX = logical block count. On CD media this issues INT 13h AH=42h
 # with 2048-byte sectors; on a 512-byte disk the LBA and count are multiplied
 # by 4 and batches are capped at 64 sectors (32 KiB). Returns CF=1 on failure
-# (callers print msg_diskerr and halt).
+# (caller chooses whether the requested file is essential).
 # ---------------------------------------------------------------------------
 iso_read:
     pushad
@@ -1720,6 +1750,7 @@ max_file_end: .long 0
 kernel_mem_end: .long 0
 kernel_cd_lba: .long 0
 kernel_size: .long 0
+iso_blocks: .long 0
 iso_dir_lba: .long 0
 iso_dir_size: .long 0
 iso_dir_off: .long 0
@@ -1760,7 +1791,7 @@ msg_medium_disk: .asciz "[bios] iso media: disk (512-byte sectors)\r\n"
 msg_iso: .asciz "[bios] kernel.elf found in ISO-9660 volume\r\n"
 msg_initrd: .asciz "[bios] initrd.img loaded at 128 MiB\r\n"
 msg_initrd_missing: .asciz "[bios] initrd.img not present; booting without initrd\r\n"
-msg_initrd_skip: .asciz "[bios] initrd.img unsuitable (size/kernel/E820); booting without initrd\r\n"
+msg_initrd_skip: .asciz "[bios] initrd.img unavailable (size/kernel/E820/read); booting without initrd\r\n"
 msg_elf: .asciz "[bios] kernel.elf loaded\r\n"
 msg_pm: .asciz "[bios] entering 32-bit protected mode\r\n"
 msg_lm: .asciz "[bios] long mode, boot config ready; entering kernel\r\n"

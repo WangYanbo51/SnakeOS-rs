@@ -89,6 +89,7 @@ param(
 #      orphan reaping, shell respawn and ACPI poweroff (post_action = 5)
 #  22. initrd-missing / initrd-corrupt / initrd-no-init : custom ISO with absent,
 #      malformed or /init-less initrd recovers into the interactive demo
+#  23. initrd-no-shell / shell-fault / two-media / read-error : bounded recovery
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint

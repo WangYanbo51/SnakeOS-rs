@@ -33,6 +33,11 @@ if ($UserElf) { $UserElf = (Resolve-Path -LiteralPath $UserElf -ErrorAction Stop
 Push-Location $root
 try {
     Build-SnakeOS -Cargo $cargo
+    if (-not $UserElf) {
+        # Stage the current init and shell, even when a previous build exists.
+        & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     $runArgs = @((Join-Path $root "scripts\run-qemu.py"), "--timeout", $Timeout)
     if ($UserElf) { $runArgs += @("--user-elf", $UserElf) }
     else { $runArgs += "--resident-shell" }  # production kernel boots initramfs PID 1 + Shell
