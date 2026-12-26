@@ -15,7 +15,8 @@ pub const BOOT_MAGIC: u64 = u64::from_le_bytes(*b"SNKABI01");
 /// v3: appended `irq_mode` and `post_action` (boot-time harness hints become
 /// explicit BootConfig fields instead of kernel I/O port probes).
 /// v4: appended `ps2_mode` (harness hint to simulate a machine without PS/2).
-pub const BOOT_ABI_VERSION: u32 = 4;
+/// v5: appended `initrd_base` and `initrd_size` (0/0 when no initrd was loaded).
+pub const BOOT_ABI_VERSION: u32 = 5;
 
 /// [`BootConfig::boot_source`] value: started through the UEFI loader.
 pub const BOOT_SOURCE_UEFI: u32 = 0;
@@ -42,6 +43,8 @@ pub const POST_ACTION_REBOOT: u32 = 2;
 pub const POST_ACTION_USER_ELF: u32 = 3;
 /// Run a trusted disk init as PID 1 and power off on termination.
 pub const POST_ACTION_USER_INIT: u32 = 4;
+/// Run the resident initramfs `/init` (PID 1) in verification mode and power off.
+pub const POST_ACTION_INITRD_SHELL: u32 = 5;
 
 /// [`BootConfig::ps2_mode`] value: initialise the 8042 PS/2 controller and
 /// route IRQ1/IRQ12 as usual.
@@ -168,12 +171,19 @@ pub struct BootConfig {
     /// One of [`IRQ_MODE_AUTO`] / [`IRQ_MODE_LEGACY`] / [`IRQ_MODE_APIC`].
     pub irq_mode: u32,
     /// One of [`POST_ACTION_NONE`] / [`POST_ACTION_POWEROFF`] /
-    /// [`POST_ACTION_REBOOT`] / [`POST_ACTION_USER_ELF`].
+    /// [`POST_ACTION_REBOOT`] / [`POST_ACTION_USER_ELF`] /
+    /// [`POST_ACTION_USER_INIT`] / [`POST_ACTION_INITRD_SHELL`].
     pub post_action: u32,
     /// One of [`PS2_MODE_AUTO`] / [`PS2_MODE_NONE`].
     pub ps2_mode: u32,
     /// Explicit padding; must be zero.
     pub reserved: u32,
+    /// Physical base of the initramfs loaded by the loader below 4 GiB and
+    /// typed `EFI_LOADER_DATA` (never reused by the frame allocator).
+    /// `0` when no initrd was found or loaded.
+    pub initrd_base: u64,
+    /// Byte length of the initramfs (`0` when absent; `<= INITRD_MAX_SIZE`).
+    pub initrd_size: u64,
 }
 
 /// Compile-time guard: the BIOS boot loader (`src/bios/src/lib.rs`) writes this
@@ -189,7 +199,9 @@ const _: () = {
     assert!(core::mem::offset_of!(BootConfig, post_action) == 108);
     assert!(core::mem::offset_of!(BootConfig, ps2_mode) == 112);
     assert!(core::mem::offset_of!(BootConfig, reserved) == 116);
-    assert!(core::mem::size_of::<BootConfig>() == 120);
+    assert!(core::mem::offset_of!(BootConfig, initrd_base) == 120);
+    assert!(core::mem::offset_of!(BootConfig, initrd_size) == 128);
+    assert!(core::mem::size_of::<BootConfig>() == 136);
 };
 
 /// UEFI `EFI_MEMORY_DESCRIPTOR` as returned by `GetMemoryMap`.

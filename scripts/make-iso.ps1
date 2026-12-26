@@ -23,11 +23,15 @@ $pyArgs = $py.Args
 Push-Location $root
 try {
     Build-SnakeOS -Cargo $cargo
+    & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $stage = Join-Path $root "build\esp"
     $ErrorActionPreference = "Stop"
+    & $pyExe @pyArgs (Join-Path $root "tools\mkinitramfs.py") (Join-Path $stage "initrd.img")
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     # mkiso packs the whole directory. Do not include unexpected files.
-    $expected = @((Join-Path $stage "EFI\BOOT\BOOTX64.EFI"), (Join-Path $stage "kernel.elf"))
+    $expected = @((Join-Path $stage "EFI\BOOT\BOOTX64.EFI"), (Join-Path $stage "kernel.elf"), (Join-Path $stage "initrd.img"))
     if (Test-Path -LiteralPath $stage) {
         foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File -Force) {
             if ($file.FullName -notin $expected) { throw "Unexpected ISO input: $($file.FullName)" }

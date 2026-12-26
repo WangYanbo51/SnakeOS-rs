@@ -360,11 +360,11 @@ def _hybrid_mbr(mbr_code: bytes, bios_lba: int, bios_sectors: int,
 def build_iso(stage: str, out_path: str, esp_total_sectors: int = ESP_TOTAL_SECTORS,
               esp_spc: int = ESP_SPC, bios_image: bytes = None,
               save_bios_image: str = None, mbr_code: bytes = None) -> dict:
-    # The kernel lives once, in the ISO-9660 tree; the ESP image only carries
-    # the UEFI loader (Linux live-ISO layout).
+    # The kernel and optional initrd live once, in the ISO-9660 tree; the ESP
+    # image only carries the UEFI loader (Linux live-ISO layout).
     esp, _ = mkfat.build_volume_bytes(
         stage, esp_total_sectors, esp_spc, 0, ESP_ROOT_ENTRIES,
-        exclude=("kernel.elf",),
+        exclude=("kernel.elf", "initrd.img"),
     )
     if len(esp) % 512 or len(esp) // 512 > 0xFFFF:
         raise ValueError("bad EFI boot image size")

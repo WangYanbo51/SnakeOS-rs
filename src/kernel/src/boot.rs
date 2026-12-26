@@ -116,6 +116,8 @@ impl BootContext {
         report!("boot.irq_mode", "{}", cfg.irq_mode);
         report!("boot.post_action", "{}", cfg.post_action);
         report!("boot.ps2_mode", "{}", cfg.ps2_mode);
+        report!("initrd.base", "0x{:x}", cfg.initrd_base);
+        report!("initrd.size", "{}", cfg.initrd_size);
         let ps2 = cfg.ps2_mode != boot_abi::PS2_MODE_NONE;
         kprintln!(
             "[kernel] boot config ok: abi v{}, kernel base {:#x}, entry {:#x}",

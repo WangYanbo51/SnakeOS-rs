@@ -117,6 +117,7 @@ pub fn post_action() -> u32 {
         Ok("reboot") => boot_abi::POST_ACTION_REBOOT,
         Ok("init") => boot_abi::POST_ACTION_USER_INIT,
         Ok("elf") => boot_abi::POST_ACTION_USER_ELF,
+        Ok("initrd") => boot_abi::POST_ACTION_INITRD_SHELL,
         _ => boot_abi::POST_ACTION_NONE,
     }
 }
@@ -155,6 +156,7 @@ pub fn name_post_action(action: u32) -> &'static str {
         boot_abi::POST_ACTION_REBOOT => "reboot",
         boot_abi::POST_ACTION_USER_INIT => "init",
         boot_abi::POST_ACTION_USER_ELF => "elf",
+        boot_abi::POST_ACTION_INITRD_SHELL => "initrd",
         _ => "none",
     }
 }

@@ -50,8 +50,8 @@ use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
 
 use boot_abi::{
-    BootConfig, BOOT_ABI_VERSION, BOOT_MAGIC, BOOT_SOURCE_BIOS, IRQ_MODE_AUTO, KERNEL_BASE,
-    PHYS_MAP_BASE, POST_ACTION_NONE, PS2_MODE_AUTO,
+    BootConfig, BIOS_INITRD_BASE, BOOT_ABI_VERSION, BOOT_MAGIC, BOOT_SOURCE_BIOS, INITRD_MAX_SIZE,
+    IRQ_MODE_AUTO, KERNEL_BASE, PHYS_MAP_BASE, POST_ACTION_NONE, PS2_MODE_AUTO,
 };
 
 // The asm below receives these as `const` operands, so changing boot-abi
@@ -87,8 +87,12 @@ const OFF_KERNEL_ENTRY: u32 = offset_of!(BootConfig, kernel_entry) as u32;
 const OFF_IRQ_MODE: u32 = offset_of!(BootConfig, irq_mode) as u32;
 const OFF_POST_ACTION: u32 = offset_of!(BootConfig, post_action) as u32;
 const OFF_PS2_MODE: u32 = offset_of!(BootConfig, ps2_mode) as u32;
+const OFF_INITRD_BASE: u32 = offset_of!(BootConfig, initrd_base) as u32;
+const OFF_INITRD_SIZE: u32 = offset_of!(BootConfig, initrd_size) as u32;
 const ABI_KERNEL_BASE: u64 = KERNEL_BASE;
 const ABI_PHYS_MAP_BASE: u64 = PHYS_MAP_BASE;
+const BIOS_INITRD_BASE_U32: u32 = BIOS_INITRD_BASE as u32;
+const INITRD_MAX_SIZE_U32: u32 = INITRD_MAX_SIZE as u32;
 // Sanity: the asm defaults above must stay in sync with the ABI constants.
 const _: () = {
     assert!(IRQ_MODE_AUTO == 0);
@@ -97,7 +101,9 @@ const _: () = {
     assert!(OFF_IRQ_MODE == 104);
     assert!(OFF_POST_ACTION == 108);
     assert!(OFF_PS2_MODE == 112);
-    assert!(size_of::<BootConfig>() == 120);
+    assert!(OFF_INITRD_BASE == 120);
+    assert!(OFF_INITRD_SIZE == 128);
+    assert!(size_of::<BootConfig>() == 136);
 };
 
 global_asm!(
@@ -139,6 +145,7 @@ stage2_rm:
     call find_rsdp
     call setup_vbe
     call load_kernel_elf
+    call load_initrd
 
     mov si, offset msg_pm
     call puts
@@ -554,30 +561,47 @@ iso_init:
     jmp halt
 
 # ---------------------------------------------------------------------------
-# ISO-9660: locate /KERNEL.ELF through the primary volume descriptor (LBA 16)
+# ISO-9660 root directory lookup by 10-byte name stored in [lookup_name].
+# Uses the 64 KiB bounce buffer at 0x20000 (segment 0x2000). On match sets
+# [file_lba] and non-zero [file_size] and returns CF=0; otherwise returns CF=1
+# (never halts). The kernel wrapper turns a miss into a fatal error.
 # ---------------------------------------------------------------------------
-# Uses the 64 KiB bounce buffer at 0x20000 (segment 0x2000). Sets
-# kernel_cd_lba and kernel_size; halts on error.
 iso_find_kernel:
+    mov word ptr [lookup_name], offset str_kernel_iso
+    call iso_lookup
+    jc .Lfk_fail
+    mov eax, dword ptr [file_lba]
+    mov dword ptr [kernel_cd_lba], eax
+    mov eax, dword ptr [file_size]
+    mov dword ptr [kernel_size], eax
+    mov si, offset msg_iso
+    call puts
+    ret
+.Lfk_fail:
+    mov si, offset msg_isobad
+    call puts
+    jmp halt
+
+iso_lookup:
     pushad
     call iso_init                        # medium probed, PVD at 0x20000
     mov ax, 0x2000
     mov es, ax
     cmp word ptr es:[128], 2048          # logical block size (both-endian u16)
-    jne .Liso_bad
+    jne .Liso_notfound
     cmp byte ptr es:[156], 34            # root directory record length
-    jb .Liso_bad
+    jb .Liso_notfound
     mov eax, dword ptr es:[158]          # root extent (LE)
     mov dword ptr [iso_dir_lba], eax
     mov eax, dword ptr es:[166]          # root data length (LE)
     mov dword ptr [iso_dir_size], eax
     test eax, eax
-    jz .Liso_bad
+    jz .Liso_notfound
     mov dword ptr [iso_dir_off], 0
 .Ldir_sector:
     mov eax, dword ptr [iso_dir_off]
     cmp eax, dword ptr [iso_dir_size]
-    jae .Liso_bad
+    jae .Liso_notfound
     shr eax, 11
     add eax, dword ptr [iso_dir_lba]
     mov edi, 0x20000
@@ -596,7 +620,7 @@ iso_find_kernel:
     mov cx, bx
     add cx, ax
     cmp cx, 2048
-    ja .Liso_bad
+    ja .Liso_notfound
     cmp ax, 34
     jb .Ldir_next_rec
     mov dl, byte ptr es:[bx + 32]        # identifier length
@@ -609,8 +633,8 @@ iso_find_kernel:
     cmp byte ptr es:[bx + 44], '1'
     jne .Ldir_next_rec
 .Ldir_cmp:
-    # compare 10 bytes "KERNEL.ELF" case-insensitively
-    mov si, offset str_kernel_iso
+    # compare 10 bytes against [lookup_name] case-insensitively
+    mov si, word ptr [lookup_name]
     lea di, [bx + 33]
     mov cx, 10
 .Ldir_cmp_loop:
@@ -630,16 +654,17 @@ iso_find_kernel:
     test byte ptr es:[bx + 25], 0x02     # skip directories
     jnz .Ldir_next_rec
     mov eax, dword ptr es:[bx + 2]
-    mov dword ptr [kernel_cd_lba], eax
+    mov dword ptr [file_lba], eax
     mov eax, dword ptr es:[bx + 10]
-    mov dword ptr [kernel_size], eax
+    mov dword ptr [file_size], eax
     test eax, eax
-    jz .Liso_bad
+    jz .Liso_notfound
+    push ax
     xor ax, ax
     mov es, ax
-    mov si, offset msg_iso
-    call puts
+    pop ax
     popad
+    clc
     ret
 .Ldir_next_rec:
     movzx eax, byte ptr es:[bx]
@@ -648,10 +673,14 @@ iso_find_kernel:
 .Ldir_next_sector:
     add dword ptr [iso_dir_off], 2048
     jmp .Ldir_sector
-.Liso_bad:
-    mov si, offset msg_isobad
-    call puts
-    jmp halt
+.Liso_notfound:
+    push ax
+    xor ax, ax
+    mov es, ax
+    pop ax
+    popad
+    stc
+    ret
 
 # ---------------------------------------------------------------------------
 # Read kernel.elf from the ISO-9660 volume: parse the ELF header from the
@@ -661,8 +690,8 @@ iso_find_kernel:
 load_kernel_elf:
     pushad
     call iso_find_kernel
-
     mov eax, dword ptr [kernel_cd_lba]
+    mov dword ptr [seg_lba], eax
     mov edi, 0x20000
     mov ecx, 1
     call iso_read
@@ -808,7 +837,7 @@ load_segment:
     mov eax, dword ptr [cur_file_pos]
     mov edx, eax
     shr eax, 11
-    add eax, dword ptr [kernel_cd_lba]
+    add eax, dword ptr [seg_lba]
     and edx, 2047
     mov ecx, 65536
     sub ecx, edx
@@ -845,6 +874,84 @@ load_segment:
     mov byte ptr [hop_zero], 1
     call high_op
 .Lls_done:
+    popad
+    ret
+
+# ---------------------------------------------------------------------------
+# Optional /INITRD.IMG: stream into physical BIOS_INITRD_BASE (128 MiB) via
+# the shared load_segment bounce-buffer reader. Only runs when the size fits
+# INITRD_MAX_SIZE, the kernel ends below the destination, and an E820 type-1
+# RAM region covers [BIOS_INITRD_BASE, BIOS_INITRD_BASE + size). Failure or a
+# missing file leaves initrd_base/initrd_size zero and never halts.
+# ---------------------------------------------------------------------------
+load_initrd:
+    pushad
+    mov dword ptr [initrd_base], 0
+    mov dword ptr [initrd_base + 4], 0
+    mov dword ptr [initrd_size], 0
+    mov dword ptr [initrd_size + 4], 0
+    mov word ptr [lookup_name], offset str_initrd_iso
+    call iso_lookup
+    jc .Lird_missing
+    mov eax, dword ptr [file_size]
+    cmp eax, {INITRD_MAX_SIZE_U32}
+    ja .Lird_skip
+    cmp dword ptr [kernel_mem_end], {BIOS_INITRD_BASE_U32}
+    ja .Lird_skip
+    mov edx, eax
+    add edx, {BIOS_INITRD_BASE_U32}      # initrd end phys (<= 160 MiB, no overflow)
+    mov di, 0x5400
+    movzx ecx, word ptr [e820_count]
+.Lird_e820_loop:
+    test cx, cx
+    jz .Lird_skip
+    cmp dword ptr [di + 16], 1           # E820 type 1 (usable RAM)
+    jne .Lird_e820_next
+    cmp dword ptr [di + 4], 0            # region base high dword == 0
+    jne .Lird_e820_next
+    mov eax, dword ptr [di]
+    cmp eax, {BIOS_INITRD_BASE_U32}
+    ja .Lird_e820_next
+    mov ebx, eax
+    add ebx, dword ptr [di + 8]
+    jc .Lird_ram_ok                      # region runs past 4 GiB -> covers range
+    cmp ebx, edx
+    jae .Lird_ram_ok
+.Lird_e820_next:
+    add di, 24
+    dec cx
+    jmp .Lird_e820_loop
+.Lird_ram_ok:
+    mov eax, dword ptr [file_lba]
+    mov dword ptr [seg_lba], eax
+    mov dword ptr [seg_off], 0
+    mov dword ptr [seg_dst], {BIOS_INITRD_BASE_U32}
+    mov eax, dword ptr [file_size]
+    mov dword ptr [seg_filesz], eax
+    mov dword ptr [seg_memsz], eax
+    call load_segment
+    mov eax, {BIOS_INITRD_BASE_U32}
+    mov dword ptr [initrd_base], eax
+    mov eax, dword ptr [file_size]
+    mov dword ptr [initrd_size], eax
+    xor ax, ax
+    mov es, ax
+    mov si, offset msg_initrd
+    call puts
+    popad
+    ret
+.Lird_skip:
+    xor ax, ax
+    mov es, ax
+    mov si, offset msg_initrd_skip
+    call puts
+    popad
+    ret
+.Lird_missing:
+    xor ax, ax
+    mov es, ax
+    mov si, offset msg_initrd_missing
+    call puts
     popad
     ret
 
@@ -1050,12 +1157,21 @@ read_fwcfg_hints:
     jmp .Lfc_ps2
 .Lfc_chk_elf:
     cmp dword ptr [fc_size], 3
-    jne .Lfc_ps2
+    jne .Lfc_chk_initrd
     cmp word ptr [0x5640], 0x6c65
-    jne .Lfc_ps2
+    jne .Lfc_chk_initrd
     cmp byte ptr [0x5642], 'f'
-    jne .Lfc_ps2
+    jne .Lfc_chk_initrd
     mov byte ptr [boot_post_action], {POST_ACTION_USER_ELF}
+    jmp .Lfc_ps2
+.Lfc_chk_initrd:
+    cmp dword ptr [fc_size], 6
+    jne .Lfc_ps2
+    cmp dword ptr [0x5640], 0x74696e69  # "init"
+    jne .Lfc_ps2
+    cmp word ptr [0x5644], 0x6472        # "rd"
+    jne .Lfc_ps2
+    mov byte ptr [boot_post_action], {POST_ACTION_INITRD_SHELL}
 .Lfc_ps2:
     mov si, offset str_fw_ps2
     mov cx, 16
@@ -1269,7 +1385,7 @@ lm64_entry:
     mov rsp, 0x9F000
     cld
 
-    # zero BootConfig (112 bytes at 0x6000)
+    # zero BootConfig (BOOTCFG_QWORDS qwords at 0x6000)
     mov rdi, 0x6000
     xor eax, eax
     mov ecx, {BOOTCFG_QWORDS}
@@ -1313,6 +1429,24 @@ lm64_entry:
     mov dword ptr [0x6000 + {OFF_POST_ACTION}], eax
     movzx eax, byte ptr [rip + boot_ps2_mode]
     mov dword ptr [0x6000 + {OFF_PS2_MODE}], eax
+    mov rax, qword ptr [rip + initrd_base]
+    mov qword ptr [0x6000 + {OFF_INITRD_BASE}], rax
+    mov rax, qword ptr [rip + initrd_size]
+    mov qword ptr [0x6000 + {OFF_INITRD_SIZE}], rax
+
+    # initrd aligned physical span [initrd_lo, initrd_hi) for E820 carving
+    mov rcx, qword ptr [rip + initrd_base]
+    mov qword ptr [rip + initrd_lo], rcx
+    test rcx, rcx
+    jz .Linitrd_hi_zero
+    add rcx, qword ptr [rip + initrd_size]
+    add rcx, 0xFFF
+    and rcx, -4096
+    mov qword ptr [rip + initrd_hi], rcx
+    jmp .Linitrd_hi_done
+.Linitrd_hi_zero:
+    mov qword ptr [rip + initrd_hi], 0
+.Linitrd_hi_done:
 
     # --- convert E820 at 0x5400 into UEFI descriptors at 0x96000 ---
     mov r8, 0x5400
@@ -1398,12 +1532,67 @@ lm64_entry:
     mov esi, 1
     call emit_desc
 .Lmap_partC:
-    # part C: [max(rax, r13), rbx)
+    # part C above kernel: [max(rax, r13), rbx), carving initrd out as LoaderData
+    cmp qword ptr [rip + initrd_size], 0
+    je .Lmap_partC_plain
+
+    # part C1: [max(rax, r13), min(rbx, initrd_lo)) with the region's type edi
     mov rdx, rax
     cmp rdx, r13
-    jae .Lmap_pc1
+    jae .Lmap_pc1_lo
     mov rdx, r13
-.Lmap_pc1:
+.Lmap_pc1_lo:
+    mov rcx, rbx
+    mov r15, qword ptr [rip + initrd_lo]
+    cmp rcx, r15
+    jbe .Lmap_pc1_hi
+    mov rcx, r15
+.Lmap_pc1_hi:
+    cmp rdx, rcx
+    jae .Lmap_partD
+    mov esi, edi
+    call emit_desc
+
+.Lmap_partD:
+    # part D: initrd span [max(rax, initrd_lo), min(rbx, initrd_hi)) as type 2
+    mov rdx, rax
+    mov rcx, qword ptr [rip + initrd_lo]
+    cmp rdx, rcx
+    jae .Lmap_pd_lo
+    mov rdx, rcx
+.Lmap_pd_lo:
+    mov rcx, rbx
+    mov r15, qword ptr [rip + initrd_hi]
+    cmp rcx, r15
+    jbe .Lmap_pd_hi
+    mov rcx, r15
+.Lmap_pd_hi:
+    cmp rdx, rcx
+    jae .Lmap_partE
+    mov esi, 2
+    call emit_desc
+
+.Lmap_partE:
+    # part E: [max(rax, initrd_hi), rbx) with the region's type edi
+    mov rdx, rax
+    mov rcx, qword ptr [rip + initrd_hi]
+    cmp rdx, rcx
+    jae .Lmap_pe_lo
+    mov rdx, rcx
+.Lmap_pe_lo:
+    cmp rdx, rbx
+    jae .Lmap_loop
+    mov rcx, rbx
+    mov esi, edi
+    call emit_desc
+    jmp .Lmap_loop
+
+.Lmap_partC_plain:
+    mov rdx, rax
+    cmp rdx, r13
+    jae .Lmap_pc1_plain
+    mov rdx, r13
+.Lmap_pc1_plain:
     cmp rdx, rbx
     jae .Lmap_loop
     mov rcx, rbx
@@ -1522,6 +1711,11 @@ fb_width: .long 0
 fb_height: .long 0
 fb_format: .long 0
 phoff: .long 0
+lookup_name: .word 0
+.balign 4
+file_lba: .long 0
+file_size: .long 0
+seg_lba: .long 0
 max_file_end: .long 0
 kernel_mem_end: .long 0
 kernel_cd_lba: .long 0
@@ -1551,7 +1745,12 @@ dap_buf: .space 16
 .balign 8
 acpi_rsdp: .quad 0
 kernel_entry: .quad 0
+initrd_base: .quad 0
+initrd_size: .quad 0
+initrd_lo: .quad 0
+initrd_hi: .quad 0
 str_kernel_iso: .ascii "KERNEL.ELF"
+str_initrd_iso: .ascii "INITRD.IMG"
 
 msg_boot: .asciz "\r\n[bios] SnakeOS-rs BIOS loader (stage2)\r\n"
 msg_e820: .asciz "[bios] e820 map collected, rsdp scan done\r\n"
@@ -1559,6 +1758,9 @@ msg_vbe: .asciz "[bios] vbe linear framebuffer set\r\n"
 msg_medium_cd: .asciz "[bios] iso media: CD-ROM (2048-byte sectors)\r\n"
 msg_medium_disk: .asciz "[bios] iso media: disk (512-byte sectors)\r\n"
 msg_iso: .asciz "[bios] kernel.elf found in ISO-9660 volume\r\n"
+msg_initrd: .asciz "[bios] initrd.img loaded at 128 MiB\r\n"
+msg_initrd_missing: .asciz "[bios] initrd.img not present; booting without initrd\r\n"
+msg_initrd_skip: .asciz "[bios] initrd.img unsuitable (size/kernel/E820); booting without initrd\r\n"
 msg_elf: .asciz "[bios] kernel.elf loaded\r\n"
 msg_pm: .asciz "[bios] entering 32-bit protected mode\r\n"
 msg_lm: .asciz "[bios] long mode, boot config ready; entering kernel\r\n"
@@ -1590,6 +1792,11 @@ msg_diskerr: .asciz "[bios] FATAL: disk read error\r\n"    "#,
     POST_ACTION_USER_INIT = const boot_abi::POST_ACTION_USER_INIT,
     POST_ACTION_USER_ELF = const boot_abi::POST_ACTION_USER_ELF,
     OFF_PS2_MODE = const OFF_PS2_MODE,
+    OFF_INITRD_BASE = const OFF_INITRD_BASE,
+    OFF_INITRD_SIZE = const OFF_INITRD_SIZE,
+    BIOS_INITRD_BASE_U32 = const BIOS_INITRD_BASE_U32,
+    INITRD_MAX_SIZE_U32 = const INITRD_MAX_SIZE_U32,
+    POST_ACTION_INITRD_SHELL = const boot_abi::POST_ACTION_INITRD_SHELL,
     ABI_KERNEL_BASE = const ABI_KERNEL_BASE,
     ABI_PHYS_MAP_BASE = const ABI_PHYS_MAP_BASE,
 );

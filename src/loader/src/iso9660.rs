@@ -15,8 +15,10 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use boot_abi::INITRD_MAX_SIZE;
 use snake_logic::iso9660::{
-    is_kernel_ident, next_record, parse_pvd, ISO_BLOCK, MAX_DIR_BYTES, MAX_KERNEL_BYTES, PVD_LBA,
+    is_initrd_ident, is_kernel_ident, next_record, parse_pvd, ISO_BLOCK, MAX_DIR_BYTES,
+    MAX_KERNEL_BYTES, PVD_LBA,
 };
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::proto::media::block::BlockIO;
@@ -39,14 +41,23 @@ impl IsoError {
             Self::Io => "block device read failed",
             Self::NotIso9660 => "no ISO-9660 volume with a usable PVD was found",
             Self::BadStructure => "malformed ISO-9660 directory record",
-            Self::NotFound => "/KERNEL.ELF was not found on the ISO-9660 volume",
-            Self::TooLarge => "/KERNEL.ELF has an unreasonable size",
+            Self::NotFound => "requested file was not found on the ISO-9660 volume",
+            Self::TooLarge => "requested file has an unreasonable size",
         }
     }
 }
 
 /// Read `/KERNEL.ELF` from the first ISO-9660 block device that has it.
 pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
+    read_root_file(is_kernel_ident, MAX_KERNEL_BYTES)
+}
+
+/// Read `/INITRD.IMG` from the first ISO-9660 block device that has it.
+pub fn read_initrd_from_iso() -> Result<Vec<u8>, IsoError> {
+    read_root_file(is_initrd_ident, INITRD_MAX_SIZE as usize)
+}
+
+fn read_root_file(ident_match: fn(&[u8]) -> bool, max_bytes: usize) -> Result<Vec<u8>, IsoError> {
     let handles = boot::locate_handle_buffer(SearchType::from_proto::<BlockIO>())
         .map_err(|_| IsoError::NoBlockDevice)?;
 
@@ -95,7 +106,14 @@ pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
         };
         saw_iso = true;
 
-        match find_kernel(&mut bio, media_id, unit, pvd.root_extent, pvd.root_size)? {
+        match find_file(
+            &mut bio,
+            media_id,
+            unit,
+            pvd.root_extent,
+            pvd.root_size,
+            (ident_match, max_bytes),
+        )? {
             Some(data) => return Ok(data),
             None => continue,
         }
@@ -108,13 +126,15 @@ pub fn read_kernel_from_iso() -> Result<Vec<u8>, IsoError> {
     }
 }
 
-fn find_kernel(
+fn find_file(
     bio: &mut BlockIO,
     media_id: u32,
     unit: u64,
     dir_extent: u64,
     dir_size: usize,
+    spec: (fn(&[u8]) -> bool, usize),
 ) -> Result<Option<Vec<u8>>, IsoError> {
+    let (ident_match, max_bytes) = spec;
     if dir_size == 0 || dir_size > MAX_DIR_BYTES {
         return Err(IsoError::BadStructure);
     }
@@ -133,8 +153,8 @@ fn find_kernel(
             };
             if !rec.is_dir {
                 if let Some(ident) = rec.ident {
-                    if is_kernel_ident(ident) {
-                        if rec.size == 0 || rec.size > MAX_KERNEL_BYTES {
+                    if ident_match(ident) {
+                        if rec.size == 0 || rec.size > max_bytes {
                             return Err(IsoError::TooLarge);
                         }
                         return read_file(bio, media_id, unit, rec.extent, rec.size).map(Some);

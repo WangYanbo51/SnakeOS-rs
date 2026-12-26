@@ -108,6 +108,15 @@ pub fn is_kernel_ident(ident: &[u8]) -> bool {
     name.len() == 10 && name.eq_ignore_ascii_case(b"KERNEL.ELF")
 }
 
+/// `/INITRD.IMG` directory identifier (with or without `;1`).
+pub fn is_initrd_ident(ident: &[u8]) -> bool {
+    let name = match ident.iter().position(|&b| b == b';') {
+        Some(pos) => &ident[..pos],
+        None => ident,
+    };
+    name.len() == 10 && name.eq_ignore_ascii_case(b"INITRD.IMG")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +232,9 @@ mod tests {
         assert!(!is_kernel_ident(b"KERNEL;1"));
         assert!(!is_kernel_ident(b"EFI/BOOT/BOOTX64.EFI;1"));
         assert!(!is_kernel_ident(b""));
+        assert!(is_initrd_ident(b"INITRD.IMG;1"));
+        assert!(is_initrd_ident(b"initrd.img"));
+        assert!(!is_initrd_ident(b"INITRD.IMG2;1"));
+        assert!(!is_initrd_ident(b"KERNEL.ELF;1"));
     }
 }

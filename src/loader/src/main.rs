@@ -28,7 +28,7 @@ mod iso9660;
 use alloc::vec::Vec;
 use boot_abi::{
     BootConfig, MemoryMapInfo, PixelFormat as AbiPixelFormat, VideoConfig, BOOT_ABI_VERSION,
-    BOOT_MAGIC, KERNEL_BASE,
+    BOOT_MAGIC, INITRD_MAX_SIZE, KERNEL_BASE,
 };
 use core::fmt;
 use core::ptr;
@@ -167,6 +167,9 @@ fn run() -> Result<(), LoaderError> {
     };
     drop(kernel_file);
 
+    // --- initrd: optional; absence or load failure never aborts boot --------
+    let (initrd_base, initrd_size) = load_initrd();
+
     let acpi_rsdp = find_acpi_rsdp();
     println!("[loader] acpi rsdp: {acpi_rsdp:#x}");
     // Boot hints come from fw_cfg when the harness provides them; they are
@@ -215,6 +218,8 @@ fn run() -> Result<(), LoaderError> {
             post_action,
             ps2_mode,
             reserved: 0,
+            initrd_base,
+            initrd_size,
         });
     }
 
@@ -400,16 +405,74 @@ fn read_kernel_file() -> Result<Vec<u8>, LoaderError> {
 }
 
 fn read_esp_kernel() -> Result<Vec<u8>, LoaderError> {
+    read_esp_file("\\kernel.elf")
+}
+
+fn read_esp_file(name: &str) -> Result<Vec<u8>, LoaderError> {
     let fs = boot::get_image_file_system(boot::image_handle())?;
     let mut fs = FileSystem::new(fs);
-    let path = CString16::try_from("\\kernel.elf")
+    let path = CString16::try_from(name)
         .map_err(|_| LoaderError::Message("static path is not valid UCS-2"))?;
     let path: &CStr16 = path.as_ref();
     let data = fs.read(path)?;
     if data.is_empty() {
-        return Err(LoaderError::Message("\\kernel.elf is empty"));
+        return Err(LoaderError::Message("ESP file is empty"));
     }
     Ok(data)
+}
+
+/// Read `initrd.img` from the ESP (FAT boots) or `/INITRD.IMG` from the
+/// ISO-9660 volume (CD boots) and copy it into `EFI_LOADER_DATA` pages below
+/// 4 GiB. The pages stay reserved for the whole kernel lifetime (the frame
+/// allocator only takes `EFI_CONVENTIONAL_MEMORY`), so the kernel can borrow
+/// the archive in place. Returns `(0, 0)` when absent, oversized or on error
+/// so the kernel's recovery path can mount a fallback root.
+fn load_initrd() -> (u64, u64) {
+    let data = match read_esp_file("\\initrd.img") {
+        Ok(data) => data,
+        Err(e) => {
+            println!("[loader] \\initrd.img not in ESP ({e}); trying /INITRD.IMG on ISO-9660");
+            match iso9660::read_initrd_from_iso() {
+                Ok(data) => data,
+                Err(iso_err) => {
+                    println!(
+                        "[loader] initrd unavailable ({}); continuing without initrd",
+                        iso_err.describe()
+                    );
+                    return (0, 0);
+                }
+            }
+        }
+    };
+    if data.is_empty() || data.len() as u64 > INITRD_MAX_SIZE {
+        println!(
+            "[loader] initrd size {} rejected; continuing without initrd",
+            data.len()
+        );
+        return (0, 0);
+    }
+    let pages = (data.len() + boot_abi::PAGE_SIZE as usize - 1) / boot_abi::PAGE_SIZE as usize;
+    let alloc = match boot::allocate_pages(
+        AllocateType::MaxAddress(0xFFFF_F000),
+        MemoryType::LOADER_DATA,
+        pages,
+    ) {
+        Ok(ptr) => ptr,
+        Err(e) => {
+            println!("[loader] initrd page allocation failed ({e}); continuing without initrd");
+            return (0, 0);
+        }
+    };
+    let base = alloc.as_ptr() as u64;
+    unsafe {
+        ptr::write_bytes(alloc.as_ptr(), 0, pages * boot_abi::PAGE_SIZE as usize);
+        ptr::copy_nonoverlapping(data.as_ptr(), alloc.as_ptr(), data.len());
+    }
+    println!(
+        "[loader] initrd loaded: {} bytes at {base:#x} ({pages} pages)",
+        data.len()
+    );
+    (base, data.len() as u64)
 }
 
 /// Find the ACPI RSDP through the configuration table (ACPI 2.0 first, then

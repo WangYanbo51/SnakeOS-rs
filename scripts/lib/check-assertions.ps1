@@ -18,7 +18,7 @@ function Add-ModeChecks {
     Add-Check $checks "kernel reached demo loop (report kernel.ready)" (($null -ne $Sum) -and ($Sum.ready -eq $true))
     Add-Check $checks "no panic marker" (-not ($Text -match "!!! PANIC !!!|\[kernel\] FATAL:"))
     Add-Check $checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
-    Add-Check $checks "boot ABI version 4" ((Rep $Rep "boot.abi") -eq "4")
+    Add-Check $checks "boot ABI version 5" ((Rep $Rep "boot.abi") -eq "5")
     Add-Check $checks "boot irq_mode = $($Mode.IrqModeCode)" ((Rep $Rep "boot.irq_mode") -eq $Mode.IrqModeCode)
     Add-Check $checks "devfs: atomic input records" ((Rep $Rep "user.devices") -eq "ok")
     Add-Check $checks "ramfs: mounted at /tmp" ((Rep $Rep "fs.ramfs") -eq "ok")
@@ -63,6 +63,8 @@ function Add-ModeChecks {
     if ($Mode.NoPs2) { $ps2Code = "1" }
     Add-Check $checks "boot ps2_mode = $ps2Code" ((Rep $Rep "boot.ps2_mode") -eq $ps2Code)
     Add-Check $checks "kernel base/entry reported" ((Rep $Rep "boot.kernel_base") -ne $null -and (Rep $Rep "boot.kernel_entry") -ne $null)
+    Add-Check $checks "initrd loaded by boot loader (< 4 GiB, <= 32 MiB)" `
+        ((RepNum $Rep "initrd.size") -gt 0 -and (RepNum $Rep "initrd.size") -le 33554432 -and (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
 
     # ---- paging / memory -------------------------------------------------
     Add-Check $checks "paging: own tables active, NX=1 WP=1, mappings" `

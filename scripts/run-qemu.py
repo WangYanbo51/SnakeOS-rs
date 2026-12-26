@@ -64,6 +64,7 @@ import mkdisk  # noqa: E402
 import mkuser  # noqa: E402
 import mkfat  # noqa: E402
 import mkiso  # noqa: E402
+import mkinitramfs  # noqa: E402
 import ppm2png  # noqa: E402
 
 LOADER_EFI = os.path.join(ROOT, "build", "target", "x86_64-unknown-uefi", "release", "snake-loader.efi")
@@ -111,34 +112,68 @@ class Monitor:
             pass
 
 
-def image_is_fresh(img):
-    """True when `img` exists and is at least as new as loader + kernel."""
+def stage_initrd(stage):
+    """Write `initrd.img` into the staging root (only when bytes change, so
+    image freshness mtimes stay stable across parallel QEMU runs)."""
+    user_dir = os.path.join(BUILD, "user")
+    needed = [os.path.join(user_dir, name) for name in ("SH.ELF", "MYAPP.ELF")]
+    if any(not os.path.isfile(p) for p in needed):
+        mkuser.build_user_workspace()
+    data = mkinitramfs.build(mkinitramfs.default_entries(user_dir))
+    path = os.path.join(stage, "initrd.img")
+    old = None
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            old = f.read()
+    if old != data:
+        with open(path, "wb") as f:
+            f.write(data)
+    return path
+
+
+def image_is_fresh(img, stage=None):
+    """True when `img` exists and is at least as new as loader + kernel + initrd."""
     if not os.path.isfile(img):
         return False
     try:
-        img_m = os.path.getmtime(img)
-        return img_m >= max(os.path.getmtime(LOADER_EFI), os.path.getmtime(KERNEL_ELF))
+        refs = [os.path.getmtime(LOADER_EFI), os.path.getmtime(KERNEL_ELF)]
+        if stage is not None:
+            refs.append(os.path.getmtime(os.path.join(stage, "initrd.img")))
+        refs.append(os.path.getmtime(os.path.join(ROOT, "tools", "mkinitramfs.py")))
+        return os.path.getmtime(img) >= max(refs)
     except OSError:
         return False
+
+
+def pack_custom_iso(stage_dir):
+    """Pack an ISO from an already-populated private staging dir into RUN_DIR.
+
+    Used by recovery scenarios that need a missing/corrupted/alternate
+    initrd without touching shared `build/` boot images.
+    """
+    iso_out = os.path.join(RUN_DIR, "case.iso")
+    mkiso.build_iso(stage_dir, iso_out)
+    return iso_out
 
 
 def pack_image(iso=False):
     """Stage and pack the boot image, reusing a fresh build when the loader
     and kernel have not changed since it was produced."""
+    stage = os.path.join(BUILD, "esp")
+    os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
+    stage_initrd(stage)
     if iso:
         img = os.path.join(BUILD, "SnakeOS.iso")
-        if image_is_fresh(img):
+        if image_is_fresh(img, stage):
             print(f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
             return img
     else:
         img = os.path.join(BUILD, "esp.img")
-        if image_is_fresh(img):
+        if image_is_fresh(img, stage):
             print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
             return img
     # Stage the two boot artifacts in place (overwrite); the staging directory
     # only ever holds these files, so no destructive wipe is needed.
-    stage = os.path.join(BUILD, "esp")
-    os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
     shutil.copyfile(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
     shutil.copyfile(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
     if iso:
