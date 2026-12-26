@@ -31,7 +31,8 @@
     Skip building user programs and running cargo build, reusing the artifacts
     already in build\target (static checks and image packing still run).
     Prerequisite: build\target must contain a `--features selftest,disk-write`
-    kernel build, otherwise report assertions will fail.
+    kernel build; check.ps1 verifies the kernel binary (and packed images)
+    upfront and fails immediately if it is not a test kernel.
 
 .PARAMETER Parallel
     Number of QEMU chains to run concurrently. 0 (default) = auto
@@ -203,6 +204,31 @@ if (-not (Test-Path $cargo)) {
 }
 if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
 
+function Test-KernelTestMarkers {
+    $targetKernel = Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel"
+    if (-not (Test-Path -LiteralPath $targetKernel)) {
+        Write-Host "[baseline] FAIL: kernel binary not found: $targetKernel"
+        return $false
+    }
+    $markerProbe = @'
+import sys
+data = open(sys.argv[1], 'rb').read()
+need = (b'irq.selftest', b'acpi.selftest', b'read-write')
+missing = [m.decode() for m in need if m not in data]
+if missing:
+    sys.exit(1)
+'@
+    & $pyExe @pyArgs -c $markerProbe $targetKernel | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[baseline] FAIL: $targetKernel is NOT a selftest+disk-write test kernel"
+        Write-Host "[baseline]       (it looks like a production kernel left by make-iso.ps1 / run.ps1)."
+        if ($SkipBuild) { Write-Host "[baseline]       -SkipBuild reuses build\target; drop -SkipBuild or rebuild with --features selftest,disk-write." }
+        return $false
+    }
+    return $true
+}
+
+
 $runner = Join-Path $root "scripts\run-qemu.py"
 $buildDir = Join-Path $root "build"
 $reportPath = Join-Path $buildDir "report.json"
@@ -224,6 +250,11 @@ Write-Host "[baseline] parallel: $Parallel chain(s) at a time"
 
 Push-Location $root
 try {
+    # Fail immediately (before static checks or QEMU) when -SkipBuild reuses a
+    # production kernel in build\target. Runs after baseline cleanup so a stale
+    # PASS summary.txt is never left behind on an early failure.
+    if ($SkipBuild -and -not (Test-KernelTestMarkers)) { exit 1 }
+
     # Layering guard: build the real top-level module dependency graph
     # (crate::/$crate:: paths incl. super chains and aliases, macro bodies,
     # global_asm! symbol ownership) and check it against docs/DESIGN.md
@@ -346,6 +377,13 @@ try {
         Write-Host "[baseline] skipping cargo build (-SkipBuild)"
     }
 
+    # Guard: never boot a production or otherwise non-test kernel in this suite.
+    # A kernel without selftest skips straight to the resident shell and would
+    # otherwise fail dozens of report assertions or stall for 30s per chain.
+    if (-not (Test-KernelTestMarkers)) { exit 1 }
+    $targetKernel = Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel"
+    Write-Host "[baseline] kernel test build verified (selftest + disk-write markers present)"
+
     $modes = Get-CheckModes -TimeoutText $timeoutText
 
     # Build both boot images once per check (reused when loader/kernel are
@@ -358,6 +396,27 @@ try {
         exit 1
     }
     ($prep.Text -split "`n") | Where-Object { $_ -match '^\[run\]' } | ForEach-Object { Write-Host $_ }
+
+    # Verify the staged kernel and packed ISO actually embed the verified test
+    # kernel before spending time on parallel QEMU chains.
+    $stagedKernel = Join-Path $root "build\esp\kernel.elf"
+    $testIso = Join-Path $root "build\SnakeOS.iso"
+    $imageProbe = @'
+import sys
+kernel = open(sys.argv[1], 'rb').read()
+staged = open(sys.argv[2], 'rb').read()
+iso = open(sys.argv[3], 'rb').read()
+if staged != kernel:
+    sys.exit(1)
+if kernel not in iso:
+    sys.exit(2)
+'@
+    $imgProbe = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "kernel-image-check.log") `
+        -Arguments @("-c", $imageProbe, $targetKernel, $stagedKernel, $testIso)
+    if ($imgProbe.ExitCode -ne 0) {
+        Write-Host "[baseline] FAIL: boot images do not match the verified test kernel ($($imgProbe.Text.Trim()))"
+        exit 1
+    }
 
     $preRun = Start-ParallelRuns -Modes $modes -Parallel $Parallel -Baseline $baseline -Runner $runner -PyExe $pyExe -PyArgs $pyArgs
 
