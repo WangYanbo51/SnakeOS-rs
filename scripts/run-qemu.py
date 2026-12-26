@@ -6,7 +6,7 @@ Usage: run-qemu.py [--gui] [--timeout SEC] [--stall-timeout SEC] [--no-capture] 
                    [--interactive] [--irq auto|legacy|apic] [--action poweroff|reboot]
                    [--usb-kbd] [--usb-mouse] [--no-ps2] [--no-xhci]
                    [--nvme] [--nvme-disk PATH] [--sata-disk [PATH]] [--user-elf PATH [--as-init]]
-                   [--extra-device SPEC] [--mem SIZE] [--x2apic]
+                   [--extra-device SPEC] [--mem SIZE] [--x2apic] [--serial-stdio]
 
 Storage disks (default images are 16 MiB; see tools/mkdisk.py):
   --user-elf PATH     trusted SnakeOS ELF on a disposable NVMe or SATA disk
@@ -38,7 +38,9 @@ What it does
      the same file; the same ISO also carries an MBR boot sector and a GPT
      ESP entry so it can be attached as a USB stick or hard disk,
   3. launches QEMU with COM1 logged to build/serial.log and a monitor on TCP
-     for screendump/sendkey,
+     for screendump/sendkey; with --serial-stdio the log is also streamed to
+     this terminal and typed keys are forwarded to the guest keyboard (the
+     kernel's COM1 is output-only) and Ctrl-] quits,
   4. waits until the kernel reports kernel.ready=1 (or fails early on a
      panic/FATAL, QEMU exit, or when the serial log stops making progress;
      --timeout 0, the default, means a generous auto ceiling rather than a
@@ -55,6 +57,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import tempfile
 
@@ -82,6 +85,7 @@ MON_PORT = 45555
 
 class Monitor:
     def __init__(self, port):
+        self.lock = threading.Lock()
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
         self.sock.settimeout(2)
         time.sleep(0.2)
@@ -102,15 +106,80 @@ class Monitor:
         return out
 
     def cmd(self, line):
-        self.sock.sendall(line.encode() + b"\n")
-        time.sleep(0.15)
-        return self._drain().decode("utf-8", "replace")
+        with self.lock:
+            self.sock.sendall(line.encode() + b"\n")
+            time.sleep(0.15)
+            return self._drain().decode("utf-8", "replace")
+
+    def send_key(self, key):
+        """Queue one HMP sendkey without waiting for the monitor reply
+        (interactive typing must keep pace with the host keyboard)."""
+        with self.lock:
+            self.sock.sendall(f"sendkey {key} 25\n".encode())
+
+    def quit(self):
+        with self.lock:
+            try:
+                self.sock.sendall(b"quit\n")
+            except OSError:
+                pass
 
     def close(self):
+        with self.lock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+class SerialRelay:
+    """Mirror new bytes from the QEMU serial log to the terminal as they land."""
+
+    def __init__(self, path, out):
+        self.path = path
+        self.out = out
+        self.offset = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _drain(self):
         try:
-            self.sock.close()
+            size = os.path.getsize(self.path)
         except OSError:
-            pass
+            return
+        if size < self.offset:
+            self.offset = 0
+        if size <= self.offset:
+            return
+        try:
+            with open(self.path, "rb") as source:
+                source.seek(self.offset)
+                chunk = source.read(size - self.offset)
+        except OSError:
+            return
+        if not chunk:
+            return
+        self.offset += len(chunk)
+        try:
+            with self.lock:
+                self.out.write(chunk)
+                self.out.flush()
+        except (OSError, ValueError):
+            self.stop.set()
+
+    def _run(self):
+        while not self.stop.is_set():
+            self._drain()
+            time.sleep(0.02)
+        self._drain()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2)
 
 
 def stage_initrd(stage):
@@ -135,6 +204,36 @@ def stage_initrd(stage):
     return path
 
 
+def sync_file(src, dst):
+    """Copy only when bytes differ so staged mtimes track content changes."""
+    try:
+        with open(src, "rb") as left, open(dst, "rb") as right:
+            if left.read() == right.read():
+                return
+    except OSError:
+        pass
+    shutil.copyfile(src, dst)
+
+
+def staged_matches(stage):
+    """The staged loader/kernel bytes must equal the current build artifacts.
+    Cargo can restore a cached artifact with an older mtime (e.g. after a
+    production build replaced the same target path), so mtimes alone would
+    keep a stale image alive."""
+    pairs = (
+        (LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI")),
+        (KERNEL_ELF, os.path.join(stage, "kernel.elf")),
+    )
+    for src, dst in pairs:
+        try:
+            with open(src, "rb") as left, open(dst, "rb") as right:
+                if left.read() != right.read():
+                    return False
+        except OSError:
+            return False
+    return True
+
+
 def image_is_fresh(img, stage=None):
     """True when `img` exists and is at least as new as loader + kernel + initrd."""
     if not os.path.isfile(img):
@@ -143,6 +242,8 @@ def image_is_fresh(img, stage=None):
         refs = [os.path.getmtime(LOADER_EFI), os.path.getmtime(KERNEL_ELF)]
         if stage is not None:
             refs.append(os.path.getmtime(os.path.join(stage, "initrd.img")))
+            refs.append(os.path.getmtime(os.path.join(stage, "kernel.elf")))
+            refs.append(os.path.getmtime(os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI")))
         refs.append(os.path.getmtime(os.path.join(ROOT, "tools", "mkinitramfs.py")))
         if img.lower().endswith(".iso"):
             for source in ("src/bios/src/lib.rs", "src/bios/mbr/src/lib.rs",
@@ -213,20 +314,21 @@ def pack_image(iso=False):
     stage = os.path.join(BUILD, "esp")
     os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
     stage_initrd(stage)
+    current = staged_matches(stage)
     if iso:
         img = os.path.join(BUILD, "SnakeOS.iso")
-        if image_is_fresh(img, stage):
+        if current and image_is_fresh(img, stage):
             print(f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
             return img
     else:
         img = os.path.join(BUILD, "esp.img")
-        if image_is_fresh(img, stage):
+        if current and image_is_fresh(img, stage):
             print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
             return img
     # Stage the two boot artifacts in place (overwrite); the staging directory
     # only ever holds these files, so no destructive wipe is needed.
-    shutil.copyfile(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
-    shutil.copyfile(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
+    sync_file(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
+    sync_file(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
     if iso:
         info = mkiso.build_iso(stage, img)
         print(
@@ -343,19 +445,42 @@ def check_resident_shell(mon, serial_log):
 
 
 HMP_KEYS = {
-    "|": "shift-backslash",
-    " ": "spc",
     "\n": "ret",
+    "\r": "ret",
+    " ": "spc",
+    "\t": "tab",
+    "|": "shift-backslash",
     "/": "slash",
     ".": "dot",
     "-": "minus",
+    "=": "equal",
+    "_": "shift-minus",
+    "+": "shift-equal",
     ">": "shift-dot",
     "<": "shift-comma",
     "&": "shift-7",
+    "*": "shift-8",
+    "(": "shift-9",
+    ")": "shift-0",
+    "!": "shift-1",
+    "@": "shift-2",
+    "#": "shift-3",
+    "$": "shift-4",
+    "%": "shift-5",
+    "^": "shift-6",
     ";": "semicolon",
+    ":": "shift-semicolon",
     "'": "apostrophe",
     '"': "shift-apostrophe",
-    "\t": "tab",
+    "[": "bracket_left",
+    "]": "bracket_right",
+    "{": "shift-bracket_left",
+    "}": "shift-bracket_right",
+    "\\": "backslash",
+    "`": "grave_accent",
+    "~": "shift-grave_accent",
+    ",": "comma",
+    "?": "shift-slash",
 }
 
 
@@ -368,6 +493,212 @@ def send_line(mon, line):
         else:
             key = char
         mon.cmd(f"sendkey {key}")
+
+
+CSI_KEYS = {
+    b"A": "up", b"B": "down", b"C": "right", b"D": "left",
+    b"H": "home", b"F": "end",
+    b"1~": "home", b"2~": "insert", b"3~": "delete",
+    b"4~": "end", b"5~": "pgup", b"6~": "pgdn",
+    b"7~": "home", b"8~": "end",
+}
+
+
+class KeyDecoder:
+    """Translate terminal bytes into HMP `sendkey` key names (US layout)."""
+
+    def __init__(self):
+        self.state = 0  # 0 normal, 1 after ESC, 2 inside CSI/SS3
+        self.buf = bytearray()
+        self.since = 0.0
+
+    def tick(self, now):
+        if self.state == 1 and now - self.since > 0.05:
+            self.state = 0
+            return ["esc"]
+        if self.state == 2 and now - self.since > 0.05:
+            self.state = 0
+        return []
+
+    def feed(self, b, now):
+        if self.state == 1:
+            if b in (0x5B, 0x4F):
+                self.state = 2
+                self.buf.clear()
+                self.since = now
+                return []
+            self.state = 0
+            return ["esc"] + self.feed(b, now)
+        if self.state == 2:
+            self.since = now
+            if 0x40 <= b <= 0x7E:
+                self.state = 0
+                key = CSI_KEYS.get(bytes(self.buf) + bytes([b]))
+                return [key] if key else []
+            if len(self.buf) < 8 and 0x20 <= b <= 0x3F:
+                self.buf.append(b)
+            else:
+                self.state = 0
+            return []
+        if b == 0x1B:
+            self.state = 1
+            self.since = now
+            return []
+        return self.plain(b)
+
+    @staticmethod
+    def plain(b):
+        if b in (0x08, 0x7F):
+            return ["backspace"]
+        if b in (0x0A, 0x0D):
+            return ["ret"]
+        if b == 0x09:
+            return ["tab"]
+        if 0x01 <= b <= 0x1A:
+            return ["ctrl-" + chr(0x60 + b)]
+        ch = chr(b)
+        if ch in HMP_KEYS:
+            return [HMP_KEYS[ch]]
+        if "a" <= ch <= "z" or "0" <= ch <= "9":
+            return [ch]
+        if "A" <= ch <= "Z":
+            return ["shift-" + ch.lower()]
+        return []
+
+
+class SerialInput:
+    """Forward terminal keys to the guest keyboard via the QEMU monitor.
+
+    The kernel's COM1 is output-only today, so typed keys cannot travel over
+    the UART; HMP sendkey injects the same PS/2 key events as the SDL window
+    and the automated tests. ASCII only, US layout (matches the kernel map).
+    Ctrl-] closes QEMU.
+    """
+
+    def __init__(self, mon):
+        self.mon = mon
+        self.stop = threading.Event()
+        self.decoder = KeyDecoder()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=0.5)
+
+    def _key(self, keys):
+        for key in keys:
+            if self.stop.is_set():
+                return
+            try:
+                self.mon.send_key(key)
+            except OSError:
+                self.stop.set()
+                return
+            time.sleep(0.045)
+
+    def _feed(self, b):
+        for key in self.decoder.feed(b, time.monotonic()):
+            self._key([key])
+
+    def _quit(self):
+        print("\n[run] serial-stdio: closing QEMU", flush=True)
+        self.mon.quit()
+        self.stop.set()
+
+    def _run(self):
+        if os.name == "nt":
+            try:
+                import msvcrt
+            except ImportError:
+                msvcrt = None
+            if msvcrt is not None and sys.stdin.isatty():
+                self._windows_console(msvcrt)
+                return
+        elif sys.stdin.isatty():
+            if self._posix_terminal():
+                return
+        self._pipe_bytes()
+
+    def _windows_console(self, msvcrt):
+        scan = {
+            "H": "up", "P": "down", "K": "left", "M": "right",
+            "G": "home", "O": "end", "R": "insert", "S": "delete",
+            "I": "pgup", "Q": "pgdn",
+        }
+        while not self.stop.is_set():
+            for key in self.decoder.tick(time.monotonic()):
+                self._key([key])
+            try:
+                if not msvcrt.kbhit():
+                    time.sleep(0.01)
+                    continue
+                ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):
+                    key = scan.get(msvcrt.getwch())
+                    if key:
+                        self._key([key])
+                    continue
+            except (OSError, EOFError):
+                return
+            if ch == "\x1d":
+                self._quit()
+                return
+            for b in ch.encode("utf-8", "ignore"):
+                if b < 0x80:
+                    self._feed(b)
+
+    def _posix_terminal(self):
+        import select
+        import termios
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            raw = termios.tcgetattr(fd)
+            raw[0] &= ~(termios.IXON | termios.ICRNL | termios.INLCR | termios.IGNCR)
+            raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+            raw[6][termios.VMIN] = 1
+            raw[6][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+            while not self.stop.is_set():
+                for key in self.decoder.tick(time.monotonic()):
+                    self._key([key])
+                ready, _, _ = select.select([fd], [], [], 0.02)
+                if not ready:
+                    continue
+                data = os.read(fd, 8)
+                if not data:
+                    return True
+                for b in data:
+                    if b == 0x1D:
+                        self._quit()
+                        return True
+                    if b < 0x80:
+                        self._feed(b)
+            return True
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+    def _pipe_bytes(self):
+        stream = sys.stdin.buffer
+        while not self.stop.is_set():
+            try:
+                byte = stream.read(1)
+            except (OSError, ValueError):
+                return
+            if not byte:
+                return
+            b = byte[0]
+            if b == 0x1D:
+                self._quit()
+                return
+            for key in self.decoder.tick(time.monotonic()):
+                self._key([key])
+            if b < 0x80:
+                self._feed(b)
 
 
 def expect_user(serial_log, message, count=1):
@@ -683,6 +1014,13 @@ def main():
              "initramfs PID 1 verify boot, then check the result",
     )
     ap.add_argument(
+        "--serial-stdio",
+        action="store_true",
+        help="stream COM1 output to this terminal in real time and forward typed "
+             "keys to the guest keyboard (via the monitor); implies --interactive "
+             "unless an action runs, Ctrl-] quits",
+    )
+    ap.add_argument(
         "--interactive",
         action="store_true",
         help="keep QEMU running after the kernel reaches the diagnostic console; wait until the window is closed or Ctrl+C",
@@ -764,6 +1102,10 @@ def main():
         help="only build the boot images (esp.img + SnakeOS.iso, reusing fresh ones) and exit",
     )
     args = ap.parse_args()
+    if args.serial_stdio:
+        # Keep stdout for the raw COM1 stream; diagnostics go to stderr.
+        sys.stdout.flush()
+        sys.stdout = sys.stderr
     if args.prepare_images:
         prepare_images()
         return
@@ -777,6 +1119,8 @@ def main():
         ap.error("--resident-shell cannot combine with --action or --user-elf")
     if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
         ap.error("--as-init requires --user-elf and powers off before the interactive console")
+    if args.serial_stdio and not args.action and not args.as_init:
+        args.interactive = True
     if args.user_elf:
         if (args.action or args.nvme_disk or args.sata_disk not in (None, "@default")
                 or (args.nvme and args.sata_disk)):
@@ -1005,10 +1349,16 @@ def main():
     cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
     print("[run] " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    relay = None
+    if args.serial_stdio:
+        relay = SerialRelay(serial_log, sys.__stdout__.buffer)
+        relay.start()
+        print("[run] serial-stdio: streaming COM1 to this terminal", flush=True)
     ok = False
     keys_ok = True
     mouse_ok = True
     mon = None
+    input_relay = None
     expected_source = "BIOS" if args.bios else "UEFI"
     timeout = args.timeout if args.timeout > 0 else (
         240.0 if args.action == "initrd" else (120.0 if args.action else 300.0)
@@ -1025,6 +1375,8 @@ def main():
             rc = None
             proc.kill()
             proc.wait()
+        if relay is not None:
+            relay.close()
         data = ""
         if os.path.exists(serial_log):
             data = open(serial_log, "rb").read().decode("utf-8", "replace")
@@ -1034,7 +1386,7 @@ def main():
         result["qemu_exit"] = rc
         result["report"] = rep
         print(f"[run] ACPI {expected_action}: qemu exit={rc}, reported={'yes' if saw else 'no'}")
-        if os.path.exists(serial_log):
+        if os.path.exists(serial_log) and relay is None:
             print("---- serial.log ----")
             print(data)
             print("--------------------")
@@ -1281,17 +1633,28 @@ def main():
                     result["mouse_diff"] = mchanged
                     print(f"[run] screen-3.png {w3}x{h3}, mouse pixels changed: {mchanged}")
             if args.interactive:
-                print(
-                    "[run] QEMU is still running in the interactive window.\n"
-                    "[run] Close the window (or press Ctrl+C here) when you are done.",
-                    flush=True,
-                )
+                if args.serial_stdio:
+                    input_relay = SerialInput(mon)
+                    input_relay.start()
+                    print(
+                        "[run] serial-stdio: COM1 is streaming here; typed keys go to the guest keyboard.\n"
+                        "[run] Press Ctrl-] to close QEMU.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[run] QEMU is still running in the interactive window.\n"
+                        "[run] Close the window (or press Ctrl+C here) when you are done.",
+                        flush=True,
+                    )
                 while proc.poll() is None:
                     time.sleep(0.2)
                 print(f"[run] QEMU closed (exit code {proc.returncode})")
     except KeyboardInterrupt:
         print("\n[run] interrupted, closing QEMU...")
     finally:
+        if input_relay is not None:
+            input_relay.close()
         if proc.poll() is None:
             if mon is not None:
                 try:
@@ -1303,6 +1666,8 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        if relay is not None:
+            relay.close()
         if mon is not None:
             mon.close()
         if proc.stderr is not None:
@@ -1318,9 +1683,10 @@ def main():
             result["key_events"] = key_events
         if not result["mouse_events"]:
             result["mouse_events"] = mouse_events
-        print("---- serial.log ----")
-        print(data)
-        print("--------------------")
+        if relay is None:
+            print("---- serial.log ----")
+            print(data)
+            print("--------------------")
     result["qemu_exit"] = proc.returncode
     result["ready"] = bool(ok)
     result["initrd_shell"] = bool(initrd_powered_off)

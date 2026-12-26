@@ -3,6 +3,7 @@ param(
     [switch]$Keys,
     [switch]$Iso,
     [switch]$Bios,
+    [switch]$SerialStdio,
     [string]$UserElf,
     [switch]$AsInit,
     # 0 = auto (generous safety ceiling; exits as soon as the kernel is ready)
@@ -10,7 +11,9 @@ param(
 )
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 # Build loader + kernel and boot them under QEMU (OVMF/UEFI by default, SeaBIOS with -Bios).
-# Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-UserElf PATH [-AsInit]] [-Timeout 0]
+# Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-SerialStdio] [-UserElf PATH [-AsInit]] [-Timeout 0]
+#   -SerialStdio streams COM1 to this terminal and forwards typed keys to the
+#   guest shell (Ctrl-] quits); no window is needed.
 #   -Timeout 0 (default) uses a generous auto ceiling and exits as soon as the
 #   kernel is ready; pass a positive number only to force a hard cap.
 $root = Split-Path -Parent $PSScriptRoot
@@ -43,6 +46,7 @@ try {
     else { $runArgs += "--resident-shell" }  # production kernel boots initramfs PID 1 + Shell
     if ($AsInit) { $runArgs += "--as-init" }
     if ($Gui) { $runArgs += @("--gui", "--interactive") }
+    if ($SerialStdio) { $runArgs += "--serial-stdio" }
     if ($Keys) { $runArgs += "--keys" }
     if ($Bios) { $runArgs += @("--bios", "--iso") }
     elseif ($Iso) { $runArgs += "--iso" }
