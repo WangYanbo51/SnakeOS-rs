@@ -135,6 +135,8 @@ class Monitor:
 class SerialRelay:
     """Mirror new bytes from the QEMU serial log to the terminal as they land."""
 
+    POLL_INTERVAL = 0.002
+
     def __init__(self, path, out):
         self.path = path
         self.out = out
@@ -146,36 +148,59 @@ class SerialRelay:
     def start(self):
         self.thread.start()
 
-    def _drain(self):
+    def _drain(self, source):
+        """Read bytes appended since the last drain; False = reopen handle."""
         try:
-            size = os.path.getsize(self.path)
+            size = os.fstat(source.fileno()).st_size
         except OSError:
-            return
+            return False
         if size < self.offset:
             self.offset = 0
-        if size <= self.offset:
-            return
-        try:
-            with open(self.path, "rb") as source:
+        if size > self.offset:
+            try:
                 source.seek(self.offset)
                 chunk = source.read(size - self.offset)
-        except OSError:
-            return
-        if not chunk:
-            return
-        self.offset += len(chunk)
-        try:
-            with self.lock:
-                self.out.write(chunk)
-                self.out.flush()
-        except (OSError, ValueError):
-            self.stop.set()
+            except OSError:
+                return False
+            if chunk:
+                self.offset += len(chunk)
+                try:
+                    with self.lock:
+                        self.out.write(chunk)
+                        self.out.flush()
+                except (OSError, ValueError):
+                    self.stop.set()
+        return True
 
     def _run(self):
-        while not self.stop.is_set():
-            self._drain()
-            time.sleep(0.02)
-        self._drain()
+        # Keep one unbuffered handle open across polls (no per-poll open/close
+        # on Windows) and poll every 2ms instead of 20ms so bursts appear at
+        # once. Event.wait wakes immediately on close().
+        source = None
+        try:
+            while not self.stop.is_set():
+                if source is None:
+                    try:
+                        source = open(self.path, "rb", buffering=0)
+                    except OSError:
+                        self.stop.wait(0.02)
+                        continue
+                    self.offset = 0
+                if not self._drain(source):
+                    source.close()
+                    source = None
+                    continue
+                self.stop.wait(self.POLL_INTERVAL)
+            if source is None:
+                try:
+                    source = open(self.path, "rb", buffering=0)
+                except OSError:
+                    source = None
+            if source is not None:
+                self._drain(source)
+        finally:
+            if source is not None:
+                source.close()
 
     def close(self):
         self.stop.set()
@@ -1164,6 +1189,9 @@ def main():
         # Keep stdout for the raw COM1 stream; diagnostics go to stderr.
         sys.stdout.flush()
         sys.stdout = sys.stderr
+        # Skip the 0.9s settle + screendump + PNG capture so keyboard input
+        # starts right after the shell prompt instead of ~2s later.
+        args.no_capture = True
     if args.prepare_images:
         prepare_images()
         return
