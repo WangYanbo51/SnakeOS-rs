@@ -215,43 +215,57 @@ def sync_file(src, dst):
     shutil.copyfile(src, dst)
 
 
-def staged_matches(stage):
-    """The staged loader/kernel bytes must equal the current build artifacts.
-    Cargo can restore a cached artifact with an older mtime (e.g. after a
-    production build replaced the same target path), so mtimes alone would
-    keep a stale image alive."""
-    pairs = (
-        (LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI")),
-        (KERNEL_ELF, os.path.join(stage, "kernel.elf")),
-    )
-    for src, dst in pairs:
+def image_digest(stage, iso):
+    """Content hash of everything that determines a packed boot image.
+    Cargo can restore cached artifacts with old mtimes, and `make-iso.ps1`
+    shares `build/esp` with production kernels, so mtime- or staging-dir
+    checks alone can mistake a stale selftest/production image for fresh.
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    digest.update(b"iso-v1\0" if iso else b"fat-v1\0")
+    inputs = [
+        LOADER_EFI,
+        KERNEL_ELF,
+        os.path.join(stage, "initrd.img"),
+        os.path.join(ROOT, "tools", "mkinitramfs.py"),
+        os.path.join(ROOT, "tools", "mkfat.py"),
+    ]
+    if iso:
+        inputs += [
+            os.path.join(ROOT, "tools", "mkiso.py"),
+            os.path.join(ROOT, "tools", "mkbios.py"),
+            os.path.join(ROOT, "src", "bios", "src", "lib.rs"),
+            os.path.join(ROOT, "src", "bios", "mbr", "src", "lib.rs"),
+        ]
+    for path in inputs:
         try:
-            with open(src, "rb") as left, open(dst, "rb") as right:
-                if left.read() != right.read():
-                    return False
+            with open(path, "rb") as f:
+                data = f.read()
         except OSError:
-            return False
-    return True
+            data = b"<missing>"
+        digest.update(os.path.basename(path).encode() + b"\0")
+        digest.update(str(len(data)).encode() + b"\0")
+        digest.update(data)
+    return digest.hexdigest()
 
 
-def image_is_fresh(img, stage=None):
-    """True when `img` exists and is at least as new as loader + kernel + initrd."""
-    if not os.path.isfile(img):
-        return False
+def cached_image_valid(img, digest):
     try:
-        refs = [os.path.getmtime(LOADER_EFI), os.path.getmtime(KERNEL_ELF)]
-        if stage is not None:
-            refs.append(os.path.getmtime(os.path.join(stage, "initrd.img")))
-            refs.append(os.path.getmtime(os.path.join(stage, "kernel.elf")))
-            refs.append(os.path.getmtime(os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI")))
-        refs.append(os.path.getmtime(os.path.join(ROOT, "tools", "mkinitramfs.py")))
-        if img.lower().endswith(".iso"):
-            for source in ("src/bios/src/lib.rs", "src/bios/mbr/src/lib.rs",
-                           "tools/mkbios.py", "tools/mkiso.py"):
-                refs.append(os.path.getmtime(os.path.join(ROOT, source)))
-        return os.path.getmtime(img) >= max(refs)
+        if os.path.getsize(img) == 0:
+            return False
+        with open(img + ".sha256", "r", encoding="ascii") as f:
+            return f.read().strip() == digest
     except OSError:
         return False
+
+
+def write_image_digest(img, digest):
+    tmp = img + ".sha256.tmp"
+    with open(tmp, "w", encoding="ascii") as f:
+        f.write(digest + "\n")
+    os.replace(tmp, img + ".sha256")
 
 
 def pack_custom_iso(stage_dir):
@@ -314,19 +328,17 @@ def pack_image(iso=False):
     stage = os.path.join(BUILD, "esp")
     os.makedirs(os.path.join(stage, "EFI", "BOOT"), exist_ok=True)
     stage_initrd(stage)
-    current = staged_matches(stage)
-    if iso:
-        img = os.path.join(BUILD, "SnakeOS.iso")
-        if current and image_is_fresh(img, stage):
-            print(f"[run] iso: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
-            return img
-    else:
-        img = os.path.join(BUILD, "esp.img")
-        if current and image_is_fresh(img, stage):
-            print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
-            return img
-    # Stage the two boot artifacts in place (overwrite); the staging directory
-    # only ever holds these files, so no destructive wipe is needed.
+    digest = image_digest(stage, iso)
+    img = os.path.join(BUILD, "SnakeOS.iso" if iso else "esp.img")
+    if cached_image_valid(img, digest):
+        print(f"[run] {'iso' if iso else 'image'}: {img} ({os.path.getsize(img) // 1024} KiB, cached)")
+        return img
+    # Invalidate the old stamp first so an interrupted pack never looks fresh.
+    try:
+        os.remove(img + ".sha256")
+    except OSError:
+        pass
+    # Stage the two boot artifacts in place (only when bytes differ).
     sync_file(LOADER_EFI, os.path.join(stage, "EFI", "BOOT", "BOOTX64.EFI"))
     sync_file(KERNEL_ELF, os.path.join(stage, "kernel.elf"))
     if iso:
@@ -337,9 +349,10 @@ def pack_image(iso=False):
             f"boot catalog lba {info['catalog_lba']}, hybrid GPT ESP lba "
             f"{info['esp_lba_512']} x 512 B)"
         )
-        return img
-    mkfat.build(stage, img)
-    print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB)")
+    else:
+        mkfat.build(stage, img)
+        print(f"[run] image: {img} ({os.path.getsize(img) // 1024} KiB)")
+    write_image_digest(img, digest)
     return img
 
 
