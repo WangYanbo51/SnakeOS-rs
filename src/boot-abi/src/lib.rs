@@ -59,6 +59,13 @@ pub const PS2_MODE_NONE: u32 = 1;
 pub const KERNEL_BASE: u64 = 0x0400_0000;
 /// Upper bound for the loaded kernel image (32 MiB).
 pub const KERNEL_MAX_SIZE: u64 = 0x0200_0000;
+/// Upper bound for the optional initramfs image passed by either loader (32 MiB).
+pub const INITRD_MAX_SIZE: u64 = 0x0200_0000;
+/// Fixed physical load address for initrd in the legacy BIOS stage 2 (128 MiB,
+/// well above the kernel at 64 MiB and below 4 GiB). UEFI allocates its own
+/// pages below 4 GiB instead. Initrd pages are reported as `EFI_LOADER_DATA`
+/// so the kernel frame allocator never reuses them.
+pub const BIOS_INITRD_BASE: u64 = 0x0800_0000;
 /// UEFI page size.
 pub const PAGE_SIZE: u64 = 0x1000;
 

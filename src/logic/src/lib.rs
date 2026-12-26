@@ -13,6 +13,7 @@
 //! - [`ps2`]: PS/2 set-1 keyboard and 3-byte mouse packet decoders,
 //! - [`hid`]: HID report descriptor parser and boot/generic report decoders,
 //! - [`iso9660`]: PVD and directory record parsing for the UEFI loader,
+//! - [`initramfs`]: uncompressed cpio `newc` initramfs archive parser,
 //! - [`elf`]: the loader's ELF64 `ET_EXEC` contract.
 
 #![cfg_attr(not(test), no_std)]
@@ -24,6 +25,7 @@ pub mod console;
 pub mod elf;
 pub mod fat;
 pub mod hid;
+pub mod initramfs;
 pub mod input;
 pub mod iso9660;
 pub mod partition;

@@ -35,20 +35,29 @@ FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
 USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
 USER_ABI_LIB = ROOT / "src" / "user-abi" / "src" / "lib.rs"
 USER_LD = ROOT / "src" / "user" / "user.ld"
+BOOT_ABI_LIB = ROOT / "src" / "boot-abi" / "src" / "lib.rs"
+INITRAMFS_MOD = ROOT / "src" / "logic" / "src" / "initramfs.rs"
+MKINITRAMFS = ROOT / "tools" / "mkinitramfs.py"
 
 sys.path.insert(0, str(ROOT / "tools"))
 import mkfat  # noqa: E402
 import mkuser  # noqa: E402
+import mkinitramfs  # noqa: E402
+
 
 def set_root(root):
     """Point the fixture inputs at another checkout (see `--root`)."""
     global ROOT, MKFAT, FAT32_MOD, USER_ABI_LAYOUT, USER_ABI_LIB, USER_LD
+    global BOOT_ABI_LIB, INITRAMFS_MOD, MKINITRAMFS
     ROOT = root
     MKFAT = ROOT / "tools" / "mkfat.py"
     FAT32_MOD = ROOT / "src" / "kernel" / "src" / "fs" / "fat32" / "mod.rs"
     USER_ABI_LAYOUT = ROOT / "src" / "user-abi" / "src" / "layout.rs"
     USER_ABI_LIB = ROOT / "src" / "user-abi" / "src" / "lib.rs"
     USER_LD = ROOT / "src" / "user" / "user.ld"
+    BOOT_ABI_LIB = ROOT / "src" / "boot-abi" / "src" / "lib.rs"
+    INITRAMFS_MOD = ROOT / "src" / "logic" / "src" / "initramfs.rs"
+    MKINITRAMFS = ROOT / "tools" / "mkinitramfs.py"
 
 
 PY_NAMES = {"FAT32_LABEL", "FAT32_HELLO", "FAT32_README"}
@@ -291,9 +300,43 @@ def check_user_fixture(errors):
     return checks
 
 
+def check_initramfs_fixture(errors):
+    """Verify initramfs size/hello constants agree with Python and roundtrip cleanly."""
+    checks = 0
+    try:
+        max_size = rust_u64_const(BOOT_ABI_LIB, "INITRD_MAX_SIZE")
+        hello = rust_bytes_const(INITRAMFS_MOD, "INITRD_HELLO")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"initramfs fixture: {exc}")
+        return 0
+    checks += 1
+    if max_size != mkinitramfs.MAX_SIZE:
+        errors.append(f"INITRD_MAX_SIZE: boot-abi={max_size} tools/mkinitramfs.py={mkinitramfs.MAX_SIZE}")
+    checks += 1
+    if hello != mkinitramfs.INITRAMFS_HELLO:
+        errors.append("INITRD_HELLO: initramfs.rs differs from tools/mkinitramfs.py")
+    checks += 1
+    blob = mkinitramfs.build({"HELLO.TXT": hello, "BIN/APP.ELF": b"\x7fELFfixture"})
+    if mkinitramfs.parse(blob).get("HELLO.TXT") != hello:
+        errors.append("initramfs fixture: mkinitramfs roundtrip lost HELLO.TXT")
+    try:
+        # Selftest rejects truncated, bad-magic, non-hex, unsafe and dirty-tail cases.
+        src = MKINITRAMFS.read_text(encoding="utf-8")
+        namespace = {"__file__": str(MKINITRAMFS), "__name__": "mkinitramfs_selftest"}
+        exec(compile(src, str(MKINITRAMFS), "exec"), namespace)  # noqa: S102 - repo-owned tool
+        namespace["selftest"]()
+        checks += 1
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"initramfs packer selftest failed: {exc}")
+    return checks
+
+
 SELFTEST_FILES = (
     "tools/mkfat.py",
     "tools/mkuser.py",
+    "tools/mkinitramfs.py",
+    "src/boot-abi/src/lib.rs",
+    "src/logic/src/initramfs.rs",
     "src/kernel/src/fs/fat32/mod.rs",
     "src/user-abi/src/layout.rs",
     "src/user-abi/src/lib.rs",
@@ -398,13 +441,15 @@ def main(argv=None):
         if rust_val != py_val:
             errors.append(f"{name}: kernel={rust_val!r} tools/mkfat.py={py_val!r}")
     user_checks = check_user_fixture(errors)
+    initramfs_checks = check_initramfs_fixture(errors)
     if errors:
         for e in errors:
             print(f"[fixtures] mismatch: {e}")
         return 1
     print(
         f"[fixtures] ok: {len(checks)} FAT32 fixture constants match tools/mkfat.py, "
-        f"{user_checks} user fixture checks (mkuser stub + /BIN/HELLO.ELF)"
+        f"{user_checks} user fixture checks (mkuser stub + /BIN/HELLO.ELF), "
+        f"{initramfs_checks} initramfs fixture checks"
     )
     return 0
 
