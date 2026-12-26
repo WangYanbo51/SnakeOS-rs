@@ -1,5 +1,4 @@
-//! Global consuming streams. The disk program owns the input ring until
-//! control returns to the boot console. Never park while holding a queue.
+//! Console and raw input share a pump. Never park while holding a queue.
 use super::fd::IoError;
 use crate::{
     fs::vfs::Device,
@@ -50,6 +49,7 @@ impl<const W: usize, const N: usize> Queue<W, N> {
 }
 
 struct Streams {
+    grabbed: bool,
     keys: Keyboard,
     buttons: [u8; 2],
     console: Queue<1, 256>,
@@ -59,6 +59,7 @@ struct Streams {
 impl Streams {
     const fn new() -> Self {
         Self {
+            grabbed: false,
             keys: Keyboard::new(),
             buttons: [0; 2],
             console: Queue::new(),
@@ -107,7 +108,7 @@ impl Streams {
                 let mut seq = [0; 4];
                 let n = self.keys.translate(k, &mut seq);
                 // On overflow drop a complete sequence, never half an escape.
-                if self.console.count + n <= self.console.data.len() {
+                if !self.grabbed && self.console.count + n <= self.console.data.len() {
                     for &byte in &seq[..n] {
                         self.console.push([byte]);
                     }
@@ -135,12 +136,53 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams::new());
 fn pump(streams: &mut Streams, poll: fn()) {
     poll();
     for _ in 0..64 {
+        // An absolute report can produce three button changes and two axes.
+        if streams.grabbed && streams.events.count + 5 > streams.events.data.len() {
+            break;
+        }
         let Some(ev) = input::pop() else { break };
         streams.feed(ev);
     }
 }
 
-pub(super) fn ready(device: Device, events: u16, poll: fn()) -> u16 {
+/// Clear stale raw events at both boundaries. Continue translating modifiers
+/// during a grab, but never enqueue the application's keystrokes on the TTY.
+pub(super) struct Grab(fn());
+
+impl Grab {
+    pub(super) fn acquire(poll: fn()) -> Result<Self, snake_user_abi::Errno> {
+        let mut streams = STREAMS.lock();
+        if streams.grabbed {
+            return Err(snake_user_abi::errno::EBUSY);
+        }
+        pump(&mut streams, poll);
+        streams.events.count = 0;
+        streams.grabbed = true;
+        Ok(Self(poll))
+    }
+}
+
+impl Drop for Grab {
+    fn drop(&mut self) {
+        let mut streams = STREAMS.lock();
+        // Discard every queued report (up to 63, at most five events each)
+        // without backpressure or console delivery while detaching.
+        (self.0)();
+        for _ in 0..64 {
+            let Some(ev) = input::pop() else { break };
+            streams.feed(ev);
+        }
+        streams.events.count = 0;
+        streams.grabbed = false;
+    }
+}
+
+pub(super) struct Reader {
+    pub poll: fn(),
+    pub owner: bool,
+}
+
+pub(super) fn ready(device: Device, events: u16, reader: Reader) -> u16 {
     if device == Device::Null {
         return events & (POLLIN | POLLOUT);
     }
@@ -148,7 +190,10 @@ pub(super) fn ready(device: Device, events: u16, poll: fn()) -> u16 {
         return 0;
     }
     let mut streams = STREAMS.lock();
-    pump(&mut streams, poll);
+    pump(&mut streams, reader.poll);
+    if device == Device::Input && streams.grabbed && !reader.owner {
+        return 0;
+    }
     let (count, output) = if device == Device::Input {
         (streams.events.count, 0)
     } else {
@@ -161,7 +206,7 @@ pub(super) fn read(
     pid: i64,
     device: Device,
     nonblocking: bool,
-    poll: fn(),
+    reader: Reader,
     space: &mut AddressSpace,
     addr: u64,
     len: u64,
@@ -180,8 +225,10 @@ pub(super) fn read(
     loop {
         let done = {
             let mut streams = STREAMS.lock();
-            pump(&mut streams, poll);
-            if device == Device::Input {
+            pump(&mut streams, reader.poll);
+            if device == Device::Input && streams.grabbed && !reader.owner {
+                0
+            } else if device == Device::Input {
                 streams.events.deliver(space, addr, limit)?
             } else {
                 streams.console.deliver(space, addr, limit)?

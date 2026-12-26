@@ -3,7 +3,7 @@
 #![no_main]
 
 use snake_user_libc::{errno::*, types::*, *};
-use snake_user_libgfx::{Canvas, Display, Rect, Surface};
+use snake_user_libgfx::{Canvas, Display, Input, Pointer, Rect, Surface};
 snake_user_libc::entry!(main);
 
 fn mix(a: u32, b: u32, t: u32, n: u32) -> u32 {
@@ -164,8 +164,21 @@ fn probes() {
     fb_acquire(fd).unwrap();
     assert_eq!(fb_acquire(other), Err(EBUSY));
     assert_eq!(fb_present(fd, info.width, 0, 1, 1, 1, &[0]), Err(EINVAL));
+    let raw_fd = open(b"/dev/input", O_RDONLY | O_NONBLOCK).unwrap();
+    assert_eq!(input_grab(1), Err(ENOTTY));
+    input_grab(raw_fd).unwrap();
+    dup2(raw_fd, 18).unwrap();
+    input_grab(18).unwrap();
     let pid = fork().unwrap();
     if pid == 0 {
+        assert_eq!(input_grab(raw_fd), Err(EBUSY));
+        assert_eq!(read_event(18), Err(EAGAIN));
+        let mut fds = [PollFd {
+            fd: 18,
+            events: POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(poll(&mut fds, 0), Ok(0));
         assert_eq!(fb_acquire(fd), Err(EBUSY));
         assert_eq!(fb_present(fd, 0, 0, 1, 1, 1, &[0]), Err(EPERM));
         exit(0)
@@ -173,6 +186,11 @@ fn probes() {
     let mut raw = 0;
     wait(pid, Some(&mut raw)).unwrap();
     assert_eq!(raw, status::exited(0));
+    close(raw_fd).unwrap();
+    assert!(matches!(Input::open(), Err(EBUSY)));
+    dup2(1, 18).unwrap();
+    close(18).unwrap();
+    drop(Input::open().unwrap());
     dup2(fd, 19).unwrap();
     close(fd).unwrap();
     fb_present(19, 0, 0, 1, 1, 1, &[0]).unwrap();
@@ -189,6 +207,7 @@ fn probes() {
         if pid == 0 {
             close(r).unwrap();
             let _screen = Display::open().unwrap();
+            let _input = Input::open().unwrap();
             write(w, b"x").unwrap();
             if fault {
                 // SAFETY: intentional invalid instruction in the fixture child.
@@ -213,8 +232,99 @@ fn probes() {
             }
         );
         drop(Display::open().unwrap());
+        drop(Input::open().unwrap());
     }
     write(1, b"gfx ownership ok\n").unwrap();
+}
+
+// Overlay a clipped crosshair without modifying the landscape underneath.
+fn cursor(screen: &Display, scene: &Canvas<'_>, area: Rect, p: Pointer) -> Rect {
+    let (x, y) = p.position();
+    let left = x.saturating_sub(6);
+    let top = y.saturating_sub(6);
+    let w = (x + 7).min(area.width) - left;
+    let h = (y + 7).min(area.height) - top;
+    let mut buf = [0; 13 * 13];
+    for row in 0..h {
+        let i = ((top + row) * scene.width() + left) as usize;
+        buf[(row * w) as usize..((row + 1) * w) as usize]
+            .copy_from_slice(&scene.pixels()[i..i + w as usize]);
+    }
+    let mut tile = Canvas::new(w, h, &mut buf).unwrap();
+    let cx = (x - left) as i32;
+    let cy = (y - top) as i32;
+    let color = if p.pressed(BTN_LEFT) {
+        0xff4060
+    } else {
+        0x40ffe0
+    };
+    tile.fill_rect(cx - 6, cy - 1, 13, 3, 0x101834);
+    tile.fill_rect(cx - 1, cy - 6, 3, 13, 0x101834);
+    tile.fill_rect(cx - 5, cy, 11, 1, color);
+    tile.fill_rect(cx, cy - 5, 1, 11, color);
+    tile.fill_rect(cx - 1, cy - 1, 3, 3, color);
+    screen.present(&tile, area.x + left, area.y + top).unwrap();
+    Rect {
+        x: left,
+        y: top,
+        width: w,
+        height: h,
+    }
+}
+
+fn interact(screen: &Display, scene: &Canvas<'_>, area: Rect, check: bool) {
+    let input = Input::open().unwrap();
+    let mut pointer = Pointer::new(area.width, area.height).unwrap();
+    let mut old = cursor(screen, scene, area, pointer);
+    write(1, b"gfx frame ready\n").unwrap();
+    let mut ctrl = 0;
+    loop {
+        let Some(ev) = input.wait(-1).unwrap() else {
+            continue;
+        };
+        let before = pointer;
+        if ev.kind == EV_KEY {
+            let mask = match ev.code {
+                KEY_LEFT_CTRL => 1,
+                KEY_RIGHT_CTRL => 2,
+                _ => 0,
+            };
+            if ev.value == 0 {
+                ctrl &= !mask;
+                continue;
+            }
+            ctrl |= mask;
+            match ev.code {
+                KEY_ESC | KEY_ENTER => break,
+                KEY_C if ctrl != 0 => break,
+                KEY_LEFT => pointer.move_by(-12, 0),
+                KEY_RIGHT => pointer.move_by(12, 0),
+                KEY_UP => pointer.move_by(0, -12),
+                KEY_DOWN => pointer.move_by(0, 12),
+                _ => continue,
+            }
+        } else {
+            pointer.update(ev);
+        }
+        if pointer == before {
+            continue;
+        }
+        screen
+            .present_region(scene, old, area.x + old.x, area.y + old.y)
+            .unwrap();
+        old = cursor(screen, scene, area, pointer);
+        if check {
+            let message: &[u8] = match ev.kind {
+                EV_KEY if ev.source == SRC_USB => b"gfx key usb\n",
+                EV_KEY => b"gfx key ps2\n",
+                EV_BUTTON if ev.value == 0 => b"gfx button up\n",
+                EV_BUTTON => b"gfx button down\n",
+                _ if ev.source == SRC_USB => b"gfx move usb\n",
+                _ => b"gfx move ps2\n",
+            };
+            write(1, message).unwrap();
+        }
+    }
 }
 
 extern "C" fn main(stack: *const u8) -> ! {
@@ -296,13 +406,7 @@ extern "C" fn main(stack: *const u8) -> ! {
             )
             .unwrap();
     }
-    write(1, b"gfx frame ready\n").unwrap();
-    loop {
-        let mut key = [0];
-        if read(0, &mut key) != Ok(1) || matches!(key[0], 10 | 13 | 27 | 3) {
-            break;
-        }
-    }
+    interact(&screen, &canvas, Rect { x, y, ..visible }, check);
     drop(screen);
     drop(surface);
     write(1, b"gfx console restored\n").unwrap();

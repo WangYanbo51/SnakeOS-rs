@@ -367,7 +367,9 @@ pub fn on_irq() {
         return;
     }
     if status & ST_AUX != 0 {
-        // Aux byte: handled by IRQ12 (`on_mouse_irq`); drop it here.
+        // A pending IRQ1 can outlive the keyboard byte consumed by polling.
+        // Route by the status observed before reading the shared data port.
+        feed_ps2_mouse(byte);
         return;
     }
     #[cfg(feature = "selftest")]
@@ -431,9 +433,8 @@ pub(super) fn poll_ps2() -> bool {
     if !PS2_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
-    // Read the status/data pair with interrupts masked so an IRQ1/IRQ12 byte
-    // cannot slip in between the two port reads; decoding happens in the
-    // input convergence layer afterwards.
+    // Preserve controller order through decoding. Re-enabling IRQ1/IRQ12
+    // after the port read could deliver the next byte of a packet first.
     let was = cpu::irq_save();
     let status = unsafe { inb(KB_STATUS) };
     let byte = if status & ST_OBF != 0 {
@@ -441,7 +442,6 @@ pub(super) fn poll_ps2() -> bool {
     } else {
         None
     };
-    cpu::irq_restore(was);
     let got = match byte {
         Some(byte) => {
             if status & ST_AUX != 0 {
@@ -464,6 +464,7 @@ pub(super) fn poll_ps2() -> bool {
         }
         None => false,
     };
+    cpu::irq_restore(was);
     sync_leds();
     got
 }

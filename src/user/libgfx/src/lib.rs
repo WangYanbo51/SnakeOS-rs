@@ -2,7 +2,9 @@
 //! publishes it, either in full or one rectangle at a time.
 #![no_std]
 
+mod input;
 mod text;
+pub use input::{Input, Pointer};
 pub use snake_font::{GLYPH_H, GLYPH_W};
 
 use snake_user_libc::{

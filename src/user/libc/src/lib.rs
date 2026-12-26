@@ -368,6 +368,12 @@ pub unsafe fn ioctl_raw(fd: i32, request: u32, arg: u64) -> Result<(), Errno> {
     unsafe { call(syscall::SYS_IOCTL, fd as u64, request as u64, arg) }.map(|_| ())
 }
 
+/// Route raw events to this input file until last close, exec or exit.
+pub fn input_grab(fd: i32) -> Result<(), Errno> {
+    // SAFETY: GRAB takes no pointers.
+    unsafe { ioctl_raw(fd, types::IOCTL_INPUT_GRAB, 0) }
+}
+
 pub fn fb_info(fd: i32) -> Result<types::FbInfo, Errno> {
     let mut info = core::mem::MaybeUninit::uninit();
     // SAFETY: successful GETINFO initializes all four integer fields.

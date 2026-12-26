@@ -1,7 +1,7 @@
 //! Each running process owns one table independently of its ELF image.
 //! Cloning copies slots and shares open descriptions. Never hold the file
 //! metadata lock while copying user memory or calling a backend.
-use super::{dispatch::fs_errno, framebuffer, Output};
+use super::{devices, dispatch::fs_errno, framebuffer, Output};
 use crate::arch::sync::IrqLock;
 use crate::{
     fs::{
@@ -68,6 +68,12 @@ struct Descriptor {
     flags: u32,
 }
 
+impl Descriptor {
+    fn target(&self) -> Target {
+        self.file.state.lock().as_ref().unwrap().target
+    }
+}
+
 impl Clone for Descriptor {
     fn clone(&self) -> Self {
         self.file.state.lock().as_mut().unwrap().refs += 1;
@@ -98,6 +104,7 @@ impl Drop for Descriptor {
 }
 
 pub(super) struct FdTable {
+    grab: Option<(&'static Slot, devices::Grab)>,
     display: Option<(&'static Slot, framebuffer::Lease)>,
     output: Output,
     pub(super) geometry: (u16, u16),
@@ -108,6 +115,7 @@ pub(super) struct FdTable {
 impl Clone for FdTable {
     fn clone(&self) -> Self {
         Self {
+            grab: None,
             display: None,
             output: self.output,
             geometry: self.geometry,
@@ -120,6 +128,7 @@ impl Clone for FdTable {
 impl FdTable {
     pub(super) fn standard(output: Output) -> Self {
         let mut table = Self {
+            grab: None,
             display: None,
             output,
             poll: || {},
@@ -228,18 +237,20 @@ impl FdTable {
     }
 
     fn target(&self, fd: i32) -> Result<Target, Errno> {
-        Ok(self.get(fd)?.file.state.lock().as_ref().unwrap().target)
+        Ok(self.get(fd)?.target())
     }
 
     pub(super) fn ready(&self, fd: i32, events: u16) -> u16 {
         if fd < 0 {
             return 0;
         }
-        match self.target(fd) {
-            Err(_) => POLLNVAL,
-            Ok(Target::Pipe(end)) => end.ready(events),
-            Ok(Target::Device(d)) => super::devices::ready(d, events, self.poll),
-            Ok(_) => events & (POLLIN | POLLOUT),
+        let Ok(desc) = self.get(fd) else {
+            return POLLNVAL;
+        };
+        match desc.target() {
+            Target::Pipe(end) => end.ready(events),
+            Target::Device(d) => devices::ready(d, events, self.reader(desc.file)),
+            _ => events & (POLLIN | POLLOUT),
         }
     }
 
@@ -251,8 +262,16 @@ impl FdTable {
         space: &mut crate::mm::address_space::AddressSpace,
     ) -> Result<i64, IoError> {
         use snake_user_abi::errno::{ENOTTY, EPERM};
-        let file = self.get(fd)?.file;
-        if !matches!(self.target(fd)?, Target::Device(Device::Framebuffer)) {
+        let desc = self.get(fd)?;
+        let file = desc.file;
+        let target = desc.target();
+        if matches!(target, Target::Device(Device::Input)) && request == IOCTL_INPUT_GRAB {
+            if !self.reader(file).owner {
+                self.grab = Some((file, devices::Grab::acquire(self.poll)?));
+            }
+            return Ok(0);
+        }
+        if !matches!(target, Target::Device(Device::Framebuffer)) {
             let bytes = self.tty(fd, request)?;
             space.write_record(arg, &bytes).map_err(IoError::UserCopy)?;
             return Ok(0);
@@ -277,6 +296,16 @@ impl FdTable {
         }
     }
 
+    fn reader(&self, file: &Slot) -> devices::Reader {
+        devices::Reader {
+            poll: self.poll,
+            owner: self
+                .grab
+                .as_ref()
+                .is_some_and(|(owner, _)| core::ptr::eq(*owner, file)),
+        }
+    }
+
     fn owns(&self, file: &Slot) -> bool {
         self.display
             .as_ref()
@@ -284,6 +313,15 @@ impl FdTable {
     }
 
     fn release_if_closed(&mut self) {
+        if self.grab.is_some()
+            && !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|d| self.reader(d.file).owner)
+        {
+            self.grab = None;
+        }
         if self.display.is_some() && !self.slots.iter().flatten().any(|d| self.owns(d.file)) {
             self.display = None;
         }
@@ -436,7 +474,7 @@ impl FdTable {
                     pid,
                     device,
                     status & O_NONBLOCK != 0,
-                    self.poll,
+                    self.reader(desc.file),
                     space,
                     addr,
                     len,
@@ -517,6 +555,7 @@ impl FdTable {
 
     // Called only after a replacement image has been prepared successfully.
     pub(super) fn close_on_exec(&mut self) {
+        self.grab = None;
         self.display = None;
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|d| d.flags & O_CLOEXEC != 0) {

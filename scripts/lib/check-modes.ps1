@@ -246,7 +246,7 @@ function Get-CheckModes {
     foreach ($spec in @(
         @{ Name = "initrd-uefi"; Label = "UEFI ISO initramfs root + resident PID 1 shell verify + poweroff";
            Source = "UEFI"; Backend = "apic"; Hint = "apic"; IrqModeCode = "2";
-           RunArgs = @("--iso", "--action", "initrd", "--irq", "apic") },
+           RunArgs = @("--iso", "--action", "initrd", "--irq", "apic", "--usb-kbd", "--usb-mouse", "--no-ps2") },
         @{ Name = "initrd-bios"; Label = "BIOS ISO initramfs root + resident PID 1 shell verify + poweroff";
            Source = "BIOS"; Backend = "legacy"; Hint = "legacy"; IrqModeCode = "1";
            RunArgs = @("--bios", "--action", "initrd", "--irq", "legacy") },

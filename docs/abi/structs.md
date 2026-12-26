@@ -214,6 +214,7 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
+| `IOCTL_INPUT_GRAB` | 0x4900 | 独占 `/dev/input`，`arg` 传 0 |
 | `IOCTL_FB_GETINFO` | 0x4600 | 查询屏幕，写出 `FbInfo` |
 | `IOCTL_FB_ACQUIRE` | 0x4601 | 独占显示，`arg` 传 0 |
 | `IOCTL_FB_PRESENT` | 0x4602 | 读取 `FbPresent` 与源像素 |

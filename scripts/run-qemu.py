@@ -392,7 +392,7 @@ def check_shell(mon, serial_log):
     expect(b"shell exit")
 
 
-def check_graphics(mon, serial_log):
+def check_graphics(mon, serial_log, args):
     """Check hardware pixels independently of the guest's success messages."""
     def snapshot(name):
         path = os.path.join(RUN_DIR, name + ".ppm")
@@ -417,6 +417,34 @@ def check_graphics(mon, serial_log):
         actual = int.from_bytes(rgb[pos:pos + 3], "big")
         if actual != color:
             sys.exit(f"[run] FAILED: pixel ({x},{y}) {actual:06x} != {color:06x}")
+    def cursor(frame, color):
+        # The middle row contains 11 contiguous pixels of the crosshair.
+        pos = frame.find(color.to_bytes(3, "big") * 11)
+        if pos < 0 or pos % 3:
+            sys.exit(f"[run] FAILED: missing cursor {color:06x}")
+        return pos // 3 + 5
+
+    initial = cursor(rgb, 0x40ffe0)
+    mon.cmd("sendkey right")
+    expect_user(serial_log, b"gfx key usb" if args.usb_kbd else b"gfx key ps2")
+    _, _, moved = snapshot("gfx-key")
+    if cursor(moved, 0x40ffe0) != initial + 12:
+        sys.exit("[run] FAILED: right arrow did not move the cursor")
+    mon.cmd("mouse_move 36 0")
+    expect_user(serial_log, b"gfx move usb" if args.usb_mouse else b"gfx move ps2")
+    mon.cmd("mouse_button 1")
+    expect_user(serial_log, b"gfx button down")
+    _, _, clicked = snapshot("gfx-click")
+    at = cursor(clicked, 0xff4060)
+    if at <= initial + 12 or 0x40ffe0.to_bytes(3, "big") * 11 in clicked:
+        sys.exit("[run] FAILED: mouse did not move or left a stale cursor")
+    mon.cmd("mouse_button 0")
+    expect_user(serial_log, b"gfx button up")
+    _, _, released = snapshot("gfx-release")
+    if cursor(released, 0x40ffe0) != at:
+        sys.exit("[run] FAILED: mouse release did not restore cursor color")
+    mon.cmd("sendkey x")
+    time.sleep(0.25)
     mon.cmd("sendkey ret")
     expect_user(serial_log, b"gfx console restored")
     expect_user(serial_log, b"sh> ", prompts + 1)
@@ -425,7 +453,7 @@ def check_graphics(mon, serial_log):
         sys.exit("[run] FAILED: console not restored")
 
 
-def check_initrd_shell(mon, serial_log):
+def check_initrd_shell(mon, serial_log, args):
     """Drive the initramfs shell spawned by resident PID 1 in verify mode."""
     def enter(line):
         send_line(mon, line)
@@ -449,7 +477,10 @@ def check_initrd_shell(mon, serial_log):
     expect(b"shell exit", 1)
     expect(b"init: respawning shell", 1)
     expect(b"sh> ", 5)
-    check_graphics(mon, serial_log)
+    check_graphics(mon, serial_log, args)
+    enter("echo clean")
+    expect(b"clean")
+    expect(b"sh> ", 7)
     try:
         enter("exit")
     except (ConnectionError, OSError):
@@ -970,7 +1001,7 @@ def main():
                         and "[user] sh> " in data):
                     if mon is None:
                         mon = Monitor(args.monitor_port)
-                    check_initrd_shell(mon, serial_log)
+                    check_initrd_shell(mon, serial_log, args)
                     initrd_interactive_done = True
                 if initrd_mode and rep.get("initrd.pid1") == "ok":
                     try:

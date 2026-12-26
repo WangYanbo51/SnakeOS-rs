@@ -4,6 +4,9 @@ use core::mem::{align_of, size_of};
 // /dev/input events (SYS_READ returns whole InputEvent records)
 // ---------------------------------------------------------------------------
 
+/// Acquire exclusive raw input on this open description in the calling process.
+pub const IOCTL_INPUT_GRAB: u32 = 0x4900;
+
 /// Keyboard key event: `code` is a USB HID keyboard/keypad usage from page
 /// 0x07 (`KEY_*` constants below), `value` is 1 for press and 0 for release,
 /// `min`/`max` are 0.
