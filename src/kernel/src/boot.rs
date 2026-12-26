@@ -723,10 +723,16 @@ fn run_initrd_init(verify: bool) -> error::Result<i32> {
 fn user_output(bytes: &[u8]) {
     let text = core::str::from_utf8(bytes).expect("filtered ASCII");
     let enabled = cpu::irq_save();
-    ui::console::write_str(text);
+    ui::console::tty(text);
     for line in text.split_terminator(['\r', '\n']) {
         serial::sink("[user] ");
-        serial::sink(line);
+        // Never forward terminal control sequences to a host terminal.
+        for (i, part) in line.split('\x1b').enumerate() {
+            if i != 0 {
+                serial::sink("^[");
+            }
+            serial::sink(part);
+        }
         serial::sink("\n");
     }
     cpu::irq_restore(enabled);

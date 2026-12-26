@@ -7,7 +7,7 @@
 # stages the images as `/BIN/*.ELF` on the FAT32 data disk (stage 8).
 [workspace]
 resolver = "2"
-members = ["smoke", "libc", "libgfx", "init", "sh", "snake"]
+members = ["smoke", "libc", "libgfx", "libline", "init", "sh", "snake"]
 
 [workspace.package]
 version = "0.1.0"

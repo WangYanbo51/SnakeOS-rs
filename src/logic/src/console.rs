@@ -1,4 +1,5 @@
 //! US keyboard translation for the raw console byte stream.
+pub mod csi;
 use crate::input::{key_hid_usage, KeyEvent, Source};
 
 #[derive(Default)]

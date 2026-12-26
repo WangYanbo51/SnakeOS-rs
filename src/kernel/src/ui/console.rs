@@ -37,7 +37,16 @@ const PTR_ROWS: [u16; PTR_H] = [
 ];
 const PTR_COLOR: u32 = 0x00FFFFFF;
 
+use snake_logic::console::csi::{Action, Decoder};
+const COLORS: [u32; 17] = [
+    FG, 0x161b22, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, 0x707b8c,
+    0xff8585, 0xb5ed96, 0xffdc93, 0x85caff, 0xe196ff, 0x78e6eb, 0xffffff,
+];
 struct Console {
+    decoder: Decoder,
+    cursor: bool,
+    fg: u8,
+    colors: [[u8; MAX_COLS]; MAX_ROWS],
     /// True once `attach()` bound the grid to the installed `Gfx` surface.
     gfx_ready: bool,
     cols: usize,
@@ -62,6 +71,10 @@ struct Console {
 /// another console entry point (rendering never logs), so the cell is never
 /// acquired recursively.
 static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
+    decoder: Decoder::new(),
+    cursor: false,
+    fg: 0,
+    colors: [[0; MAX_COLS]; MAX_ROWS],
     gfx_ready: false,
     cols: 0,
     rows: 0,
@@ -129,7 +142,7 @@ impl Console {
         g.fill_rect(px, py, w as i32, h as i32, BG);
         let ch = self.cells[y][x];
         if ch != 0 && ch != b' ' {
-            g.draw_char(px, py, ch, self.scale, FG);
+            g.draw_char(px, py, ch, self.scale, COLORS[self.colors[y][x] as usize]);
         }
         self.mark_dirty(y * h, (y + 1) * h);
     }
@@ -163,6 +176,7 @@ impl Console {
             let rows = self.rows;
             for r in 1..rows {
                 self.cells[r - 1] = self.cells[r];
+                self.colors[r - 1] = self.colors[r];
             }
             self.cells[rows - 1] = [0u8; MAX_COLS];
             if self.visible {
@@ -176,6 +190,58 @@ impl Console {
         }
     }
 
+    fn draw_cursor(&mut self, g: &mut Gfx) {
+        if !self.cursor || !self.visible {
+            return;
+        }
+        let h = self.line_h();
+        let end = (self.cy + 1) * h;
+        g.fill_rect(
+            (self.cx.min(self.cols - 1) * self.char_w()) as i32,
+            (end - 2 * self.scale) as i32,
+            self.char_w() as i32,
+            (2 * self.scale) as i32,
+            FG,
+        );
+        self.mark_dirty(end - 2 * self.scale, end);
+    }
+    fn output(&mut self, b: u8, mut g: Option<&mut Gfx>, user: bool) {
+        if !user {
+            let fg = self.fg;
+            self.fg = 0;
+            self.put(b, g);
+            self.fg = fg;
+            return;
+        }
+        match self.decoder.feed(b) {
+            Action::Print(ch) => self.put(ch, g),
+            Action::Color(index) => self.fg = index,
+            Action::Cursor(on) => self.cursor = on,
+            Action::Move(dir, n) => match dir {
+                b'A' => self.cy = self.cy.saturating_sub(n),
+                b'B' => self.cy = (self.cy + n).min(self.rows - 1),
+                b'C' => self.cx = (self.cx + n).min(self.cols - 1),
+                _ => self.cx = self.cx.saturating_sub(n),
+            },
+            Action::Position(y, x) => {
+                self.cx = x.min(self.cols - 1);
+                self.cy = y.min(self.rows - 1);
+            }
+            Action::EraseLine => {
+                for x in self.cx..self.cols {
+                    self.cells[self.cy][x] = 0;
+                    self.draw_cell(x, self.cy, g.as_deref_mut());
+                }
+            }
+            Action::Clear => {
+                for y in 0..self.rows {
+                    self.cells[y].fill(0);
+                    self.clear_row(y, g.as_deref_mut());
+                }
+            }
+            Action::Ignore => {}
+        }
+    }
     fn put(&mut self, byte: u8, mut g: Option<&mut Gfx>) {
         match byte {
             b'\n' => self.newline(g),
@@ -205,6 +271,7 @@ impl Console {
                     self.newline(g.as_deref_mut());
                 }
                 self.cells[self.cy][self.cx] = ch;
+                self.colors[self.cy][self.cx] = self.fg;
                 self.draw_cell(self.cx, self.cy, g);
                 self.cx += 1;
             }
@@ -226,11 +293,12 @@ impl Console {
                         (y * self.line_h()) as i32,
                         ch,
                         self.scale,
-                        FG,
+                        COLORS[self.colors[y][x] as usize],
                     );
                 }
             }
         }
+        self.draw_cursor(g);
         self.draw_pointer(g);
         g.present();
         self.dirty_top = usize::MAX;
@@ -342,24 +410,36 @@ pub fn attach(g: &mut Gfx) {
     c.render_full(g);
 }
 
-/// Append text to the console (called by the logging macros). Lines emitted
-/// before `attach()` or while the console is hidden are kept by the log ring
-/// only and replayed by `attach()`/`show()`.
-pub fn write_str(s: &str) {
+/// User output updates the live grid even while a graphical program owns it.
+pub(crate) fn tty(s: &str) {
+    write_stream(s, true)
+}
+fn write_stream(s: &str, user: bool) {
     let mut c = CONSOLE.lock();
-    if !c.gfx_ready || !c.visible {
+    if !c.gfx_ready || (!user && !c.visible) {
         return;
     }
     // Lift the software pointer off the back buffer before new text lands on
     // top of it, then put it back after the characters were drawn. If the
     // surface is busy (re-entrant call) only the grid is updated; the next
     // full render repaints it.
+    if !c.visible {
+        for &b in s.as_bytes() {
+            c.output(b, None, user);
+        }
+        return;
+    }
     let drew = gfx::with_gfx(|g| {
         c.erase_pointer(g);
+        if c.cursor {
+            let (x, y) = (c.cx.min(c.cols - 1), c.cy);
+            c.draw_cell(x, y, Some(g));
+        }
         for &b in s.as_bytes() {
-            c.put(b, Some(&mut *g));
+            c.output(b, Some(&mut *g), user);
         }
         if c.visible {
+            c.draw_cursor(g);
             c.draw_pointer(g);
             c.present_dirty(g);
         }
@@ -367,7 +447,7 @@ pub fn write_str(s: &str) {
     .is_some();
     if !drew {
         for &b in s.as_bytes() {
-            c.put(b, None);
+            c.output(b, None, user);
         }
     }
 }
@@ -390,6 +470,7 @@ pub fn pointer_move(dx: i32, dy: i32) {
             c.ptr_x += dx;
             c.ptr_y += dy;
             c.clamp_pointer(w, h);
+            c.draw_cursor(g);
             c.draw_pointer(g);
             c.present_dirty(g);
         });
@@ -415,6 +496,7 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
             c.ptr_y = ((y.clamp(0, y_max.max(1)) as i64 * sh) / ym) as i32;
             c.ptr_on = true;
             c.clamp_pointer(w, h);
+            c.draw_cursor(g);
             c.draw_pointer(g);
             c.present_dirty(g);
         });
@@ -453,7 +535,7 @@ pub fn hide() {
 
 /// `log` sink: mirror one formatted log piece onto the framebuffer console.
 pub fn sink(s: &str) {
-    write_str(s);
+    write_stream(s, false);
 }
 
 /// Standalone input diagnostics for recovery and kernel regression boots.

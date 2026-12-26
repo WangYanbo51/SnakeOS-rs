@@ -187,8 +187,9 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
 - **C-IO-1.1–1.3**　挂载布局由 `runtime::MountRequest` 与引导策略显式选择：普通/生产启动（`fat_root=false`）把经 `snake_logic::initramfs` 全量校验的只读 initramfs 挂在 `/`（`fs.root=initramfs`），首个 FAT32 卷（若存在）挂在 `/mnt`（`fat_mount_point()`），`/tmp` 为限额 ramfs，`/dev` 提供 console、input、null 和 fb0；显式 FAT32 ELF 测试（`post_action` 3/4）保持 FAT32 `/`（`fs.root=fat32`），有效 initramfs 另挂 `/initrd`。标准 FD 指向控制台。内核 FAT32 API与自测经 `fat_mount_point()`/`fat_path()` 定位 FAT32 挂载点，默认用户态 FAT32 与 initramfs 只读（写操作返回 `EROFS`，`Kind::ReadOnly`），`/tmp` 可写，ramfs 掉电清空。`initrd.state` 区分 `ok`/`missing`/`corrupt`（含越界拒绝或 newc 解析失败），`fs.initramfs` 报告自检结果（`ok`/`absent`）。
 - 生产版 `post_action=0` 启动 `/init`，PID 1 用 `wait(-1)` 回收子进程和孤儿。Shell 正常退出立即重启，连续创建失败或异常退出依次等待 250、500、1000、2000 ms，第 5 次失败以状态 125 退出。内核报告 `initrd.pid1=failed` 和 `boot.recovery=console` 并进入恢复界面。
-- `post_action=5` 运行 `/init verify`，要求回收状态 42 的孤儿且 Shell 正常退出两次。成功后 ACPI 关机。自测版 `post_action=0` 保留图形演示。
+- `post_action=5` 运行 `/init verify`，要求回收状态 42 的孤儿且 Shell 正常退出两次。成功后 ACPI 关机。自测版 `post_action=0` 进入内核诊断控制台。
 - devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
+- 控制台在用户输出流上增量解析 CSI，保留每格前景色。`libline` 管理编辑状态和历史，`sh` 根据 `tty_size` 重绘，按目录枚举补全。整行语法校验通过后才打开重定向文件，管道按末段退出码判断成功。单独的 `cd`、`exit` 在 Shell 中执行，管道内只影响子进程。
 - `/dev/input` 可单独申请独占。FD 表按进程和打开文件记录持有者，其他读取者（包括 Shell 的 Ctrl+C 监听进程）等待释放。独占期间保留修饰键状态更新，暂停向终端写入新按键。图形程序自行处理退出快捷键，最后一个持有副本关闭、成功 `exec` 或进程终止后自动释放。
 - `/dev/fb0` 的显示权由进程 FD 表持有，绑定同一次打开的文件。启动时注入显示后端，`sys` 分块复制用户像素，完整复制后才刷新目标矩形。独占期间控制台继续维护文字网格，释放时重绘。用户态 `libgfx` 用借用切片或匿名映射作为后缓冲。
 - Snake 用 `libgfx::FrameClock` 计算输入等待超时，运行时目标为 30 FPS，暂停时阻塞等待输入。最高分交替写入 `SNAKE.A` 和 `SNAKE.B`，写后同步并读回校验，加载时取有效记录的最大值。

@@ -538,7 +538,7 @@ impl FdTable {
             Target::Device(Device::Console) => {
                 let mut used = 0;
                 for i in 0..n {
-                    if matches!(buf[i], 8..=10 | 13 | 32..=126 | 127) {
+                    if matches!(buf[i], 8..=10 | 13 | 27 | 32..=126 | 127) {
                         buf[used] = buf[i];
                         used += 1;
                     }

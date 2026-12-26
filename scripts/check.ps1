@@ -239,14 +239,14 @@ try {
         exit 1
     }
 
-    $gfxTest = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-libgfx.log") -Arguments @(
-        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "-p", "snake-game", "--lib"
+    $userTests = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-user-libs.log") -Arguments @(
+        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "-p", "snake-game", "-p", "snake-user-libline", "-p", "snake-sh", "--lib"
     )
-    if ($gfxTest.ExitCode -ne 0) {
-        Write-Host $gfxTest.Text
+    if ($userTests.ExitCode -ne 0) {
+        Write-Host $userTests.Text
         exit 1
     }
-    ($gfxTest.Text -split "\n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] user $_" }
+    ($userTests.Text -split "\n") | Where-Object { $_ -match '^test result:' } | ForEach-Object { Write-Host "[baseline] user $_" }
 
     if (-not (Invoke-Lint -Root $root -Cargo $cargo -Baseline $baseline -PyExe $pyExe -PyArgs $pyArgs)) {
         Write-Host "[baseline] FAIL: lint checks failed (see above)"

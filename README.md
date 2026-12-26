@@ -15,7 +15,7 @@
 .\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进诊断控制台）
 ```
 
-Shell 默认目录为 `/`。输入 `help` 查看命令，`exit` 后常驻 PID 1 会重新启动 Shell。
+Shell 提示符为 `snakeos:/$ `，随 `cd` 更新。输入 `help` 查看命令，`exit` 或空行按 Ctrl+D 会让 PID 1 重新启动 Shell。
 
 ```sh
 ls
@@ -24,14 +24,21 @@ mkdir -p /tmp/demo/src
 cd /tmp/demo
 pwd
 touch notes
-echo hello > notes
+echo "hello | SnakeOS">notes && cat notes
+cp notes backup
+wc backup
+which snake
 ls -l
 cat notes
 rm notes
 cd ..
 ```
 
-`ls -l` 显示类型、字节数和名称，目录带 `/` 后缀。`touch` 创建空文件，已有文件保留内容，暂不更新时间戳。`cd` 仅改变当前 Shell 的目录，省略路径返回根目录。重定向符两侧需留空格。
+`ls -l` 显示类型、字节数和名称，目录带 `/` 后缀。`touch` 创建空文件，已有文件保留内容，暂不更新时间戳。`cd` 仅改变当前 Shell 的目录，省略路径返回根目录。重定向支持 `<`、`>`、`>>`，两侧可省略空格。命令可用 `|`、`;`、`&&`、`||` 连接，支持引号和反斜杠转义。
+
+- 左右键、Home/End、Delete 和退格编辑当前行。上下键翻阅最近 16 条命令，输入片段后按 Ctrl+R 向前搜索。
+- Tab 补全命令或普通路径，连续两次列出候选。Ctrl+A/E 跳到行首尾，Ctrl+U/K/W 删除光标前、光标后或前一个词，Ctrl+L 清屏，Ctrl+C 取消。
+- 每行最多 256 个 ASCII 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。暂不支持变量展开、通配符和后台作业。
 
 根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
@@ -63,7 +70,7 @@ python tools/mkuser.py --build
 
 - [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 28 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
 - [TTY.ELF](src/user/smoke/src/bin/tty.rs) 在 QEMU 窗口回显一行 ASCII 输入，按回车后显示键盘来源并退出。它从标准输入读取字符，用 `read_event` 从 `/dev/input` 读取原始事件。
-- [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道，重定向符两侧需留空格。
+- [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
 - [INIT.ELF](src/user/init/src/main.rs) 是 FAT32 磁盘 PID 1 冒烟测试（需 `-AsInit`），验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready` 后退出关机。它只服务显式 FAT32 测试链路，不是默认根上的常驻 `/init`。

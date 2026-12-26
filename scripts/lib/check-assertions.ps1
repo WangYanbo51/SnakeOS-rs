@@ -447,7 +447,7 @@ function Add-InitrdChecks {
     Add-Check $Checks "shell: foreground sleep interrupted by Ctrl+C" ($Text.Contains("[user] interrupted"))
     Add-Check $Checks "shell: two shells exited and prompts advanced" `
         (([regex]::Matches($Text, [regex]::Escape("[user] shell exit"))).Count -ge 2 -and
-         ([regex]::Matches($Text, [regex]::Escape("[user] sh> "))).Count -ge 5)
+         ([regex]::Matches($Text, [regex]::Escape("[user] snakeos:"))).Count -ge 5)
     Add-Check $Checks "shell: mount listing, relative paths, directory and file commands" `
         ($Text.Contains("[user] tmp/") -and $Text.Contains("[user] /tmp/a") -and $Text.Contains("[user] -        5 msg") -and $Text.Contains("[user] ENOENT"))
     Add-Check $Checks "Snake: user ELF, fruit, pause, restart, save and reload" `

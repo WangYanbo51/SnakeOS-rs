@@ -57,12 +57,12 @@ impl Path {
         Ok(out)
     }
 
-    pub fn cd(&mut self, args: &str) -> Result<(), Errno> {
-        let mut parts = args.split_ascii_whitespace();
-        let next = self.resolve(parts.next().unwrap_or("/").as_bytes())?;
-        if parts.next().is_some() {
-            return Err(EINVAL);
-        }
+    pub fn cd(&mut self, args: &[&[u8]]) -> Result<(), Errno> {
+        let next = self.resolve(match args {
+            [] => b"/",
+            [p] if !p.is_empty() => p,
+            _ => return Err(EINVAL),
+        })?;
         directory(next.bytes())?;
         *self = next;
         Ok(())
@@ -131,9 +131,10 @@ fn mkdir_all(path: &[u8]) -> Result<(), Errno> {
 }
 
 fn list(path: &[u8], long: bool) -> Result<(), Errno> {
+    let color = snake_user_libc::tty_size(1).is_ok();
     let st = stat(path)?;
     if st.kind != FT_DIR {
-        return line(path, st.kind, st.size, long);
+        return line(path, st.kind, st.size, long, color);
     }
     let mut batch = [Dirent::empty(); 16];
     let mut start = 0;
@@ -143,13 +144,13 @@ fn list(path: &[u8], long: bool) -> Result<(), Errno> {
             return Ok(());
         }
         for e in &batch[..count] {
-            line(e.name(), e.kind, e.size, long)?;
+            line(e.name(), e.kind, e.size, long, color)?;
         }
         start += count as u64;
     }
 }
 
-fn line(name: &[u8], kind: u32, mut size: u64, long: bool) -> Result<(), Errno> {
+fn line(name: &[u8], kind: u32, mut size: u64, long: bool, color: bool) -> Result<(), Errno> {
     let mut buf = [b' '; MAX_PATH + 26];
     let mut n = 0;
     if long {
@@ -181,5 +182,19 @@ fn line(name: &[u8], kind: u32, mut size: u64, long: bool) -> Result<(), Errno> 
         n += 1;
     }
     buf[n] = b'\n';
-    send(1, &buf[..=n])
+    if color && (kind == FT_DIR || name.ends_with(b".ELF")) {
+        send(
+            1,
+            if kind == FT_DIR {
+                b"\x1b[94m"
+            } else {
+                b"\x1b[92m"
+            },
+        )?;
+        let result = send(1, &buf[..=n]);
+        send(1, b"\x1b[0m")?;
+        result
+    } else {
+        send(1, &buf[..=n])
+    }
 }

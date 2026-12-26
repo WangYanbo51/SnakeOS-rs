@@ -328,17 +328,17 @@ def check_tty_erase(mon):
 
 def check_resident_shell(mon, serial_log):
     """Exercise a production-default resident shell (non-verify PID 1)."""
-    expect_user(serial_log, b"sh> ", 1)
+    expect_user(serial_log, b"snakeos:", 1)
     send_line(mon, "cat /HELLO.TXT")
     expect_user(serial_log, b"Hello from initramfs root!")
-    expect_user(serial_log, b"sh> ", 2)
+    expect_user(serial_log, b"snakeos:", 2)
     send_line(mon, "myapp|cat")
     expect_user(serial_log, b"Hello, from my app!")
-    expect_user(serial_log, b"sh> ", 3)
+    expect_user(serial_log, b"snakeos:", 3)
     send_line(mon, "exit")
     expect_user(serial_log, b"shell exit")
     expect_user(serial_log, b"init: respawning shell")
-    expect_user(serial_log, b"sh> ", 4)
+    expect_user(serial_log, b"snakeos:", 4)
     print("[run] resident shell: cat, pipeline, exit and PID 1 respawn OK")
 
 
@@ -351,6 +351,11 @@ HMP_KEYS = {
     "-": "minus",
     ">": "shift-dot",
     "<": "shift-comma",
+    "&": "shift-7",
+    ";": "semicolon",
+    "'": "apostrophe",
+    '"': "shift-apostrophe",
+    "\t": "tab",
 }
 
 
@@ -385,12 +390,12 @@ def check_shell(mon, serial_log):
 
     enter("myapp|cat")
     expect(b"Hello, from my app!")
-    expect(b"sh> ", 2)
+    expect(b"snakeos:", 2)
     enter("sleep 30000")
     expect(b"sleeping")
     mon.cmd("sendkey ctrl-c")
     expect(b"interrupted")
-    expect(b"sh> ", 3)
+    expect(b"snakeos:", 3)
     enter("exit")
     expect(b"shell exit")
 
@@ -404,7 +409,7 @@ def check_graphics(mon, serial_log, args):
         return ppm2png.read_ppm(path)
 
     with open(serial_log, "rb") as source:
-        prompts = source.read().count(b"[user] sh> ")
+        prompts = source.read().count(b"[user] snakeos:")
     send_line(mon, "gfxtest check")
     expect_user(serial_log, b"gfx ownership ok")
     expect_user(serial_log, b"gfx frame ready")
@@ -450,7 +455,7 @@ def check_graphics(mon, serial_log, args):
     time.sleep(0.25)
     mon.cmd("sendkey ret")
     expect_user(serial_log, b"gfx console restored")
-    expect_user(serial_log, b"sh> ", prompts + 1)
+    expect_user(serial_log, b"snakeos:", prompts + 1)
     _, _, tty = snapshot("gfx-restored")
     if tty == rgb or max(tty) < 128:
         sys.exit("[run] FAILED: console not restored")
@@ -465,7 +470,7 @@ def check_snake(mon, serial_log, disk):
         return ppm2png.read_ppm(path)
 
     with open(serial_log, "rb") as source:
-        prompts = source.read().count(b"[user] sh> ")
+        prompts = source.read().count(b"[user] snakeos:")
     ready = b"snake: ready disk" if disk else b"snake: ready ram"
     send_line(mon, "snake")
     expect_user(serial_log, ready)
@@ -493,13 +498,13 @@ def check_snake(mon, serial_log, disk):
     expect_user(serial_log, b"snake: playing", 3)
     mon.cmd("sendkey esc")
     expect_user(serial_log, b"snake: bye")
-    expect_user(serial_log, b"sh> ", prompts + 1)
+    expect_user(serial_log, b"snakeos:", prompts + 1)
     send_line(mon, "snake")
     expect_user(serial_log, ready, 2)
     expect_user(serial_log, b"snake: best restored", restored + 1)
     mon.cmd("sendkey q")
     expect_user(serial_log, b"snake: bye", 2)
-    expect_user(serial_log, b"sh> ", prompts + 2)
+    expect_user(serial_log, b"snakeos:", prompts + 2)
 
 
 def check_initrd_shell(mon, serial_log, args):
@@ -510,26 +515,26 @@ def check_initrd_shell(mon, serial_log, args):
     def expect(msg, count=1):
         expect_user(serial_log, msg, count)
 
-    expect(b"sh> ", 1)
+    expect(b"snakeos:", 1)
     enter("cat /HELLO.TXT")
     expect(b"Hello from initramfs root!")
-    expect(b"sh> ", 2)
+    expect(b"snakeos:", 2)
     enter("myapp|cat")
     expect(b"Hello, from my app!")
-    expect(b"sh> ", 3)
+    expect(b"snakeos:", 3)
     enter("sleep 30000")
     expect(b"sleeping")
     mon.cmd("sendkey ctrl-c")
     expect(b"interrupted")
-    expect(b"sh> ", 4)
+    expect(b"snakeos:", 4)
     enter("exit")
     expect(b"shell exit", 1)
     expect(b"init: respawning shell", 1)
-    expect(b"sh> ", 5)
+    expect(b"snakeos:", 5)
     check_graphics(mon, serial_log, args)
     enter("echo clean")
     expect(b"clean")
-    expect(b"sh> ", 7)
+    expect(b"snakeos:", 7)
     for prompt, (command, output) in enumerate([
         ("ls", b"tmp/"),
         ("mkdir -p /tmp/a/b", None),
@@ -546,7 +551,26 @@ def check_initrd_shell(mon, serial_log, args):
         enter(command)
         if output:
             expect(output)
-        expect(b"sh> ", prompt)
+        expect(b"snakeos:", prompt)
+    # Tab-complete a builtin and insert a missing letter in the middle.
+    for key in ("e", "c", "tab", "e", "d", "t", "left", "i", "ret"):
+        mon.cmd(f"sendkey {key}")
+    expect(b"edit")
+    expect(b"snakeos:", 19)
+    mon.cmd("sendkey up")
+    mon.cmd("sendkey ret")
+    expect(b"edit", 2)
+    expect(b"snakeos:", 20)
+    enter("false&&echo bad||echo 'a|b'>z;cat z")
+    expect(b"a|b")
+    expect(b"snakeos:", 21)
+    enter("echo syntaxguard;cat >")
+    expect(b"syntax error")
+    expect(b"snakeos:", 22)
+    with open(serial_log, "rb") as source:
+        log = source.read().splitlines()
+    if b"[user] bad" in log or b"[user] syntaxguard" in log:
+        sys.exit("[run] FAILED: unexpected shell side effects")
     check_snake(mon, serial_log, bool(args.sata_disk or args.nvme))
     try:
         enter("exit")
@@ -1038,7 +1062,7 @@ def main():
                     last_progress = now
                 data = open(serial_log, "rb").read().decode("utf-8", "replace")
                 rep, _, _ = parse_reports(data)
-                if args.shell_test and mon is None and "[user] sh> " in data:
+                if args.shell_test and mon is None and "[user] snakeos:" in data:
                     mon = Monitor(args.monitor_port)
                     check_shell(mon, serial_log)
                 if args.tty_test and mon is None and "[user] Type a line, then press Enter:" in data:
@@ -1047,7 +1071,7 @@ def main():
                     for key in ("shift-a", "b", "ret"):
                         mon.cmd(f"sendkey {key}")
                 if (args.resident_shell and not resident_shell_ok
-                        and "[user] sh> " in data and rep.get("boot.source") == expected_source):
+                        and "[user] snakeos:" in data and rep.get("boot.source") == expected_source):
                     if mon is None:
                         mon = Monitor(args.monitor_port)
                     if not args.interactive or args.keys:
@@ -1059,13 +1083,13 @@ def main():
                                 mon.cmd(f"sendkey {key}")
                             send_line(mon, "echo keysok")
                             expect_user(serial_log, b"keysok")
-                            expect_user(serial_log, b"sh> ", 5)
+                            expect_user(serial_log, b"snakeos:", 5)
                             print("[run] shell keyboard check passed")
                     resident_shell_ok = True
                     ok = True
                     break
                 if (initrd_mode and args.initrd_case is None and not initrd_interactive_done
-                        and "[user] sh> " in data):
+                        and "[user] snakeos:" in data):
                     if mon is None:
                         mon = Monitor(args.monitor_port)
                     check_initrd_shell(mon, serial_log, args)

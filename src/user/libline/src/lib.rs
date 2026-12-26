@@ -1,0 +1,230 @@
+//! Allocation-free ASCII line editing for byte-stream terminals.
+#![no_std]
+pub const LIMIT: usize = 256;
+const DEPTH: usize = 16;
+#[derive(Clone, Copy)]
+pub struct Line {
+    data: [u8; LIMIT],
+    len: usize,
+    pub pos: usize,
+}
+impl Line {
+    pub const EMPTY: Self = Self {
+        data: [0; LIMIT],
+        len: 0,
+        pos: 0,
+    };
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+    pub fn insert(&mut self, s: &[u8]) {
+        if s.len() > LIMIT - self.len {
+            return;
+        }
+        self.data
+            .copy_within(self.pos..self.len, self.pos + s.len());
+        self.data[self.pos..self.pos + s.len()].copy_from_slice(s);
+        self.pos += s.len();
+        self.len += s.len();
+    }
+    fn cut(&mut self, start: usize, end: usize) {
+        self.data.copy_within(end..self.len, start);
+        self.len -= end - start;
+        self.pos = start;
+    }
+}
+pub struct History {
+    entries: [Line; DEPTH],
+    len: usize,
+}
+impl History {
+    pub const EMPTY: Self = Self {
+        entries: [Line::EMPTY; DEPTH],
+        len: 0,
+    };
+    pub fn entries(&self) -> &[Line] {
+        &self.entries[..self.len]
+    }
+    pub fn push(&mut self, mut line: Line) {
+        if line.bytes().iter().all(u8::is_ascii_whitespace)
+            || self
+                .entries()
+                .last()
+                .is_some_and(|l| l.bytes() == line.bytes())
+        {
+            return;
+        }
+        if self.len == DEPTH {
+            self.entries.rotate_left(1);
+            self.len -= 1
+        }
+        line.pos = line.len;
+        self.entries[self.len] = line;
+        self.len += 1;
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Edit,
+    Cancel,
+    Accept,
+    Eof,
+    Complete(bool),
+    Clear,
+    Ignore,
+}
+pub struct Editor {
+    pub line: Line,
+    draft: Line,
+    index: usize,
+    escape: u8,
+    tab: bool,
+}
+impl Editor {
+    pub fn new(history: &History) -> Self {
+        Self {
+            line: Line::EMPTY,
+            draft: Line::EMPTY,
+            index: history.len,
+            escape: 0,
+            tab: false,
+        }
+    }
+    pub fn feed(&mut self, mut b: u8, h: &History) -> Event {
+        use Event::*;
+        let repeat = core::mem::replace(&mut self.tab, b == 9);
+        if b == 27 {
+            self.escape = 1;
+            return Ignore;
+        }
+        match self.escape {
+            1 if b == b'[' => {
+                self.escape = 2;
+                return Ignore;
+            }
+            2.. if b < 0x40 => {
+                self.escape = if self.escape == 2 && b == b'3' { 3 } else { 4 };
+                return Ignore;
+            }
+            2.. => {
+                b = match (self.escape, b) {
+                    (2, b'A') => 16,
+                    (2, b'B') => 14,
+                    (2, b'C') => 6,
+                    (2, b'D') => 2,
+                    (2, b'H') => 1,
+                    (2, b'F') => 5,
+                    (3, b'~') => 0,
+                    _ => 255,
+                };
+            }
+            _ => {}
+        }
+        self.escape = 0;
+        let l = &mut self.line;
+        match b {
+            3 => return Cancel,
+            4 if l.len == 0 => return Eof,
+            10 | 13 => return Accept,
+            9 => return Complete(repeat),
+            12 => return Clear,
+            1 => l.pos = 0,
+            5 => l.pos = l.len,
+            2 => l.pos = l.pos.saturating_sub(1),
+            6 => l.pos = (l.pos + 1).min(l.len),
+            0 | 4 if l.pos < l.len => l.cut(l.pos, l.pos + 1),
+            8 | 127 if l.pos > 0 => l.cut(l.pos - 1, l.pos),
+            21 => l.cut(0, l.pos),
+            11 => l.len = l.pos,
+            23 => {
+                let mut p = l.pos;
+                while p > 0 && l.data[p - 1] == b' ' {
+                    p -= 1
+                }
+                while p > 0 && l.data[p - 1] != b' ' {
+                    p -= 1
+                }
+                l.cut(p, l.pos)
+            }
+            16 | 18 if self.index > 0 => {
+                if self.index == h.len {
+                    self.draft = *l
+                }
+                let q = self.draft.bytes();
+                if let Some(i) = (0..self.index).rev().find(|&i| {
+                    b == 16 || q.is_empty() || h.entries[i].bytes().windows(q.len()).any(|w| w == q)
+                }) {
+                    self.index = i;
+                    *l = h.entries[i]
+                }
+            }
+            14 if self.index < h.len => {
+                self.index += 1;
+                *l = if self.index == h.len {
+                    self.draft
+                } else {
+                    h.entries[self.index]
+                }
+            }
+            32..=126 => l.insert(&[b]),
+            _ => return Ignore,
+        }
+        Edit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn feed(e: &mut Editor, h: &History, s: &[u8]) {
+        for &b in s {
+            e.feed(b, h);
+        }
+    }
+    #[test]
+    fn edit() {
+        let h = History::EMPTY;
+        let mut e = Editor::new(&h);
+        feed(&mut e, &h, b"ac\x1b[Db\x1b[3~\x1b[H0\x1b[F!");
+        assert_eq!(e.line.bytes(), b"0ab!");
+        feed(&mut e, &h, b" xyz \x17\x01\x06\x0b");
+        assert_eq!(e.line.bytes(), b"0");
+    }
+    #[test]
+    fn history() {
+        let mut h = History::EMPTY;
+        for s in [b"echo".as_slice(), b"pwd", b"pwd"] {
+            let mut l = Line::EMPTY;
+            l.insert(s);
+            h.push(l)
+        }
+        assert_eq!(h.entries().len(), 2);
+        let mut e = Editor::new(&h);
+        feed(&mut e, &h, b"ch\x12");
+        assert_eq!(e.line.bytes(), b"echo");
+        feed(&mut e, &h, b"\x1b[B\x1b[B");
+        assert_eq!(e.line.bytes(), b"ch");
+    }
+    #[test]
+    fn edit_across_visual_rows() {
+        let h = History::EMPTY;
+        let mut e = Editor::new(&h);
+        feed(&mut e, &h, &[b'a'; 190]);
+        feed(&mut e, &h, b"\x01b\x05\x7f");
+        assert_eq!(e.line.pos, 190);
+        assert_eq!(e.line.bytes()[0], b'b');
+        feed(&mut e, &h, b"\x01\x06\x15");
+        assert_eq!(e.line.bytes(), [b'a'; 189]);
+        assert_eq!(e.feed(9, &h), Event::Complete(false));
+        assert_eq!(e.feed(9, &h), Event::Complete(true));
+        assert_eq!(e.feed(3, &h), Event::Cancel);
+    }
+    #[test]
+    fn bounded() {
+        let mut l = Line::EMPTY;
+        l.insert(&[b'a'; LIMIT]);
+        l.pos = 0;
+        l.insert(b"b");
+        assert_eq!(l.bytes(), [b'a'; LIMIT]);
+    }
+}

@@ -9,4 +9,5 @@ name = "sh"
 path = "src/main.rs"
 
 [dependencies]
+snake-user-libline = { path = "../libline" }
 snake-user-libc = { path = "../libc" }

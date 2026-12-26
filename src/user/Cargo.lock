@@ -26,6 +26,7 @@ name = "snake-sh"
 version = "0.1.0"
 dependencies = [
  "snake-user-libc",
+ "snake-user-libline",
 ]
 
 [[package]]
@@ -54,3 +55,7 @@ dependencies = [
  "snake-font",
  "snake-user-libc",
 ]
+
+[[package]]
+name = "snake-user-libline"
+version = "0.1.0"

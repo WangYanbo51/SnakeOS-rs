@@ -8,6 +8,15 @@ use snake_user_libc::{
     *,
 };
 mod files;
+mod interactive;
+mod utils;
+use snake_sh::{Script, Token};
+use snake_user_libline::History;
+struct Shell {
+    cwd: Path,
+    history: History,
+    raw: i32,
+}
 use files::Path;
 snake_user_libc::entry!(main);
 
@@ -37,28 +46,66 @@ fn cat(fd: i32) -> Result<(), Errno> {
     }
 }
 
-fn command(line: &str, cwd: &Path) -> Result<(), Errno> {
-    let mut words = [&b""[..]; layout::MAX_ARGS - 1];
+fn args<'a>(
+    s: &'a Script,
+    part: &[Token],
+    cwd: &Path,
+    words: &mut [&'a [u8]],
+    apply: bool,
+) -> Result<usize, Errno> {
+    use Token::*;
     let mut n = 0;
-    for word in line.split_ascii_whitespace() {
-        *words.get_mut(n).ok_or(E2BIG)? = word.as_bytes();
-        n += 1;
-    }
-    let mut args = &words[..n];
-    while let [rest @ .., op, path] = args {
-        let (dest, flags) = match *op {
-            b">" => (1, O_WRONLY | O_CREATE | O_TRUNC),
-            b">>" => (1, O_WRONLY | O_CREATE | O_APPEND),
-            b"<" => (0, O_RDONLY),
-            _ => break,
+    let mut tokens = part.iter().copied();
+    while let Some(t) = tokens.next() {
+        let (dest, flags) = match t {
+            Word(..) => {
+                words[n] = s.word(t);
+                n += 1;
+                continue;
+            }
+            Write => (1, O_WRONLY | O_CREATE | O_TRUNC),
+            Append => (1, O_WRONLY | O_CREATE | O_APPEND),
+            Read => (0, O_RDONLY),
+            _ => return Err(EINVAL),
         };
+        let path = s.word(tokens.next().ok_or(EINVAL)?);
         let fd = open(cwd.resolve(path)?.bytes(), flags)?;
-        dup2(fd, dest)?;
+        if apply {
+            dup2(fd, dest)?;
+        }
         close(fd)?;
-        args = rest;
     }
+    Ok(n)
+}
+
+const HELP: &[u8] = b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
+clear history which cp wc head stat uptime true false\n\
+Pipes |  redirects < > >>  lists ; && ||  quotes ' \" \\\n\
+Tab completes, arrows edit, Ctrl+R searches, Ctrl+L clears\n\
+Try ls /BIN, mkdir /tmp/test, snake, gfxtest or myapp | cat\n";
+fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
+    let cwd = &mut sh.cwd;
+    let mut words = [&b""[..]; layout::MAX_ARGS - 1];
+    let n = args(s, part, cwd, &mut words, true)?;
+    let args = &words[..n];
     match args {
         [] => Err(EINVAL),
+        [b"cd", rest @ ..] => cwd.cd(rest),
+        [b"exit"] => Ok(()),
+        [b"clear"] => send(1, b"\x1b[2J\x1b[H"),
+        [b"help"] => send(1, HELP),
+        [b"history"] => {
+            for line in sh.history.entries() {
+                send(1, line.bytes())?;
+                send(1, b"\n")?;
+            }
+            Ok(())
+        }
+        [b"true"] => Ok(()),
+        [b"false"] => exit(1),
+        [cmd @ (b"which" | b"cp" | b"wc" | b"head" | b"stat" | b"uptime"), rest @ ..] => {
+            utils::run(cwd, cmd, rest)
+        }
         [b"echo", tail @ ..] => {
             for (i, arg) in tail.iter().enumerate() {
                 if i > 0 {
@@ -79,28 +126,17 @@ fn command(line: &str, cwd: &Path) -> Result<(), Errno> {
             say(b"sleeping\n");
             sleep_ms(ms)
         }
-        [name, ..] if name.contains(&b'/') => exec(cwd.resolve(name)?.bytes(), args),
-        [name, ..] => {
-            let mut path = [0; 21];
-            let suffix = if name.contains(&b'.') {
-                &b""[..]
-            } else {
-                b".ELF"
-            };
-            let end = 5 + name.len();
-            if end + suffix.len() > path.len() {
-                return Err(E2BIG);
-            }
-            path[..5].copy_from_slice(b"/BIN/");
-            path[5..end].copy_from_slice(name);
-            path[end..end + suffix.len()].copy_from_slice(suffix);
-            path.make_ascii_uppercase();
-            exec(&path[..end + suffix.len()], args)
-        }
+        [name, ..] => exec(utils::program(cwd, name)?.bytes(), args),
     }
 }
 
-fn child(line: &str, cwd: &Path, input: Option<i32>, next: Option<PipeFds>) -> Result<(), Errno> {
+fn child(
+    s: &Script,
+    part: &[Token],
+    sh: &mut Shell,
+    input: Option<i32>,
+    next: Option<PipeFds>,
+) -> Result<(), Errno> {
     if let Some(r) = input {
         dup2(r, 0)?;
         close(r)?;
@@ -110,7 +146,7 @@ fn child(line: &str, cwd: &Path, input: Option<i32>, next: Option<PipeFds>) -> R
         dup2(w, 1)?;
         close(w)?;
     }
-    command(line, cwd)
+    command(s, part, sh)
 }
 
 // wait() is blocking in ABI v1. Watch the independent key stream so a
@@ -148,15 +184,36 @@ fn watch(raw: i32, children: &[i64]) -> ! {
     exit(1)
 }
 
-fn pipeline(line: &str, raw: i32, cwd: &Path) -> Result<(), Errno> {
+fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
+    let raw = sh.raw;
     let mut children = [0; 8];
-    if line.split('|').count() > children.len() || line.split('|').any(|s| s.trim().is_empty()) {
-        return Err(EINVAL);
+    // Parent builtins affect the current shell only outside pipelines.
+    if !part.contains(&Token::Pipe) {
+        let mut it = part.iter().copied();
+        while let Some(t) = it.next() {
+            if matches!(t, Token::Word(..)) {
+                if matches!(s.word(t), b"cd" | b"exit") {
+                    let mut words = [&b""[..]; layout::MAX_ARGS - 1];
+                    let n = args(s, part, &sh.cwd, &mut words, false)?;
+                    if words[0] == b"cd" {
+                        sh.cwd.cd(&words[1..n])?;
+                        return Ok(true);
+                    }
+                    if n != 1 {
+                        return Err(EINVAL);
+                    }
+                    say(b"shell exit\n");
+                    exit(0)
+                }
+                break;
+            }
+            it.next();
+        }
     }
     while read_event(raw).is_ok() {}
     let mut used = 0;
     let mut input = None;
-    let mut parts = line.split('|').peekable();
+    let mut parts = part.split(|t| *t == Token::Pipe).peekable();
     let result: Result<i64, Errno> = (|| {
         while let Some(part) = parts.next() {
             let next = if parts.peek().is_some() {
@@ -166,7 +223,7 @@ fn pipeline(line: &str, raw: i32, cwd: &Path) -> Result<(), Errno> {
             };
             let spawned = fork();
             if spawned == Ok(0) {
-                match child(part, cwd, input, next) {
+                match child(s, part, sh, input, next) {
                     Ok(()) => exit(0),
                     Err(e) => {
                         say(errno::errno_name(e).as_bytes());
@@ -199,12 +256,14 @@ fn pipeline(line: &str, raw: i32, cwd: &Path) -> Result<(), Errno> {
         }
     }
     let mut interrupted = false;
+    let mut success = false;
     for &pid in &children[..used] {
         let mut code = 0;
         wait(pid, Some(&mut code))?;
         if status::is_faulted(code) {
             say(b"program fault\n");
         }
+        success = status::exit_code(code) == Some(0);
         interrupted |= status::is_killed(code);
     }
     let watcher = result?;
@@ -213,83 +272,53 @@ fn pipeline(line: &str, raw: i32, cwd: &Path) -> Result<(), Errno> {
     if interrupted {
         say(b"interrupted\n");
     }
-    Ok(())
+    Ok(success && !interrupted)
+}
+
+fn execute(s: &Script, sh: &mut Shell) {
+    let mut start = 0;
+    let mut run = true;
+    let mut success = true;
+    for (i, t) in s.tokens().iter().enumerate() {
+        if !matches!(t, Token::And | Token::Or | Token::End) {
+            continue;
+        }
+        if run {
+            success = match pipeline(s, &s.tokens()[start..i], sh) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    say(errno::errno_name(e).as_bytes());
+                    say(b"\n");
+                    false
+                }
+            }
+        }
+        run = match t {
+            Token::And => success,
+            Token::Or => !success,
+            _ => true,
+        };
+        start = i + 1;
+    }
 }
 
 extern "C" fn main(_: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
     say(b"SnakeOS sh - type help\n");
-    let mut cwd = Path::root();
-    let mut line = [0; 256];
+    let mut sh = Shell {
+        raw,
+        cwd: Path::root(),
+        history: History::EMPTY,
+    };
     loop {
-        say(b"sh> ");
-        let mut n = 0;
-        let mut escape = 0;
-        loop {
-            let mut byte = [0];
-            if read(0, &mut byte) != Ok(1) {
-                exit(0)
-            }
-            let c = byte[0];
-            if escape == 1 && c == b'[' {
-                escape = 2;
-                continue;
-            }
-            if escape == 2 {
-                if c >= 0x40 {
-                    escape = 0;
-                }
-                continue;
-            }
-            escape = 0;
-            match c {
-                27 => escape = 1,
-                4 if n == 0 => exit(0),
-                3 if n == 0 => continue,
-                3 => {
-                    say(b"^C\n");
-                    n = 0;
-                    break;
-                }
-                8 | 127 if n > 0 => {
-                    n -= 1;
-                    say(b"\x08");
-                }
-                b'\n' | b'\r' => {
-                    say(b"\n");
-                    break;
-                }
-                32..=126 if n < line.len() => {
-                    line[n] = c;
-                    n += 1;
-                    say(&byte);
-                }
-                _ => {}
-            }
-        }
-        let text = core::str::from_utf8(&line[..n]).unwrap().trim();
-        match text {
-            "" => {}
-            "exit" => {
-                say(b"shell exit\n");
-                exit(0)
-            }
-            "help" => {
-                say(b"ls [-l] [path]  cd [path]  pwd  mkdir [-p]  touch  rm\n");
-                say(b"echo cat sleep exit | < > >>\n");
-                say(b"Try ls /BIN, mkdir /tmp/test, snake, gfxtest or myapp | cat\n")
-            }
-            _ => {
-                let result = if text.split_ascii_whitespace().next() == Some("cd") {
-                    cwd.cd(&text[2..])
-                } else {
-                    pipeline(text, raw, &cwd)
-                };
-                if let Err(e) = result {
-                    say(errno::errno_name(e).as_bytes());
-                    say(b"\n");
-                }
-            }
+        let Some(line) = interactive::read_line(&sh) else {
+            exit(0)
+        };
+        sh.history.push(line);
+        match Script::parse(line.bytes()) {
+            Ok(s) => execute(&s, &mut sh),
+            Err(E2BIG) => say(b"E2BIG\n"),
+            Err(_) => say(b"syntax error\n"),
         }
     }
 }
