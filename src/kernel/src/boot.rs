@@ -60,11 +60,104 @@ pub struct BootContext {
     back_buffer_addr: u64,
     ps2: bool,
     loop_note: &'static str,
+    /// Initrd copied into kernel-owned permanent physical pages right after
+    /// heap init (IF=0), so later physical/heap allocations cannot clobber it.
+    initrd_copy: Option<&'static [u8]>,
+    initrd_corrupt_hint: bool,
+    initrd_check: &'static str,
 }
 
 pub(crate) fn fatal(msg: impl core::fmt::Display) -> ! {
     kprintln!("[kernel] FATAL: {}", msg);
     cpu::halt_loop();
+}
+
+/// Validate the loader-supplied initrd range (`< 4 GiB`, every 4 KiB page inside
+/// an `EFI_LOADER_DATA` descriptor that `PhysAllocator` never reuses) and copy
+/// it into kernel-owned permanent physical pages while interrupts are still
+/// off (allocated from `PhysAllocator` and never freed, so they stay out of the
+/// kernel heap leak accounting). Returns `(archive, corrupt_hint, check_label)`;
+/// `corrupt_hint` semantics and the `InitRamFs` parser decision stay unchanged
+/// from the direct-borrow path.
+fn stage_initrd(cfg: &BootConfig) -> (Option<&'static [u8]>, bool, &'static str) {
+    use snake_logic::initramfs::ParseError;
+    let (base, size) = (cfg.initrd_base, cfg.initrd_size);
+    if base == 0 && size == 0 {
+        return (None, false, "missing");
+    }
+    if base == 0 || size == 0 || size > boot_abi::INITRD_MAX_SIZE {
+        return (None, true, "bad-size");
+    }
+    let Some(end) = base.checked_add(size) else {
+        return (None, true, "over-4g");
+    };
+    if end > 0x1_0000_0000 {
+        return (None, true, "over-4g");
+    }
+    // Every 4 KiB page start (and its full page) must sit in a LoaderData
+    // descriptor; adjacent descriptors of the same type need not be merged.
+    let mut page = base;
+    let covered = loop {
+        if page >= end {
+            break true;
+        }
+        // SAFETY: the boot memory map buffer is owned by BootConfig and already
+        // validated at paging initialization; read-only iteration here.
+        let hit = unsafe { cfg.memory_map.descriptors() }.any(|d| {
+            d.ty == boot_abi::EFI_LOADER_DATA && d.phys_start <= page && page + PAGE_SIZE <= d.end()
+        });
+        if !hit {
+            break false;
+        }
+        page += PAGE_SIZE;
+    };
+    if !covered {
+        return (None, true, "map-not-loader-data");
+    }
+    let pages = size.div_ceil(PAGE_SIZE) as usize;
+    let Some(dst_phys) = heap::with_phys(|p| p.allocate(pages)).flatten() else {
+        return (None, false, "stage-oom");
+    };
+    let dst = crate::arch::paging::phys_to_virt(dst_phys) as *mut u8;
+    // SAFETY: source pages are LoaderData (excluded from frame reuse) mapped by
+    // the direct map; `dst` is `pages` freshly allocated, exclusively owned
+    // contiguous physical pages mapped by the direct map; ranges never overlap.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (boot_abi::PHYS_MAP_BASE + base) as *const u8,
+            dst,
+            size as usize,
+        );
+    }
+    // SAFETY: these pages are permanently owned by the initramfs mount and are
+    // never freed or returned to the allocator, hence `'static`.
+    let bytes: &'static [u8] =
+        unsafe { core::slice::from_raw_parts(dst as *const u8, size as usize) };
+    match snake_logic::initramfs::parse(bytes) {
+        Ok(_) => (Some(bytes), false, "ok"),
+        Err(e) => {
+            let label = match e {
+                ParseError::TooLarge => "parse-too-large",
+                ParseError::Truncated => "parse-truncated",
+                ParseError::BadMagic => "parse-bad-magic",
+                ParseError::BadHeader => "parse-bad-header",
+                ParseError::BadName => "parse-bad-name",
+                ParseError::BadPath => "parse-bad-path",
+                ParseError::UnsupportedKind => "parse-unsupported-kind",
+                ParseError::TooManyEntries => "parse-too-many-entries",
+                ParseError::DuplicatePath => "parse-duplicate-path",
+                ParseError::FileWithChildren => "parse-file-with-children",
+                ParseError::TrailingData => "parse-trailing-data",
+                ParseError::NoMemory => "parse-no-memory",
+            };
+            kprintln!(
+                "[kernel] staged initrd parse error {:?}, first bytes {:?}",
+                e,
+                &bytes[..bytes.len().min(8)]
+            );
+            (Some(bytes), false, label)
+        }
+    }
 }
 
 impl BootContext {
@@ -319,6 +412,7 @@ impl BootContext {
 
         // Hand the physical allocator over to the kernel heap.
         heap::init(phys);
+        let (initrd_copy, initrd_corrupt_hint, initrd_check) = stage_initrd(cfg);
         selftest!(heap::selftest());
         selftest!(crate::mm::address_space::selftest());
         selftest!(crate::task::process::selftest());
@@ -351,6 +445,9 @@ impl BootContext {
             back_buffer_addr,
             ps2,
             loop_note: "",
+            initrd_copy,
+            initrd_corrupt_hint,
+            initrd_check,
         };
         boot.init_devices_and_interrupts();
         boot.run_selftests();
@@ -521,7 +618,8 @@ impl BootContext {
         // Runtime filesystem: read-only initramfs root in normal/production
         // boots (FAT32 at `/mnt` when present), FAT32 `/` in explicit disk-ELF
         // test boots, and FAT32/empty `/` fallback when no valid initrd exists.
-        let (initrd, corrupt_hint) = self.initrd_archive();
+        let (initrd, corrupt_hint) = (self.initrd_copy, self.initrd_corrupt_hint);
+        report!("initrd.check", "{}", self.initrd_check);
         let fat_root = matches!(
             self.boot.post_action,
             boot_abi::POST_ACTION_USER_ELF | boot_abi::POST_ACTION_USER_INIT
@@ -534,39 +632,6 @@ impl BootContext {
             kprintln!("[fs] runtime mount failed: {}", e);
         }
         selftest!(runtime::selftest_api());
-    }
-
-    /// Borrow the loader-supplied initrd through the direct map after checking
-    /// that `[base, base + size)` lies inside one `EFI_LOADER_DATA` descriptor
-    /// below 4 GiB. Returns `(None, false)` when absent, `(None, true)` when
-    /// rejected as malformed/out of range.
-    fn initrd_archive(&self) -> (Option<&'static [u8]>, bool) {
-        let base = self.boot.initrd_base;
-        let size = self.boot.initrd_size;
-        if base == 0 && size == 0 {
-            return (None, false);
-        }
-        if base == 0 || size == 0 || size > boot_abi::INITRD_MAX_SIZE {
-            return (None, true);
-        }
-        let Some(end) = base.checked_add(size) else {
-            return (None, true);
-        };
-        if end > 0x1_0000_0000 {
-            return (None, true);
-        }
-        // SAFETY: memory map descriptors remain valid in loader-owned memory
-        // after ExitBootServices and were validated at paging initialization.
-        let covered = unsafe { self.boot.memory_map.descriptors() }
-            .any(|d| d.ty == boot_abi::EFI_LOADER_DATA && d.phys_start <= base && end <= d.end());
-        if !covered {
-            return (None, true);
-        }
-        let va = boot_abi::PHYS_MAP_BASE + base;
-        // SAFETY: covered by an EFI_LOADER_DATA descriptor that the physical
-        // allocator excludes from reuse, and mapped by the direct map.
-        let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, size as usize) };
-        (Some(bytes), false)
     }
 
     /// Publish the ready marker, wait for Enter on the boot console and hand

@@ -73,6 +73,7 @@ function Add-ModeChecks {
     Add-Check $checks "kernel base/entry reported" ((Rep $Rep "boot.kernel_base") -ne $null -and (Rep $Rep "boot.kernel_entry") -ne $null)
     Add-Check $checks "initrd loaded by boot loader (< 4 GiB, <= 32 MiB)" `
         ((RepNum $Rep "initrd.size") -gt 0 -and (RepNum $Rep "initrd.size") -le 33554432 -and (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
+    Add-Check $checks "initrd staged into kernel memory and parsed (initrd.check=ok)" ((Rep $Rep "initrd.check") -eq "ok")
 
     # ---- paging / memory -------------------------------------------------
     Add-Check $checks "paging: own tables active, NX=1 WP=1, mappings" `
@@ -431,14 +432,14 @@ function Add-InitrdChecks {
         switch ($Mode.InitrdCase) {
             { $_ -in @("missing", "two-media", "read-error") } {
                 Add-Check $Checks "initrd missing: initrd.state=missing, base/size zero" `
-                    ((Rep $Rep "initrd.state") -eq "missing" -and (RepNum $Rep "initrd.size") -eq 0 -and (Rep $Rep "initrd.base") -eq "0x0")
+                    ((Rep $Rep "initrd.state") -eq "missing" -and (RepNum $Rep "initrd.size") -eq 0 -and (Rep $Rep "initrd.base") -eq "0x0" -and (Rep $Rep "initrd.check") -eq "missing")
                 Add-Check $Checks "fallback root: fs.root=empty (no FAT32 data disk), fs.initramfs=absent" `
                     ((Rep $Rep "fs.root") -eq "empty" -and (Rep $Rep "fs.initramfs") -eq "absent")
             }
             "corrupt" {
                 Add-Check $Checks "initrd corrupt: initrd.state=corrupt, bytes were loaded (< 4 GiB)" `
                     ((Rep $Rep "initrd.state") -eq "corrupt" -and (RepNum $Rep "initrd.size") -gt 0 -and
-                     (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
+                     (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296 -and (Rep $Rep "initrd.check") -eq "parse-bad-magic")
                 Add-Check $Checks "fallback root: fs.root=empty (no FAT32 data disk), fs.initramfs=absent" `
                     ((Rep $Rep "fs.root") -eq "empty" -and (Rep $Rep "fs.initramfs") -eq "absent")
             }
@@ -455,7 +456,7 @@ function Add-InitrdChecks {
         ((RepNum $Rep "initrd.size") -gt 0 -and (RepNum $Rep "initrd.size") -le 33554432 -and
          (RepNum $Rep "initrd.base") -gt 0 -and (RepNum $Rep "initrd.base") -lt 4294967296)
     Add-Check $Checks "initramfs mounted as /, initrd.state=ok, fs.root=initramfs, fs.initramfs=ok" `
-        ((Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.root") -eq "initramfs" -and (Rep $Rep "fs.initramfs") -eq "ok")
+        ((Rep $Rep "initrd.state") -eq "ok" -and (Rep $Rep "fs.root") -eq "initramfs" -and (Rep $Rep "fs.initramfs") -eq "ok" -and (Rep $Rep "initrd.check") -eq "ok")
     Add-Check $Checks "resident PID 1 verify ok and init exited 0" `
         ((Rep $Rep "initrd.pid1") -eq "ok" -and (Rep $Rep "user.init.status") -eq "0" -and (Rep $Rep "proc.init_reaped") -eq "ok")
     Add-Check $Checks "QEMU powered off via ACPI after verify (exit 0, runner flag set)" `

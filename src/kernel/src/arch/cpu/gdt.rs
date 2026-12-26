@@ -25,7 +25,7 @@ static GDT: IrqLock<[u64; GDT_LEN]> = IrqLock::new([
     0x00AF_9A00_0000_FFFF,
     // access=0x92 (present, ring0, data, writable), flags=0xC (4K, 32-bit)
     0x00CF_9200_0000_FFFF,
-    // STAR high half 0x10 gives SYSRET SS=0x1b and CS=0x23.
+    // STAR high half 0x13 gives SYSRET SS=0x1b and CS=0x23 on Intel and AMD.
     0x00CF_F200_0000_FFFF,
     0x00AF_FA00_0000_FFFF,
     0,

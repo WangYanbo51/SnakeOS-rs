@@ -12,6 +12,15 @@ const STAR: u32 = 0xc0000081;
 const LSTAR: u32 = 0xc0000082;
 const FMASK: u32 = 0xc0000084;
 
+// STAR[63:48] base for 64-bit SYSRET: CS = base + 16 = 0x23, SS = base + 8 = 0x1b.
+// AMD hardware (and AMD64 APM) loads SS.sel = STAR[63:48] + 8 verbatim WITHOUT
+// forcing the RPL bits to 3, while Intel forces RPL=3 (`(base + 8) | 3`). With
+// base = 0x13 (instead of descriptor-aligned 0x10) both vendors produce exactly
+// CS=0x23, SS=0x1b. Using 0x10 left SS=0x18 on AMD CPUs after the first SYSRET,
+// so the next interrupt from ring 3 pushed ss=0x18 and tripped Context::run.
+const STAR_SYSRET_BASE: u64 = 0x13;
+const _: () = assert!(STAR_SYSRET_BASE + 8 == 0x1b && STAR_SYSRET_BASE + 16 == 0x23);
+
 /// Install once per CPU after GDT/TSS setup. The user trap stub clears
 /// its landing pointer before the kernel can schedule another process.
 ///
@@ -20,7 +29,7 @@ const FMASK: u32 = 0xc0000084;
 /// the single-CPU runner, which supplies the active kernel landing stack.
 pub(crate) unsafe fn install_syscall_gate() {
     assert!(!interrupts_enabled());
-    wrmsr(STAR, (0x10 << 48) | (0x08 << 32));
+    wrmsr(STAR, (STAR_SYSRET_BASE << 48) | (0x08 << 32));
     wrmsr(LSTAR, snake_syscall_entry as *const () as u64);
     // Mask TF, IF, DF, IOPL, NT and AC before touching the kernel stack.
     wrmsr(FMASK, 0x47700);
