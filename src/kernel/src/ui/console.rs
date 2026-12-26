@@ -185,6 +185,13 @@ impl Console {
         match byte {
             b'\n' => self.newline(g),
             b'\r' => self.cx = 0,
+            8 | 127 => {
+                if self.cx != 0 {
+                    self.cx -= 1;
+                    self.cells[self.cy][self.cx] = b' ';
+                    self.draw_cell(self.cx, self.cy, b' ', g);
+                }
+            }
             b'\t' => {
                 let target = (self.cx + 8) & !7;
                 while self.cx < target && self.cx < self.cols {

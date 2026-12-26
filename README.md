@@ -25,12 +25,14 @@
 .\scripts\env.ps1
 python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/DISK.ELF
+.\scripts\run.ps1 -Gui -UserElf build/user/TTY.ELF
 .\scripts\run.ps1 -UserElf build/user/STRESS.ELF
 .\scripts\run.ps1 -UserElf build/user/RUSTHEL.ELF
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
 - [DISK.ELF](src/user/smoke/src/disk.rs) 验证 `/tmp` 配额、删除后继续读写、FAT32 共享偏移和 `exec` 回滚。子进程执行 [EXEC.ELF](src/user/smoke/src/exec_child.rs) 继续读取文件头。脚本仅为 `build/user/DISK.ELF` 配套第二个程序 `/BIN/INIT.ELF`。
+- [TTY.ELF](src/user/smoke/src/bin/tty.rs) 在 QEMU 窗口回显一行 ASCII 输入，按回车后显示键盘来源并退出。它从标准输入读取字符，用 `read_event` 从 `/dev/input` 读取原始事件。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。
 - [RUSTHEL.ELF](src/user/smoke/src/hello.rs) 将标准输出复制到 FD 7，关闭 FD 1 后经 FD 7 输出 `Hello from Rust on SnakeOS!`。
 - [INIT.ELF](src/user/init/src/main.rs) 以 PID 1 运行，验证 `kill` 和孤儿回收，输出 `SnakeOS init: orphan reaped` 和 `SnakeOS init: PID 1 ready`。退出后内核回收剩余子进程并关机。尚未启动 Shell。

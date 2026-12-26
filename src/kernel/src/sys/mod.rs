@@ -1,5 +1,6 @@
 //! System-call orchestration above the scheduler and memory layers.
 //! Only trusted programs are supported on this single CPU.
+mod devices;
 mod dispatch;
 mod exec;
 mod fd;
@@ -23,22 +24,6 @@ use snake_user_abi::{
 };
 
 type Output = fn(&[u8]);
-
-fn disk_output(bytes: &[u8]) {
-    // Keep the early serial sink distinct from machine-readable reports.
-    for line in core::str::from_utf8(bytes).unwrap().lines() {
-        crate::kprintln!("[user] {}", line);
-    }
-}
-
-fn run(pid: i64, image: Image) -> i32 {
-    execute(
-        pid,
-        image,
-        fd::FdTable::standard(disk_output),
-        |_, image| interrupts::irq_dispatch(&mut image.context.frame),
-    )
-}
 
 fn fork(
     pid: i64,
@@ -114,7 +99,13 @@ fn execute(
 
 /// # Safety
 /// The boot caller must explicitly select a trusted program.
-pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i32> {
+pub(crate) unsafe fn run_disk(
+    bytes: &[u8],
+    path: &str,
+    init: bool,
+    output: Output,
+    poll: fn(),
+) -> Result<i32> {
     #[cfg(feature = "selftest")]
     let before = fixtures::resources();
     let image = Image::load(bytes, &[path.as_bytes()]).map_err(|e| {
@@ -125,6 +116,13 @@ pub(crate) unsafe fn run_disk(bytes: &[u8], path: &str, init: bool) -> Result<i3
         }
     })?;
     process::ensure_supervisor().map_err(|_| Error::exhausted("process table"))?;
+    let run = move |pid, image| {
+        let mut files = fd::FdTable::standard(output);
+        files.poll = poll;
+        execute(pid, image, files, |_, image| {
+            interrupts::irq_dispatch(&mut image.context.frame)
+        })
+    };
     let result = if init {
         process::run_init(image, run)
     } else {

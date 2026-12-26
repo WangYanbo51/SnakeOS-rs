@@ -249,6 +249,7 @@ def main():
              "on AHCI ide.0 (write-to-hard-disk path, 512-byte sectors)",
     )
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
+    ap.add_argument("--tty-test", action="store_true", help="send Shift+A, b and Enter at the TTY.ELF prompt")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
         "--console",
@@ -361,6 +362,8 @@ def main():
         return
     RUN_DIR = os.path.abspath(args.run_dir) if args.run_dir else BUILD
     os.makedirs(RUN_DIR, exist_ok=True)
+    if args.tty_test and (not args.user_elf or args.as_init):
+        ap.error("--tty-test requires --user-elf without --as-init")
     if args.as_init and (not args.user_elf or args.keys or args.mouse or args.interactive):
         ap.error("--as-init requires --user-elf and powers off before the interactive demo")
     if args.user_elf:
@@ -640,6 +643,10 @@ def main():
                     last_progress = now
                 data = open(serial_log, "rb").read().decode("utf-8", "replace")
                 rep, _, _ = parse_reports(data)
+                if args.tty_test and mon is None and "[user] Type a line, then press Enter:" in data:
+                    mon = Monitor(args.monitor_port)
+                    for key in ("shift-a", "b", "ret"):
+                        mon.cmd(f"sendkey {key}")
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
                     ready_at = now
                     ok = True
@@ -669,7 +676,8 @@ def main():
             # The kernel stops on the boot-log console (Linux tty style) and
             # waits for Enter before entering the demo; send one through the
             # monitor, exactly like a user pressing Enter on a real machine.
-            mon = Monitor(args.monitor_port)
+            if mon is None:
+                mon = Monitor(args.monitor_port)
             if not args.console:
                 mon.cmd("sendkey ret")
                 time.sleep(0.3)

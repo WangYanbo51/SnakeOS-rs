@@ -28,6 +28,7 @@ use crate::error::{Error, Result};
 // VFS API type: constructed by filesystem backends for lookup/stat/readdir.
 #[allow(dead_code)]
 pub enum FileKind {
+    Device(Device),
     File,
     Directory,
 }
@@ -359,6 +360,9 @@ impl MountTable {
     }
 }
 
+mod devfs;
+pub(super) use devfs::DevFs;
+pub use devfs::Device;
 mod ramfs;
 #[cfg(feature = "selftest")]
 mod selftest;

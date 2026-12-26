@@ -22,6 +22,49 @@ fn say(fd: i32, bytes: &[u8]) {
     assert_eq!(write(fd, bytes), Ok(bytes.len()));
 }
 
+fn check_devices() {
+    assert_eq!(open(b"/dev", O_RDONLY), Err(errno::EISDIR));
+    assert_eq!(open(b"/dev/missing", O_RDONLY), Err(errno::ENOENT));
+    assert_eq!(open(b"/dev/null/x", O_RDONLY), Err(errno::ENOTDIR));
+    assert_eq!(open(b"/dev/null", O_CREATE), Err(errno::EINVAL));
+    assert_eq!(
+        open(b"/dev/console", O_WRONLY | O_TRUNC),
+        Err(errno::EINVAL)
+    );
+    assert_eq!(open(b"/dev/input", O_RDWR), Err(errno::EINVAL));
+    let null = open(b"/tmp/../dev/null", O_RDWR).unwrap();
+    assert_eq!(write(null, b"discard"), Ok(7));
+    assert_eq!(read(null, &mut [0; 1]), Ok(0));
+    assert_eq!(lseek(null, 0, SEEK_CUR), Err(errno::ESPIPE));
+    close(null).unwrap();
+
+    let input = open(b"/dev/input", O_NONBLOCK).unwrap();
+    assert_eq!(read(input, &mut []), Ok(0));
+    assert_eq!(read(input, &mut [0; 23]), Err(errno::EINVAL));
+    assert_eq!(write(input, &[]), Err(errno::EBADF));
+    assert_eq!(lseek(input, 0, SEEK_END), Err(errno::ESPIPE));
+    close(input).unwrap();
+
+    let tty = open(b"/dev/console", O_RDWR | O_NONBLOCK).unwrap();
+    assert_eq!(read(tty, &mut []), Ok(0));
+    assert_eq!(read(tty, &mut [0; 1]), Err(errno::EAGAIN));
+    assert_eq!(write(tty, b"\x1b\xff"), Ok(2));
+    assert_eq!(lseek(tty, 0, SEEK_SET), Err(errno::ESPIPE));
+    close(tty).unwrap();
+
+    let child = fork().unwrap();
+    if child == 0 {
+        let _ = read(0, &mut [0; 1]);
+        exit(104)
+    }
+    snake_user_libc::sleep_ms(40).unwrap();
+    snake_user_libc::kill(child).unwrap();
+    let mut raw = -1;
+    assert_eq!(wait(child, Some(&mut raw)), Ok(child));
+    assert_eq!(raw, status::killed());
+    say(2, b"devfs and interruptible stdin ok\n");
+}
+
 fn check_tmp() {
     use snake_user_libc::{
         layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_BYTES},
@@ -191,6 +234,7 @@ fn initial_stage() -> ! {
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     say(1, b"exec errors preserved\n");
 
+    check_devices();
     check_tmp();
     check_file();
     let child = fork().unwrap();

@@ -6,7 +6,7 @@ use crate::arch::sync::IrqLock;
 use crate::{
     fs::{
         runtime,
-        vfs::{FileHandle, FileKind, OpenFlags},
+        vfs::{Device, FileHandle, FileKind, OpenFlags},
     },
     task::sync::Mutex,
 };
@@ -33,7 +33,7 @@ impl From<Errno> for IoError {
 #[derive(Clone, Copy)]
 enum Target {
     File(FileHandle),
-    Console(Output),
+    Device(Device),
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Bytes(&'static [u8]),
 }
@@ -95,17 +95,21 @@ impl Drop for Descriptor {
 
 #[derive(Clone)]
 pub(super) struct FdTable {
+    output: Output,
+    pub(super) poll: fn(),
     slots: [Option<Descriptor>; MAX_FDS],
 }
 
 impl FdTable {
     pub(super) fn standard(output: Output) -> Self {
         let mut table = Self {
+            output,
+            poll: || {},
             slots: [const { None }; MAX_FDS],
         };
         for mode in [O_RDONLY, O_WRONLY, O_WRONLY] {
             table
-                .install(Target::Console(output), mode)
+                .install(Target::Device(Device::Console), mode)
                 .expect("three standard slots");
         }
         table
@@ -148,6 +152,12 @@ impl FdTable {
             || (mode == O_RDONLY && flags & (O_APPEND | O_TRUNC) != 0)
         {
             return Err(EINVAL);
+        }
+        if let Some(FileKind::Device(device)) = stat.map(|s| s.kind) {
+            if flags & (O_CREATE | O_TRUNC) != 0 || (device == Device::Input && mode != O_RDONLY) {
+                return Err(EINVAL);
+            }
+            return self.install(Target::Device(device), flags);
         }
         let access = OpenFlags {
             read: mode != O_WRONLY,
@@ -224,7 +234,7 @@ impl FdTable {
             (file.target, file.offset)
         };
         let size = match target {
-            Target::Console(_) => return Err(ESPIPE),
+            Target::Device(_) => return Err(ESPIPE),
             Target::Bytes(bytes) => bytes.len() as u64,
             Target::File(h) if whence == SEEK_END => {
                 runtime::size(h).map_err(|e| fs_errno(e.kind()))?
@@ -243,21 +253,22 @@ impl FdTable {
 
     pub(super) fn read(
         &self,
+        pid: i64,
         fd: i32,
         space: &mut crate::mm::address_space::AddressSpace,
         addr: u64,
         len: u64,
     ) -> Result<i64, IoError> {
-        use snake_user_abi::errno::{EFAULT, ENOSYS};
+        use snake_user_abi::errno::EFAULT;
         let desc = self.get(fd)?;
-        let _io = desc.file.io.lock();
-        let (target, offset) = {
+        let io = desc.file.io.lock();
+        let (target, offset, status) = {
             let slot = desc.file.state.lock();
             let file = slot.as_ref().unwrap();
             if file.status & O_ACCMODE == O_WRONLY {
                 return Err(EBADF.into());
             }
-            (file.target, file.offset)
+            (file.target, file.offset, file.status)
         };
         if len == 0 {
             return Ok(0);
@@ -275,7 +286,18 @@ impl FdTable {
                 let tail = data.get(offset as usize..).unwrap_or_default();
                 &tail[..tail.len().min(len as usize).min(4096)]
             }
-            Target::Console(_) => return Err(ENOSYS.into()),
+            Target::Device(device) => {
+                drop(io);
+                return super::devices::read(
+                    pid,
+                    device,
+                    status & O_NONBLOCK != 0,
+                    self.poll,
+                    space,
+                    addr,
+                    len,
+                );
+            }
         };
         if bytes.is_empty() {
             return Ok(0);
@@ -307,7 +329,7 @@ impl FdTable {
         }
         addr.checked_add(len).ok_or(snake_user_abi::errno::EFAULT)?;
         let mut buf = [0; 512];
-        let limit = if matches!(target, Target::Console(_)) {
+        let limit = if matches!(target, Target::Device(Device::Console)) {
             128
         } else {
             buf.len()
@@ -323,16 +345,19 @@ impl FdTable {
                 slot.state.lock().as_mut().unwrap().offset = next;
                 Ok(written as i64)
             }
-            Target::Console(output) => {
-                for b in &mut buf[..n] {
-                    if !b.is_ascii_graphic() && !matches!(*b, b' ' | b'\n') {
-                        *b = b'?';
+            Target::Device(Device::Console) => {
+                let mut used = 0;
+                for i in 0..n {
+                    if matches!(buf[i], 8..=10 | 13 | 32..=126 | 127) {
+                        buf[used] = buf[i];
+                        used += 1;
                     }
                 }
-                output(&buf[..n]);
+                (self.output)(&buf[..used]);
                 Ok(n as i64)
             }
-            Target::Bytes(_) => Err(EBADF.into()),
+            Target::Device(Device::Null) => Ok(n as i64),
+            Target::Device(Device::Input) | Target::Bytes(_) => Err(EBADF.into()),
         }
     }
 

@@ -86,7 +86,7 @@
 | Backspace | `0x7F` |
 | Tab | `0x09` |
 | Esc | `0x1B` |
-| 方向键 Up / Down / Left / Right | `ESC [ A` / `ESC [ B` / `ESC [ C` / `ESC [ D` |
+| 方向键 Up / Down / Right / Left | `ESC [ A` / `ESC [ B` / `ESC [ C` / `ESC [ D` |
 | Home / End | `ESC [ H` / `ESC [ F` |
 | Insert / Delete | `ESC [ 2 ~` / `ESC [ 3 ~` |
 | PageUp / PageDown | `ESC [ 5 ~` / `ESC [ 6 ~` |

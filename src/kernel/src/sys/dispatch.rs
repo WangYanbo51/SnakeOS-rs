@@ -148,7 +148,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
-        SYS_READ => io(files.read(f.rdi as i32, space, f.rsi, f.rdx)),
+        SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         SYS_WRITE => io(files.write(f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {
             #[cfg(feature = "selftest")]

@@ -220,8 +220,18 @@ function Get-CheckModes {
         $stress.Name = $mode.Name.Replace("elf-", "stress-")
         $stress.Label = "$($mode.Source) process lifecycle ($($stress.Name))"
         $stress.RunArgs += @("--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\STRESS.ELF"))
+        $tty = $mode.Clone()
+        $tty.Tty = $true
+        $tty.Name = if ($tty.Nvme) { "tty-usb" } else { "tty-ps2" }
+        $tty.Label = "$($tty.Source) Ring 3 console and raw input ($($tty.Name))"
+        if ($tty.Nvme) {
+            $tty.NoPs2 = $true
+            $tty.Usb = "both"
+            $tty.RunArgs += @("--usb-kbd", "--usb-mouse", "--no-ps2")
+        }
+        $tty.RunArgs += @("--tty-test", "--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\TTY.ELF"))
         $mode.RunArgs += @("--user-elf", $program)
-        $modes += @($mode, $stress)
+        $modes += @($mode, $stress, $tty)
     }
     return $modes
 }

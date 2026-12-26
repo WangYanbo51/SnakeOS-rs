@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+pub mod console;
 pub mod elf;
 pub mod fat;
 pub mod hid;

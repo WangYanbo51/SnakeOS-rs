@@ -84,7 +84,21 @@ pub unsafe fn read_raw(fd: i32, addr: u64, len: u64) -> Result<usize, Errno> {
     unsafe { call(syscall::SYS_READ, fd as u64, addr, len) }.map(|n| n as usize)
 }
 
-/// Open a regular file. The current FAT32 user mount is read-only.
+/// Read one complete /dev/input record. Nonblocking reads propagate EAGAIN.
+pub fn read_event(fd: i32) -> Result<types::InputEvent, Errno> {
+    let mut event = core::mem::MaybeUninit::<types::InputEvent>::uninit();
+    let size = core::mem::size_of::<types::InputEvent>();
+    // SAFETY: the entire output object is writable and exclusively borrowed.
+    let n = unsafe { read_raw(fd, event.as_mut_ptr() as u64, size as u64) }?;
+    if n != size {
+        return Err(errno::EIO);
+    }
+    // SAFETY: the repr(C) record contains only integer fields. Every byte
+    // was initialized, and every bit pattern is valid.
+    Ok(unsafe { event.assume_init() })
+}
+
+/// Open a file or device. The FAT32 user mount is read-only.
 pub fn open(path: &[u8], flags: u32) -> Result<i32, Errno> {
     // SAFETY: the path slice stays alive throughout the syscall.
     unsafe {

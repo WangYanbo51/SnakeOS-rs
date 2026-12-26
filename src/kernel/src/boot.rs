@@ -519,8 +519,23 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     };
     report!("user.disk.bytes", "{}", bytes.len());
     // SAFETY: requested via the emulator's trusted test-image action.
-    let raw = unsafe { crate::sys::run_disk(&bytes, path, init) }?;
+    let raw =
+        unsafe { crate::sys::run_disk(&bytes, path, init, user_output, crate::drivers::poll) }?;
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())
+}
+
+// The framebuffer gets the raw character stream. Keep the serial mirror
+// line-tagged so a program cannot inject machine-readable report keys.
+fn user_output(bytes: &[u8]) {
+    let text = core::str::from_utf8(bytes).expect("filtered ASCII");
+    let enabled = cpu::irq_save();
+    ui::console::write_str(text);
+    for line in text.split_terminator(['\r', '\n']) {
+        serial::sink("[user] ");
+        serial::sink(line);
+        serial::sink("\n");
+    }
+    cpu::irq_restore(enabled);
 }

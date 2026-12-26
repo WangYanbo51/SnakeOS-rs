@@ -20,12 +20,18 @@ function Add-ModeChecks {
     Add-Check $checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
     Add-Check $checks "boot ABI version 4" ((Rep $Rep "boot.abi") -eq "4")
     Add-Check $checks "boot irq_mode = $($Mode.IrqModeCode)" ((Rep $Rep "boot.irq_mode") -eq $Mode.IrqModeCode)
+    Add-Check $checks "devfs: atomic input records" ((Rep $Rep "user.devices") -eq "ok")
     Add-Check $checks "ramfs: mounted at /tmp" ((Rep $Rep "fs.ramfs") -eq "ok")
     if ($Mode.DiskElf) {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
         Add-Check $checks "disk process resources restored" ((Rep $Rep "proc.disk_reaped") -eq "ok")
-        if ($Mode.Stress) {
+        if ($Mode.Tty) {
+            Add-Check $checks "devfs: translated keys echoed by stdin" ($Text -cmatch '\[user\] A[\r\n]+\[user\] b[\r\n]+')
+            $source = if ($Mode.NoPs2) { "USB" } else { "PS/2" }
+            Add-Check $checks "devfs: raw key source" ($Text.Contains("[user] Enter from $source"))
+            Add-Check $checks "devfs: simultaneous raw events" ($Text.Contains("[user] console and raw input ok"))
+        } elseif ($Mode.Stress) {
             $window = [regex]::Match($Text, '(?s)\[user\] stress begin(.*?)\[user\] stress end')
             $body = $window.Groups[1].Value
             # One baseline wait followed by 64 measured waits.
@@ -38,6 +44,7 @@ function Add-ModeChecks {
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+            Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))
             Add-Check $checks "ramfs: limits, unlink and descriptor lifetime" ($Text.Contains("[user] ramfs quotas and unlink ok"))
             Add-Check $checks "VFS: read, seek and share offset across fork/exec" ($Text.Contains("[user] VFS shared offset ok"))
             Add-Check $checks "fork: parent reaped replacement image" ($Text.Contains("[user] fork exec wait ok"))

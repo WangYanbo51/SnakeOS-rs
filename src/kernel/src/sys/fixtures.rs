@@ -255,6 +255,7 @@ fn wait_oom(pid: i64, mut image: Image) -> i32 {
 
 pub(crate) fn selftest() -> Result<()> {
     fd::selftest();
+    super::devices::selftest(&mut elf(HELLO).space);
     exec::test_rollback(HELLO, FAULT);
     let mut invalid = Context::new(u64::MAX, USER_STACK_TOP);
     invalid.frame.vector = SYSCALL_TRAP;

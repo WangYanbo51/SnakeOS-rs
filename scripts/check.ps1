@@ -81,8 +81,9 @@ param(
 #                     512-byte BlockIO ISO-9660 path), APIC-only
 #  15. elf-nvme / elf-sata : external Rust ELF from disposable FAT32 disks
 #  16. stress-nvme / stress-sata : Ring 3 lifecycle and resource recovery
-#  17. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
-#  18. user-init : FAT32 PID 1 exits and powers off without entering the demo
+#  17. tty-usb / tty-ps2 : interactive Ring 3 console and input events
+#  18. acpi-poweroff / acpi-reboot : ACPI shutdown/reset on APIC-only backend
+#  19. user-init : FAT32 PID 1 exits and powers off without entering the demo
 #
 # Modes 1-6 keep the PS/2-only input path with no USB devices attached; modes
 # 7-8 attach usb-kbd + usb-mouse on xhci.0 and pass the fw_cfg hint

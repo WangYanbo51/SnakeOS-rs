@@ -272,6 +272,7 @@ pub fn mount() -> Result<bool> {
     if MOUNT.lock().is_none() {
         let mut table = MountTable::new();
         let tmp = table.mount("/tmp", Box::new(super::vfs::RamFs::default()))?;
+        table.mount("/dev", Box::new(super::vfs::DevFs))?;
         let disk = find_and_mount(&mut table);
         let (disk, error) = match disk {
             Ok(volume) => (volume, None),
