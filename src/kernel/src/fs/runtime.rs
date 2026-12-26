@@ -1,38 +1,8 @@
-//! Runtime filesystem layer (stage 6e).
+//! Shared VFS namespace. A volatile /tmp exists with or without a FAT32
+//! root. User programs can mutate ramfs only. Kernel disk writes require
+//! the disk-write feature and flush before returning.
 //!
-//! The 6d self-test mounted FAT32 on a temporary stack of `PartitionSlice` +
-//! `BlockCache` and threw it away. This module keeps one FAT32 volume mounted
-//! for the lifetime of the kernel so the demo loop (and future user programs)
-//! can read and write files through a small path-based API.
-//!
-//! Mounting scans the registered block devices (device 0 first, the same rule
-//! as the 6d disk self-test) for the first partition whose boot sector looks
-//! like FAT32, reusing the partition tables cached by `partition::probe_all`
-//! when present. The volume is mounted in the shared `MountTable` (the same
-//! table the VFS self-test exercises), so path resolution, handles and mount
-//! ids go through one implementation.
-//!
-//! **Write policy:** production (real-hardware) builds are strictly read-only
-//! (`WRITE_ENABLED = false`): mounting, reading and listing work, but every
-//! mutating call is rejected before touching the disk and the mount path does
-//! not even issue a device flush. Writes are enabled by the independent
-//! `disk-write` feature, orthogonal to `selftest`: regression builds enable
-//! both (`--features selftest,disk-write`, used by `scripts/check.ps1` against
-//! disposable QEMU disk images), while turning on `selftest` alone does not
-//! make the volume writable. Callers can query [`writable`] to skip write
-//! attempts altogether.
-//!
-//! **Durability:** the mount owns its block cache and the FAT32 instance by
-//! value (no leaked borrows). Every mutating call (`write_file`, `mkdir`,
-//! `remove`) flushes the whole volume before returning, so a successful return
-//! means the data has reached the device; reads never dirty anything and
-//! never flush.
-//!
-//! All calls run from thread context with interrupts enabled (the block
-//! registry and the mount slot both use blocking mutexes). With no FAT32
-//! volume attached the API reports `fs.runtime=none`, `fs.api=skipped` and
-//! every accessor returns `Error::missing`; callers such as the demo treat
-//! that as "optional persistence unavailable".
+//! The mount mutex may block. Call from thread context with interrupts on.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -52,7 +22,7 @@ use crate::task::sync::Mutex;
 /// The `selftest` feature alone never changes this policy.
 pub const WRITE_ENABLED: bool = cfg!(feature = "disk-write");
 
-/// Whether write operations are compiled in for this build.
+/// Whether the kernel may write to FAT32.
 pub fn writable() -> bool {
     WRITE_ENABLED
 }
@@ -147,8 +117,13 @@ impl core::fmt::Display for VolumeLabel {
 }
 
 struct Mounted {
-    /// Mount table holding the FAT32 volume mounted at `/`.
+    /// Shared namespace with optional FAT32 at `/`.
     table: MountTable,
+    tmp: u32,
+    disk: Option<Disk>,
+}
+
+struct Disk {
     mount_id: u32,
     device: &'static str,
     device_id: block::DeviceId,
@@ -199,7 +174,7 @@ fn looks_like_fat32(sector: &[u8; block::SECTOR_SIZE]) -> bool {
         && fat32 != 0
 }
 
-fn find_and_mount() -> Result<Option<Mounted>> {
+fn find_and_mount(mounts: &mut MountTable) -> Result<Option<Disk>> {
     let devices = block::count();
     for index in 0..devices {
         let Some(id) = block::id_at(index) else {
@@ -244,7 +219,7 @@ fn find_and_mount() -> Result<Option<Mounted>> {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let fs = match Fat32::new(cache) {
+            let mut fs = match Fat32::new(cache) {
                 Ok(f) => f,
                 Err(e) if matches!(e.kind(), Kind::Unsupported | Kind::Corrupt) => continue,
                 Err(e) => return Err(e),
@@ -252,15 +227,13 @@ fn find_and_mount() -> Result<Option<Mounted>> {
             let label = VolumeLabel::from_str(&fs.label());
             let cluster_bytes = fs.cluster_bytes();
             let clusters = fs.cluster_count();
-            let mut table = MountTable::new();
-            let mount_id = table.mount("/", Box::new(fs))?;
             // Make sure the volume is coherent before exposing it. A read-only
             // build never issues a flush: nothing was dirtied by mounting.
             if WRITE_ENABLED {
-                table.flush(mount_id)?;
+                fs.flush()?;
             }
-            return Ok(Some(Mounted {
-                table,
+            let mount_id = mounts.mount("/", Box::new(fs))?;
+            return Ok(Some(Disk {
                 mount_id,
                 device: name,
                 device_id: id,
@@ -296,68 +269,126 @@ fn report_mount(info: Option<FsInfo>) {
 /// selftest and the production build); calling it again keeps the existing
 /// mount and just re-reports its keys.
 pub fn mount() -> Result<bool> {
-    if MOUNT.lock().is_some() {
-        report_mount(info());
-        return Ok(true);
-    }
-    match find_and_mount()? {
-        Some(m) => {
-            crate::kprintln!(
-                "[fs] runtime mounted {}: FAT32 \"{}\", {} clusters x {} B ({})",
-                m.device,
-                m.label,
-                m.clusters,
-                m.cluster_bytes,
-                mode_name()
-            );
-            *MOUNT.lock() = Some(m);
-            report_mount(info());
-            Ok(true)
-        }
-        None => {
-            crate::kprintln!("[fs] runtime: no FAT32 volume on any block device");
-            report_mount(None);
-            Ok(false)
+    if MOUNT.lock().is_none() {
+        let mut table = MountTable::new();
+        let tmp = table.mount("/tmp", Box::new(super::vfs::RamFs::default()))?;
+        let disk = find_and_mount(&mut table);
+        let (disk, error) = match disk {
+            Ok(volume) => (volume, None),
+            Err(e) => (None, Some(e)),
+        };
+        *MOUNT.lock() = Some(Mounted { table, tmp, disk });
+        if let Some(e) = error {
+            return Err(e);
         }
     }
+    let disk = info();
+    report_mount(disk);
+    Ok(disk.is_some())
 }
 
 /// Whether a FAT32 volume is currently mounted.
 pub fn is_mounted() -> bool {
-    MOUNT.lock().is_some()
+    MOUNT.lock().as_ref().is_some_and(|m| m.disk.is_some())
 }
 
 /// Information about the mounted volume, or `None` when unmounted.
 pub fn info() -> Option<FsInfo> {
     let mut guard = MOUNT.lock();
-    guard.as_mut().map(|m| FsInfo {
+    let mounted = guard.as_mut()?;
+    let m = mounted.disk.as_ref()?;
+    Some(FsInfo {
         device: m.device,
         device_id: m.device_id,
         label: m.label,
         cluster_bytes: m.cluster_bytes,
         clusters: m.clusters,
-        free_clusters: m.table.free_clusters(m.mount_id),
+        free_clusters: mounted.table.free_clusters(m.mount_id),
     })
 }
 
 fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
     let mut guard = MOUNT.lock();
     let Some(m) = guard.as_mut() else {
-        return Err(Error::missing("fs: no FAT32 volume mounted"));
+        return Err(Error::missing("fs: namespace not initialized"));
     };
     f(m)
 }
 
-/// Persistent handles for user descriptors. Only read-only opens are exposed.
-pub(crate) fn open_reader(path: &str) -> Result<FileHandle> {
-    with_mounted(|m| m.table.open(path, OpenFlags::READ_ONLY))
+impl Mounted {
+    // Check the resolved mount, never the raw pathname prefix.
+    fn writable_mount(&self, path: &str, kernel: bool) -> Result<u32> {
+        let id = self.table.mount_id(path)?;
+        if id == self.tmp
+            || (kernel && WRITE_ENABLED && self.disk.as_ref().is_some_and(|d| d.mount_id == id))
+        {
+            return Ok(id);
+        }
+        // Keep the kernel path API's Unsupported contract. User descriptors
+        // need the more precise EROFS even in disk-write regression builds.
+        let kind = if kernel {
+            Kind::Unsupported
+        } else {
+            Kind::ReadOnly
+        };
+        Err(Error::new(kind, "read-only mount").context_str(path))
+    }
+}
+
+pub(crate) fn open_user(path: &str, flags: OpenFlags) -> Result<FileHandle> {
+    with_mounted(|m| {
+        if flags.write || flags.create || flags.truncate {
+            m.writable_mount(path, false)?;
+        }
+        m.table.open(path, flags)
+    })
+}
+
+pub(crate) fn size(handle: FileHandle) -> Result<u64> {
+    with_mounted(|m| m.table.size(handle))
+}
+
+/// Select EOF and perform the write in the same critical section, even
+/// for independent open descriptions appending to the same node.
+pub(crate) fn write_at(
+    handle: FileHandle,
+    offset: u64,
+    append: bool,
+    bytes: &[u8],
+) -> Result<(u64, usize)> {
+    with_mounted(|m| {
+        if handle.mount != m.tmp {
+            return Err(Error::new(Kind::ReadOnly, "read-only mount"));
+        }
+        let start = if append {
+            m.table.size(handle)?
+        } else {
+            offset
+        };
+        let n = m.table.write(handle, start, bytes)?;
+        Ok((start + n as u64, n))
+    })
+}
+
+pub(crate) fn user_mkdir(path: &str) -> Result<()> {
+    with_mounted(|m| {
+        m.writable_mount(path, false)?;
+        m.table.mkdir(path)
+    })
+}
+
+pub(crate) fn user_unlink(path: &str) -> Result<()> {
+    with_mounted(|m| {
+        m.writable_mount(path, false)?;
+        m.table.unlink(path)
+    })
 }
 
 pub(crate) fn read_at(handle: FileHandle, offset: u64, buf: &mut [u8]) -> Result<usize> {
     with_mounted(|m| m.table.read(handle, offset, buf))
 }
 
-pub(crate) fn close_reader(handle: FileHandle) -> Result<()> {
+pub(crate) fn close_file(handle: FileHandle) -> Result<()> {
     with_mounted(|m| m.table.close(handle))
 }
 
@@ -417,12 +448,10 @@ pub(crate) fn read_bounded(path: &str, limit: u64) -> Result<BoundedFile> {
 }
 
 /// Create or truncate `path`, write `data` and flush the volume.
-/// Read-only builds reject this without touching the disk.
+/// Production builds allow writes only on ramfs.
 pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
-    if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
-    }
     with_mounted(|m| {
+        let id = m.writable_mount(path, true)?;
         let handle = m.table.open(path, OpenFlags::CREATE_TRUNCATE)?;
         let mut total = 0usize;
         let result = loop {
@@ -438,7 +467,7 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
         let closed = m.table.close(handle);
         result?;
         closed?;
-        m.table.flush(m.mount_id)
+        m.table.flush(id)
     })
 }
 
@@ -460,27 +489,23 @@ pub fn list_dir(path: &str, out: &mut Vec<DirEntry>) -> Result<usize> {
     })
 }
 
-/// Create a directory and flush the volume. Rejected on read-only builds.
+/// Create a directory and flush the volume. Requires a writable mount.
 #[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn mkdir(path: &str) -> Result<()> {
-    if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
-    }
     with_mounted(|m| {
+        let id = m.writable_mount(path, true)?;
         m.table.mkdir(path)?;
-        m.table.flush(m.mount_id)
+        m.table.flush(id)
     })
 }
 
-/// Remove a regular file and flush the volume. Rejected on read-only builds.
+/// Remove a regular file and flush the volume. Requires a writable mount.
 #[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn remove(path: &str) -> Result<()> {
-    if !WRITE_ENABLED {
-        return Err(Error::unsupported("fs: runtime volume is read-only").context_str(path));
-    }
     with_mounted(|m| {
+        let id = m.writable_mount(path, true)?;
         m.table.unlink(path)?;
-        m.table.flush(m.mount_id)
+        m.table.flush(id)
     })
 }
 /// Exercise the runtime API against the mounted volume (selftest builds):
@@ -488,6 +513,13 @@ pub fn remove(path: &str) -> Result<()> {
 /// file through the same functions the demo uses.
 #[cfg(feature = "selftest")]
 pub fn selftest_api() -> Result<()> {
+    write_file("/tmp/probe", b"ramfs")?;
+    let mut data = [0; 5];
+    assert_eq!(read_file("/tmp/./probe", &mut data)?, data.len());
+    assert_eq!(&data, b"ramfs");
+    remove("/tmp/probe")?;
+    assert_eq!(stat("/tmp/probe").unwrap_err().kind(), Kind::Missing);
+    crate::report!("fs.ramfs", "ok");
     api_impl::run()
 }
 

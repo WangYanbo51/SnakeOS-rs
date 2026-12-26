@@ -6,7 +6,7 @@ use crate::arch::sync::IrqLock;
 use crate::{
     fs::{
         runtime,
-        vfs::{FileHandle, FileKind},
+        vfs::{FileHandle, FileKind, OpenFlags},
     },
     task::sync::Mutex,
 };
@@ -17,9 +17,22 @@ use snake_user_abi::{
     Errno,
 };
 
+// Only a failure materializing user memory may terminate the process.
+// Resource exhaustion in a filesystem is an ordinary syscall error.
+pub(super) enum IoError {
+    UserCopy(Errno),
+    File(Errno),
+}
+
+impl From<Errno> for IoError {
+    fn from(e: Errno) -> Self {
+        Self::File(e)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Target {
-    File(FileHandle, u64),
+    File(FileHandle),
     Console(Output),
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Bytes(&'static [u8]),
@@ -73,8 +86,8 @@ impl Drop for Descriptor {
             let target = file.target;
             *slot = None;
             drop(slot);
-            if let Target::File(handle, _) = target {
-                runtime::close_reader(handle).expect("live VFS handle");
+            if let Target::File(handle) = target {
+                runtime::close_file(handle).expect("live VFS handle");
             }
         }
     }
@@ -121,7 +134,7 @@ impl FdTable {
     }
 
     pub(super) fn open(&mut self, path: &str, flags: u32) -> Result<i32, Errno> {
-        use snake_user_abi::errno::{EISDIR, ENOENT, EROFS};
+        use snake_user_abi::errno::{EISDIR, ENOENT};
         let stat = match runtime::stat(path) {
             Ok(stat) if stat.kind == FileKind::Directory => return Err(EISDIR),
             Ok(stat) => Some(stat),
@@ -136,22 +149,22 @@ impl FdTable {
         {
             return Err(EINVAL);
         }
-        // User FAT32 access stays read-only even on kernel regression disks.
-        if flags & O_CREATE != 0 {
-            return Err(EROFS);
-        }
-        let size = stat.ok_or(ENOENT)?.size;
-        if mode != O_RDONLY {
-            return Err(EROFS);
+        let access = OpenFlags {
+            read: mode != O_WRONLY,
+            write: mode != O_RDONLY,
+            create: flags & O_CREATE != 0,
+            truncate: flags & O_TRUNC != 0,
+        };
+        if stat.is_none() && !access.create {
+            return Err(ENOENT);
         }
         if self.slots.iter().all(Option::is_some) {
             return Err(EMFILE);
         }
-        let handle = runtime::open_reader(path).map_err(|e| fs_errno(e.kind()))?;
-        self.install(Target::File(handle, size), flags)
-            .inspect_err(|_| {
-                runtime::close_reader(handle).expect("uninstalled VFS handle");
-            })
+        let handle = runtime::open_user(path, access).map_err(|e| fs_errno(e.kind()))?;
+        self.install(Target::File(handle), flags).inspect_err(|_| {
+            runtime::close_file(handle).expect("uninstalled VFS handle");
+        })
     }
 
     fn get(&self, fd: i32) -> Result<&Descriptor, Errno> {
@@ -202,14 +215,24 @@ impl FdTable {
     pub(super) fn seek(&self, fd: i32, delta: i64, whence: u32) -> Result<i64, Errno> {
         let slot = self.get(fd)?.file;
         let _io = slot.io.lock();
-        let mut slot = slot.state.lock();
-        let file = slot.as_mut().unwrap();
         if !matches!(whence, SEEK_SET | SEEK_CUR | SEEK_END) {
             return Err(EINVAL);
         }
-        let size = file.target.size().ok_or(ESPIPE)?;
-        let next = seek_position(file.offset, size, delta, whence)?;
-        file.offset = next as u64;
+        let (target, offset) = {
+            let state = slot.state.lock();
+            let file = state.as_ref().unwrap();
+            (file.target, file.offset)
+        };
+        let size = match target {
+            Target::Console(_) => return Err(ESPIPE),
+            Target::Bytes(bytes) => bytes.len() as u64,
+            Target::File(h) if whence == SEEK_END => {
+                runtime::size(h).map_err(|e| fs_errno(e.kind()))?
+            }
+            Target::File(_) => 0,
+        };
+        let next = seek_position(offset, size, delta, whence)?;
+        slot.state.lock().as_mut().unwrap().offset = next as u64;
         Ok(next)
     }
 
@@ -224,7 +247,7 @@ impl FdTable {
         space: &mut crate::mm::address_space::AddressSpace,
         addr: u64,
         len: u64,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, IoError> {
         use snake_user_abi::errno::{EFAULT, ENOSYS};
         let desc = self.get(fd)?;
         let _io = desc.file.io.lock();
@@ -232,7 +255,7 @@ impl FdTable {
             let slot = desc.file.state.lock();
             let file = slot.as_ref().unwrap();
             if file.status & O_ACCMODE == O_WRONLY {
-                return Err(EBADF);
+                return Err(EBADF.into());
             }
             (file.target, file.offset)
         };
@@ -242,7 +265,7 @@ impl FdTable {
         addr.checked_add(len).ok_or(EFAULT)?;
         let mut buf = [0; 512];
         let bytes = match target {
-            Target::File(handle, _) => {
+            Target::File(handle) => {
                 let limit = buf.len().min(len as usize);
                 let n = runtime::read_at(handle, offset, &mut buf[..limit])
                     .map_err(|e| fs_errno(e.kind()))?;
@@ -252,25 +275,64 @@ impl FdTable {
                 let tail = data.get(offset as usize..).unwrap_or_default();
                 &tail[..tail.len().min(len as usize).min(4096)]
             }
-            Target::Console(_) => return Err(ENOSYS),
+            Target::Console(_) => return Err(ENOSYS.into()),
         };
         if bytes.is_empty() {
             return Ok(0);
         }
-        let done = space.copy_to_user(addr, bytes)?;
+        let done = space.copy_to_user(addr, bytes).map_err(IoError::UserCopy)?;
         desc.file.state.lock().as_mut().unwrap().offset += done as u64;
         Ok(done as i64)
     }
 
-    pub(super) fn writer(&self, fd: i32) -> Result<Output, Errno> {
-        let slot = self.get(fd)?.file.state.lock();
-        let file = slot.as_ref().unwrap();
-        if file.status & O_ACCMODE == O_RDONLY {
-            return Err(EBADF);
+    pub(super) fn write(
+        &self,
+        fd: i32,
+        space: &mut crate::mm::address_space::AddressSpace,
+        addr: u64,
+        len: u64,
+    ) -> Result<i64, IoError> {
+        let slot = self.get(fd)?.file;
+        let _io = slot.io.lock();
+        let (target, offset, status) = {
+            let state = slot.state.lock();
+            let file = state.as_ref().unwrap();
+            (file.target, file.offset, file.status)
+        };
+        if status & O_ACCMODE == O_RDONLY {
+            return Err(EBADF.into());
         }
-        match file.target {
-            Target::Console(output) => Ok(output),
-            Target::File(..) | Target::Bytes(_) => Err(EBADF),
+        if len == 0 {
+            return Ok(0);
+        }
+        addr.checked_add(len).ok_or(snake_user_abi::errno::EFAULT)?;
+        let mut buf = [0; 512];
+        let limit = if matches!(target, Target::Console(_)) {
+            128
+        } else {
+            buf.len()
+        };
+        let n = space
+            .copy_from_user(addr, &mut buf[..limit.min(len as usize)])
+            .map_err(IoError::UserCopy)?;
+        match target {
+            Target::File(h) => {
+                let (next, written) =
+                    runtime::write_at(h, offset, status & O_APPEND != 0, &buf[..n])
+                        .map_err(|e| fs_errno(e.kind()))?;
+                slot.state.lock().as_mut().unwrap().offset = next;
+                Ok(written as i64)
+            }
+            Target::Console(output) => {
+                for b in &mut buf[..n] {
+                    if !b.is_ascii_graphic() && !matches!(*b, b' ' | b'\n') {
+                        *b = b'?';
+                    }
+                }
+                output(&buf[..n]);
+                Ok(n as i64)
+            }
+            Target::Bytes(_) => Err(EBADF.into()),
         }
     }
 
@@ -280,16 +342,6 @@ impl FdTable {
             if slot.as_ref().is_some_and(|d| d.flags & O_CLOEXEC != 0) {
                 *slot = None;
             }
-        }
-    }
-}
-
-impl Target {
-    fn size(&self) -> Option<u64> {
-        match self {
-            Self::Console(_) => None,
-            Self::File(_, size) => Some(*size),
-            Self::Bytes(bytes) => Some(bytes.len() as u64),
         }
     }
 }

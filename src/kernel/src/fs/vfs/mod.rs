@@ -121,6 +121,9 @@ pub trait Vfs: Send {
     fn read(&mut self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> Result<usize>;
     /// Write `buf` at `offset`; returns bytes written.
     fn write(&mut self, handle: FileHandle, offset: u64, buf: &[u8]) -> Result<usize>;
+    fn size(&mut self, _handle: FileHandle) -> Result<u64> {
+        Err(Error::unsupported("vfs: not seekable"))
+    }
     /// Release a handle; using it afterwards must fail.
     fn close(&mut self, handle: FileHandle) -> Result<()>;
     /// List a directory into `out`; returns the number of entries appended.
@@ -159,7 +162,6 @@ pub fn normalize_path(path: &str) -> Result<String> {
 }
 
 /// Split a normalized, non-root path into `(parent, name)`.
-#[cfg(feature = "selftest")]
 fn split_parent(path: &str) -> Result<(&str, &str)> {
     snake_logic::path::split_parent(path).map_err(|e| Error::invalid(e.describe()))
 }
@@ -247,6 +249,16 @@ impl MountTable {
             }
         }
         Ok((idx, rel))
+    }
+
+    pub(super) fn mount_id(&self, path: &str) -> Result<u32> {
+        let (i, _) = self.resolve(path)?;
+        Ok(self.mounts[i].id)
+    }
+
+    pub(super) fn size(&mut self, handle: FileHandle) -> Result<u64> {
+        let i = self.mount_index_by_id(handle.mount)?;
+        self.mounts[i].fs.size(handle)
     }
 
     fn mount_index_by_id(&self, id: u32) -> Result<usize> {
@@ -347,7 +359,9 @@ impl MountTable {
     }
 }
 
+mod ramfs;
 #[cfg(feature = "selftest")]
 mod selftest;
+pub(super) use ramfs::RamFs;
 #[cfg(feature = "selftest")]
 pub use selftest::selftest;

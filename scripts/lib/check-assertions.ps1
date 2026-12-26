@@ -20,6 +20,7 @@ function Add-ModeChecks {
     Add-Check $checks "boot source = $($Mode.Source)" ((Rep $Rep "boot.source") -eq $Mode.Source)
     Add-Check $checks "boot ABI version 4" ((Rep $Rep "boot.abi") -eq "4")
     Add-Check $checks "boot irq_mode = $($Mode.IrqModeCode)" ((Rep $Rep "boot.irq_mode") -eq $Mode.IrqModeCode)
+    Add-Check $checks "ramfs: mounted at /tmp" ((Rep $Rep "fs.ramfs") -eq "ok")
     if ($Mode.DiskElf) {
         Add-Check $checks "boot: explicit disk ELF request" ((Rep $Rep "boot.post_action") -eq "3")
         Add-Check $checks "FAT32 ELF: loaded and exited normally" ((Rep $Rep "user.disk") -eq "ok" -and (Rep $Rep "user.disk.status") -eq "0")
@@ -37,6 +38,7 @@ function Add-ModeChecks {
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+            Add-Check $checks "ramfs: limits, unlink and descriptor lifetime" ($Text.Contains("[user] ramfs quotas and unlink ok"))
             Add-Check $checks "VFS: read, seek and share offset across fork/exec" ($Text.Contains("[user] VFS shared offset ok"))
             Add-Check $checks "fork: parent reaped replacement image" ($Text.Contains("[user] fork exec wait ok"))
             Add-Check $checks "SYS_EXEC: replaced from FAT32 with CLOEXEC and argc=0" `

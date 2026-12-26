@@ -937,6 +937,11 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         Ok(buf.len())
     }
 
+    fn size(&mut self, handle: FileHandle) -> Result<u64> {
+        let slot = self.open[self.find_open(handle)?].slot;
+        Ok(entry_size(&self.read_live_entry(slot)?) as u64)
+    }
+
     fn close(&mut self, handle: FileHandle) -> Result<()> {
         let idx = self.find_open(handle)?;
         self.open.remove(idx);

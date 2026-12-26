@@ -22,6 +22,95 @@ fn say(fd: i32, bytes: &[u8]) {
     assert_eq!(write(fd, bytes), Ok(bytes.len()));
 }
 
+fn check_tmp() {
+    use snake_user_libc::{
+        layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_BYTES},
+        mkdir, unlink,
+    };
+    let rw = O_CREATE | O_RDWR;
+    let path = b"/tmp/dir/data";
+    assert_eq!(
+        open(b"/tmp/../BIN/HELLO.ELF", rw | O_TRUNC),
+        Err(errno::EROFS)
+    );
+    assert_eq!(open(b"/tmpx/file", rw), Err(errno::EROFS));
+    assert_eq!(open(path, rw), Err(errno::ENOENT));
+    mkdir(b"/tmp/dir").unwrap();
+    assert_eq!(mkdir(b"/tmp/dir"), Err(errno::EEXIST));
+    assert_eq!(unlink(b"/tmp/dir"), Err(errno::EISDIR));
+    let a = open(path, rw).unwrap();
+    assert_eq!(open(b"/tmp/dir/data/sub", rw), Err(errno::ENOTDIR));
+    let b = open(b"/tmp//dir/./data", O_WRONLY | O_APPEND).unwrap();
+    assert_eq!(lseek(a, 2, SEEK_SET), Ok(2));
+    assert_eq!(write(a, &[0xff]), Ok(1));
+    assert_eq!(write(b, b"B"), Ok(1));
+    assert_eq!(lseek(a, 0, SEEK_END), Ok(4));
+    lseek(a, 0, SEEK_SET).unwrap();
+    let mut buf = [1; 4];
+    assert_eq!(read(a, &mut buf), Ok(4));
+    assert_eq!(buf, [0, 0, 0xff, b'B']);
+    close(open(path, O_WRONLY | O_TRUNC).unwrap()).unwrap();
+    assert_eq!(lseek(a, 0, SEEK_END), Ok(0));
+    unlink(path).unwrap();
+    assert_eq!(open(path, O_RDONLY), Err(errno::ENOENT));
+    let fresh = open(path, rw).unwrap();
+    assert_eq!(write(b, b"old"), Ok(3));
+    assert_eq!(read(a, &mut buf), Ok(3));
+    assert_eq!(&buf[..3], b"old");
+    assert_eq!(read(fresh, &mut buf), Ok(0));
+    close(a).unwrap();
+    close(b).unwrap();
+    close(fresh).unwrap();
+    unlink(path).unwrap();
+
+    // Deleted but open files still consume their full quota.
+    let mut held = [0; RAMFS_TOTAL_BYTES / RAMFS_MAX_FILE_BYTES];
+    for fd in &mut held {
+        *fd = open(path, rw).unwrap();
+        unlink(path).unwrap();
+        lseek(*fd, RAMFS_MAX_FILE_BYTES as i64 - 1, SEEK_SET).unwrap();
+        assert_eq!(write(*fd, b"x"), Ok(1));
+        assert_eq!(write(*fd, b"y"), Err(errno::EFBIG));
+    }
+    let extra = open(path, rw).unwrap();
+    assert_eq!(write(extra, b"x"), Err(errno::ENOSPC));
+    assert_eq!(lseek(extra, 0, SEEK_CUR), Ok(0));
+    for fd in held {
+        close(fd).unwrap();
+    }
+    assert_eq!(write(extra, b"x"), Ok(1));
+    close(extra).unwrap();
+    unlink(path).unwrap();
+
+    // One directory already exists. Fill the remaining slots and reuse them.
+    let mut name = *b"/tmp/entry0000";
+    for i in 0..RAMFS_MAX_FILES {
+        name[10..].copy_from_slice(&decimal4(i));
+        let result = open(&name, rw);
+        if i == RAMFS_MAX_FILES - 1 {
+            assert_eq!(result, Err(errno::ENOSPC));
+        } else {
+            close(result.unwrap()).unwrap();
+        }
+    }
+    for i in 0..RAMFS_MAX_FILES - 1 {
+        name[10..].copy_from_slice(&decimal4(i));
+        unlink(&name).unwrap();
+    }
+    close(open(path, rw).unwrap()).unwrap();
+    unlink(path).unwrap();
+    say(1, b"ramfs quotas and unlink ok\n");
+}
+
+fn decimal4(mut n: usize) -> [u8; 4] {
+    let mut digits = [0; 4];
+    for d in digits.iter_mut().rev() {
+        *d = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    digits
+}
+
 fn check_file() {
     let path = b"/BIN/HELLO.ELF";
     assert_eq!(open(b"/BIN", u32::MAX), Err(errno::EISDIR));
@@ -102,6 +191,7 @@ fn initial_stage() -> ! {
     assert_eq!(fcntl(4, F_GETFD, 0), Ok(0));
     say(1, b"exec errors preserved\n");
 
+    check_tmp();
     check_file();
     let child = fork().unwrap();
     if child != 0 {

@@ -98,6 +98,32 @@ pub fn open(path: &[u8], flags: u32) -> Result<i32, Errno> {
     .map(|fd| fd as i32)
 }
 
+pub fn mkdir(path: &[u8]) -> Result<(), Errno> {
+    // SAFETY: the path slice stays alive throughout the syscall.
+    unsafe {
+        call(
+            syscall::SYS_MKDIR,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
+pub fn unlink(path: &[u8]) -> Result<(), Errno> {
+    // SAFETY: the path slice stays alive throughout the syscall.
+    unsafe {
+        call(
+            syscall::SYS_UNLINK,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
 pub fn close(fd: i32) -> Result<(), Errno> {
     // SAFETY: scalar arguments only.
     unsafe { call(syscall::SYS_CLOSE, fd as u64, 0, 0) }.map(|_| ())

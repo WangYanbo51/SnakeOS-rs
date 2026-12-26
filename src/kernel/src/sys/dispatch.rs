@@ -1,18 +1,24 @@
 //! Ordinary syscall errors and terminal process events are distinct.
 //! Only faults while materializing an already valid user mapping are fatal.
-use super::{exec, fd::FdTable, Output};
+use super::{
+    exec,
+    fd::{FdTable, IoError},
+};
 use crate::{
     error::Kind,
     mm::address_space::AddressSpace,
     task::{process, thread, user::Image},
 };
 use snake_user_abi::{
-    errno::{EFAULT, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSYS, ENOTDIR},
+    errno::{
+        EEXIST, EFAULT, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS,
+        ENOTDIR, EROFS,
+    },
     layout::MAX_PATH,
     syscall::{
         SYS_BRK, SYS_CLOSE, SYS_DUP2, SYS_EXEC, SYS_EXIT, SYS_FCNTL, SYS_FORK, SYS_GETPID,
-        SYS_KILL, SYS_LSEEK, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_SLEEP_MS, SYS_WAIT,
-        SYS_WRITE, SYS_YIELD,
+        SYS_KILL, SYS_LSEEK, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_SLEEP_MS,
+        SYS_UNLINK, SYS_WAIT, SYS_WRITE, SYS_YIELD,
     },
     Errno,
 };
@@ -23,6 +29,14 @@ pub(super) enum Outcome {
     Killed,
     Exit(i32),
     Fault(u8),
+}
+
+fn io(result: Result<i64, IoError>) -> Outcome {
+    match result {
+        Ok(n) => Outcome::Return(Ok(n)),
+        Err(IoError::File(e)) => Outcome::Return(Err(e)),
+        Err(IoError::UserCopy(e)) => user_copy(Err(e)),
+    }
 }
 
 fn user_copy(result: Result<i64, Errno>) -> Outcome {
@@ -49,6 +63,11 @@ pub(super) fn read_user(
 
 pub(super) fn fs_errno(kind: Kind) -> Errno {
     match kind {
+        Kind::Conflict => EEXIST,
+        Kind::FileTooLarge => EFBIG,
+        Kind::NoSpace => ENOSPC,
+        Kind::ReadOnly => EROFS,
+        Kind::IsDirectory => EISDIR,
         Kind::Missing => ENOENT,
         Kind::NotDirectory => ENOTDIR,
         Kind::Exhausted => ENOMEM,
@@ -57,7 +76,12 @@ pub(super) fn fs_errno(kind: Kind) -> Errno {
     }
 }
 
-fn open(files: &mut FdTable, space: &mut AddressSpace, addr: u64, len: u64, flags: u32) -> Outcome {
+fn with_path(
+    space: &mut AddressSpace,
+    addr: u64,
+    len: u64,
+    action: impl FnOnce(&str) -> Result<i64, Errno>,
+) -> Outcome {
     if len > MAX_PATH as u64 {
         return Outcome::Return(Err(ENAMETOOLONG));
     }
@@ -72,7 +96,7 @@ fn open(files: &mut FdTable, space: &mut AddressSpace, addr: u64, len: u64, flag
     let Ok(path) = core::str::from_utf8(path) else {
         return Outcome::Return(Err(EINVAL));
     };
-    Outcome::Return(files.open(path, flags).map(i64::from))
+    Outcome::Return(action(path))
 }
 
 pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
@@ -107,43 +131,29 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Ok(None) => Outcome::Killed,
             Err(e) => user_copy(Err(e)),
         },
-        SYS_OPEN => open(files, space, f.rdi, f.rsi, f.rdx as u32),
+        SYS_OPEN => with_path(space, f.rdi, f.rsi, |path| {
+            files.open(path, f.rdx as u32).map(i64::from)
+        }),
+        SYS_MKDIR | SYS_UNLINK => with_path(space, f.rdi, f.rsi, |path| {
+            use crate::fs::runtime;
+            let op = if f.rax == SYS_MKDIR {
+                runtime::user_mkdir
+            } else {
+                runtime::user_unlink
+            };
+            op(path).map(|_| 0).map_err(|e| fs_errno(e.kind()))
+        }),
         SYS_CLOSE => Outcome::Return(files.close(f.rdi as i32)),
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
-        SYS_READ => user_copy(files.read(f.rdi as i32, space, f.rsi, f.rdx)),
-        SYS_WRITE => user_copy(
-            files
-                .writer(f.rdi as i32)
-                .and_then(|output| write(space, f.rsi, f.rdx, output)),
-        ),
+        SYS_READ => io(files.read(f.rdi as i32, space, f.rsi, f.rdx)),
+        SYS_WRITE => io(files.write(f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {
             #[cfg(feature = "selftest")]
             super::fixtures::unknown();
             Outcome::Return(Err(ENOSYS))
         }
     }
-}
-
-// Early ASCII stdout for trusted fixtures. Limit each transfer to a
-// single bounded kernel buffer until the console device arrives.
-fn write(space: &mut AddressSpace, addr: u64, len: u64, output: Output) -> Result<i64, Errno> {
-    if len == 0 {
-        return Ok(0);
-    }
-    if addr.checked_add(len).is_none() {
-        return Err(EFAULT);
-    }
-    let mut bytes = [0; 128];
-    let count = bytes.len().min(len as usize);
-    let n = space.copy_from_user(addr, &mut bytes[..count])?;
-    for b in &mut bytes[..n] {
-        if !b.is_ascii_graphic() && !matches!(*b, b' ' | b'\n') {
-            *b = b'?';
-        }
-    }
-    output(&bytes[..n]);
-    Ok(n as i64)
 }

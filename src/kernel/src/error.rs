@@ -29,6 +29,10 @@ pub enum Kind {
     Missing,
     /// An intermediate path component is a regular file.
     NotDirectory,
+    IsDirectory,
+    ReadOnly,
+    NoSpace,
+    FileTooLarge,
     /// Something exists but is malformed, inconsistent or failed a check.
     Corrupt,
     /// Valid input or hardware that this kernel/device does not support.

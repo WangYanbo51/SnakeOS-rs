@@ -124,7 +124,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-1 写盘策略与测试特性正交**
 
-默认生产构建只读，不写盘或 flush。`disk-write` 独立于 `selftest`。只读卷的写入、建目录和删除操作返回 `Kind::Unsupported`，不得部分写入。演示经 `Host::fs_writable()` 检查。
+生产构建的 FAT32 只读，不写盘或 flush。`disk-write` 独立于 `selftest`。只读卷的写入、建目录和删除操作在内核路径 API 返回 `Kind::Unsupported`，用户态返回 `EROFS`，不得部分写入。演示经 `Host::fs_writable()` 检查。
 
 **C-FS-2 修改卷的持久化语义一致**
 
@@ -132,7 +132,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-3 挂载与分区唯一事实来源**
 
-分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。路径解析拒绝相对路径、空路径、NUL 与超长路径。无 FAT32 卷时 `runtime` 返回 `Error::Missing`，demo 退回零初始值。
+分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。路径解析拒绝相对路径、空路径、NUL 与超长路径。无 FAT32 卷时仍挂载 `/tmp`，demo 退回零初始值。
 
 **C-FS-4 块设备句柄稳定且锁不跨 I/O**
 
@@ -184,8 +184,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-SYS-1.6、C-SYS-2**　文件、设备和时间按[逐条契约](abi/syscalls.md)实现。成功值非负，失败返回负 errno，未知调用计入 `syscall.unknown` 并返回 `-ENOSYS`。
 - **C-USER-1**　只接受带匹配 ABI note 的静态非 PIE ELF64 `ET_EXEC`。验证入口、段窗口、重叠、文件与内存配额和逐页 W^X。清零 BSS，按 [x86-64 约定](abi/arch/x86_64.md) 构建栈与 guard。
 - **C-IO-1.1–1.3**　根卷 FAT32，`/tmp` 为限额 ramfs，`/dev` 提供 console、input 和 null。标准 FD 指向控制台。只读卷拒绝修改，ramfs 掉电清空。
-- `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读取与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。
-- 9.1 用户态 FAT32 始终只读，`disk-write` 仅授权内核测试写入。只读文件以打开时的大小计算 `SEEK_END`，接入可写文件时需改用实时大小。
+- `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。
+- 用户态写权限按规范化后的挂载点判断。FAT32 只读，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。
 
 ## 6. 契约状态汇总
@@ -240,8 +240,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | 阶段 9 devfs/ramfs selftest + 用户态链路 + `layout` 冻结断言 | 未强制 |
-| C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`user.rust` 验证共享、回收和标准输出重定向。`read` 使用自测注入的只读字节源。生产环境的 VFS 和控制台输入待接入 | 部分强制 |
-| C-IO-1.3 | ramfs 与只读策略 | 阶段 9 ramfs selftest/链路 + `layout` 上限冻结测试 + `docs/abi/` 守卫 | 未强制 |
+| C-IO-1.2 | FD 表与文件/设备调用 | `user.fd`、`DISK.ELF` 验证共享偏移、文件读写和回收。控制台输入待接入 | 部分强制 |
+| C-IO-1.3 | ramfs 与只读策略 | `fs.ramfs`、`DISK.ELF` 验证无盘挂载、配额、延迟释放和 FAT32 写保护 | 已强制 |
 | C-IPC-1 | 管道语义 | 阶段 9.9 pipe/shell 链路 + selftest + `docs/abi/` 守卫 + `sh.*` 报告键 | 未强制 |
 
 ## 7. 范围与限制
