@@ -121,22 +121,23 @@ impl Console {
         }
     }
 
-    fn draw_cell(&mut self, x: usize, y: usize, ch: u8, g: Option<&mut Gfx>) {
+    fn draw_cell(&mut self, x: usize, y: usize, g: Option<&mut Gfx>) {
         if !self.visible {
             return;
         }
         let Some(g) = g else {
             return;
         };
-        g.draw_char(
-            (x * self.char_w()) as i32,
-            (y * self.line_h()) as i32,
-            ch,
-            self.scale,
-            FG,
-        );
-        let y0 = y * self.line_h();
-        self.mark_dirty(y0, y0 + self.line_h());
+        // draw_char only paints foreground pixels. Replace the entire cell
+        // so spaces and narrower glyphs also erase the previous contents.
+        let (w, h) = (self.char_w(), self.line_h());
+        let (px, py) = ((x * w) as i32, (y * h) as i32);
+        g.fill_rect(px, py, w as i32, h as i32, BG);
+        let ch = self.cells[y][x];
+        if ch != 0 && ch != b' ' {
+            g.draw_char(px, py, ch, self.scale, FG);
+        }
+        self.mark_dirty(y * h, (y + 1) * h);
     }
 
     fn clear_row(&mut self, y: usize, g: Option<&mut Gfx>) {
@@ -189,14 +190,14 @@ impl Console {
                 if self.cx != 0 {
                     self.cx -= 1;
                     self.cells[self.cy][self.cx] = b' ';
-                    self.draw_cell(self.cx, self.cy, b' ', g);
+                    self.draw_cell(self.cx, self.cy, g);
                 }
             }
             b'\t' => {
                 let target = (self.cx + 8) & !7;
                 while self.cx < target && self.cx < self.cols {
                     self.cells[self.cy][self.cx] = b' ';
-                    self.draw_cell(self.cx, self.cy, b' ', g.as_deref_mut());
+                    self.draw_cell(self.cx, self.cy, g.as_deref_mut());
                     self.cx += 1;
                 }
             }
@@ -210,7 +211,7 @@ impl Console {
                     self.newline(g.as_deref_mut());
                 }
                 self.cells[self.cy][self.cx] = ch;
-                self.draw_cell(self.cx, self.cy, ch, g);
+                self.draw_cell(self.cx, self.cy, g);
                 self.cx += 1;
             }
         }
@@ -261,16 +262,9 @@ impl Console {
         let cy1 = y1.div_ceil(lh).min(self.rows);
         for cy in cy0..cy1 {
             for cx in cx0..cx1 {
-                let px = (cx * cw) as i32;
-                let py = (cy * lh) as i32;
-                g.fill_rect(px, py, cw as i32, lh as i32, BG);
-                let ch = self.cells[cy][cx];
-                if ch != 0 {
-                    g.draw_char(px, py, ch, self.scale, FG);
-                }
+                self.draw_cell(cx, cy, Some(g));
             }
         }
-        self.mark_dirty(cy0 * lh, cy1 * lh);
     }
 
     /// Draw the software pointer into the back buffer (caller presents).

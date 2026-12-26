@@ -221,6 +221,25 @@ def screen_diff(a, b):
     return wa, ha, changed
 
 
+def check_tty_erase(mon):
+    """A serial echo alone cannot detect stale glyphs in the framebuffer."""
+    with tempfile.TemporaryDirectory(dir=RUN_DIR) as folder:
+        def frame():
+            path = os.path.join(folder, "tty.ppm")
+            mon.cmd(f'screendump "{path.replace(os.sep, "/")}"')
+            return ppm2png.read_ppm(path)
+
+        empty = frame()
+        for key, erase in (("a", "backspace"), ("b", "ctrl-h")):
+            for action, expect_empty in ((key, False), (erase, True)):
+                mon.cmd(f"sendkey {action}")
+                deadline = time.monotonic() + 3
+                while (frame() == empty) != expect_empty:
+                    if time.monotonic() >= deadline:
+                        sys.exit(f"[run] FAILED: unexpected TTY pixels after {action}")
+    print("[run] TTY: Backspace and Ctrl+H restored the original pixels")
+
+
 def main():
     global RUN_DIR
     ap = argparse.ArgumentParser()
@@ -249,7 +268,7 @@ def main():
              "on AHCI ide.0 (write-to-hard-disk path, 512-byte sectors)",
     )
     ap.add_argument("--bios", action="store_true", help="boot with SeaBIOS (legacy BIOS) instead of OVMF/UEFI; implies --iso unless --usb-iso/--hdd-iso is used")
-    ap.add_argument("--tty-test", action="store_true", help="send Shift+A, b and Enter at the TTY.ELF prompt")
+    ap.add_argument("--tty-test", action="store_true", help="check erasure and key translation at the TTY.ELF prompt")
     ap.add_argument("--keys", action="store_true", help="send arrow keys and diff screenshots")
     ap.add_argument(
         "--console",
@@ -645,6 +664,7 @@ def main():
                 rep, _, _ = parse_reports(data)
                 if args.tty_test and mon is None and "[user] Type a line, then press Enter:" in data:
                     mon = Monitor(args.monitor_port)
+                    check_tty_erase(mon)
                     for key in ("shift-a", "b", "ret"):
                         mon.cmd(f"sendkey {key}")
                 if rep.get("kernel.ready") == "1" and rep.get("boot.source") == expected_source and ready_at is None:
