@@ -1,13 +1,50 @@
-# Build loader + kernel, assemble BIOSBOOT.IMG (stage 2 no-emulation image),
-# and pack build\SnakeOS.iso (dual-boot ISO-9660: legacy BIOS via El Torito
-# no-emulation + UEFI via the EFI section; /KERNEL.ELF is stored once in the
-# ISO-9660 tree and read by both boot paths). The ISO is also hybrid: MBR
-# boot code (src/bios/mbr/src/lib.rs) + GPT ESP entry point at the same EFIBOOT.IMG
-# extent, so the same file can be written to a USB stick or hard disk and
-# booted by BIOS or UEFI (512-byte sectors).
-# No selftests. Default builds keep disks read-only. -EnableSaves allows
-# writes in /mnt/SAVES on the first FAT32 data volume and names the ISO separately.
-param([switch]$EnableSaves)
+<#
+.SYNOPSIS
+    Build the production dual-boot ISO (build\SnakeOS.iso) for QEMU or real hardware.
+
+.DESCRIPTION
+    Builds loader + kernel with the production release profile (NO selftests),
+    assembles BIOSBOOT.IMG (stage 2 no-emulation image), builds user programs
+    and initramfs (including the CJK bitmap font), and packs a hybrid ISO-9660
+    image: legacy BIOS El Torito no-emulation + UEFI EFI boot image, plus
+    hybrid MBR boot code and a GPT ESP entry so the same file can be written to
+    a USB stick/hard disk and booted via either BIOS or UEFI (512-byte sectors).
+    /KERNEL.ELF is stored once in the ISO-9660 tree and read by both boot paths.
+
+    Default builds mount FAT32 read-only. Output is written to build\SnakeOS.iso
+    (or build\SnakeOS-saves.iso when -EnableSaves is given).
+
+.PARAMETER EnableSaves
+    Build the kernel with the `disk-write` feature so /mnt/SAVES on the first
+    FAT32 data volume is writable (used for Snake score saves). Writes the
+    image to build\SnakeOS-saves.iso instead of build\SnakeOS.iso.
+
+.PARAMETER Help
+    Show this help and exit. Equivalent to `-?` or `Get-Help .\scripts\make-iso.ps1 -Detailed`.
+
+.EXAMPLE
+    .\scripts\make-iso.ps1
+    Produce the read-only production image build\SnakeOS.iso.
+
+.EXAMPLE
+    .\scripts\make-iso.ps1 -EnableSaves
+    Produce build\SnakeOS-saves.iso with /mnt/SAVES write support.
+
+.NOTES
+    Writing to a USB stick overwrites the target medium. For raw/DD tools (Rufus
+    DD image mode, dd), write build\SnakeOS.iso directly to the whole device.
+
+    check.ps1 and run.ps1 -Iso can overwrite build\SnakeOS.iso with a test build.
+    Re-run make-iso.ps1 right before copying or writing an image for real hardware.
+#>
+param(
+    [switch]$EnableSaves,
+    [switch]$Help
+)
+if ($Help) {
+    Get-Help $PSCommandPath -Detailed
+    return
+}
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
 $root = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot "env.ps1")
@@ -46,6 +83,9 @@ try {
     $iso = Join-Path $root "build\$name"
     & $pyExe @pyArgs (Join-Path $root "tools\mkiso.py") $stage $iso
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # This ISO is packed outside run-qemu.py's pack_image cache; drop any stale
+    # cache stamp so run-qemu.py never mistakes this image for its own output.
+    Remove-Item -LiteralPath ($iso + ".sha256") -Force -ErrorAction SilentlyContinue
     Write-Host "ISO ready: $iso"
     exit 0
 } finally {

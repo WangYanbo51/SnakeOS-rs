@@ -1,3 +1,81 @@
+<#
+.SYNOPSIS
+    Build the production kernel and boot SnakeOS under QEMU.
+
+.DESCRIPTION
+    Builds snake-loader (x86_64-unknown-uefi) and snake-kernel (x86_64-unknown-none,
+    release profile, NO selftest/disk-write features; FAT32 stays read-only) plus
+    the user programs and initramfs, then launches QEMU via scripts/run-qemu.py.
+    By default it boots via UEFI from a disk image (build\esp.img) into the
+    initramfs resident shell (`sh>`) and exits once the shell is verified.
+
+    Toolchain: sets RUSTUP_HOME / CARGO_HOME to .tools\toolchain for this process
+    only (see scripts\env.ps1). Requires Python 3 (set PYTHON or put it on PATH).
+
+.PARAMETER Gui
+    Open a QEMU SDL display window and keep it running until the window is closed
+    (or Ctrl+C is pressed in PowerShell). Keys go to the QEMU window. Cannot be
+    combined with -AsInit or -Keys.
+
+.PARAMETER SerialStdio
+    Stream COM1 serial output live to this terminal and forward typed keys to the
+    guest keyboard (injected via QEMU monitor sendkey; US ASCII layout only).
+    Stays running at the `sh>` prompt; press Ctrl-] to close QEMU and quit.
+    Script diagnostics go to stderr so stdout stays a clean serial stream.
+
+.PARAMETER Iso
+    Boot from a CD-ROM ISO (build\SnakeOS.iso) instead of the default disk image.
+    Note: the runner repacks build\SnakeOS.iso with this build if needed.
+
+.PARAMETER Bios
+    Boot with SeaBIOS (legacy BIOS) from the hybrid ISO instead of OVMF/UEFI.
+    Implies -Iso.
+
+.PARAMETER Keys
+    Inject a preset keyboard test sequence after boot and verify screen pixel
+    changes. Automated input test only; cannot be combined with -AsInit or -Gui.
+
+.PARAMETER UserElf
+    Path to a custom x86-64 Ring-3 ELF executable to run from a disposable FAT32
+    disk instead of booting into the default resident shell.
+
+.PARAMETER AsInit
+    Run -UserElf as PID 1 (/init); QEMU powers off when it exits.
+    Requires -UserElf; incompatible with -Gui and -Keys.
+
+.PARAMETER Timeout
+    Safety ceiling in seconds. 0 (default) = auto: exit as soon as the kernel or
+    shell is ready (generous ceiling only for hangs); a positive value forces a
+    hard time cap.
+
+.PARAMETER Help
+    Show this help and exit. Equivalent to `-?` or `Get-Help .\scripts\run.ps1 -Detailed`.
+
+.EXAMPLE
+    .\scripts\run.ps1
+    Build production kernel and verify boot into the resident shell headlessly.
+
+.EXAMPLE
+    .\scripts\run.ps1 -SerialStdio
+    Boot to `sh>` with live serial output in the terminal; type commands directly,
+    press Ctrl-] to quit.
+
+.EXAMPLE
+    .\scripts\run.ps1 -Gui
+    Open the QEMU window for interactive keyboard/mouse testing; close window to exit.
+
+.EXAMPLE
+    .\scripts\run.ps1 -Bios -Gui
+    Boot via legacy BIOS (SeaBIOS) from the hybrid ISO in a QEMU window.
+
+.EXAMPLE
+    .\scripts\run.ps1 -UserElf .\build\user\MYAPP.ELF -AsInit
+    Run a custom ELF as PID 1 from a disposable disk and power off on exit.
+
+.NOTES
+    To rebuild the production USB/real-hardware ISO after running check.ps1 or
+    run.ps1 -Iso, run scripts\make-iso.ps1 again (they can replace build\SnakeOS.iso).
+#>
 param(
     [switch]$Gui,
     [switch]$Keys,
@@ -7,15 +85,14 @@ param(
     [string]$UserElf,
     [switch]$AsInit,
     # 0 = auto (generous safety ceiling; exits as soon as the kernel is ready)
-    [double]$Timeout = 0
+    [double]$Timeout = 0,
+    [switch]$Help
 )
+if ($Help) {
+    Get-Help $PSCommandPath -Detailed
+    return
+}
 $ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
-# Build loader + kernel and boot them under QEMU (OVMF/UEFI by default, SeaBIOS with -Bios).
-# Usage: scripts\run.ps1 [-Gui] [-Keys] [-Iso] [-Bios] [-SerialStdio] [-UserElf PATH [-AsInit]] [-Timeout 0]
-#   -SerialStdio streams COM1 to this terminal and forwards typed keys to the
-#   guest shell (Ctrl-] quits); no window is needed.
-#   -Timeout 0 (default) uses a generous auto ceiling and exits as soon as the
-#   kernel is ready; pass a positive number only to force a hard cap.
 $root = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot "env.ps1")
 $cargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"

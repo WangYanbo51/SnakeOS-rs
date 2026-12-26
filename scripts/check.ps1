@@ -1,11 +1,75 @@
+<#
+.SYNOPSIS
+    Run the full SnakeOS-rs baseline regression (static checks + QEMU chains).
+
+.DESCRIPTION
+    One-command regression gate. Static checks run first and abort immediately
+    on failure:
+      - scripts/check_layers.py (module dependency graph and asm ownership)
+      - scripts/check_fixtures.py (shared fixture and user ELF layout constants)
+      - scripts/check_abi_docs.py (docs/abi vs src/user-abi constants/layout)
+      - Host unit tests: snake-logic, snake-font, snake-user-abi and user crates
+        (libgfx, game, libline, sh)
+      - cargo clippy (0 warnings expected) and rustfmt --check
+    Unless -SkipBuild is given, it then builds user programs, snake-loader and
+    snake-kernel with `--features selftest,disk-write`, prepares the boot images
+    once, and runs all QEMU chains (UEFI/BIOS, disk/ISO/hdd/USB, APIC/x2APIC/highmem,
+    USB HID, NVMe/SATA, Ring-3 ELF/stress/TTY/shell, ACPI poweroff/reboot, initramfs
+    root and recovery cases). Assertions check structured `[report]` values,
+    runner/QEMU exit codes, decoded key events and screenshot pixel diffs.
+
+    Results, logs, screenshots and report.json copies are written to build\baseline\
+    (summary.txt holds per-chain PASS/FAIL and `result: PASS|FAIL`). Exit code is 0
+    on success, non-zero on any failure.
+
+.PARAMETER Timeout
+    Per-chain hard safety ceiling in seconds. 0 (default) = auto: chains stop as
+    soon as they reach their ready condition and fail early on panic/FATAL, QEMU
+    exit, or a stalled serial log; pass a positive number only to force a hard cap.
+
+.PARAMETER SkipBuild
+    Skip building user programs and running cargo build, reusing the artifacts
+    already in build\target (static checks and image packing still run).
+    Prerequisite: build\target must contain a `--features selftest,disk-write`
+    kernel build, otherwise report assertions will fail.
+
+.PARAMETER Parallel
+    Number of QEMU chains to run concurrently. 0 (default) = auto
+    (min(8, CPU count)); 1 = run chains sequentially.
+
+.PARAMETER Help
+    Show this help and exit. Equivalent to `-?` or `Get-Help .\scripts\check.ps1 -Detailed`.
+
+.EXAMPLE
+    .\scripts\check.ps1
+    Full regression with default parallelism (build + static checks + all chains).
+
+.EXAMPLE
+    .\scripts\check.ps1 -Parallel 8
+    Full regression capped at 8 parallel QEMU chains.
+
+.EXAMPLE
+    .\scripts\check.ps1 -SkipBuild -Parallel 4
+    Re-run regression against the existing selftest build without recompiling.
+
+.NOTES
+    This script builds a selftest kernel into the shared target directory and
+    repacks build\SnakeOS.iso / build\esp.img for testing. Afterward, run
+    scripts\make-iso.ps1 to restore the production ISO before real-hardware use.
+#>
 param(
     # 0 = auto: generous safety ceiling; each chain stops as soon as
     # kernel.ready=1 (or fails early on panic/FATAL or a stalled serial log).
     [double]$Timeout = 0,
     [switch]$SkipBuild,
     # 0 = auto (min(8, CPU count)); 1 = run chains one at a time.
-    [int]$Parallel = 0
+    [int]$Parallel = 0,
+    [switch]$Help
 )
+if ($Help) {
+    Get-Help $PSCommandPath -Detailed
+    return
+}
 # One-command baseline regression for SnakeOS-rs.
 #
 # Builds loader + kernel (kernel with `--features selftest,disk-write`, so the

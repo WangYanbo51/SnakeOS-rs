@@ -251,20 +251,39 @@ def image_digest(stage, iso):
     return digest.hexdigest()
 
 
+def image_file_hash(img):
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(img, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def cached_image_valid(img, digest):
+    """Valid only if both the build-input digest and the packed image itself
+    match the stamp written after `pack_image` built it. `make-iso.ps1` writes
+    build/SnakeOS.iso directly via mkiso.py and leaves any old sidecar behind,
+    so checking the inputs alone would mistake a production ISO for a selftest
+    ISO (or vice versa)."""
     try:
-        if os.path.getsize(img) == 0:
-            return False
         with open(img + ".sha256", "r", encoding="ascii") as f:
-            return f.read().strip() == digest
-    except OSError:
+            parts = f.read().split()
+        if len(parts) != 3 or parts[0] != digest:
+            return False
+        if int(parts[1]) != os.path.getsize(img):
+            return False
+        return parts[2] == image_file_hash(img)
+    except (OSError, ValueError):
         return False
 
 
 def write_image_digest(img, digest):
+    stamp = f"{digest} {os.path.getsize(img)} {image_file_hash(img)}\n"
     tmp = img + ".sha256.tmp"
     with open(tmp, "w", encoding="ascii") as f:
-        f.write(digest + "\n")
+        f.write(stamp)
     os.replace(tmp, img + ".sha256")
 
 
