@@ -9,10 +9,13 @@ use snake_user_libc::{
 };
 mod files;
 mod interactive;
+mod messages;
+use snake_user_liblocale::Locale;
 mod utils;
 use snake_sh::{Script, Token};
 use snake_user_libline::History;
 struct Shell {
+    locale: Locale,
     cwd: Path,
     history: History,
     raw: i32,
@@ -78,11 +81,17 @@ fn args<'a>(
     Ok(n)
 }
 
-const HELP: &[u8] = b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
-clear history which cp wc head stat uptime true false\n\
-Pipes |  redirects < > >>  lists ; && ||  quotes ' \" \\\n\
-Tab completes, arrows edit, Ctrl+R searches, Ctrl+L clears\n\
-Try ls /BIN, mkdir /tmp/test, snake, gfxtest or myapp | cat\n";
+fn report_error(locale: Locale, code: Errno) {
+    say(errno::errno_name(code).as_bytes());
+    say(messages::error_suffix(locale, code));
+}
+
+fn set_locale(sh: &mut Shell, args: &[&[u8]]) -> Result<(), Errno> {
+    let [tag] = args else { return Err(EINVAL) };
+    sh.locale = Locale::parse(tag).ok_or(EINVAL)?;
+    Ok(())
+}
+
 fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
     let cwd = &mut sh.cwd;
     let mut words = [&b""[..]; layout::MAX_ARGS - 1];
@@ -93,7 +102,19 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [b"cd", rest @ ..] => cwd.cd(rest),
         [b"exit"] => Ok(()),
         [b"clear"] => send(1, b"\x1b[2J\x1b[H"),
-        [b"help"] => send(1, HELP),
+        [b"help"] => {
+            send(
+                1,
+                b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
+                     clear history which cp wc head stat uptime true false help locale\n",
+            )?;
+            send(1, sh.locale.get(messages::HELP))
+        }
+        [b"locale"] => {
+            send(1, sh.locale.name().as_bytes())?;
+            send(1, b"\n")
+        }
+        [b"locale", rest @ ..] => set_locale(sh, rest),
         [b"history"] => {
             for line in sh.history.entries() {
                 send(1, line.bytes())?;
@@ -104,7 +125,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [b"true"] => Ok(()),
         [b"false"] => exit(1),
         [cmd @ (b"which" | b"cp" | b"wc" | b"head" | b"stat" | b"uptime"), rest @ ..] => {
-            utils::run(cwd, cmd, rest)
+            utils::run(cwd, cmd, rest, sh.locale)
         }
         [b"echo", tail @ ..] => {
             for (i, arg) in tail.iter().enumerate() {
@@ -123,7 +144,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
                 .unwrap()
                 .parse()
                 .map_err(|_| EINVAL)?;
-            say(b"sleeping\n");
+            say(sh.locale.get(messages::SLEEPING));
             sleep_ms(ms)
         }
         [name, ..] => exec(utils::program(cwd, name)?.bytes(), args),
@@ -189,25 +210,32 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
     let mut children = [0; 8];
     // Parent builtins affect the current shell only outside pipelines.
     if !part.contains(&Token::Pipe) {
+        // Skip redirect targets when deciding whether locale is a query.
+        // Queries use the usual child path so stdout can be redirected.
         let mut it = part.iter().copied();
-        while let Some(t) = it.next() {
-            if matches!(t, Token::Word(..)) {
-                if matches!(s.word(t), b"cd" | b"exit") {
-                    let mut words = [&b""[..]; layout::MAX_ARGS - 1];
-                    let n = args(s, part, &sh.cwd, &mut words, false)?;
-                    if words[0] == b"cd" {
-                        sh.cwd.cd(&words[1..n])?;
-                        return Ok(true);
-                    }
-                    if n != 1 {
-                        return Err(EINVAL);
-                    }
-                    say(b"shell exit\n");
+        let mut next_word = || {
+            while let Some(t) = it.next() {
+                if matches!(t, Token::Word(..)) {
+                    return Some(s.word(t));
+                }
+                it.next();
+            }
+            None
+        };
+        let cmd = next_word().ok_or(EINVAL)?;
+        if matches!(cmd, b"cd" | b"exit") || (cmd == b"locale" && next_word().is_some()) {
+            let mut words = [&b""[..]; layout::MAX_ARGS - 1];
+            let n = args(s, part, &sh.cwd, &mut words, false)?;
+            match cmd {
+                b"cd" => sh.cwd.cd(&words[1..n])?,
+                b"locale" => set_locale(sh, &words[1..n])?,
+                _ if n != 1 => return Err(EINVAL),
+                _ => {
+                    say(sh.locale.get(messages::EXIT));
                     exit(0)
                 }
-                break;
             }
-            it.next();
+            return Ok(true);
         }
     }
     while read_event(raw).is_ok() {}
@@ -226,8 +254,7 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
                 match child(s, part, sh, input, next) {
                     Ok(()) => exit(0),
                     Err(e) => {
-                        say(errno::errno_name(e).as_bytes());
-                        say(b"\n");
+                        report_error(sh.locale, e);
                         exit(1)
                     }
                 }
@@ -261,7 +288,7 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
         let mut code = 0;
         wait(pid, Some(&mut code))?;
         if status::is_faulted(code) {
-            say(b"program fault\n");
+            say(sh.locale.get(messages::FAULT));
         }
         success = status::exit_code(code) == Some(0);
         interrupted |= status::is_killed(code);
@@ -270,7 +297,7 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
     let _ = kill(watcher);
     wait(watcher, None)?;
     if interrupted {
-        say(b"interrupted\n");
+        say(sh.locale.get(messages::INTERRUPTED));
     }
     Ok(success && !interrupted)
 }
@@ -287,8 +314,7 @@ fn execute(s: &Script, sh: &mut Shell) {
             success = match pipeline(s, &s.tokens()[start..i], sh) {
                 Ok(ok) => ok,
                 Err(e) => {
-                    say(errno::errno_name(e).as_bytes());
-                    say(b"\n");
+                    report_error(sh.locale, e);
                     false
                 }
             }
@@ -304,12 +330,13 @@ fn execute(s: &Script, sh: &mut Shell) {
 
 extern "C" fn main(_: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
-    say(b"SnakeOS sh - type help\n");
     let mut sh = Shell {
+        locale: Locale::default(),
         raw,
         cwd: Path::root(),
         history: History::EMPTY,
     };
+    say(sh.locale.get(messages::WELCOME));
     loop {
         let Some(line) = interactive::read_line(&sh) else {
             exit(0)
@@ -317,8 +344,8 @@ extern "C" fn main(_: *const u8) -> ! {
         sh.history.push(line);
         match Script::parse(line.bytes()) {
             Ok(s) => execute(&s, &mut sh),
-            Err(E2BIG) => say(b"E2BIG\n"),
-            Err(_) => say(b"syntax error\n"),
+            Err(E2BIG) => report_error(sh.locale, E2BIG),
+            Err(_) => say(sh.locale.get(messages::SYNTAX)),
         }
     }
 }

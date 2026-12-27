@@ -106,7 +106,7 @@ def check_hanzi(frame, x, y, text, color):
 def check_utf8(mon, serial_log):
     with open(serial_log, "rb") as f:
         prompts = f.read().count(b"[user] snakeos:")
-    send_line(mon, "clear;cat /utf8\t")
+    send_line(mon, "clear;cat /utf8\t;locale zh;stat /;locale en")
     expect_user(serial_log, "\u4f60\u597d\uff0cSnakeOS\uff01".encode())
     expect_user(serial_log, b"snakeos:", prompts + 1)
     path = os.path.join(os.path.dirname(serial_log), "utf8.ppm")
@@ -115,6 +115,7 @@ def check_utf8(mon, serial_log):
     frame = ppm2png.read_ppm(path)
     check_hanzi(frame, 0, 0, "\u4f60\u597d", 0xd8dee9)
     check_hanzi(frame, 0, 16, "\u4e2d\u6587\u663e\u793a\u6d4b\u8bd5", 0xd8dee9)
+    check_hanzi(frame, 0, 32, "\u76ee\u5f55", 0xd8dee9)
 
 
 def check_graphics(mon, serial_log, args):

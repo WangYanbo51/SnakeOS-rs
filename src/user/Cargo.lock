@@ -27,6 +27,7 @@ version = "0.1.0"
 dependencies = [
  "snake-user-libc",
  "snake-user-libline",
+ "snake-user-liblocale",
 ]
 
 [[package]]
@@ -62,3 +63,7 @@ version = "0.1.0"
 dependencies = [
  "snake-font",
 ]
+
+[[package]]
+name = "snake-user-liblocale"
+version = "0.1.0"

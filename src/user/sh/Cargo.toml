@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 snake-user-libline = { path = "../libline" }
+snake-user-liblocale = { path = "../liblocale" }
 snake-user-libc = { path = "../libc" }

@@ -1,13 +1,15 @@
 //! Small utilities executed in pipeline children. Exit closes their private FDs.
-use super::{send, Path};
+use super::{messages, send, Path};
 use snake_user_libc::{
     errno::{E2BIG, EINVAL, ENOENT},
     types::*,
     *,
 };
+use snake_user_liblocale::Locale;
 pub(super) const BUILTINS: &[&[u8]] = &[
     b"cd", b"pwd", b"ls", b"mkdir", b"touch", b"rm", b"cat", b"echo", b"sleep", b"exit", b"clear",
     b"history", b"which", b"cp", b"wc", b"head", b"stat", b"uptime", b"true", b"false", b"help",
+    b"locale",
 ];
 
 pub(super) fn program(cwd: &Path, name: &[u8]) -> Result<Path, Errno> {
@@ -45,12 +47,12 @@ fn number(mut n: u64) -> Result<(), Errno> {
         }
     }
 }
-pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
+pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Result<(), Errno> {
     match (cmd, args) {
         (b"which", [name]) => {
             if BUILTINS.contains(name) {
                 send(1, name)?;
-                return send(1, b" is a shell builtin\n");
+                return send(1, locale.get(messages::BUILTIN));
             }
             let path = program(cwd, name)?;
             if stat(path.bytes())?.kind != FT_FILE {
@@ -61,20 +63,20 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
         }
         (b"uptime", []) => {
             number(time_ms(CLOCK_MONOTONIC)? / 1000)?;
-            send(1, b" s\n")
+            send(1, locale.get(messages::SECONDS))
         }
         (b"stat", [name]) => {
             let info = stat(cwd.resolve(name)?.bytes())?;
             send(
                 1,
                 match info.kind {
-                    FT_DIR => b"directory ",
-                    FT_FILE => b"file ",
-                    _ => b"device ",
+                    FT_DIR => locale.get(messages::DIRECTORY),
+                    FT_FILE => locale.get(messages::FILE),
+                    _ => locale.get(messages::DEVICE),
                 },
             )?;
             number(info.size)?;
-            send(1, b" bytes\n")
+            send(1, locale.get(messages::BYTES))
         }
         (b"cp", [from, to]) => {
             let src = cwd.resolve(from)?;

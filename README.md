@@ -18,6 +18,8 @@
 
 Shell 提示符为 `snakeos:/$ `，随 `cd` 更新。输入 `help` 查看命令，`exit` 或空行按 Ctrl+D 会让 PID 1 重新启动 Shell。
 
+输入 `locale zh_CN` 切换简体中文，再输入 `help` 查看中文帮助。`locale` 显示当前语言，`locale en_US` 切回英文。设置只影响本次 Shell 会话。新 Shell 默认使用英文。
+
 `-SerialStdio` 下，Ctrl+C 中断前台程序，Ctrl+] 关闭 QEMU。按键按美式键盘布局发送。COM1 的 `serial.log` 保留内核报告，COM2 的 `tty.log` 记录终端输出。终端直接显示 ANSI 控制序列，请只用它运行可信程序。
 
 ```sh
