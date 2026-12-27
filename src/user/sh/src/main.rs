@@ -16,6 +16,7 @@ use snake_sh::{Script, Token};
 use snake_user_libline::History;
 struct Shell {
     locale: Locale,
+    resident: bool,
     cwd: Path,
     history: History,
     raw: i32,
@@ -101,12 +102,13 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [] => Err(EINVAL),
         [b"cd", rest @ ..] => cwd.cd(rest),
         [b"exit"] => Ok(()),
+        [b"poweroff" | b"shutdown" | b"reboot", ..] => Err(EINVAL),
         [b"clear"] => send(1, b"\x1b[2J\x1b[H"),
         [b"help"] => {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
-                     clear history which cp wc head stat uptime true false help locale\n",
+                     clear history which cp wc head stat uptime true false help locale\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -223,6 +225,21 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
             None
         };
         let cmd = next_word().ok_or(EINVAL)?;
+        if matches!(cmd, b"poweroff" | b"shutdown" | b"reboot") {
+            if part.len() != 1 {
+                return Err(EINVAL);
+            }
+            if !sh.resident {
+                return Err(errno::ENOTSUP);
+            }
+            let (request, message) = if cmd == b"reboot" {
+                (status::PowerRequest::Reboot, messages::REBOOT)
+            } else {
+                (status::PowerRequest::PowerOff, messages::POWER_OFF)
+            };
+            say(sh.locale.get(message));
+            exit(request as u8)
+        }
         if matches!(cmd, b"cd" | b"exit") || (cmd == b"locale" && next_word().is_some()) {
             let mut words = [&b""[..]; layout::MAX_ARGS - 1];
             let n = args(s, part, &sh.cwd, &mut words, false)?;
@@ -328,10 +345,12 @@ fn execute(s: &Script, sh: &mut Shell) {
     }
 }
 
-extern "C" fn main(_: *const u8) -> ! {
+extern "C" fn main(stack: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
     let mut sh = Shell {
         locale: Locale::default(),
+        // SAFETY: stack comes directly from the ELF entry point.
+        resident: unsafe { first_arg_is(stack, b"--resident") },
         raw,
         cwd: Path::root(),
         history: History::EMPTY,

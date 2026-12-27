@@ -17,6 +17,25 @@
 //! Use [`decode`] for exhaustive classification ([`ExitStatus::Other`] covers
 //! every value outside the three ranges above, including negatives); the
 //! `is_*` predicates are exact aliases of `decode` so they never overlap.
+/// Private exit protocol for the resident shell -> PID 1 -> boot supervisor.
+/// These remain ordinary process exits for all other parents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PowerRequest {
+    PowerOff = 240,
+    Reboot = 241,
+}
+
+impl PowerRequest {
+    pub const fn from_status(raw: i32) -> Option<Self> {
+        match raw {
+            x if x == Self::PowerOff as i32 => Some(Self::PowerOff),
+            x if x == Self::Reboot as i32 => Some(Self::Reboot),
+            _ => None,
+        }
+    }
+}
+
 /// Status written for a process terminated by `SYS_KILL`.
 pub const EXIT_KILLED: i32 = 0x100;
 /// Base status for a process terminated by a CPU exception.
@@ -105,6 +124,16 @@ pub const fn fault_vector(status: i32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_requests_require_exact_normal_exit() {
+        for req in [PowerRequest::PowerOff, PowerRequest::Reboot] {
+            assert_eq!(PowerRequest::from_status(exited(req as i32)), Some(req));
+        }
+        for raw in [0, 1, 125, 126, killed(), faulted(14), 0x1f0, 0x2f1] {
+            assert_eq!(PowerRequest::from_status(raw), None);
+        }
+    }
 
     #[test]
     fn normal_exit_round_trip() {

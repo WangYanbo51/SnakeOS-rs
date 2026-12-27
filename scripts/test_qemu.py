@@ -60,11 +60,12 @@ class LauncherTests(unittest.TestCase):
         out = io.BytesIO()
         with tempfile.TemporaryFile() as source:
             relay = SerialRelay("", out)
-            for chunk in [b"firmware" + TTY_START[:3], TTY_START[3:] + b"\x1b[", b"0mA"]:
+            for chunk in [b"firmware" + TTY_START[:3], TTY_START[3:] + b"\x1b[", b"0mA\0BIOS",
+                          TTY_START + b"B\0UEFI" + TTY_START + b"C"]:
                 source.write(chunk)
                 source.flush()
                 relay._drain(source)
-        self.assertEqual(out.getvalue(), b"\x1b[0mA")
+        self.assertEqual(out.getvalue(), b"\x1b[0mABC")
 
     def test_only_physical_log_lines_are_reports(self):
         rep, _, _ = parse_reports("[report] id=kernel\r\n[user] line\u2028[report] id=guest\r\n")

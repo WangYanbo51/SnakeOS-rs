@@ -7,9 +7,31 @@ use snake_user_libc::{
 };
 use snake_user_liblocale::Locale;
 pub(super) const BUILTINS: &[&[u8]] = &[
-    b"cd", b"pwd", b"ls", b"mkdir", b"touch", b"rm", b"cat", b"echo", b"sleep", b"exit", b"clear",
-    b"history", b"which", b"cp", b"wc", b"head", b"stat", b"uptime", b"true", b"false", b"help",
+    b"cd",
+    b"pwd",
+    b"ls",
+    b"mkdir",
+    b"touch",
+    b"rm",
+    b"cat",
+    b"echo",
+    b"sleep",
+    b"exit",
+    b"clear",
+    b"history",
+    b"which",
+    b"cp",
+    b"wc",
+    b"head",
+    b"stat",
+    b"uptime",
+    b"true",
+    b"false",
+    b"help",
     b"locale",
+    b"poweroff",
+    b"shutdown",
+    b"reboot",
 ];
 
 pub(super) fn program(cwd: &Path, name: &[u8]) -> Result<Path, Errno> {

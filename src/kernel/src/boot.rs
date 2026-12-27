@@ -486,14 +486,27 @@ impl BootContext {
             report!("boot.recovery", "console");
             kprintln!("[init] initrd PID 1 verification unavailable; entering console");
         } else if action == boot_abi::POST_ACTION_NONE && !cfg!(feature = "selftest") {
-            // Production default: mount the initramfs root and run resident
-            // PID 1 (which supervises the foreground shell). Reaching this
-            // point means PID 1 never ran or exited unexpectedly -> console.
+            // run_init has already terminated and joined all surviving tasks.
+            use snake_user_abi::status::PowerRequest;
             if runtime::initramfs_rooted() {
                 match run_initrd_init(false) {
-                    Ok(raw) => {
-                        kprintln!("[init] resident PID 1 exited unexpectedly (raw {raw:#x})")
-                    }
+                    Ok(raw) => match PowerRequest::from_status(raw) {
+                        Some(PowerRequest::PowerOff) => {
+                            report!("acpi.action", "poweroff");
+                            acpi::poweroff(&boot.acpi);
+                        }
+                        Some(PowerRequest::Reboot) => {
+                            if serial::raw_user() {
+                                // NUL is reserved by the COM2 relay for firmware handoff.
+                                serial::user_raw(b"\0");
+                            }
+                            report!("acpi.action", "reboot");
+                            acpi::reboot(&boot.acpi);
+                        }
+                        None => {
+                            kprintln!("[init] resident PID 1 exited unexpectedly (raw {raw:#x})")
+                        }
+                    },
                     Err(e) => kprintln!("[init] resident PID 1 failed to start: {e}"),
                 }
             }

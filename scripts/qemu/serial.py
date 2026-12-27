@@ -27,6 +27,22 @@ class SerialRelay:
     def start(self):
         self.thread.start()
 
+    def _payload(self, chunk):
+        # Console writes filter NUL. The kernel emits one before reset so
+        # firmware stays hidden until the next boot's handoff, even in one read.
+        while chunk:
+            if self.prefix is not None:
+                before, marker, chunk = (self.prefix + chunk).partition(TTY_START)
+                if not marker:
+                    self.prefix = before[-(len(TTY_START) - 1):]
+                    return
+                self.prefix = None
+            payload, stop, chunk = chunk.partition(b"\0")
+            if stop:
+                self.prefix = b""
+            if payload:
+                yield payload
+
     def _drain(self, source):
         """Read bytes appended since the last drain; False = reopen handle."""
         try:
@@ -44,17 +60,11 @@ class SerialRelay:
                 return False
             if chunk:
                 self.offset += len(chunk)
-                if self.prefix is not None:
-                    buf = self.prefix + chunk
-                    before, marker, chunk = buf.partition(TTY_START)
-                    if not marker:
-                        self.prefix = before[-(len(TTY_START)-1):]
-                        return True
-                    self.prefix = None
                 try:
                     with self.lock:
-                        self.out.write(chunk)
-                        self.out.flush()
+                        for payload in self._payload(chunk):
+                            self.out.write(payload)
+                            self.out.flush()
                 except (OSError, ValueError):
                     self.stop.set()
         return True

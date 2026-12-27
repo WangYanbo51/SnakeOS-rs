@@ -18,6 +18,8 @@
 
 Shell 提示符为 `snakeos:/$ `，随 `cd` 更新。输入 `help` 查看命令，`exit` 或空行按 Ctrl+D 会让 PID 1 重新启动 Shell。
 
+在任一常驻 Shell 中输入 `poweroff` 或 `shutdown` 关机，输入 `reboot` 重启。操作立即结束两个终端的进程，`/tmp` 会清空，请先保存工作。三个命令都不带参数，不支持管道和重定向。交互式 QEMU 重启后会重新进入 Shell。
+
 生产 ISO 和 `-Gui` 下按 Alt+F1、Alt+F2 切换两个 Shell。每个终端独立保留工作目录、语言、命令历史和正在编辑的内容，文件系统共享。按 Shift+PageUp、Shift+PageDown 翻看最多 128 行滚屏历史，输入文字回到实时画面。图形程序独占显示或输入时暂停切换。`-SerialStdio` 只镜像第一个终端。
 
 输入 `locale zh_CN` 切换简体中文，再输入 `help` 查看中文帮助。`locale` 显示当前语言，`locale en_US` 切回英文。设置只影响本次 Shell 会话。新 Shell 默认使用英文。

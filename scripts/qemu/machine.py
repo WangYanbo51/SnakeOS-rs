@@ -12,8 +12,10 @@ def command(args, img, serial_log, tty_log):
         "-machine", "q35",
         "-m", args.mem,
         "-smp", "1",
-        "-no-reboot",
     ]
+    # Interactive resident sessions must survive a guest reboot.
+    if not (args.resident_shell and args.interactive):
+        cmd.append("-no-reboot")
     cpu = "qemu64,+smep,+smap"
     if args.x2apic:
         cpu += ",+x2apic"

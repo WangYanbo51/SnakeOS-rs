@@ -33,9 +33,10 @@ def session(folder, port, program, bios, steps, as_init=False):
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=err)
         try:
             for path, needle, keys in steps:
-                source = tty if path == "tty" else log
+                source = log if path == "log" else tty
+                count = 2 if path == "rebooted" else 1
                 deadline = time.monotonic() + 60
-                while not source.exists() or needle not in source.read_bytes():
+                while not source.exists() or source.read_bytes().count(needle) < count:
                     if proc.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError(f"{program}: missing {needle!r} in {source}")
                     time.sleep(.05)
@@ -54,7 +55,9 @@ def session(folder, port, program, bios, steps, as_init=False):
                     proc.kill()
                     proc.wait()
             proc.stdin.close()
-    if (run / "stdout").read_bytes() != tty.read_bytes().partition(TTY_START)[2]:
+    boots = tty.read_bytes().split(TTY_START)[1:]
+    expected = b"".join(boot.partition(b"\0")[0] for boot in boots)
+    if (run / "stdout").read_bytes() != expected:
         raise RuntimeError("relay differed from COM2 log")
     report = json.loads((run / "report.json").read_text())["report"]
     if report.get("serial.raw") != "1" or report.get("boot.source") != ("BIOS" if bios else "UEFI"):
@@ -63,6 +66,9 @@ def session(folder, port, program, bios, steps, as_init=False):
         raise RuntimeError("COM1 and COM2 output not separated")
     if program != "resident" and report.get("user.init.status" if as_init else "user.disk.status") != "0":
         raise RuntimeError("disk program did not exit normally")
+    if program == "resident":
+        if len(boots) != 2 or report.get("acpi.action") != "poweroff":
+            raise RuntimeError("expected one reboot followed by ACPI poweroff")
     print(f"[serial] {run.name}: ok")
 
 
@@ -103,9 +109,16 @@ def main():
                           else b"cp /BIN/MYAPP.ELF /bin/myapp.elf || myapp\r"))
             if args.resident:
                 steps.append(("tty", b"\r\n/BIN\r\n", b"cat /utf8\t\r"))
-                steps.append(("tty", "\u4f60\u597d\uff0cSnakeOS".encode(), b"\x1d"))
+                steps.extend([
+                    ("tty", "\u4f60\u597d\uff0cSnakeOS".encode(), b"poweroff | cat;reboot extra || echo safe\r"),
+                    ("tty", b"\r\nsafe\r\n", b"reboot\r"),
+                    ("log", b"[report] acpi.action=reboot", b""),
+                    ("rebooted", b"SnakeOS sh - type help", b"shutdown\r"),
+                    ("log", b"[report] acpi.action=poweroff", b""),
+                ])
             else:
-                steps.append(("tty", b"Hello, from my app!", b"exit\r"))
+                steps.append(("tty", b"Hello, from my app!", b"poweroff\r"))
+                steps.append(("tty", b"\r\nENOTSUP\r\n", b"exit\r"))
                 steps.append(("log", b"kernel.ready=1", b"\x1d"))
             shell = "resident" if args.resident else "SH"
             session(root, args.port + 1, shell, True, steps)

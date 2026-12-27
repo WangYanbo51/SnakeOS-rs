@@ -1,6 +1,22 @@
 //! Minimal SnakeOS user runtime and typed syscall wrappers.
 #![no_std]
 
+/// Compare argv[1] without retaining a reference into the startup stack.
+///
+/// # Safety
+/// Pass the unmodified stack pointer supplied to the ELF entry point.
+pub unsafe fn first_arg_is(stack: *const u8, arg: &[u8]) -> bool {
+    let words = stack.cast::<u64>();
+    // SAFETY: the initial stack contains argc followed by argc valid C strings.
+    unsafe {
+        if words.is_null() || words.read() < 2 {
+            return false;
+        }
+        let ptr = words.add(2).read() as *const core::ffi::c_char;
+        !ptr.is_null() && core::ffi::CStr::from_ptr(ptr).to_bytes() == arg
+    }
+}
+
 pub use snake_user_abi as abi;
 pub use snake_user_abi::{errno, layout, status, syscall, types, Errno};
 

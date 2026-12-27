@@ -14,31 +14,12 @@ fn say(bytes: &[u8]) {
     let _ = write(1, bytes);
 }
 
-fn wants_verify(initial_stack: *const u8) -> bool {
-    if initial_stack.is_null() {
-        return false;
-    }
-    // SAFETY: the kernel builds the initial user stack as argc, argv pointers
-    // (NUL-terminated strings). Bounds are tiny fixed checks on trusted input.
-    unsafe {
-        let words = initial_stack.cast::<u64>();
-        if words.read() < 2 {
-            return false;
-        }
-        let arg1 = words.add(2).read() as *const u8;
-        if arg1.is_null() {
-            return false;
-        }
-        for (i, &want) in b"verify".iter().enumerate() {
-            if arg1.add(i).read() != want {
-                return false;
-            }
-        }
-        arg1.add(6).read() == 0
-    }
-}
-
-fn spawn_shell(terminal: usize) -> i64 {
+fn spawn_shell(terminal: usize, verify: bool) -> i64 {
+    let argv: &[&[u8]] = if verify {
+        &[b"/BIN/SH.ELF"]
+    } else {
+        &[b"/BIN/SH.ELF", b"--resident"]
+    };
     // Only PID 1 may change the binding. The forked child inherits it
     // independently of the parent's subsequent return to the boot terminal.
     if terminal != 0 && tty_bind(0, terminal + 1).is_err() {
@@ -52,7 +33,7 @@ fn spawn_shell(terminal: usize) -> i64 {
         say(b"SnakeOS tty2\n");
     }
     match child {
-        Ok(0) => match exec(b"/BIN/SH.ELF", &[b"/BIN/SH.ELF"]) {
+        Ok(0) => match exec(b"/BIN/SH.ELF", argv) {
             Ok(()) => exit(126),
             Err(_) => {
                 say(b"init: exec /BIN/SH.ELF failed\n");
@@ -94,7 +75,8 @@ fn retry(failures: &mut u32) {
 
 extern "C" fn main(initial_stack: *const u8) -> ! {
     assert_eq!(getpid(), Ok(1));
-    let verify = wants_verify(initial_stack);
+    // SAFETY: initial_stack comes directly from the ELF entry point.
+    let verify = unsafe { snake_user_libc::first_arg_is(initial_stack, b"verify") };
     let helper = if verify { spawn_orphan_helper() } else { -1 };
     if verify && helper < 0 {
         exit(103)
@@ -110,7 +92,7 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
             if shells[index] != 0 || (verify && completed >= 2) {
                 continue;
             }
-            shells[index] = spawn_shell(index);
+            shells[index] = spawn_shell(index, verify);
             if shells[index] < 0 {
                 say(b"init: shell fork failed\n");
                 shells[index] = 0;
@@ -125,6 +107,12 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
             exit(104)
         };
         if let Some(index) = shells.iter().position(|&child| child == pid) {
+            // Only a supervised shell, never an adopted child, can request power.
+            if !verify {
+                if let Some(request) = status::PowerRequest::from_status(raw) {
+                    exit(request as u8)
+                }
+            }
             shells[index] = 0;
             if raw == status::exited(0) {
                 failures[index] = 0;
