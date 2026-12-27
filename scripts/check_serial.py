@@ -1,0 +1,101 @@
+"""End-to-end host terminal tests. Run after building the kernel and user ELFs."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from qemu import BUILD, ROOT
+from qemu.serial import TTY_START
+
+
+def session(folder, port, program, bios, steps, as_init=False):
+    run = folder / (program + ("-init" if as_init else ""))
+
+    run.mkdir()
+    cmd = [sys.executable, str(Path(ROOT) / "scripts/run-qemu.py"),
+           "--run-dir", str(run), "--serial-stdio", "--monitor-port", str(port),
+           "--timeout", "90", "--stall-timeout", "30"]
+    if as_init:
+        cmd.append("--as-init")
+    if bios:
+        cmd.append("--bios")
+    if program == "resident":
+        cmd.append("--resident-shell")
+    else:
+        cmd.extend(["--user-elf", str(Path(BUILD) / "user" / (program + ".ELF"))])
+    tty = run / "tty.log"
+    log = run / "serial.log"
+    with (run / "stdout").open("wb") as out, (run / "stderr").open("wb") as err:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        try:
+            for path, needle, keys in steps:
+                source = tty if path == "tty" else log
+                deadline = time.monotonic() + 60
+                while not source.exists() or needle not in source.read_bytes():
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f"{program}: missing {needle!r} in {source}")
+                    time.sleep(.05)
+                if keys:
+                    proc.stdin.write(keys)
+                    proc.stdin.flush()
+            if proc.wait(timeout=15):
+                raise RuntimeError(f"{program} exited {proc.returncode}")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write(b"\x1d")
+                    proc.stdin.flush()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    proc.kill()
+                    proc.wait()
+            proc.stdin.close()
+    if (run / "stdout").read_bytes() != tty.read_bytes().partition(TTY_START)[2]:
+        raise RuntimeError("relay differed from COM2 log")
+    report = json.loads((run / "report.json").read_text())["report"]
+    if report.get("serial.raw") != "1" or report.get("boot.source") != ("BIOS" if bios else "UEFI"):
+        raise RuntimeError("missing raw serial flag or corrupted COM1 report")
+    if b"[user] " in tty.read_bytes() or b"[user] " not in log.read_bytes():
+        raise RuntimeError("COM1 and COM2 output not separated")
+    if program != "resident" and report.get("user.init.status" if as_init else "user.disk.status") != "0":
+        raise RuntimeError("disk program did not exit normally")
+    print(f"[serial] {run.name}: ok")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=46128)
+    parser.add_argument("--resident", action="store_true", help="test the production shell")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=BUILD, prefix="serial-check-") as folder:
+        root = Path(folder)
+        try:
+            if not args.resident:
+                session(root, args.port, "TTY", False, [
+                    ("tty", b"Type a line", b"Hello\r\n"),
+                    ("tty", b"console and raw input ok", b""),
+                    ("log", b"kernel.ready=1", b"\x1d")])
+                session(root, args.port + 2, "TTY", False, [
+                    ("tty", b"Type a line", b"Hello\r\n"),
+                    ("tty", b"console and raw input ok", b"")], as_init=True)
+            steps = [
+                ("tty", b"snakeos:", b"sleep 30000\r"),
+                ("tty", b"sleeping", b"\x03"),
+                ("tty", b"interrupted", b"echo [report] boot.source=guest\r"),
+                ("tty", b"\r\n[report] boot.source=guest\r\n", b"echo done\x1b[D\x1b[C\r"),
+                ("tty", b"\r\ndone\r\n", b"\x1d" if args.resident else b"exit\r")]
+            if not args.resident:
+                steps.append(("log", b"kernel.ready=1", b"\x1d"))
+            session(root, args.port + 1, "resident" if args.resident else "SH", True, steps)
+        except Exception:
+            for path in root.glob("*/*"):
+                if path.name in ("stderr", "tty.log", "serial.log"):
+                    print(path.name, repr(path.read_bytes()[-500:]), file=sys.stderr)
+            raise
+
+
+if __name__ == "__main__":
+    main()

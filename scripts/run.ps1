@@ -7,7 +7,7 @@
     release profile, NO selftest/disk-write features; FAT32 stays read-only) plus
     the user programs and initramfs, then launches QEMU via scripts/run-qemu.py.
     By default it boots via UEFI from a disk image (build\esp.img) into the
-    initramfs resident shell (`sh>`) and exits once the shell is verified.
+    initramfs resident shell (`snakeos:/$`) and exits once the shell is verified.
 
     Toolchain: sets RUSTUP_HOME / CARGO_HOME to .tools\toolchain for this process
     only (see scripts\env.ps1). Requires Python 3 (set PYTHON or put it on PATH).
@@ -18,9 +18,10 @@
     combined with -AsInit or -Keys.
 
 .PARAMETER SerialStdio
-    Stream COM1 serial output live to this terminal and forward typed keys to the
+    Stream COM2 user output live to this terminal and forward typed keys to the
     guest keyboard (injected via QEMU monitor sendkey; US ASCII layout only).
-    Stays running at the `sh>` prompt; press Ctrl-] to close QEMU and quit.
+    Stays running at the `snakeos:/$` prompt; Ctrl+C is forwarded to the guest (interrupt
+    foreground commands or cancel the current line); press Ctrl-] to close QEMU.
     Script diagnostics go to stderr so stdout stays a clean serial stream.
 
 .PARAMETER Iso
@@ -57,7 +58,7 @@
 
 .EXAMPLE
     .\scripts\run.ps1 -SerialStdio
-    Boot to `sh>` with live serial output in the terminal; type commands directly,
+    Boot to `snakeos:/$` with live serial output in the terminal; type commands directly,
     press Ctrl-] to quit.
 
 .EXAMPLE
@@ -103,7 +104,13 @@ $py = Find-Python
 if (-not $py) { Write-Error "Python 3 not found (set PYTHON or add it to PATH)"; exit 1 }
 $pyExe = $py.Exe
 $pyArgs = $py.Args
-if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
+if (Test-Path $cargo) {
+    if ($SerialStdio) {
+        Show-Toolchain -Cargo $cargo -Root $root 6>&1 | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
+    } else {
+        Show-Toolchain -Cargo $cargo -Root $root
+    }
+}
 
 if ($AsInit -and (-not $UserElf -or $Gui -or $Keys)) {
     Write-Error "-AsInit requires -UserElf and powers off after init exits"
@@ -115,7 +122,9 @@ try {
     Build-SnakeOS -Cargo $cargo
     if (-not $UserElf) {
         # Stage the current init and shell, even when a previous build exists.
-        & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
+        & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build" | ForEach-Object {
+            if ($SerialStdio) { [Console]::Error.WriteLine($_) } else { Write-Output $_ }
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     $runArgs = @((Join-Path $root "scripts\run-qemu.py"), "--timeout", $Timeout)

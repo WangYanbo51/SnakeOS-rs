@@ -42,7 +42,9 @@ UEFI 只从启动设备的 ESP 或对应 ISO 取内核，initrd 必须与内核�
 
 **C-ABI-3 启动模式显式传入且可强制选择**
 
-`irq_mode`（auto/legacy/apic）、`ps2_mode`、`post_action`、`flags`、`video` 只经 `BootConfig` 传入（`post_action` 可由 QEMU fw_cfg `opt/snakeos/action` 在引导期选定：`poweroff`/`reboot`/`elf`/`init`/`initrd`；`flags` 占原偏移 116 的 `reserved` 槽位，布局不变，`BOOT_FLAG_RAW_SERIAL=1` 由 fw_cfg `opt/snakeos/serial=raw` 选定，令 COM1 用户输出不包 `[user]` 也不转义 ESC（仅把 LF 转 CRLF），供纯交互 `--serial-stdio` 使用；带 action/user-elf/keys 等自动检查时不设此位，保留 `[user]` 标签以防报告键注入；默认仍为带标签安全镜像）。显式要求 `apic` 而 APIC 不可用时停机，不静默退回 PIC。`ps2_mode` 关闭时内核不触碰 8042。强制后端不可用 → `halt_loop`/`fatal`。不静默降级。`POST_ACTION_USER_ELF`（3）/`POST_ACTION_USER_INIT`（4）为显式 FAT32 测试请求；`POST_ACTION_INITRD_SHELL`（5）为 initramfs PID 1 验收请求。
+`irq_mode`（auto/legacy/apic）、`ps2_mode`、`post_action`、`flags`、`video` 只经 `BootConfig` 传入（`post_action` 可由 QEMU fw_cfg `opt/snakeos/action` 在引导期选定：`poweroff`/`reboot`/`elf`/`init`/`initrd`；`flags` 占原偏移 116 的 `reserved` 槽位，布局不变，`BOOT_FLAG_RAW_SERIAL=1` 由 fw_cfg `opt/snakeos/serial=raw` 选定，启用 COM2 用户终端）。COM1 始终保留 `[user]` 标签并转义 ESC，供报告解析。`--serial-stdio` 从 COM2 的 `\0SnakeOS-TTY\x01` 标记后开始转发用户输出，跳过固件日志。键盘输入经 QEMU 监视器注入。显式要求 `apic` 而 APIC 不可用时停机，不静默退回 PIC。`ps2_mode` 关闭时内核不触碰 8042。强制后端不可用 → `halt_loop`/`fatal`。不静默降级。`POST_ACTION_USER_ELF`（3）/`POST_ACTION_USER_INIT`（4）为显式 FAT32 测试请求；`POST_ACTION_INITRD_SHELL`（5）为 initramfs PID 1 验收请求。
+
+内核 ELF 的 `.snakeos.build` 节不进入加载段。12 字节依次为 `SNAKEOS\0`、版本 1、功能位（bit 0 为 selftest，bit 1 为 disk-write）和两字节保留零。回归脚本核对功能位，并逐字节比对暂存目录、ISO 和磁盘镜像中的内核。
 
 ### 5.2 模块边界
 

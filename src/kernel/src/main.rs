@@ -41,6 +41,16 @@ mod sys;
 mod task;
 mod ui;
 
+// Non-loadable ELF metadata read by scripts/qemu/build_info.py.
+// Magic, format version, feature bits (selftest, disk-write), reserved.
+#[used]
+#[link_section = ".snakeos.build"]
+static BUILD_INFO: [u8; 12] = {
+    let mut info = *b"SNAKEOS\0\x01\0\0\0";
+    info[9] = cfg!(feature = "selftest") as u8 | ((cfg!(feature = "disk-write") as u8) << 1);
+    info
+};
+
 use core::panic::PanicInfo;
 
 use boot_abi::BootConfig;

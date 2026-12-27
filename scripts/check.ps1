@@ -204,21 +204,14 @@ if (-not (Test-Path $cargo)) {
 }
 if (Test-Path $cargo) { Show-Toolchain -Cargo $cargo -Root $root }
 
-function Test-KernelTestMarkers {
+$buildInfo = Join-Path $root "scripts/qemu/build_info.py"
+function Test-KernelBuildInfo {
     $targetKernel = Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel"
     if (-not (Test-Path -LiteralPath $targetKernel)) {
         Write-Host "[baseline] FAIL: kernel binary not found: $targetKernel"
         return $false
     }
-    $markerProbe = @'
-import sys
-data = open(sys.argv[1], 'rb').read()
-need = (b'irq.selftest', b'acpi.selftest', b'read-write')
-missing = [m.decode() for m in need if m not in data]
-if missing:
-    sys.exit(1)
-'@
-    & $pyExe @pyArgs -c $markerProbe $targetKernel | Out-Null
+    & $pyExe @pyArgs $buildInfo $targetKernel
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[baseline] FAIL: $targetKernel is NOT a selftest+disk-write test kernel"
         Write-Host "[baseline]       (it looks like a production kernel left by make-iso.ps1 / run.ps1)."
@@ -253,7 +246,16 @@ try {
     # Fail immediately (before static checks or QEMU) when -SkipBuild reuses a
     # production kernel in build\target. Runs after baseline cleanup so a stale
     # PASS summary.txt is never left behind on an early failure.
-    if ($SkipBuild -and -not (Test-KernelTestMarkers)) { exit 1 }
+    if ($SkipBuild -and -not (Test-KernelBuildInfo)) { exit 1 }
+
+    $runnerTests = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "test-runner.log") -Arguments @(
+        (Join-Path $root "scripts/test_qemu.py")
+    )
+    if ($runnerTests.ExitCode -ne 0) {
+        Write-Host $runnerTests.Text
+        exit 1
+    }
+    Write-Host "[baseline] QEMU runner host tests passed"
 
     # Layering guard: build the real top-level module dependency graph
     # (crate::/$crate:: paths incl. super chains and aliases, macro bodies,
@@ -380,9 +382,9 @@ try {
     # Guard: never boot a production or otherwise non-test kernel in this suite.
     # A kernel without selftest skips straight to the resident shell and would
     # otherwise fail dozens of report assertions or stall for 30s per chain.
-    if (-not (Test-KernelTestMarkers)) { exit 1 }
+    if (-not (Test-KernelBuildInfo)) { exit 1 }
     $targetKernel = Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel"
-    Write-Host "[baseline] kernel test build verified (selftest + disk-write markers present)"
+    Write-Host "[baseline] kernel test build verified (selftest + disk-write metadata present)"
 
     $modes = Get-CheckModes -TimeoutText $timeoutText
 
@@ -399,20 +401,8 @@ try {
 
     # Verify the staged kernel and packed ISO actually embed the verified test
     # kernel before spending time on parallel QEMU chains.
-    $stagedKernel = Join-Path $root "build\esp\kernel.elf"
-    $testIso = Join-Path $root "build\SnakeOS.iso"
-    $imageProbe = @'
-import sys
-kernel = open(sys.argv[1], 'rb').read()
-staged = open(sys.argv[2], 'rb').read()
-iso = open(sys.argv[3], 'rb').read()
-if staged != kernel:
-    sys.exit(1)
-if kernel not in iso:
-    sys.exit(2)
-'@
     $imgProbe = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "kernel-image-check.log") `
-        -Arguments @("-c", $imageProbe, $targetKernel, $stagedKernel, $testIso)
+        -Arguments @($buildInfo, $targetKernel, "--images", (Join-Path $root "build"))
     if ($imgProbe.ExitCode -ne 0) {
         Write-Host "[baseline] FAIL: boot images do not match the verified test kernel ($($imgProbe.Text.Trim()))"
         exit 1
@@ -567,6 +557,18 @@ if kernel not in iso:
         $status = "FAIL"
         if ($actionPass) { $status = "PASS" }
         [void]$summary.Add(("{0,-13} {1}  (QEMU exited 0)" -f $name, $status))
+    }
+
+    Write-Host "[baseline] checking serial input and COM1/COM2 isolation"
+    $serial = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "serial-tests.log") -Arguments @(
+        (Join-Path $root "scripts/check_serial.py")
+    )
+    if ($serial.ExitCode -ne 0) {
+        $failed = $true
+        Write-Host $serial.Text
+        [void]$summary.Add("serial-stdio  FAIL")
+    } else {
+        [void]$summary.Add("serial-stdio  PASS  (UEFI TTY + PID 1, BIOS Shell)")
     }
 
     $resultWord = "FAIL"

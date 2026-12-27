@@ -53,8 +53,8 @@ pub const PS2_MODE_AUTO: u32 = 0;
 /// leave IRQ1/IRQ12 unrouted (simulates a machine without PS/2 devices).
 pub const PS2_MODE_NONE: u32 = 1;
 
-/// [`BootConfig::flags`] bit: mirror user stdout/stderr to COM1 as raw TTY
-/// bytes (native ANSI escapes, no `[user]` line tags) instead of tagged log
+/// [`BootConfig::flags`] bit: mirror user stdout/stderr to COM2 as raw TTY
+/// bytes (native ANSI escapes, no `[user]` line tags) in addition to tagged COM1 log
 /// lines. Interactive host terminals opt in via fw_cfg `opt/snakeos/serial=raw`.
 pub const BOOT_FLAG_RAW_SERIAL: u32 = 1 << 0;
 

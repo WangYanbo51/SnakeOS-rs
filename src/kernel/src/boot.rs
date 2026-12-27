@@ -730,16 +730,14 @@ fn run_initrd_init(verify: bool) -> error::Result<i32> {
     }
 }
 
-// The framebuffer gets the raw character stream. By default the serial
-// mirror is line-tagged so a program cannot inject machine-readable report
-// keys; BOOT_FLAG_RAW_SERIAL switches it to a plain TTY byte stream instead.
+// COM1 always uses tagged lines. Only the optional COM2 terminal sees raw bytes.
 fn user_output(bytes: &[u8]) {
-    if serial::raw_user() {
-        serial::user_raw(bytes);
-    }
     static UTF8: crate::arch::sync::IrqLock<snake_font::Utf8> =
         crate::arch::sync::IrqLock::new(snake_font::Utf8::new());
     let mut stream = UTF8.lock();
+    if serial::raw_user() {
+        serial::user_raw(bytes);
+    }
     for chunk in bytes.chunks(128) {
         // A bad byte expands to U+FFFD; up to three pending bytes from the
         // previous chunk can each do the same. 3 * (128 + 3) is the worst case.
@@ -759,9 +757,6 @@ fn user_output(bytes: &[u8]) {
 }
 fn render_output(text: &str) {
     ui::console::tty(text);
-    if serial::raw_user() {
-        return;
-    }
     for line in text.split_terminator(['\r', '\n']) {
         serial::sink("[user] ");
         // Never forward terminal control sequences to a host terminal.

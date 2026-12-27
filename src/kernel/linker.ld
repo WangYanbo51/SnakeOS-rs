@@ -65,6 +65,8 @@ SECTIONS
 
     __kernel_end = .;
 
+    .snakeos.build 0 (INFO) : { KEEP(*(.snakeos.build)) }
+
     /DISCARD/ : {
         *(.eh_frame .eh_frame_hdr)
         *(.comment)

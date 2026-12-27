@@ -9,6 +9,7 @@
 ```powershell
 .\scripts\env.ps1               # 当前 PowerShell 会话加载仓库 Rust 工具链
 .\scripts\run.ps1 -Gui          # 直接进入 Shell，等待输入，不注入测试命令
+.\scripts\run.ps1 -SerialStdio  # 在当前终端操作 Shell
 .\scripts\run.ps1 -Iso -Keys   # UEFI 光盘，自动跑 Shell 冒烟、按键和截图
 .\scripts\run.ps1 -Bios -Keys  # BIOS 光盘 Shell 冒烟，也可改用 -Gui
 .\scripts\make-iso.ps1          # 生成生产只读镜像 build/SnakeOS.iso（默认进 Shell）
@@ -16,6 +17,8 @@
 ```
 
 Shell 提示符为 `snakeos:/$ `，随 `cd` 更新。输入 `help` 查看命令，`exit` 或空行按 Ctrl+D 会让 PID 1 重新启动 Shell。
+
+`-SerialStdio` 下，Ctrl+C 中断前台程序，Ctrl+] 关闭 QEMU。按键按美式键盘布局发送。COM1 的 `serial.log` 保留内核报告，COM2 的 `tty.log` 记录终端输出。终端直接显示 ANSI 控制序列，请只用它运行可信程序。
 
 ```sh
 ls
@@ -38,7 +41,7 @@ cd ..
 
 - 左右键、Home/End、Delete 和退格编辑当前行。上下键翻阅最近 16 条命令，输入片段后按 Ctrl+R 向前搜索。
 - Tab 补全命令或普通路径，连续两次列出候选。Ctrl+A/E 跳到行首尾，Ctrl+U/K/W 删除光标前、光标后或前一个词，Ctrl+L 清屏，Ctrl+C 取消。
-- 每行最多 256 个 ASCII 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。暂不支持变量展开、通配符和后台作业。
+- 每行最多 256 个 UTF-8 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。暂不支持变量展开、通配符和后台作业。
 
 根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
@@ -51,7 +54,9 @@ cd ..
 
 [键鼠输入](src/user/libgfx/src/input.rs) 用 `Input::open()` 独占 `/dev/input`。`input.wait(-1)` 等待事件，`wait(0)` 立即返回，正数表示毫秒超时。`Pointer::update` 处理相对移动、绝对坐标和鼠标按钮。独占期间程序自行处理 Ctrl+C，释放 `Input` 后恢复 Shell 监听。
 
-[文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_char(8, 8, 'A', 1, 0xffffff)` 和 `canvas.draw_text(8, 32, "Score: 42", 2, 0xffcb7d)`。坐标取字格左上角，后两项为整数倍率和 RGB 颜色。8×16 字形背景透明，支持 `\n` 换行，超出画布会裁剪。可打印 ASCII 以外的字形用 `?` 代替。
+输入 `clear;cat /UTF8.TXT` 可查看中英文混排，`gfxtest` 可查看用户态图形文字。键盘当前为 US 布局，中文输入法计划在 12.5 实现。
+
+[文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_text(8, 32, "你好，SnakeOS！", 2, 0xffcb7d)`。ASCII 使用内置 8×16 Spleen，中文使用 16×16 [GNU Unifont 16.0.04](https://unifoundry.com/pub/unifont/unifont-16.0.04/) 子集，缺字显示 `?`。点阵和 [OFL 许可](tools/fonts/SnakeCJK-LICENSE.txt) 随镜像分发，离线构建无需下载。[生成脚本](tools/gen_cjk.py) 记录了原始版本和校验值。
 
 ## 从 FAT32 运行 Rust ELF
 
@@ -62,6 +67,7 @@ cd ..
 python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/DISK.ELF
 .\scripts\run.ps1 -Gui -UserElf build/user/TTY.ELF
+.\scripts\run.ps1 -SerialStdio -UserElf build/user/TTY.ELF
 .\scripts\run.ps1 -Gui -UserElf build/user/SH.ELF
 .\scripts\run.ps1 -UserElf build/user/STRESS.ELF
 .\scripts\run.ps1 -UserElf build/user/RUSTHEL.ELF
