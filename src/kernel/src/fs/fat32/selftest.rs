@@ -333,8 +333,8 @@ mod selftest_impl {
             "fat32 selftest: duplicate mkdir succeeded",
         )?;
         expect_invalid(
-            fs.open("/TOOLONGNAME.TXT", OpenFlags::CREATE),
-            "fat32 selftest: invalid 8.3 create name accepted",
+            fs.open("/BAD:NAME.TXT", OpenFlags::CREATE),
+            "fat32 selftest: invalid VFAT create name accepted",
         )?;
         let mut tmp = Vec::new();
         if !matches!(fs.readdir("/HELLO.TXT", &mut tmp), Err(e) if e.kind() == Kind::NotDirectory) {
@@ -472,6 +472,28 @@ mod selftest_impl {
             fs.lookup("/MANY/F0.TXT"),
             "fat32 selftest: deleted entry still visible",
         )?;
+        // Force a numeric alias collision, a UTF-16 surrogate pair, and
+        // a 20-record name crossing a cluster boundary.
+        fs.mkdir("/\u{6587}\u{6863}")?;
+        let dir = "/\u{6587}\u{6863}";
+        let h = fs.open("/\u{6587}\u{6863}/LONGFI~1.TXT", OpenFlags::CREATE)?;
+        fs.close(h)?;
+        let path = "/\u{6587}\u{6863}/Long file \u{4e2d}\u{6587}\u{1f40d}.txt";
+        let alias = "/\u{6587}\u{6863}/LONGFI~2.TXT";
+        let h = fs.open(path, OpenFlags::CREATE_TRUNCATE)?;
+        fs.write(h, 0, b"long")?;
+        fs.close(h)?;
+        assert_eq!(fs.stat(path)?.inode, fs.stat(alias)?.inode);
+        assert_eq!(
+            fs.stat("/\u{6587}\u{6863}/LONG FILE \u{4e2d}\u{6587}\u{1f40d}.TXT")?
+                .size,
+            4
+        );
+        let max_name = alloc::format!("{dir}/{}", "x".repeat(255));
+        let h = fs.open(&max_name, OpenFlags::CREATE)?;
+        fs.close(h)?;
+        let h = fs.open("/\u{6587}\u{6863}/MiXeD.Rs", OpenFlags::CREATE)?;
+        fs.close(h)?;
         crate::report!("fs.dir", "ok");
 
         // ---- Flush + remount persistence ---------------------------------
@@ -488,6 +510,23 @@ mod selftest_impl {
         if n != PERSIST_CONTENT.len() || &pb[..n] != PERSIST_CONTENT {
             return Err(Error::corrupt("fat32 selftest: remount readback wrong"));
         }
+        let mut names = Vec::new();
+        assert_eq!(fs2.readdir(dir, &mut names)?, 4);
+        assert!(names
+            .iter()
+            .any(|e| e.name == "Long file \u{4e2d}\u{6587}\u{1f40d}.txt"));
+        assert!(names.iter().any(|e| e.name == "MiXeD.Rs"));
+        assert!(names.iter().any(|e| e.name.len() == 255));
+        let h = fs2.open(alias, OpenFlags::READ_ONLY)?;
+        let mut text = [0; 4];
+        assert_eq!(fs2.read(h, 0, &mut text)?, 4);
+        assert_eq!(&text, b"long");
+        fs2.close(h)?;
+        fs2.unlink(alias)?;
+        assert!(fs2.stat(path).is_err());
+        fs2.unlink(&max_name)?;
+        assert!(fs2.stat("/\u{6587}\u{6863}/MiXeD.Rs").is_ok());
+        crate::report!("fs.lfn", "ok");
         crate::report!("fs.vfs", "ok");
         crate::report!("fs.selftest", "ok");
         crate::kprintln!(

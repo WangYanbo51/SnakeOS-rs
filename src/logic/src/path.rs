@@ -10,7 +10,7 @@ use alloc::string::String;
 /// `path_len` limits and VFS normalization cannot drift apart.
 pub const MAX_PATH_LEN: usize = snake_user_abi::layout::MAX_PATH;
 /// Maximum length of one path component (bytes).
-pub const MAX_COMPONENT_LEN: usize = 255;
+pub const MAX_COMPONENT_LEN: usize = snake_user_abi::layout::MAX_NAME;
 
 /// Why a path was rejected by [`normalize`] / [`split_parent`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

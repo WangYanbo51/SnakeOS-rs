@@ -21,14 +21,15 @@ HEADER_SIZE = 110
 TRAILER = "TRAILER!!!"
 MAX_SIZE = 32 * 1024 * 1024  # keep in sync with boot-abi INITRD_MAX_SIZE
 MAX_PATH = 1024
+MAX_NAME = 255
 INITRAMFS_HELLO = b"Hello from initramfs root!\n"
 
 
 def _clean_rel(path: str) -> str:
     rel = path[1:] if path.startswith("/") else path
     parts = rel.split("/") if rel else []
-    if (not parts or len(rel.encode("utf-8")) > MAX_PATH
-            or any(p in ("", ".", "..") for p in parts)):
+    if (not parts or len(rel.encode("utf-8")) >= MAX_PATH
+            or any(p in ("", ".", "..") or "\0" in p or len(p.encode("utf-8")) > MAX_NAME for p in parts)):
         raise ValueError(f"unsafe initramfs path: {path!r}")
     return "/".join(parts)
 
@@ -132,8 +133,8 @@ def parse(data: bytes) -> dict:
         # Stored names are strictly relative; parse() never normalizes them.
         parts = name.split("/")
         if (not name or name.startswith("/") or name.endswith("/")
-                or len(name.encode("utf-8")) > MAX_PATH
-                or any(p in ("", ".", "..") for p in parts)):
+                or len(name.encode("utf-8")) >= MAX_PATH
+                or any(p in ("", ".", "..") or "\0" in p or len(p.encode("utf-8")) > MAX_NAME for p in parts)):
             raise ValueError(f"unsafe initramfs path: {name!r}")
         rel = name
         if rel in result:
@@ -159,6 +160,7 @@ def default_entries(user_dir: str = None) -> dict:
         "BIN/HELLO.ELF": "MYAPP.ELF",
     }
     entries = {"HELLO.TXT": INITRAMFS_HELLO,
+               "docs-\u6587\u6863/Readme-\u8bf4\u660e.txt": b"UTF-8 path OK\n",
                "UTF8.TXT": "\u4f60\u597d\uff0cSnakeOS\uff01\n\u4e2d\u6587\u663e\u793a\u6d4b\u8bd5 ABC 123\n".encode()}
     for name in ("SnakeCJK.bin", "SnakeCJK-LICENSE.txt"):
         with open(os.path.join(ROOT, "tools", "fonts", name), "rb") as f:

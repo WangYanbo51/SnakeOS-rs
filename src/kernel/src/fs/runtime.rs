@@ -408,7 +408,10 @@ fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
 impl Mounted {
     // Check the resolved mount, never the raw pathname prefix.
     fn writable_mount(&self, path: &str, kernel: bool) -> Result<u32> {
-        let id = self.table.mount_id(path)?;
+        self.require_write(self.table.mount_id(path)?, path, kernel)
+    }
+
+    fn require_write(&self, id: u32, path: &str, kernel: bool) -> Result<u32> {
         if id == self.tmp {
             return Ok(id);
         }
@@ -600,6 +603,21 @@ fn write_file(path: &str, data: &[u8]) -> Result<()> {
 #[allow(dead_code)] // consumed by the future syscall layer (stages 7–9) and selftest builds
 pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
+}
+
+/// Resolve identity and effective read-only state under one namespace lock.
+pub(crate) fn statx(path: &str) -> Result<(u32, FileStat)> {
+    with_mounted(|m| {
+        let (id, mut info) = m.table.stat_with_mount(path)?;
+        if !info.readonly && !matches!(info.kind, crate::fs::vfs::FileKind::Device(_)) {
+            match m.require_write(id, path, false) {
+                Err(e) if e.kind() == Kind::ReadOnly => info.readonly = true,
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Ok((id, info))
+    })
 }
 
 /// Return an owned listing so the mount lock is released before user copy.

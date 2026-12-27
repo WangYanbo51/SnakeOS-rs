@@ -52,7 +52,7 @@ function Add-ModeChecks {
                 ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
-            Add-Check $checks "ABI: all 28 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "28")
+            Add-Check $checks "ABI: all 29 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "29")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
             Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))
@@ -163,7 +163,7 @@ function Add-ModeChecks {
     Add-Check $checks "vfs: path/mount/io/dir + MBR/GPT partition-cache chain self-test" `
         ((Rep $Rep "vfs.path") -eq "ok" -and (Rep $Rep "vfs.mount") -eq "ok" -and (Rep $Rep "vfs.io") -eq "ok" -and (Rep $Rep "vfs.dir") -eq "ok" -and (Rep $Rep "vfs.partition") -eq "ok" -and (Rep $Rep "vfs.selftest") -eq "ok")
     Add-Check $checks "fat32: BPB/FSInfo/chain/IO/dir/VFS self-test on in-memory volume" `
-        ((Rep $Rep "fs.bpb") -eq "ok" -and (Rep $Rep "fs.chain") -eq "ok" -and (Rep $Rep "fs.io") -eq "ok" -and (Rep $Rep "fs.dir") -eq "ok" -and (Rep $Rep "fs.vfs") -eq "ok" -and (Rep $Rep "fs.selftest") -eq "ok")
+        ((Rep $Rep "fs.bpb") -eq "ok" -and (Rep $Rep "fs.chain") -eq "ok" -and (Rep $Rep "fs.io") -eq "ok" -and (Rep $Rep "fs.dir") -eq "ok" -and (Rep $Rep "fs.lfn") -eq "ok" -and (Rep $Rep "fs.vfs") -eq "ok" -and (Rep $Rep "fs.selftest") -eq "ok")
     Add-Check $checks "fs: runtime write policy = read-write (selftest+disk-write build; production build is read-only)" `
         ((Rep $Rep "fs.runtime.mode") -eq "read-write")
     if (-not $Mode.Nvme -and -not $Mode.Sata -and -not $Mode.HddIso) {

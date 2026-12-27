@@ -5,6 +5,7 @@ use crate::error::Kind;
 use snake_user_abi::layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_BYTES};
 
 struct Node {
+    inode: u64,
     path: Option<String>,
     kind: FileKind,
     data: Vec<u8>,
@@ -21,6 +22,7 @@ pub(in crate::fs) struct RamFs {
     nodes: Vec<Option<Node>>,
     handles: Vec<Handle>,
     next: u64,
+    next_inode: u64,
 }
 
 fn oom(_: alloc::collections::TryReserveError) -> Error {
@@ -68,7 +70,13 @@ impl RamFs {
             self.nodes.try_reserve(1).map_err(oom)?;
             self.nodes.push(None);
         }
+        self.next_inode = self
+            .next_inode
+            .max(1)
+            .checked_add(1)
+            .ok_or(Error::exhausted("ramfs inode"))?;
         self.nodes[i] = Some(Node {
+            inode: self.next_inode,
             path,
             kind,
             data: Vec::new(),
@@ -92,6 +100,7 @@ impl Vfs for RamFs {
     fn stat(&mut self, path: &str) -> Result<FileStat> {
         if path == "/" {
             return Ok(FileStat {
+                inode: 1,
                 kind: FileKind::Directory,
                 size: 0,
                 readonly: false,
@@ -101,6 +110,7 @@ impl Vfs for RamFs {
         let i = self.find(path).ok_or(Error::missing("ramfs entry"))?;
         let node = self.nodes[i].as_ref().unwrap();
         Ok(FileStat {
+            inode: node.inode,
             kind: node.kind,
             size: node.data.len() as u64,
             readonly: false,

@@ -74,11 +74,19 @@ fn align4(value: usize) -> Option<usize> {
 }
 
 fn valid_path(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+    if path.len() >= crate::path::MAX_PATH_LEN
+        || path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+    {
         return false;
     }
-    path.split('/')
-        .all(|part| !part.is_empty() && part != "." && part != "..")
+    path.split('/').all(|part| {
+        part.len() <= crate::path::MAX_COMPONENT_LEN
+            && !part.is_empty()
+            && part != "."
+            && part != ".."
+    })
 }
 
 /// Parse and validate an entire uncompressed cpio `newc` archive.

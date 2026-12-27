@@ -93,6 +93,23 @@ fn check_tmp() {
     assert_eq!(readdir(b"/tmp/dir", 0, &mut entries), Ok(0));
     assert_eq!(mkdir(b"/tmp/dir"), Err(errno::EEXIST));
     assert_eq!(unlink(b"/tmp/dir"), Err(errno::EISDIR));
+    let utf8 = "/tmp/dir/\u{6d4b}\u{8bd5}.txt".as_bytes();
+    let h = open(utf8, rw).unwrap();
+    assert_eq!(write(h, b"utf8"), Ok(4));
+    close(h).unwrap();
+    assert_eq!(readdir(b"/tmp/dir", 0, &mut entries), Ok(1));
+    assert_eq!(entries[0].name(), "\u{6d4b}\u{8bd5}.txt".as_bytes());
+    let first = snake_user_libc::statx(utf8).unwrap();
+    assert_eq!((first.size, first.mode), (4, 0o644));
+    let h = open(utf8, O_RDONLY).unwrap();
+    let mut text = [0; 4];
+    assert_eq!(read(h, &mut text), Ok(4));
+    assert_eq!(&text, b"utf8");
+    close(h).unwrap();
+    unlink(utf8).unwrap();
+    close(open(utf8, rw).unwrap()).unwrap();
+    assert!(!first.same_file(&snake_user_libc::statx(utf8).unwrap()));
+    unlink(utf8).unwrap();
     let a = open(path, rw).unwrap();
     assert_eq!(open(b"/tmp/dir/data/sub", rw), Err(errno::ENOTDIR));
     let b = open(b"/tmp//dir/./data", O_WRONLY | O_APPEND).unwrap();
@@ -173,6 +190,16 @@ fn decimal4(mut n: usize) -> [u8; 4] {
 
 fn check_file() {
     let path = b"/BIN/HELLO.ELF";
+    let info = snake_user_libc::statx(path).unwrap();
+    assert_eq!(
+        (info.uid, info.gid, info.mode, info.reserved),
+        (0, 0, 0o444, 0)
+    );
+    assert!(info.same_file(&snake_user_libc::statx(b"/bin/hello.elf").unwrap()));
+    assert!(!info.same_file(&snake_user_libc::statx(b"/tmp").unwrap()));
+    let mut long = [b'a'; 257];
+    long[0] = b'/';
+    assert_eq!(snake_user_libc::statx(&long), Err(errno::ENAMETOOLONG));
     assert_eq!(open(b"/BIN", u32::MAX), Err(errno::EISDIR));
     assert_eq!(open(b"/BIN/HELLO.ELF/x", 0), Err(errno::ENOTDIR));
     assert_eq!(open(b"/BIN/MISSING", 0), Err(errno::ENOENT));

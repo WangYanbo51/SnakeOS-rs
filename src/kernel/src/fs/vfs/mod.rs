@@ -37,6 +37,7 @@ pub enum FileKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)]
 pub struct FileStat {
+    pub inode: u64,
     pub size: u64,
     pub kind: FileKind,
     pub readonly: bool,
@@ -354,8 +355,14 @@ impl MountTable {
 
     #[allow(dead_code)]
     pub fn stat(&mut self, path: &str) -> Result<FileStat> {
+        self.stat_with_mount(path).map(|(_, info)| info)
+    }
+
+    pub(super) fn stat_with_mount(&mut self, path: &str) -> Result<(u32, FileStat)> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
-        self.mounts[i].fs.stat(&rel).map_err(|e| with_path(e, path))
+        let mount = &mut self.mounts[i];
+        let info = mount.fs.stat(&rel).map_err(|e| with_path(e, path))?;
+        Ok((mount.id, info))
     }
 
     #[allow(dead_code)]

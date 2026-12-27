@@ -46,11 +46,8 @@ impl InitRamFs {
         self.entries.iter().position(|e| e.path == key)
     }
 
-    fn implicit_dir(&self, key: &str) -> bool {
-        if key.is_empty() {
-            return true;
-        }
-        self.entries.iter().any(|e| {
+    fn implicit_dir(&self, key: &str) -> Option<usize> {
+        self.entries.iter().position(|e| {
             e.path.len() > key.len()
                 && e.path.starts_with(key)
                 && e.path.as_bytes()[key.len()] == b'/'
@@ -60,6 +57,7 @@ impl InitRamFs {
     fn stat_key(&self, key: &str) -> Result<FileStat> {
         if key.is_empty() {
             return Ok(FileStat {
+                inode: 1,
                 size: 0,
                 kind: FileKind::Directory,
                 readonly: true,
@@ -68,6 +66,7 @@ impl InitRamFs {
         if let Some(i) = self.find(key) {
             let entry = &self.entries[i];
             return Ok(FileStat {
+                inode: i as u64 + 2,
                 size: if entry.kind == EntryKind::Directory {
                     0
                 } else {
@@ -80,8 +79,9 @@ impl InitRamFs {
                 readonly: true,
             });
         }
-        if self.implicit_dir(key) {
+        if let Some(first) = self.implicit_dir(key) {
             return Ok(FileStat {
+                inode: (1 << 63) | ((first as u64) << 16) | key.len() as u64,
                 size: 0,
                 kind: FileKind::Directory,
                 readonly: true,

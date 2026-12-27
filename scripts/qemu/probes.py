@@ -169,6 +169,10 @@ def check_hanzi(frame, x, y, text, color):
 def check_utf8(mon, serial_log):
     with open(serial_log, "rb") as f:
         prompts = f.read().count(b"[user] snakeos:")
+    send_line(mon, "cat /doc\tread\t")
+    expect_user(serial_log, b"UTF-8 path OK")
+    expect_user(serial_log, b"snakeos:", prompts + 1)
+    prompts += 1
     send_line(mon, "clear;cat /utf8\t;locale zh;stat /;locale en")
     expect_user(serial_log, "\u4f60\u597d\uff0cSnakeOS\uff01".encode())
     expect_user(serial_log, b"snakeos:", prompts + 1)

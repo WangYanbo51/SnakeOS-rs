@@ -27,6 +27,7 @@ impl Vfs for DevFs {
     fn stat(&mut self, path: &str) -> Result<FileStat> {
         if path == "/" {
             return Ok(FileStat {
+                inode: 1,
                 kind: FileKind::Directory,
                 size: 0,
                 readonly: true,
@@ -35,6 +36,7 @@ impl Vfs for DevFs {
         for (name, dev) in NODES {
             if name == path {
                 return Ok(FileStat {
+                    inode: 2 + dev as u64,
                     kind: FileKind::Device(dev),
                     size: 0,
                     readonly: dev == Device::Input,

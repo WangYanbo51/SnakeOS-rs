@@ -88,7 +88,7 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Res
             send(1, locale.get(messages::SECONDS))
         }
         (b"stat", [name]) => {
-            let info = stat(cwd.resolve(name)?.bytes())?;
+            let info = statx(cwd.resolve(name)?.bytes())?;
             send(
                 1,
                 match info.kind {
@@ -98,13 +98,32 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Res
                 },
             )?;
             number(info.size)?;
-            send(1, locale.get(messages::BYTES))
+            send(1, locale.get(messages::BYTES))?;
+            send(1, b"mount=")?;
+            number(info.mount_id.into())?;
+            send(1, b" inode=")?;
+            number(info.inode)?;
+            send(1, b" uid=")?;
+            number(info.uid.into())?;
+            send(1, b" gid=")?;
+            number(info.gid.into())?;
+            send(1, b" mode=0")?;
+            for shift in [6, 3, 0] {
+                send(1, &[b'0' + ((info.mode >> shift) & 7) as u8])?;
+            }
+            send(1, b"\n")
         }
         (b"cp", [from, to]) => {
             let src = cwd.resolve(from)?;
             let dst = cwd.resolve(to)?;
-            if stat(src.bytes())?.kind != FT_FILE || same_file(src.bytes(), dst.bytes())? {
+            let source = statx(src.bytes())?;
+            if source.kind != FT_FILE {
                 return Err(EINVAL);
+            }
+            match statx(dst.bytes()) {
+                Ok(target) if source.same_file(&target) => return Err(EINVAL),
+                Err(e) if e != ENOENT => return Err(e),
+                _ => {}
             }
             let input = open(src.bytes(), O_RDONLY)?;
             let output = open(dst.bytes(), O_WRONLY | O_CREATE | O_TRUNC)?;
@@ -159,49 +178,4 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Res
         }
         _ => Err(EINVAL),
     }
-}
-
-// Paths are normalized by Path::resolve. Current filesystems have no links.
-// On FAT two spellings can select one short name. Require distinct directory
-// entries before truncating an existing case-only destination.
-fn same_file(src: &[u8], dst: &[u8]) -> Result<bool, Errno> {
-    if src == dst {
-        return Ok(true);
-    }
-    if !src.eq_ignore_ascii_case(dst) {
-        return Ok(false);
-    }
-    match stat(dst) {
-        Err(ENOENT) => return Ok(false),
-        Err(e) => return Err(e),
-        Ok(_) => {}
-    }
-    let mut start = 1;
-    for (a, b) in src[1..]
-        .split(|&c| c == b'/')
-        .zip(dst[1..].split(|&c| c == b'/'))
-    {
-        if a == b {
-            start += a.len() + 1;
-            continue;
-        }
-        let parent = &src[..(start - 1).max(1)];
-        let mut entries = [Dirent::empty(); 4];
-        let (mut index, mut left, mut right) = (0, false, false);
-        loop {
-            let n = readdir(parent, index, &mut entries)?;
-            if n == 0 {
-                return Ok(true);
-            }
-            for item in &entries[..n] {
-                left |= item.name() == a;
-                right |= item.name() == b;
-            }
-            if left && right {
-                return Ok(false);
-            }
-            index += n as u64;
-        }
-    }
-    Ok(true)
 }

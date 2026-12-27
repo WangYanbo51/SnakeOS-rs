@@ -5,6 +5,7 @@
 //! functions operate on the 32-byte directory entry / BPB byte slices so the
 //! same code can be exercised by host tests.
 
+pub mod lfn;
 use alloc::string::String;
 
 pub const FAT_EOC: u32 = 0x0FFF_FFFF;

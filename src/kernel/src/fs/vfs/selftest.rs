@@ -242,6 +242,7 @@ mod selftest_impl {
             let path = normalize_path(path)?;
             let n = self.node(&path)?;
             Ok(FileStat {
+                inode: self.nodes.keys().position(|k| k == &path).unwrap() as u64 + 1,
                 size: if n.kind == FileKind::File {
                     n.data.len() as u64
                 } else {

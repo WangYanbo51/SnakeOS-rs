@@ -337,6 +337,21 @@ pub fn stat(path: &[u8]) -> Result<types::Stat, Errno> {
     }
 }
 
+pub fn statx(path: &[u8]) -> Result<types::Statx, Errno> {
+    let mut value = core::mem::MaybeUninit::uninit();
+    let out = value.as_mut_ptr() as u64;
+    // SAFETY: all buffers live until return. Success initializes the entire record.
+    unsafe {
+        call(
+            syscall::SYS_STATX,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out,
+        )?;
+        Ok(value.assume_init())
+    }
+}
+
 pub fn fstat(fd: i32) -> Result<types::Stat, Errno> {
     let mut value = core::mem::MaybeUninit::uninit();
     let out = value.as_mut_ptr() as u64;

@@ -6,13 +6,12 @@
 //! mount table. It parses the FAT32 BPB (bytes/sector, sectors/cluster,
 //! reserved sectors, FAT count/size, root cluster, FSInfo), walks and updates
 //! FAT cluster chains (allocate/free, EOC/bad handling, cycle guards), reads
-//! and writes 8.3 directory entries (LFN entries are skipped on read and
-//! removed together with their short entry on unlink), and implements
+//! and writes VFAT long names with 8.3 aliases, and implements
 //! `lookup/open/read/write/close/readdir/stat/mkdir/unlink` plus `flush()`
 //! (writes FSInfo and flushes the device).
 //!
-//! Scope: 512-byte sectors, 8.3 short names (created names must be valid 8.3,
-//! lookups are ASCII case-insensitive), FAT32 only (FAT12/FAT16 volumes such
+//! Scope: 512-byte sectors, 255 UTF-8 bytes per component,
+//! FAT32 only (FAT12/FAT16 volumes such
 //! as the ISO ESP image are rejected at mount), file size limit 4 GiB - 1.
 //!
 //! The in-memory self-test builds a small FAT32 volume and exercises BPB
@@ -32,9 +31,9 @@ use crate::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs::vfs::{normalize_path, DirEntry, FileHandle, FileKind, FileStat, OpenFlags, Vfs};
 use snake_logic::fat::{
-    decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, rd16, rd32, set_entry_cluster,
-    set_entry_size, wr16, wr32, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_LFN, ATTR_READ_ONLY,
-    ATTR_VOLUME_ID, FAT_BAD, FAT_EOC,
+    decode_display, entry_cluster, entry_size, is_dot_entry, is_eoc, lfn, parse_83, rd16, rd32,
+    set_entry_cluster, set_entry_size, wr16, wr32, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_LFN,
+    ATTR_READ_ONLY, ATTR_VOLUME_ID, FAT_BAD, FAT_EOC,
 };
 
 /// Test volume contents shared with `tools/mkfat.py` (keep in sync; verified
@@ -98,9 +97,57 @@ fn cluster_buffer(len: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encode an 8.3 name into padded uppercase `(base[8], ext[3])`.
-fn parse_83(name: &str) -> Result<([u8; 8], [u8; 3])> {
-    snake_logic::fat::parse_83(name).ok_or_else(|| Error::invalid("fat32: invalid 8.3 name"))
+/// Scan in physical order so a malformed or orphan LFN never hides the alias.
+fn named(entries: &[(Slot, [u8; 32])]) -> impl Iterator<Item = (Slot, &[u8; 32], Option<String>)> {
+    let mut pending = lfn::Records::EMPTY;
+    entries.iter().filter_map(move |(slot, e)| {
+        if e[11] == ATTR_LFN {
+            pending.push(e);
+            return None;
+        }
+        let long = pending.take(e);
+        if e[0] == 0xe5 || e[11] & ATTR_VOLUME_ID != 0 || is_dot_entry(e) {
+            return None;
+        }
+        Some((*slot, e, long))
+    })
+}
+
+fn entry_name(name: &str, entries: &[(Slot, [u8; 32])], e: &mut [u8; 32]) -> Result<lfn::Records> {
+    if !lfn::valid(name) {
+        return Err(Error::invalid("fat32: invalid name"));
+    }
+    if let Some((base, ext)) = parse_83(name) {
+        e[..8].copy_from_slice(&base);
+        e[8..11].copy_from_slice(&ext);
+        let (stem, suffix) = name.split_once('.').unwrap_or((name, ""));
+        for (part, bit) in [(stem, 8), (suffix, 16)] {
+            if part.bytes().any(|b| b.is_ascii_lowercase()) {
+                e[12] |= bit;
+            }
+        }
+        if decode_display(e) == name {
+            return Ok(lfn::Records::EMPTY);
+        }
+        e[12] = 0;
+    } else {
+        let mut found = false;
+        for n in 1..=999_999 {
+            e[..11].copy_from_slice(&lfn::alias(name, n));
+            let spelling = decode_display(e);
+            if !named(entries).any(|(_, existing, long)| {
+                existing[..11].eq_ignore_ascii_case(&e[..11])
+                    || long.is_some_and(|s| lfn::same_name(&s, &spelling))
+            }) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::exhausted("fat32: short aliases"));
+        }
+    }
+    lfn::Records::encode(name, e).ok_or(Error::invalid("fat32: long name"))
 }
 
 /// A mounted FAT32 volume on a block device.
@@ -576,49 +623,52 @@ impl<D: BlockDevice> Fat32<D> {
         Ok(out)
     }
 
-    /// Find a free slot (`0x00` or `0xE5`) in a directory, extending its
-    /// cluster chain by one zeroed cluster when it is full.
-    fn alloc_dir_slot(&mut self, dir_cluster: u32) -> Result<Slot> {
-        let chain = self.chain(dir_cluster)?;
-        let cb = self.cluster_bytes as usize;
-        let per = cb / 32;
-        let mut buf = cluster_buffer(cb)?;
-        for &c in &chain {
-            self.read_cluster(c, &mut buf)?;
-            for i in 0..per {
-                let b0 = buf[i * 32];
-                if b0 == 0x00 || b0 == 0xE5 {
-                    return Ok(Slot {
-                        cluster: c,
-                        offset: i * 32,
-                    });
-                }
-            }
-        }
-        let last = *chain
-            .last()
-            .ok_or(Error::corrupt("fat32: empty directory chain"))?;
-        let new = self.alloc_cluster()?;
-        self.write_fat(last, new)?;
-        Ok(Slot {
-            cluster: new,
-            offset: 0,
-        })
-    }
-
+    /// A name occupies a contiguous run of slots in directory chain order.
+    /// Grow the chain when the trailing free run crosses a cluster boundary.
     fn create_entry(
         &mut self,
         dir_cluster: u32,
-        base: &[u8; 8],
-        ext: &[u8; 3],
+        name: &str,
         attr: u8,
         first_cluster: u32,
-        size: u32,
     ) -> Result<Slot> {
-        let slot = self.alloc_dir_slot(dir_cluster)?;
-        let mut e = [0u8; 32];
-        e[0..8].copy_from_slice(base);
-        e[8..11].copy_from_slice(ext);
+        let entries = self.dir_entries_raw(dir_cluster)?;
+        let mut e = [0; 32];
+        let long = entry_name(name, &entries, &mut e)?;
+        let need = long.count() + 1;
+        let mut start = 0;
+        for (i, (_, entry)) in entries.iter().enumerate() {
+            if i - start == need {
+                break;
+            }
+            if entry[0] != 0xe5 {
+                start = i + 1;
+            }
+        }
+        let end = start + need;
+        let per = self.cluster_bytes as usize / 32;
+        let mut chain = self.chain(dir_cluster)?;
+        let original = chain.len();
+        let total = end.div_ceil(per);
+        chain
+            .try_reserve(total.saturating_sub(original))
+            .map_err(|_| Error::exhausted("fat32: directory chain"))?;
+        while chain.len() < total {
+            let last = *chain
+                .last()
+                .ok_or(Error::corrupt("fat32: empty directory chain"))?;
+            let new = self.alloc_cluster()?;
+            if let Err(err) = self.write_fat(last, new) {
+                crate::error::best_effort(self.free_chain(new));
+                return Err(err);
+            }
+            chain.push(new);
+        }
+        let slot_at = |i: usize| Slot {
+            cluster: chain[i / per],
+            offset: (i % per) * 32,
+        };
+        let slot = slot_at(end - 1);
         e[11] = attr;
         let (date, time) = entry_timestamp();
         wr16(&mut e, 14, time);
@@ -627,8 +677,26 @@ impl<D: BlockDevice> Fat32<D> {
         wr16(&mut e, 22, time);
         wr16(&mut e, 24, date);
         set_entry_cluster(&mut e, first_cluster);
-        set_entry_size(&mut e, size);
-        self.write_slot(slot, &e)?;
+        // Publish the short entry last. Keep a terminator beyond the new run
+        // so stale bytes after the previous directory end cannot become live.
+        if end > entries.len() && end < chain.len() * per {
+            self.write_slot(slot_at(end), &[0; 32])?;
+        }
+        if end > entries.len() {
+            self.write_slot(slot, &[0; 32])?;
+        }
+        for (i, record) in long.records().chain(core::iter::once(e)).enumerate() {
+            if let Err(err) = self.write_slot(slot_at(start + i), &record) {
+                for pos in (start..start + i).rev() {
+                    let mut free = [0; 32];
+                    if pos < entries.len() {
+                        free[0] = 0xe5;
+                    }
+                    crate::error::best_effort(self.write_slot(slot_at(pos), &free));
+                }
+                return Err(err);
+            }
+        }
         Ok(slot)
     }
 
@@ -668,30 +736,18 @@ impl<D: BlockDevice> Fat32<D> {
     }
 
     fn find_entry(&mut self, dir_cluster: u32, name: &str) -> Result<Option<RawEntry>> {
-        let (want_base, want_ext) = match parse_83(name) {
-            Ok(v) => v,
-            // Not a valid 8.3 name: it cannot exist in our 8.3-only view.
-            Err(_) => return Ok(None),
-        };
         let entries = self.dir_entries_raw(dir_cluster)?;
-        for (slot, e) in entries {
-            if e[0] == 0xE5 || e[0] == 0x00 || e[11] == ATTR_LFN || e[11] & ATTR_VOLUME_ID != 0 {
-                continue;
-            }
-            let mut base = [b' '; 8];
-            let mut ext = [b' '; 3];
-            for i in 0..8 {
-                base[i] = e[i].to_ascii_uppercase();
-            }
-            for i in 0..3 {
-                ext[i] = e[8 + i].to_ascii_uppercase();
-            }
-            if base == want_base && ext == want_ext {
+        let short = parse_83(name);
+        for (slot, e, long) in named(&entries) {
+            if short.is_some_and(|(base, ext)| {
+                e[..8].eq_ignore_ascii_case(&base) && e[8..11].eq_ignore_ascii_case(&ext)
+            }) || long.is_some_and(|s| lfn::same_name(&s, name))
+            {
                 return Ok(Some(RawEntry {
                     slot,
                     attr: e[11],
-                    first_cluster: entry_cluster(&e),
-                    size: entry_size(&e),
+                    first_cluster: entry_cluster(e),
+                    size: entry_size(e),
                 }));
             }
         }
@@ -805,8 +861,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
                 if !flags.create {
                     return Err(Error::missing("open: no such file"));
                 }
-                let (base, ext) = parse_83(name)?;
-                self.create_entry(parent, &base, &ext, ATTR_ARCHIVE, 0, 0)?
+                self.create_entry(parent, name, ATTR_ARCHIVE, 0)?
             }
         };
         let id = self.next_id;
@@ -957,26 +1012,18 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         };
         let entries = self.dir_entries_raw(cluster)?;
         let mut count = 0;
-        for (_, e) in entries {
-            if e[0] == 0xE5
-                || e[0] == 0x00
-                || e[11] == ATTR_LFN
-                || e[11] & ATTR_VOLUME_ID != 0
-                || is_dot_entry(&e)
-            {
-                continue;
-            }
+        for (_, e, long) in named(&entries) {
             let is_dir = e[11] & ATTR_DIRECTORY != 0;
             out.try_reserve(1)
                 .map_err(|_| Error::exhausted("fat32: listing"))?;
             out.push(DirEntry {
-                name: decode_display(&e),
+                name: long.unwrap_or_else(|| decode_display(e)),
                 kind: if is_dir {
                     FileKind::Directory
                 } else {
                     FileKind::File
                 },
-                size: if is_dir { 0 } else { entry_size(&e) as u64 },
+                size: if is_dir { 0 } else { entry_size(e) as u64 },
             });
             count += 1;
         }
@@ -987,6 +1034,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         let norm = normalize_path(path)?;
         if norm == "/" {
             return Ok(FileStat {
+                inode: 1,
                 size: 0,
                 kind: FileKind::Directory,
                 readonly: false,
@@ -998,6 +1046,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
             .ok_or(Error::missing("fat32: no such file or directory"))?;
         let is_dir = ent.attr & ATTR_DIRECTORY != 0;
         Ok(FileStat {
+            inode: ((ent.slot.cluster as u64) << 32) | ent.slot.offset as u64,
             size: if is_dir { 0 } else { ent.size as u64 },
             kind: if is_dir {
                 FileKind::Directory
@@ -1017,7 +1066,9 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         if self.find_entry(parent, name)?.is_some() {
             return Err(Error::conflict("mkdir: already exists"));
         }
-        let (base, ext) = parse_83(name)?;
+        if !lfn::valid(name) {
+            return Err(Error::invalid("fat32: directory name"));
+        }
         let dir_cluster = self.alloc_cluster()?;
         let mut buf = vec![0u8; self.cluster_bytes as usize];
         // "." points at the new directory; ".." at the parent (0 for root).
@@ -1052,7 +1103,7 @@ impl<D: BlockDevice> Vfs for Fat32<D> {
         buf[0..32].copy_from_slice(&dot);
         buf[32..64].copy_from_slice(&dotdot);
         self.write_cluster(dir_cluster, &buf)?;
-        match self.create_entry(parent, &base, &ext, ATTR_DIRECTORY, dir_cluster, 0) {
+        match self.create_entry(parent, name, ATTR_DIRECTORY, dir_cluster) {
             Ok(_) => Ok(()),
             Err(e) => {
                 // Roll back the fresh directory cluster; the original error wins.

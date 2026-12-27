@@ -119,6 +119,7 @@ define_syscalls! {
     26 => SYS_POLL, "poll", Stable, (fds: Ptr, nfds: U64, timeout_ms: I64);
     27 => SYS_FCNTL, "fcntl", Stable, (fd: I32, cmd: U32, arg: U32);
     28 => SYS_READDIR, "readdir", Stable, (path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64);
+    29 => SYS_STATX, "statx", Stable, (path: Ptr, path_len: U64, statx: Ptr);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -297,6 +298,9 @@ mod tests {
             (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24),
         );
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
-        assert_eq!((SYS_READDIR, SYSCALL_MAX, SYSCALL_ARG_COUNT), (28, 28, 6));
+        assert_eq!(
+            (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
+            (28, 29, 29, 6)
+        );
     }
 }

@@ -40,6 +40,14 @@ mod tests {
 
     #[test]
     fn struct_field_offsets_are_frozen() {
+        assert_eq!(offset_of!(Statx, size), 0);
+        assert_eq!(offset_of!(Statx, inode), 8);
+        assert_eq!(offset_of!(Statx, mount_id), 16);
+        assert_eq!(offset_of!(Statx, kind), 20);
+        assert_eq!(offset_of!(Statx, mode), 24);
+        assert_eq!(offset_of!(Statx, uid), 28);
+        assert_eq!(offset_of!(Statx, gid), 32);
+        assert_eq!(offset_of!(Statx, reserved), 36);
         assert_eq!(offset_of!(Stat, size), 0);
         assert_eq!(offset_of!(Stat, mtime), 8);
         assert_eq!(offset_of!(Stat, kind), 16);

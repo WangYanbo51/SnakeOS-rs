@@ -3,7 +3,7 @@ use super::{send, EINVAL};
 use snake_user_libc::{
     close,
     errno::{EEXIST, ENAMETOOLONG, ENOENT, ENOTDIR},
-    layout::MAX_PATH,
+    layout::{MAX_NAME, MAX_PATH},
     mkdir, open, readdir, stat,
     types::*,
     unlink, Errno,
@@ -45,7 +45,7 @@ impl Path {
                 _ => {
                     let start = out.len + usize::from(out.len > 1);
                     let end = start + part.len();
-                    if part.len() > 255 || end > MAX_PATH {
+                    if part.len() > MAX_NAME || end > MAX_PATH {
                         return Err(ENAMETOOLONG);
                     }
                     out.bytes[start - 1] = b'/';

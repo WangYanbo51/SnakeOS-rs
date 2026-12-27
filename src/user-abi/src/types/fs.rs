@@ -80,6 +80,31 @@ const _: () = {
     assert!(align_of::<Stat>() == 8);
 };
 
+/// Extended path metadata. Identity is local to a live object on this mount.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Statx {
+    pub size: u64,
+    pub inode: u64,
+    pub mount_id: u32,
+    pub kind: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub reserved: u32,
+}
+
+impl Statx {
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.mount_id == other.mount_id && self.inode == other.inode
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Statx>() == 40);
+    assert!(align_of::<Statx>() == 8);
+};
+
 /// A direct child of a directory. Name bytes after name_len are zero.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

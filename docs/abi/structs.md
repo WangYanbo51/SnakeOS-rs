@@ -16,6 +16,23 @@
 | 12 | 4 | `name_len` | `u32` |
 | 16 | 256 | `name` | `[u8; 256]` |
 
+### `Statx`
+
+- 大小: 40 B，对齐: 8
+- 同一次挂载期间用 `mount_id` 和 `inode` 判断两个现存路径是否指向同一对象。删除后编号可复用。
+- `kind` 取 `FT_*`。只读对象清除 `mode` 的写位。`uid`、`gid` 和 `reserved` 均为零，暂不按用户鉴权。原 `Stat` 保持不变。
+
+| 偏移 | 大小 | 字段 | 类型 |
+| ---: | ---: | --- | --- |
+| 0 | 8 | `size` | `u64` |
+| 8 | 8 | `inode` | `u64` |
+| 16 | 4 | `mount_id` | `u32` |
+| 20 | 4 | `kind` | `u32` |
+| 24 | 4 | `mode` | `u32` |
+| 28 | 4 | `uid` | `u32` |
+| 32 | 4 | `gid` | `u32` |
+| 36 | 4 | `reserved` | `u32` |
+
 ### `Stat`
 
 - 大小: 24 B，对齐: 8
@@ -411,7 +428,7 @@ struct snake_input_event {
 
 ## 错误码（`snake-user-abi::errno`）
 
-系统调用返回 `-(errno)` 作为负的 `i64`；`0` 或正数为成功。数值沿用传统 POSIX 编号，集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）；**新增错误码不算破坏性变更，改值算**。路径规则到错误码的映射：空/相对/嵌入 NUL/组件超 255 字节 → `EINVAL`；总长超 `MAX_PATH` → `ENAMETOOLONG`；不存在 → `ENOENT`；`SYS_OPEN` 打开目录 → `EISDIR`；只读 FAT32 挂载写/创建/删除 → `EROFS`；ramfs 单文件超限 → `EFBIG`、总容量或文件数超限 → `ENOSPC`。
+系统调用返回 `-(errno)` 作为负的 `i64`；`0` 或正数为成功。数值沿用传统 POSIX 编号，集合包含内核实际会产生或明确保留的错误码（保留项在表中注明）；**新增错误码不算破坏性变更，改值算**。路径规则到错误码的映射：空/相对/嵌入 NUL → `EINVAL`；组件超 `MAX_NAME` 或总长超 `MAX_PATH` → `ENAMETOOLONG`（`SYS_EXEC` 沿用 `EINVAL`）；不存在 → `ENOENT`；`SYS_OPEN` 打开目录 → `EISDIR`；只读 FAT32 挂载写/创建/删除 → `EROFS`；ramfs 单文件超限 → `EFBIG`、总容量或文件数超限 → `ENOSPC`。
 
 原始返回值转换规则（`errno.rs`，Linux 风格 `-MAX_ERRNO` 约定，私有上限 `4095`）：
 

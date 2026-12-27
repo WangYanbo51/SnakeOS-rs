@@ -93,6 +93,12 @@ fn with_path(
     let Ok(path) = core::str::from_utf8(path) else {
         return Outcome::Return(Err(EINVAL));
     };
+    if path
+        .split('/')
+        .any(|part| part.len() > snake_user_abi::layout::MAX_NAME)
+    {
+        return Outcome::Return(Err(ENAMETOOLONG));
+    }
     action(path, space)
 }
 
@@ -157,6 +163,26 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_READDIR => with_path(space, f.rdi, f.rsi, |path, space| {
             readdir(space, path, f.rdx, f.r10, f.r8)
         }),
+        SYS_STATX => with_path(space, f.rdi, f.rsi, |path, space| {
+            let (mount, info) = match crate::fs::runtime::statx(path) {
+                Ok(v) => v,
+                Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
+            };
+            let kind = file_type(info.kind);
+            let mode = if info.readonly {
+                mode_for(kind) & !0o222
+            } else {
+                mode_for(kind)
+            };
+            // Root ownership and the reserved word are zero in ABI v1.
+            let mut bytes = [0; 40];
+            bytes[..8].copy_from_slice(&info.size.to_le_bytes());
+            bytes[8..16].copy_from_slice(&info.inode.to_le_bytes());
+            bytes[16..20].copy_from_slice(&mount.to_le_bytes());
+            bytes[20..24].copy_from_slice(&kind.to_le_bytes());
+            bytes[24..28].copy_from_slice(&mode.to_le_bytes());
+            user_copy(space.write_record(f.rdx, &bytes).map(|_| 0))
+        }),
         SYS_STAT => with_path(space, f.rdi, f.rsi, |path, space| {
             let info = crate::fs::runtime::stat(path)
                 .map(|s| (s.size, file_type(s.kind)))
@@ -203,7 +229,7 @@ fn readdir(space: &mut AddressSpace, path: &str, start: u64, out: u64, count: u6
     {
         let mut record = [0u8; core::mem::size_of::<Dirent>()];
         let n = entry.name.len();
-        if n > 255 {
+        if n > snake_user_abi::layout::MAX_NAME {
             return Outcome::Return(Err(ENAMETOOLONG));
         }
         record[..8].copy_from_slice(&entry.size.to_le_bytes());
@@ -225,18 +251,22 @@ fn readdir(space: &mut AddressSpace, path: &str, start: u64, out: u64, count: u6
     Outcome::Return(Ok(done as i64))
 }
 
-fn stat(space: &mut AddressSpace, out: u64, info: Result<(u64, u32), Errno>) -> Outcome {
-    let (size, kind) = match info {
-        Ok(v) => v,
-        Err(e) => return Outcome::Return(Err(e)),
-    };
-    let mode = match kind {
+fn mode_for(kind: u32) -> u32 {
+    match kind {
         FT_FILE => MODE_FILE,
         FT_DIR => MODE_DIR,
         FT_CHARDEV => MODE_CHARDEV,
         FT_PIPE => MODE_PIPE,
         _ => 0,
+    }
+}
+
+fn stat(space: &mut AddressSpace, out: u64, info: Result<(u64, u32), Errno>) -> Outcome {
+    let (size, kind) = match info {
+        Ok(v) => v,
+        Err(e) => return Outcome::Return(Err(e)),
     };
+    let mode = mode_for(kind);
     // VFS currently exposes no modification time. ABI v1 uses zero for unknown.
     let mut bytes = [0; 24];
     bytes[..8].copy_from_slice(&size.to_le_bytes());

@@ -132,6 +132,8 @@ pub const ABI_NOTE_TYPE: u32 = 1;
 /// Maximum path length in bytes (the `path_len` argument of path syscalls
 /// excludes any trailing NUL). Shared with `snake-logic::path::MAX_PATH_LEN`.
 pub const MAX_PATH: usize = 1024;
+/// Maximum UTF-8 bytes per directory component, excluding separators.
+pub const MAX_NAME: usize = 255;
 
 /// Maximum `argv` entries **including** the trailing NULL slot the kernel
 /// adds. The `argc` passed to `SYS_EXEC` excludes that slot, so it must be
