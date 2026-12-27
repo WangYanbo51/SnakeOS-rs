@@ -367,7 +367,7 @@
 ### 30. `SYS_LINK` — link
 
 - **What**：创建普通文件的硬链接，目标必须不存在。
-- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp` 和可写 `/src`。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
@@ -376,7 +376,7 @@
 ### 31. `SYS_RENAME` — rename
 
 - **What**：原子移动或替换普通文件。若两路径已指向同一对象则成功且保留两名称。旧目标的打开句柄继续有效。
-- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp` 和可写 `/src`。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
@@ -385,7 +385,7 @@
 ### 32. `SYS_FLOCK` — flock
 
 - **What**：尝试获取或释放非阻塞建议锁。冲突时保留原有锁，最后一个共享描述符关闭时释放。
-- **Args**：`fd` 指向 `/tmp` 或 `/src` 的普通文件，`mode` 取 `LOCK_SH`、`LOCK_EX` 或 `LOCK_UN`。
+- **Args**：`fd` 指向 `/tmp`、`/src` 或持久化根卷的普通文件，`mode` 取 `LOCK_SH`、`LOCK_EX` 或 `LOCK_UN`。
 - **Returns**：成功返回0。
 - **Errors**：`EINVAL` `EBADF` `EAGAIN` `EIO`。
 - **Safety**：仅标量。锁由打开文件描述共享，普通读写不强制检查。

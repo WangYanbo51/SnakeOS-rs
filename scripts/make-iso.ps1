@@ -11,8 +11,11 @@
     a USB stick/hard disk and booted via either BIOS or UEFI (512-byte sectors).
     /KERNEL.ELF is stored once in the ISO-9660 tree and read by both boot paths.
 
-    Default builds mount FAT32 read-only. Output is written to build\SnakeOS.iso
-    (or build\SnakeOS-saves.iso when -EnableSaves is given).
+    Default builds write build\SnakeOS.iso and access disks read-only.
+    Select at most one writable variant with a separate output name.
+
+.PARAMETER PersistentRoot
+    Use exactly one valid SNAKERO1 root volume, otherwise start Live. Produces SnakeOS-root.iso.
 
 .PARAMETER EnableSource
     Enable writes only to a dedicated SNAKESRC disk. Produces SnakeOS-source.iso.
@@ -43,6 +46,7 @@
 param(
     [switch]$EnableSaves,
     [switch]$EnableSource,
+    [switch]$PersistentRoot,
     [switch]$Help
 )
 if ($Help) {
@@ -62,8 +66,8 @@ $pyArgs = $py.Args
 
 Push-Location $root
 try {
-    if ($EnableSource -and $EnableSaves) { throw "Choose only one writable image type" }
-    Build-SnakeOS -Cargo $cargo -EnableSaves:$EnableSaves -EnableSource:$EnableSource
+    if (($EnableSource -and $EnableSaves) -or ($PersistentRoot -and ($EnableSource -or $EnableSaves))) { throw "Choose only one writable image type" }
+    Build-SnakeOS -Cargo $cargo -EnableSaves:$EnableSaves -EnableSource:$EnableSource -PersistentRoot:$PersistentRoot
     & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -84,7 +88,7 @@ try {
     Copy-Item (Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel") `
         (Join-Path $stage "kernel.elf")
 
-    $name = if ($EnableSource) { "SnakeOS-source.iso" } elseif ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
+    $name = if ($PersistentRoot) { "SnakeOS-root.iso" } elseif ($EnableSource) { "SnakeOS-source.iso" } elseif ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
     $iso = Join-Path $root "build\$name"
     & $pyExe @pyArgs (Join-Path $root "tools\mkiso.py") $stage $iso
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

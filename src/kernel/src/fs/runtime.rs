@@ -116,11 +116,11 @@ impl core::fmt::Display for VolumeLabel {
 }
 
 struct Mounted {
-    /// Shared namespace: initramfs root (FAT32 at `/mnt`) in normal/production
-    /// boots, or FAT32 `/` in explicit disk-ELF tests and fallback boots.
+    /// Live or persistent system root with optional data mounts.
     table: MountTable,
     tmp: u32,
     source: Option<u32>,
+    persistent: Option<u32>,
     fat_point: &'static str,
     root_name: &'static str,
     disk: Option<Disk>,
@@ -178,6 +178,15 @@ fn looks_like_fat32(sector: &[u8; block::SECTOR_SIZE]) -> bool {
 }
 
 fn find_and_mount(mounts: &mut MountTable, mount_point: &str) -> Result<Option<Disk>> {
+    // Keep the first volume as the existing saves/diagnostics backend.
+    // Disk-ELF tests still select just one FAT root.
+    let points: &[&str] = if mount_point == "/" {
+        &["/"]
+    } else {
+        &["/mnt", "/mnt2", "/mnt3", "/mnt4"]
+    };
+    let mut count = 0;
+    let mut first = None;
     let devices = block::count();
     for index in 0..devices {
         let Some(id) = block::id_at(index) else {
@@ -224,7 +233,9 @@ fn find_and_mount(mounts: &mut MountTable, mount_point: &str) -> Result<Option<D
             };
             let mut fs = match Fat32::new(cache) {
                 Ok(f) => f,
-                Err(e) if matches!(e.kind(), Kind::Unsupported | Kind::Corrupt) => continue,
+                Err(e) if count != 0 || matches!(e.kind(), Kind::Unsupported | Kind::Corrupt) => {
+                    continue
+                }
                 Err(e) => return Err(e),
             };
             let label = VolumeLabel::from_str(&fs.label());
@@ -232,21 +243,31 @@ fn find_and_mount(mounts: &mut MountTable, mount_point: &str) -> Result<Option<D
             let clusters = fs.cluster_count();
             // Make sure the volume is coherent before exposing it. A read-only
             // build never issues a flush: nothing was dirtied by mounting.
-            if WRITE_ENABLED {
+            if count == 0 && WRITE_ENABLED {
                 fs.flush()?;
             }
-            let mount_id = mounts.mount(mount_point, Box::new(fs))?;
-            return Ok(Some(Disk {
-                mount_id,
-                device: name,
-                device_id: id,
-                label,
-                cluster_bytes,
-                clusters,
-            }));
+            let mount_id = mounts.mount(points[count], Box::new(fs))?;
+            count += 1;
+            if first.is_none() {
+                first = Some(Disk {
+                    mount_id,
+                    device: name,
+                    device_id: id,
+                    label,
+                    cluster_bytes,
+                    clusters,
+                });
+            }
+            if count == points.len() {
+                break;
+            }
+        }
+        if count == points.len() {
+            break;
         }
     }
-    Ok(None)
+    crate::report!("fs.fat_count", "{}", count);
+    Ok(first)
 }
 
 fn report_mount(info: Option<FsInfo>) {
@@ -308,13 +329,14 @@ pub fn mount(req: MountRequest) -> Result<bool> {
             "missing"
         };
 
+        let mut persistent = None;
         let (fat_point, disk_res) = if req.fat_root {
             if let Some(fs) = initramfs {
                 table.mount("/initrd", Box::new(fs))?;
             }
             ("/", find_and_mount(&mut table, "/"))
         } else if let Some(fs) = initramfs {
-            table.mount("/", Box::new(fs))?;
+            persistent = table.mount_system(fs, super::vfs::RamFs::persistent_root())?;
             ("/mnt", find_and_mount(&mut table, "/mnt"))
         } else {
             ("/", find_and_mount(&mut table, "/"))
@@ -323,7 +345,9 @@ pub fn mount(req: MountRequest) -> Result<bool> {
             Ok(volume) => (volume, None),
             Err(e) => (None, Some(e)),
         };
-        let root_name = if fat_point == "/mnt" {
+        let root_name = if persistent.is_some() {
+            "persistent"
+        } else if fat_point == "/mnt" {
             "initramfs"
         } else if disk.is_some() {
             "fat32"
@@ -340,6 +364,7 @@ pub fn mount(req: MountRequest) -> Result<bool> {
         };
         *MOUNT.lock() = Some(Mounted {
             source,
+            persistent,
             table,
             tmp,
             fat_point,
@@ -375,12 +400,12 @@ fn fat_path(path: &str) -> alloc::string::String {
     }
 }
 
-/// True when `/` is the read-only initramfs (so `/init` lives at `/init`).
-pub fn initramfs_rooted() -> bool {
+/// True when /init is pinned to the verified read-only boot archive.
+pub fn has_live_init() -> bool {
     MOUNT
         .lock()
         .as_ref()
-        .is_some_and(|m| m.root_name == "initramfs")
+        .is_some_and(|m| matches!(m.root_name, "initramfs" | "persistent"))
 }
 
 /// Whether a FAT32 volume is currently mounted.
@@ -413,13 +438,19 @@ fn with_mounted<R>(f: impl FnOnce(&mut Mounted) -> Result<R>) -> Result<R> {
 }
 
 impl Mounted {
+    fn writable_tree(&self, id: u32) -> bool {
+        id == self.tmp
+            || self.persistent == Some(id)
+            || (cfg!(feature = "source-write") && self.source == Some(id))
+    }
+
     // Check the resolved mount, never the raw pathname prefix.
     fn writable_mount(&self, path: &str, kernel: bool) -> Result<u32> {
         self.require_write(self.table.mount_id(path)?, path, kernel)
     }
 
     fn require_write(&self, id: u32, path: &str, kernel: bool) -> Result<u32> {
-        if id == self.tmp || (cfg!(feature = "source-write") && Some(id) == self.source) {
+        if self.writable_tree(id) {
             return Ok(id);
         }
         if WRITE_ENABLED && self.disk.as_ref().is_some_and(|d| d.mount_id == id) {
@@ -477,8 +508,7 @@ pub(crate) fn write_at(
 ) -> Result<(u64, usize)> {
     with_mounted(|m| {
         // The open description carries the write permission checked at open.
-        if handle.mount != m.tmp
-            && !(cfg!(feature = "source-write") && Some(handle.mount) == m.source)
+        if !m.writable_tree(handle.mount)
             && !(WRITE_ENABLED
                 && m.fat_point == "/mnt"
                 && m.disk.as_ref().is_some_and(|d| d.mount_id == handle.mount))
@@ -718,7 +748,7 @@ fn selftest_initramfs() -> Result<()> {
     use crate::fs::vfs::FileKind;
     let root_name = MOUNT.lock().as_ref().map_or("", |m| m.root_name);
     let base: Option<&str> = match root_name {
-        "initramfs" => Some(""),
+        "initramfs" | "persistent" => Some(""),
         "fat32" | "empty" => {
             // Explicit disk-ELF test mode attaches a valid initramfs at /initrd.
             let candidate = "/initrd/HELLO.TXT";

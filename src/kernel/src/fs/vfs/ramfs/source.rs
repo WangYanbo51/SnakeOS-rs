@@ -1,4 +1,4 @@
-//! Optional /src disk: immutable indexed tree plus a write-ahead log.
+//! Persistent root and optional source disks: immutable indexed tree plus a write-ahead log.
 //! Only the dedicated whole-device format emitted by tools/mksource.py is accepted.
 use super::*;
 use crate::block::{self, DeviceId};
@@ -8,6 +8,10 @@ pub(super) const LIMIT: usize = 300_000;
 pub(super) const CHUNK: usize = 2048;
 const RECORD: usize = 4096;
 const STEP: u64 = 8;
+enum Volume {
+    Root,
+    Source,
+}
 pub(super) enum Edit<'a> {
     File(&'a str),
     Dir(&'a str),
@@ -22,6 +26,7 @@ pub(super) struct Source {
     id: DeviceId,
     next: u64,
     end: u64,
+    writable: bool,
     replay: bool,
     failed: bool,
 }
@@ -70,25 +75,31 @@ fn dword(b: &[u8], p: usize) -> u32 {
 fn short(b: &[u8], p: usize) -> usize {
     u16::from_le_bytes(b[p..p + 2].try_into().unwrap()) as usize
 }
-fn path(bytes: &[u8]) -> Result<&str> {
+fn path(bytes: &[u8], limit: usize) -> Result<&str> {
     let p = core::str::from_utf8(bytes).map_err(|_| bad())?;
-    if p.len() > 1020 || p == "/" || normalize_path(p)? != p {
+    if p.len() > limit || p == "/" || normalize_path(p)? != p {
         return Err(bad());
     }
     Ok(p)
 }
 
 impl RamFs {
+    fn candidates(magic: &'static [u8; 8]) -> impl Iterator<Item = (DeviceId, u64, [u8; 512])> {
+        (0..block::count())
+            .filter_map(block::id_at)
+            .filter_map(move |id| {
+                let (_, 512, end) = block::info(id)? else {
+                    return None;
+                };
+                let mut h = [0; 512];
+                block::read_blocks(id, 0, &mut h).ok()?;
+                (&h[..8] == magic).then_some((id, end, h))
+            })
+    }
+
     pub(in crate::fs) fn source_disk() -> Option<Self> {
-        for id in (0..block::count()).filter_map(block::id_at) {
-            let Some((_, 512, end)) = block::info(id) else {
-                continue;
-            };
-            let mut h = [0; 512];
-            if block::read_blocks(id, 0, &mut h).is_err() || &h[..8] != b"SNAKESRC" {
-                continue;
-            }
-            match Self::load(id, end, &h) {
+        for (id, end, h) in Self::candidates(b"SNAKESRC") {
+            match Self::load(id, end, &h, Volume::Source) {
                 Ok(fs) => return Some(fs),
                 Err(_) => crate::report!("fs.source", "invalid"),
             }
@@ -96,7 +107,39 @@ impl RamFs {
         None
     }
 
-    fn load(id: DeviceId, end: u64, h: &[u8]) -> Result<Self> {
+    /// Never select a root by enumeration order. Missing, ambiguous or malformed
+    /// media leave the original Live namespace intact.
+    pub(in crate::fs) fn persistent_root() -> Option<Self> {
+        if !cfg!(feature = "persistent-root") {
+            return None;
+        }
+        let mut disks = Self::candidates(b"SNAKERO1");
+        let Some((id, end, h)) = disks.next() else {
+            crate::report!("fs.root_fallback", "missing");
+            return None;
+        };
+        if disks.next().is_some() {
+            crate::report!("fs.root_fallback", "ambiguous");
+            return None;
+        }
+        if let Ok(mut fs) = Self::load(id, end, &h, Volume::Root) {
+            if ["/etc", "/home"]
+                .iter()
+                .all(|p| fs.stat(p).is_ok_and(|s| s.kind == FileKind::Directory))
+            {
+                return Some(fs);
+            }
+        }
+        crate::report!("fs.root_fallback", "invalid");
+        None
+    }
+
+    fn load(id: DeviceId, end: u64, h: &[u8], volume: Volume) -> Result<Self> {
+        use snake_user_abi::layout::MAX_PATH;
+        let (limit, writable) = match volume {
+            Volume::Root => (MAX_PATH, cfg!(feature = "persistent-root")),
+            Volume::Source => (MAX_PATH - "/src".len(), cfg!(feature = "source-write")),
+        };
         let (start, bytes, next) = (word(h, 8), word(h, 16), word(h, 24));
         let count = dword(h, 40) as usize;
         if crc32(&h[..48]) != dword(h, 48)
@@ -128,6 +171,7 @@ impl RamFs {
                 id,
                 next,
                 end,
+                writable,
                 replay: true,
                 failed: false,
             }),
@@ -139,7 +183,7 @@ impl RamFs {
         for i in 0..count {
             let head = entries.get(..24).ok_or_else(bad)?;
             let n = short(head, 2);
-            let name = path(entries.get(24..24 + n).ok_or_else(bad)?)?;
+            let name = path(entries.get(24..24 + n).ok_or_else(bad)?, limit)?;
             entries = &entries[24 + n..];
             if fs.names.last().is_some_and(|x| x.0.as_str() >= name) {
                 return Err(bad());
@@ -211,7 +255,7 @@ impl RamFs {
             {
                 return Err(bad());
             }
-            fs.apply(&record)?;
+            fs.apply(&record, limit)?;
             pos += STEP;
         }
         let source = fs.source.as_mut().unwrap();
@@ -220,9 +264,9 @@ impl RamFs {
         Ok(fs)
     }
 
-    fn apply(&mut self, b: &[u8]) -> Result<()> {
+    fn apply(&mut self, b: &[u8], limit: usize) -> Result<()> {
         let (n, m) = (short(b, 18), short(b, 20));
-        let p = path(b.get(32..32 + n).ok_or_else(bad)?)?;
+        let p = path(b.get(32..32 + n).ok_or_else(bad)?, limit)?;
         let payload = b.get(32 + n..32 + n + m).ok_or_else(bad)?;
         match b[16] {
             1 => self.create(p, FileKind::File).map(|_| ()),
@@ -243,8 +287,8 @@ impl RamFs {
                 self.close(h)
             }
             4 => self.unlink(p),
-            5 => self.link(p, path(payload)?),
-            6 => self.rename(p, path(payload)?),
+            5 => self.link(p, path(payload, limit)?),
+            6 => self.rename(p, path(payload, limit)?),
             _ => Err(bad()),
         }
     }
@@ -262,7 +306,7 @@ impl Source {
         if self.replay {
             return Ok(());
         }
-        if !cfg!(feature = "source-write") {
+        if !self.writable {
             return Err(Error::new(Kind::ReadOnly, "source disk"));
         }
         if self.failed {
@@ -283,7 +327,7 @@ impl Source {
         };
         let mut b = [0; RECORD];
         let n = p.len();
-        if n > 1020 || payload.len() > CHUNK {
+        if n > snake_user_abi::layout::MAX_PATH || payload.len() > CHUNK {
             return Err(Error::invalid("source edit"));
         }
         b[..4].copy_from_slice(b"EDIT");

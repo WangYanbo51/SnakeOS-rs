@@ -52,7 +52,7 @@ cd ..
 - `stat /tmp` 显示挂载号、文件编号、UID、GID 和权限位。路径最多 1024 个 UTF-8 字节，每个分量最多 255 字节。
 - 每行最多 256 个 UTF-8 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。暂不支持变量展开、通配符和后台作业。
 
-根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；最多四个 FAT32 数据卷按发现顺序挂在 `/mnt`、`/mnt2`、`/mnt3`、`/mnt4`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
 在 Shell 输入 `snake` 启动贪吃蛇。方向键或 WASD 转向，空格、Enter 或鼠标左键开始、暂停和重开，Esc、Q 或 Ctrl+C 返回 Shell。游戏需要至少 640×448 的显示区域。
 
@@ -66,6 +66,20 @@ cd ..
 输入 `clear;cat /UTF8.TXT` 可查看中英文混排，`gfxtest` 可查看用户态图形文字。键盘当前为 US 布局，中文输入法计划在 12.5 实现。
 
 [文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_text(8, 32, "你好，SnakeOS！", 2, 0xffcb7d)`。ASCII 使用内置 8×16 Spleen，中文使用 16×16 [GNU Unifont 16.0.04](https://unifoundry.com/pub/unifont/unifont-16.0.04/) 子集，缺字显示 `?`。点阵和 [OFL 许可](tools/fonts/SnakeCJK-LICENSE.txt) 随镜像分发，离线构建无需下载。[生成脚本](tools/gen_cjk.py) 记录了原始版本和校验值。
+
+## 持久化启动
+
+在项目根目录的 PowerShell 中运行。首次创建 `root.img` 后重复使用，制盘工具拒绝覆盖已有镜像。
+
+```powershell
+.\scripts\make-iso.ps1 -PersistentRoot
+python tools/mkroot.py build/root.img
+.\.tools\qemu\mingw64\bin\qemu-system-x86_64.exe -machine q35 -cpu qemu64,+smep,+smap -m 512M -smp 1 -vga std -cdrom build/SnakeOS-root.iso -boot order=d -drive "id=rootdisk,if=none,format=raw,file=build/root.img" -device "nvme,drive=rootdisk,serial=snakeos" -serial file:build/root-serial.log
+```
+
+在 Shell 中执行 `echo hello > /home/note`、`echo zh_CN > /etc/locale`、`reboot`。重启后用 `cat /home/note` 和 `locale` 检查。`/tmp` 每次启动清空。`/init`、`/BIN` 和其他镜像自带条目来自只读 `/live`。
+
+缺失、损坏或重复的根卷会回退 Live。也可直接用默认 `SnakeOS.iso` 启动，忽略根卷。停机后用 `python tools/source_tar.py build/root.img build/root-backup.tar` 导出。根卷使用与源码卷相同的限额和追加日志。要用临时磁盘验收，请在构建持久化版本后运行 `python scripts/check_root.py`。
 
 ## 可选源码卷
 

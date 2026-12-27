@@ -45,7 +45,7 @@ UEFI 只从启动设备的 ESP 或对应 ISO 取内核，initrd 必须与内核�
 
 `irq_mode`（auto/legacy/apic）、`ps2_mode`、`post_action`、`flags`、`video` 只经 `BootConfig` 传入（`post_action` 可由 QEMU fw_cfg `opt/snakeos/action` 在引导期选定：`poweroff`/`reboot`/`elf`/`init`/`initrd`；`flags` 占原偏移 116 的 `reserved` 槽位，布局不变，`BOOT_FLAG_RAW_SERIAL=1` 由 fw_cfg `opt/snakeos/serial=raw` 选定，启用 COM2 用户终端）。COM1 始终保留 `[user]` 标签并转义 ESC，供报告解析。`--serial-stdio` 从 COM2 的 `\0SnakeOS-TTY\x01` 标记后开始转发用户输出，跳过固件日志。键盘输入经 QEMU 监视器注入。显式要求 `apic` 而 APIC 不可用时停机，不静默退回 PIC。`ps2_mode` 关闭时内核不触碰 8042。强制后端不可用 → `halt_loop`/`fatal`。不静默降级。`POST_ACTION_USER_ELF`（3）/`POST_ACTION_USER_INIT`（4）为显式 FAT32 测试请求；`POST_ACTION_INITRD_SHELL`（5）为 initramfs PID 1 验收请求。
 
-内核 ELF 的 `.snakeos.build` 节不进入加载段。12 字节依次为 `SNAKEOS\0`、版本 1、功能位（bit 0 为 selftest，bit 1 为 disk-write，bit 2 为 source-write）和两字节保留零。回归脚本核对功能位，并逐字节比对暂存目录、ISO 和磁盘镜像中的内核。
+内核 ELF 的 `.snakeos.build` 节不进入加载段。12 字节依次为 `SNAKEOS\0`、版本 1、功能位（bit 0 为 selftest，bit 1 为 disk-write，bit 2 为 source-write，bit 3 为 persistent-root）和两字节保留零。回归脚本核对功能位，并逐字节比对暂存目录、ISO 和磁盘镜像中的内核。
 
 ### 5.2 模块边界
 
@@ -151,7 +151,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-5 存储格式支持范围明确**
 
-支持的格式与边界明确：GPT（头/表项 CRC 校验）与 MBR（主分区 + 扩展分区/EBR 链，类型 0x05/0x0F/0x85，最多 32 个逻辑分区）。FAT32（512 B 扇区、8.3 短名和 UTF-16 长名、单文件 ≤ 4 GiB−1）。只挂载首个 FAT32 卷、不卸载。超出 EBR 链上限等形态在日志/文档中显式声明。分区表损坏/不支持返回 `Error` 并记录。单条脏分区项不应使整盘不可用。
+支持的格式与边界明确：GPT（头/表项 CRC 校验）与 MBR（主分区 + 扩展分区/EBR 链，类型 0x05/0x0F/0x85，最多 32 个逻辑分区）。FAT32（512 B 扇区、8.3 短名和 UTF-16 长名、单文件 ≤ 4 GiB−1）。Live 和持久化启动按发现顺序挂载至多四个 FAT32 数据卷，不支持热卸载。超出 EBR 链上限等形态在日志/文档中显式声明。分区表损坏/不支持返回 `Error` 并记录。单条脏分区项不应使整盘不可用。
 
 ### 5.6 测试、报告与文档
 
@@ -209,6 +209,9 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - `snake-font` 提供 UTF-8 解码、列宽和点阵扫描。Spleen 8×16 ASCII 字形内置。中文点阵来自只读 initramfs 的 `/share/fonts/SnakeCJK.bin`，内核借用已验证归档中的静态切片，`libgfx` 按需读字。缺字或文件不可用时回退到 `?`。
 - U+3000–9FFF、U+FF01–FF60、U+FFE0–FFE6 占两列，其余可打印标量一列。网格用首格和续格表示宽字符，覆盖任一格时先清除整字。Shell 以 UTF-8 字节偏移存储光标，按标量编辑、按列绘制。组合序列、字形塑造与双向排版留待后续。
 - `O_CLOEXEC` 属于 FD 表项。共享的 OpenFile 持有 VFS 句柄、偏移和状态位。每个槽的互斥锁串行化读写与定位，偏移只推进实际交付的字节数。最后一个引用在释放元数据锁后关文件，此时必须允许阻塞。 initramfs 为每次打开分配独立编号，关闭后即使重新打开同一文件，旧句柄仍无效。
+- 持久化启动由 `persistent-root` 单独启用。仅在 Live 归档有效时选择整盘标识为 `SNAKERO1` 的唯一根卷。验证索引和日志后必须存在 `/etc`、`/home` 两个目录。缺失、重复或校验失败时记录 `fs.root_fallback` 并回退 Live。默认镜像忽略根卷。
+- 持久化模式下 `fs.root=persistent`。原始只读归档挂载在 `/live`，其顶层条目在 `/` 优先于磁盘同名项，枚举去重，访问与写权限使用同一挂载编号。`/init` 和 `/BIN/SH.ELF` 始终来自启动归档。独立挂载点按最长前缀匹配。Shell 启动时读取 `/etc/locale`，缺失或无效时使用 `en_US`。`locale` 命令仅修改当前会话。
+- FAT32 数据卷依次挂在 `/mnt`、`/mnt2`、`/mnt3`、`/mnt4`。新增卷只读，原有存档策略仅适用于首卷。显式磁盘 ELF 模式仍只挂载首个 FAT32 根卷。
 - 源码树要求区分大小写，能保留硬链接和 Unix 模式。FAT32 继续承担交换数据的用途。ext2 适合与宿主共享，但可靠写入还需处理块分配、目录更新和异常中断恢复。现阶段采用独立的 `SNAKESRC` 整盘镜像，按需读原文件，不修改原始数据区。仅 `source-write` 构建允许写入 `/src`。
 - `/tmp` 和 `/src` 共享名称与节点实现。`link` 和 `rename` 仅操作同一挂载内的普通文件，持挂载锁完成检查和提交。锁按打开文件描述记录，`dup2`、`fork` 共享，最后一次关闭释放。`mmap_file` 复制文件区间到私有页，快照不回写，不改变 FD 偏移。
 - 源码卷按 512 B 扇区寻址。卷头与有序索引带 CRC32，索引最多 32 MiB、30 万个名字。每次变更占一条 4 KiB 日志，先刷新后七扇区再提交首扇区，挂载时校验序号和 CRC 后重放。未提交的尾记录忽略，已提交记录损坏则拒绝挂载。写入失败后禁止继续追加，重新挂载前应保留原镜像。
@@ -248,7 +251,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-DEV-2 | 设备实例状态归属驱动实例 | `Device` driver data + 驱动 bring-up selftest | 已强制 |
 | C-DEV-3 | 不破坏设备原有状态 | `pci`/`edu` selftest | 已强制 |
 | C-IN-1 | 输入核心独立且双后端统一 | `input::selftest`（含按钮隔离、事件合并、完整 usage 表/修饰键/LED）+ `check.ps1` | 部分强制 |
-| C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write`、`source-write` 开关和镜像测试 | 部分强制 |
+| C-FS-1 | 写盘策略与测试特性正交 | 独立 `disk-write`、`source-write`、`persistent-root` 开关和镜像测试 | 部分强制 |
 | C-FS-2 | 修改卷持久化语义一致 | `runtime` 写操作统一 flush + 模块 Durability 文档 | 已强制 |
 | C-FS-3 | 挂载与分区唯一事实来源 | `vfs`/`partition`/`runtime` selftest（共享 `MountTable`，`DeviceId` 缓存键） | 已强制 |
 | C-FS-4 | 块设备句柄稳定且锁不跨 I/O | `DeviceId{slot,generation}` + 每设备锁 | 已强制 |
@@ -278,7 +281,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 ## 7. 范围与限制
 
 - **启动**　BIOS stage2 处理前 4 GiB E820 和 32 bpp 线性 VBE。BIOS、UEFI 分别解析 ISO/ELF，变更格式时核对两套实现和 `BootConfig` 偏移。ACPI `_S5_` 仅做最小 AML 扫描。
-- **存储**　运行时可各挂载一个 FAT32 卷和一个源码卷。扇区 512 B，8.3 短名和 UTF-16 长名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。initramfs 为未压缩 cpio `newc`（仅普通文件与目录，无符号链接/设备节点，32 MiB 上限），只读且不可增长；FAT32 只在有数据分区时挂载。
+- **存储**　最多四个 FAT32 数据卷、一个源码卷和一个持久化根卷。扇区 512 B，8.3 短名和 UTF-16 长名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。initramfs 为未压缩 cpio `newc`（仅普通文件与目录，无符号链接/设备节点，32 MiB 上限），只读且不可增长；FAT32 只在有数据分区时挂载。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，键盘布局目前仅输出 US ASCII 和控制序列。
 - **用户态**　单核，仅支持可信程序，每个进程只有一个回收线程。`wait` 关中断检查、入队和阻塞，切换前释放进程表锁。唤醒后按 PID 取状态快照，开中断写回用户内存，成功后按同一 PID 回收。多线程进程需要额外的回收互斥机制。`read_bounded` 从查询大小到关闭文件均持有挂载锁。`exec` 释放锁后构建新映像，成功才替换上下文并关闭 CLOEXEC 描述符。仅支持静态 ELF 和空环境。
 - **构建**　Clippy 不覆盖 UEFI loader 和用户程序。`mkuser.py --build` 校验用户 ELF。仅自测内核嵌入 `rust-hello`、`rust-fault` 和 `rust-wait`。

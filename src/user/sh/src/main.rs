@@ -345,10 +345,22 @@ fn execute(s: &Script, sh: &mut Shell) {
     }
 }
 
+fn configured_locale() -> Option<Locale> {
+    let fd = open(b"/etc/locale", O_RDONLY | O_CLOEXEC).ok()?;
+    let mut buf = [0; 32];
+    let result = read(fd, &mut buf);
+    let _ = close(fd);
+    let n = result.ok()?;
+    if n == buf.len() {
+        return None;
+    }
+    Locale::parse(buf[..n].trim_ascii())
+}
+
 extern "C" fn main(stack: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
     let mut sh = Shell {
-        locale: Locale::default(),
+        locale: configured_locale().unwrap_or_default(),
         // SAFETY: stack comes directly from the ELF entry point.
         resident: unsafe { first_arg_is(stack, b"--resident") },
         raw,

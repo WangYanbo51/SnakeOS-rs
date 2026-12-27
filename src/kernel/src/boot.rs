@@ -472,7 +472,7 @@ impl BootContext {
             // Explicit initramfs PID 1 verification action: exercise shell
             // spawn/exit/respawn and orphan reaping, then power off. Any failure
             // recovers into the interactive kernel console instead of hanging.
-            let verified = runtime::initramfs_rooted()
+            let verified = runtime::has_live_init()
                 && run_initrd_init(true).is_ok_and(|raw| {
                     snake_user_abi::status::is_exited(raw)
                         && snake_user_abi::status::exit_code(raw) == Some(0)
@@ -488,7 +488,7 @@ impl BootContext {
         } else if action == boot_abi::POST_ACTION_NONE && !cfg!(feature = "selftest") {
             // run_init has already terminated and joined all surviving tasks.
             use snake_user_abi::status::PowerRequest;
-            if runtime::initramfs_rooted() {
+            if runtime::has_live_init() {
                 match run_initrd_init(false) {
                     Ok(raw) => match PowerRequest::from_status(raw) {
                         Some(PowerRequest::PowerOff) => {

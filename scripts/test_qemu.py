@@ -22,9 +22,13 @@ class LauncherTests(unittest.TestCase):
         data[256:272] = b"\0.snakeos.build\0"
         struct.pack_into("<I", data, 192, 1)
         struct.pack_into("<QQ", data, 192 + 24, 272, 12)
-        for flags in range(4):
+        for flags in range(16):
             struct.pack_into("<8sBBH", data, 272, b"SNAKEOS\0", 1, flags, 0)
             self.assertEqual(build_info.features(data), flags)
+        data[281] = 16
+        with self.assertRaises(ValueError):
+            build_info.features(data)
+        data[281] = 0
         data[280] = 2
         with self.assertRaises(ValueError):
             build_info.features(data)

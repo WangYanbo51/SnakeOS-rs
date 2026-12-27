@@ -1,4 +1,4 @@
-"""Export a stopped SnakeOS /src image, including committed edits, to a new tar."""
+"""Export a stopped SnakeOS source or root image, including committed edits, to a new tar."""
 import argparse
 from dataclasses import dataclass
 from io import BytesIO
@@ -7,7 +7,7 @@ import struct
 import tarfile
 import zlib
 
-from mksource import ENTRY, HEADER, MAGIC, SECTOR
+from mksource import ENTRY, HEADER, MAGIC, ROOT_MAGIC, SECTOR
 
 
 def check(condition):
@@ -16,7 +16,7 @@ def check(condition):
 
 
 def name(raw):
-    check(raw.startswith(b"/") and len(raw) <= 1020 and b"\0" not in raw)
+    check(raw.startswith(b"/") and len(raw) <= 1024 and b"\0" not in raw)
     check(all(part not in (b"", b".", b"..") and len(part) <= 255 for part in raw[1:].split(b"/")))
     return raw[1:].decode()
 
@@ -41,7 +41,7 @@ class Node:
 def tree(disk):
     h = disk.read(SECTOR)
     magic, start, size, journal, end, count, crc = HEADER.unpack_from(h)
-    check(magic == MAGIC and zlib.crc32(h[:48]) == int.from_bytes(h[48:52], "little"))
+    check(magic in (MAGIC, ROOT_MAGIC) and zlib.crc32(h[:48]) == int.from_bytes(h[48:52], "little"))
     check(0 < start <= journal < end and start + (size + 511) // 512 == journal)
     check(size <= 32 << 20 and count <= 300_000 and (end - journal) % 8 == 0)
     check(disk.seek(0, 2) == end * SECTOR)

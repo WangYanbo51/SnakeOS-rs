@@ -11,6 +11,7 @@ SECTOR = 512
 ENTRY = struct.Struct("<HHIQQ")
 HEADER = struct.Struct("<8sQQQQII")
 MAGIC = b"SNAKESRC"
+ROOT_MAGIC = b"SNAKERO1"
 
 
 def paths(root):
@@ -64,7 +65,7 @@ def build(root, image, journal_mib=64, strip_root=False):
     pack(sorted(paths(root)), image, journal_mib, root=root)
 
 
-def pack(entries, image, journal_mib, root=None, archive=None):
+def pack(entries, image, journal_mib, root=None, archive=None, magic=MAGIC):
     if journal_mib <= 0:
         raise ValueError("expected a positive journal size")
     dirs, names = {b""}, set()
@@ -82,7 +83,7 @@ def pack(entries, image, journal_mib, root=None, archive=None):
     with image.open("xb+") as out:
         out.write(bytes(SECTOR))
         for i, (name, path) in enumerate(entries):
-            if len(name) > 1020 or any(len(s) > 255 for s in name.split(b"/")):
+            if len(name) > (1024 if magic == ROOT_MAGIC else 1020) or any(len(s) > 255 for s in name.split(b"/")):
                 raise ValueError(f"path exceeds ABI limit: {path}")
             name.decode()
             if name.rpartition(b"/")[0] not in dirs:
@@ -151,7 +152,7 @@ def pack(entries, image, journal_mib, root=None, archive=None):
         out.seek(start * SECTOR)
         if out.read(len(index)) != index or (not archive and sorted(paths(root)) != entries):
             raise ValueError("index mismatch or source changed")
-        header = HEADER.pack(MAGIC, start, len(index), journal, end, len(entries), zlib.crc32(index))
+        header = HEADER.pack(magic, start, len(index), journal, end, len(entries), zlib.crc32(index))
         out.seek(0)
         out.write(header + struct.pack("<I", zlib.crc32(header)))
     print(f"{len(entries)} entries verified, {end * SECTOR} bytes, {journal_mib} MiB journal")

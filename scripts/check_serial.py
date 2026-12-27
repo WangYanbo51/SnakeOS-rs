@@ -15,7 +15,7 @@ from qemu import BUILD, ROOT
 from qemu.serial import TTY_START
 
 
-def session(folder, port, program, bios, steps, as_init=False, disk=None):
+def session(folder, port, program, bios, steps, as_init=False, disk=None, sata=None, reboots=1):
     run = folder / (program + ("-init" if as_init else ""))
 
     run.mkdir()
@@ -24,6 +24,8 @@ def session(folder, port, program, bios, steps, as_init=False, disk=None):
            "--timeout", "300" if disk else "90", "--stall-timeout", "150" if disk else "30"]
     if disk:
         cmd.extend(["--nvme-disk", str(disk)])
+    if sata:
+        cmd.extend(["--sata-disk", str(sata)])
     if as_init:
         cmd.append("--as-init")
     if bios:
@@ -39,7 +41,7 @@ def session(folder, port, program, bios, steps, as_init=False, disk=None):
         try:
             for path, needle, keys in steps:
                 source = log if path == "log" else tty
-                count = 2 if path == "rebooted" else 1
+                count = 2 if path in ("rebooted", "twice") else 1
                 deadline = time.monotonic() + (180 if disk else 60)
                 while not source.exists() or source.read_bytes().count(needle) < count:
                     if proc.poll() is not None or time.monotonic() >= deadline:
@@ -74,9 +76,10 @@ def session(folder, port, program, bios, steps, as_init=False, disk=None):
     if program != "resident" and report.get("user.init.status" if as_init else "user.disk.status") != "0":
         raise RuntimeError("disk program did not exit normally")
     if program == "resident":
-        if len(boots) != 2 or report.get("acpi.action") != "poweroff":
-            raise RuntimeError("expected one reboot followed by ACPI poweroff")
+        if len(boots) != reboots + 1 or report.get("acpi.action") != "poweroff":
+            raise RuntimeError(f"expected {reboots} reboot(s) followed by ACPI poweroff")
     print(f"[serial] {run.name}: ok")
+    return report
 
 
 def main():

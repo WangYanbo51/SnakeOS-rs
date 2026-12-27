@@ -19,6 +19,7 @@ selftest = []
 # (real-hardware) builds enable neither feature and stay strictly read-only.
 disk-write = []
 source-write = []
+persistent-root = []
 
 [dependencies]
 snake-font = { path = "../font" }

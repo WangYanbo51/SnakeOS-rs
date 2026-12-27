@@ -195,6 +195,7 @@ fn with_path(e: Error, path: &str) -> Error {
 /// nested mounts on top of the in-memory mock backend.
 pub struct MountTable {
     mounts: Vec<Mount>,
+    live: Option<(u32, Vec<DirEntry>)>,
     next_id: u32,
 }
 
@@ -202,8 +203,36 @@ impl MountTable {
     pub fn new() -> Self {
         Self {
             mounts: Vec::new(),
+            live: None,
             next_id: 1,
         }
+    }
+
+    /// Pin the entire top-level system tree to the boot image. The same mount
+    /// backs /live and its aliases, so statx and write policy see one identity.
+    pub(super) fn mount_system(
+        &mut self,
+        mut live: InitRamFs,
+        root: Option<RamFs>,
+    ) -> Result<Option<u32>> {
+        let Some(root) = root else {
+            self.mount("/", Box::new(live))?;
+            return Ok(None);
+        };
+        let mut entries = Vec::new();
+        // A missing system entry must never allow a disk file to become PID 1.
+        if !["/init", "/BIN/SH.ELF"]
+            .iter()
+            .all(|p| live.stat(p).is_ok_and(|s| s.kind == FileKind::File))
+            || live.readdir("/", &mut entries).is_err()
+        {
+            crate::report!("fs.root_fallback", "live");
+            self.mount("/", Box::new(live))?;
+            return Ok(None);
+        }
+        let id = self.mount("/live", Box::new(live))?;
+        self.live = Some((id, entries));
+        self.mount("/", Box::new(root)).map(Some)
     }
 
     /// Mount `fs` at `mountpoint` (normalized); returns the mount id.
@@ -251,6 +280,14 @@ impl MountTable {
             }
         }
         let (idx, len) = best.ok_or(Error::missing("vfs: no filesystem mounted for path"))?;
+        if len == 1 && norm != "/" {
+            if let Some((id, entries)) = &self.live {
+                let first = norm[1..].split('/').next().unwrap();
+                if entries.iter().any(|e| e.name == first) {
+                    return Ok((self.mount_index_by_id(*id)?, norm));
+                }
+            }
+        }
         let point = self.mounts[idx].point.as_str();
         let mut rel = norm;
         if point != "/" {
@@ -333,6 +370,17 @@ impl MountTable {
             .map_err(|e| with_path(e, path))?;
         // A mount may have no backing entry in its parent filesystem.
         let parent = normalize_path(path)?;
+        if parent == "/" {
+            if let Some((id, entries)) = &self.live {
+                out.retain(|e| !entries.iter().any(|sys| sys.name == e.name));
+                let live = self.mount_index_by_id(*id)?;
+                let mut system = Vec::new();
+                self.mounts[live].fs.readdir("/", &mut system)?;
+                out.try_reserve(system.len())
+                    .map_err(|_| Error::exhausted("system listing"))?;
+                out.append(&mut system);
+            }
+        }
         for mount in &self.mounts {
             if mount.point == "/" {
                 continue;
