@@ -47,6 +47,10 @@
 | 27 | `SYS_FCNTL` | stable | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
 | 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
 | 29 | `SYS_STATX` | stable | `statx(path: Ptr, path_len: U64, statx: Ptr)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
+| 30 | `SYS_LINK` | stable | `link(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO` |
+| 31 | `SYS_RENAME` | stable | `rename(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO` |
+| 32 | `SYS_FLOCK` | stable | `flock(fd: I32, mode: U32)` | 0 | `EINVAL` `EBADF` `EAGAIN` `EIO` |
+| 33 | `SYS_MMAP_FILE` | stable | `mmap_file(fd: I32, offset: U64, len: U64, prot: U32)` | 映射地址 | `EINVAL` `EBADF` `ENOMEM` `EIO` |
 
 ## 指针参数安全前提表
 
@@ -74,6 +78,7 @@
 | `SYS_IOCTL` | `arg` | 按请求 | TTY 写出 `TtySize`，input 获取独占权，fb0 写出 `FbInfo`、获取显示权或读入 `FbPresent` 和像素 | `EFAULT` `ENOTTY` `EINVAL` |
 | `SYS_READDIR` | `path`、`entries` | 路径输入、目录项输出 | 按完整 `Dirent` 写出，最多 64 项 | `EFAULT` |
 | `SYS_STATX` | `path`、`statx` | 路径输入、元数据输出 | 写出完整 `Statx` | `EFAULT` |
+| `SYS_LINK` / `SYS_RENAME` | `old`、`new` | 用户 → 内核 | 各自按路径长度复制 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_POLL` | `fds`（`nfds` 个 `PollFd`，每项 8 B；`nfds` 按完整 `u64` 判定） | 用户 → 内核读 `fd`/`events`；内核 → 用户只写 `revents` | `nfds <= MAX_FDS`；内核先整体拷入内核缓冲，等待结束后只把每项的 `revents` 写回（`fd`/`events` 保持原值）；`nfds == 0` 时 `fds` 可为 0 | `EFAULT` |
 
 ## `/dev/console` 字符语义
@@ -357,4 +362,40 @@
 - **Returns**：成功返回 0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：先复制路径，再验证并写出 40 字节，地址无效返回 `EFAULT`。
+- **Stability**：stable。
+
+### 30. `SYS_LINK` — link
+
+- **What**：创建普通文件的硬链接，目标必须不存在。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp` 和可写 `/src`。
+- **Returns**：成功返回0。
+- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO`。
+- **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
+- **Stability**：stable。
+
+### 31. `SYS_RENAME` — rename
+
+- **What**：原子移动或替换普通文件。若两路径已指向同一对象则成功且保留两名称。旧目标的打开句柄继续有效。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp` 和可写 `/src`。
+- **Returns**：成功返回0。
+- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO`。
+- **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
+- **Stability**：stable。
+
+### 32. `SYS_FLOCK` — flock
+
+- **What**：尝试获取或释放非阻塞建议锁。冲突时保留原有锁，最后一个共享描述符关闭时释放。
+- **Args**：`fd` 指向 `/tmp` 或 `/src` 的普通文件，`mode` 取 `LOCK_SH`、`LOCK_EX` 或 `LOCK_UN`。
+- **Returns**：成功返回0。
+- **Errors**：`EINVAL` `EBADF` `EAGAIN` `EIO`。
+- **Safety**：仅标量。锁由打开文件描述共享，普通读写不强制检查。
+- **Stability**：stable。
+
+### 33. `SYS_MMAP_FILE` — mmap_file
+
+- **What**：创建私有文件快照，不改变文件位置。关闭描述符不影响映射，修改不写回，使用 `munmap` 释放。
+- **Args**：`fd` 必须可读，`offset` 按页对齐。`len` 为 1 到 `MAX_USER_IMAGE` 字节，范围不能超出文件。`prot` 为 `PROT_READ` 或 `PROT_READ | PROT_WRITE`。
+- **Returns**：成功返回映射地址。
+- **Errors**：`EINVAL` `EBADF` `ENOMEM` `EIO`。
+- **Safety**：内核选择空闲地址，按页向上取整并清零尾部，禁止执行。
 - **Stability**：stable。

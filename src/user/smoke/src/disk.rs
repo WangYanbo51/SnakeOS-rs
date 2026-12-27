@@ -66,6 +66,54 @@ fn check_devices() {
     say(2, b"devfs and interruptible stdin ok\n");
 }
 
+fn check_workspace() {
+    use snake_user_libc::{flock, link, mmap_file, munmap, rename, statx, unlink};
+    let a = b"/tmp/a";
+    let b = b"/tmp/b";
+    let c = b"/tmp/c";
+    let x = open(a, O_CREATE | O_RDWR).unwrap();
+    write(x, b"hello").unwrap();
+    link(a, b).unwrap();
+    assert_eq!(link(a, b), Err(errno::EEXIST));
+    assert_eq!(link(b, b"/BIN/b"), Err(errno::EROFS));
+    assert!(statx(a).unwrap().same_file(&statx(b).unwrap()));
+    rename(a, b).unwrap();
+    let y = open(b, O_RDONLY).unwrap();
+    flock(x, LOCK_SH).unwrap();
+    flock(y, LOCK_SH).unwrap();
+    assert_eq!(flock(x, LOCK_EX), Err(errno::EAGAIN));
+    flock(y, LOCK_UN).unwrap();
+    flock(x, LOCK_EX).unwrap();
+    let z = dup2(x, 12).unwrap();
+    close(x).unwrap();
+    assert_eq!(flock(y, LOCK_SH), Err(errno::EAGAIN));
+    close(z).unwrap();
+    flock(y, LOCK_EX).unwrap();
+    let old = open(c, O_RDWR | O_CREATE).unwrap();
+    write(old, b"x").unwrap();
+    rename(b, c).unwrap();
+    assert_eq!(statx(b), Err(errno::ENOENT));
+    assert!(statx(a).unwrap().same_file(&statx(c).unwrap()));
+    assert_eq!(lseek(old, 0, SEEK_END), Ok(1));
+    close(old).unwrap();
+    unlink(a).unwrap();
+    unlink(c).unwrap();
+    assert_eq!(mmap_file(y, 1, 2, PROT_READ), Err(errno::EINVAL));
+    assert_eq!(mmap_file(y, 0, 6, PROT_READ), Err(errno::EINVAL));
+    let addr = mmap_file(y, 0, 5, PROT_READ | PROT_WRITE).unwrap();
+    // SAFETY: fresh private writable mapping, released after its last use.
+    unsafe {
+        assert_eq!(core::slice::from_raw_parts(addr as *const u8, 5), b"hello");
+        (addr as *mut u8).write(b'!');
+        let mut bytes = [0; 5];
+        assert_eq!(read(y, &mut bytes), Ok(5));
+        assert_eq!(&bytes, b"hello");
+        close(y).unwrap();
+        assert_eq!((addr as *const u8).read(), b'!');
+        munmap(addr, 5).unwrap();
+    }
+}
+
 fn check_tmp() {
     use snake_user_libc::{
         layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_BYTES},
@@ -280,6 +328,7 @@ fn initial_stage() -> ! {
 
     io::check();
     check_devices();
+    check_workspace();
     check_tmp();
     check_file();
     let child = fork().unwrap();

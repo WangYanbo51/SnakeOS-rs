@@ -18,6 +18,7 @@ selftest = []
 # builds with this feature may write to / flush the mounted volume. Production
 # (real-hardware) builds enable neither feature and stay strictly read-only.
 disk-write = []
+source-write = []
 
 [dependencies]
 snake-font = { path = "../font" }

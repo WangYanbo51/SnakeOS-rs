@@ -14,6 +14,9 @@
     Default builds mount FAT32 read-only. Output is written to build\SnakeOS.iso
     (or build\SnakeOS-saves.iso when -EnableSaves is given).
 
+.PARAMETER EnableSource
+    Enable writes only to a dedicated SNAKESRC disk. Produces SnakeOS-source.iso.
+
 .PARAMETER EnableSaves
     Build the kernel with the `disk-write` feature so /mnt/SAVES on the first
     FAT32 data volume is writable (used for Snake score saves). Writes the
@@ -39,6 +42,7 @@
 #>
 param(
     [switch]$EnableSaves,
+    [switch]$EnableSource,
     [switch]$Help
 )
 if ($Help) {
@@ -58,7 +62,8 @@ $pyArgs = $py.Args
 
 Push-Location $root
 try {
-    Build-SnakeOS -Cargo $cargo -EnableSaves:$EnableSaves
+    if ($EnableSource -and $EnableSaves) { throw "Choose only one writable image type" }
+    Build-SnakeOS -Cargo $cargo -EnableSaves:$EnableSaves -EnableSource:$EnableSource
     & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -79,7 +84,7 @@ try {
     Copy-Item (Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel") `
         (Join-Path $stage "kernel.elf")
 
-    $name = if ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
+    $name = if ($EnableSource) { "SnakeOS-source.iso" } elseif ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
     $iso = Join-Path $root "build\$name"
     & $pyExe @pyArgs (Join-Path $root "tools\mkiso.py") $stage $iso
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

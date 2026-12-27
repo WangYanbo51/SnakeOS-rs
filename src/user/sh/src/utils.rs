@@ -20,6 +20,8 @@ pub(super) const BUILTINS: &[&[u8]] = &[
     b"clear",
     b"history",
     b"which",
+    b"ln",
+    b"mv",
     b"cp",
     b"wc",
     b"head",
@@ -112,6 +114,14 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Res
                 send(1, &[b'0' + ((info.mode >> shift) & 7) as u8])?;
             }
             send(1, b"\n")
+        }
+        (b"ln" | b"mv", [from, to]) => {
+            let op = if cmd == b"ln" {
+                snake_user_libc::link
+            } else {
+                snake_user_libc::rename
+            };
+            op(cwd.resolve(from)?.bytes(), cwd.resolve(to)?.bytes())
         }
         (b"cp", [from, to]) => {
             let src = cwd.resolve(from)?;

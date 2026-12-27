@@ -108,7 +108,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
-                     clear history which cp wc head stat uptime true false help locale\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -126,7 +126,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         }
         [b"true"] => Ok(()),
         [b"false"] => exit(1),
-        [cmd @ (b"which" | b"cp" | b"wc" | b"head" | b"stat" | b"uptime"), rest @ ..] => {
+        [cmd @ (b"which" | b"ln" | b"mv" | b"cp" | b"wc" | b"head" | b"stat" | b"uptime"), rest @ ..] => {
             utils::run(cwd, cmd, rest, sh.locale)
         }
         [b"echo", tail @ ..] => {

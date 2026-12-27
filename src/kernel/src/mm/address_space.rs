@@ -161,6 +161,24 @@ impl AddressSpace {
         Ok(start as i64)
     }
 
+    /// Only fresh, private pages. Restore the previous VMA set without allocating on failure.
+    pub(crate) fn map_snapshot(&mut self, data: &[u8], prot: u32) -> Result<i64, Errno> {
+        use snake_user_abi::types::{MAP_ANONYMOUS, MAP_PRIVATE};
+        let len = data.len() as u64;
+        let start = self
+            .areas
+            .placement(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS)?;
+        let end = checked_mmap_end(start, len)?;
+        let next = self.areas.map(start, len, prot, false)?;
+        let previous = core::mem::replace(&mut self.areas, next);
+        if let Err(e) = self.populate(start, data) {
+            self.remove(start, end)?;
+            self.areas = previous;
+            return Err(e);
+        }
+        Ok(start as i64)
+    }
+
     pub fn replace(&mut self, start: u64, len: u64, prot: Option<u32>) -> Result<(), Errno> {
         self.change(start, len, prot, false)
     }

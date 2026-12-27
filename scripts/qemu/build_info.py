@@ -28,7 +28,7 @@ def features(elf):
     if len(matches) != 1:
         raise ValueError("expected one .snakeos.build section")
     magic, version, flags, reserved = struct.unpack("<8sBBH", contents(matches[0]))
-    if magic != b"SNAKEOS\0" or version != 1 or reserved or flags & ~3:
+    if magic != b"SNAKEOS\0" or version != 1 or reserved or flags & ~7:
         raise ValueError("unknown kernel metadata")
     return flags
 

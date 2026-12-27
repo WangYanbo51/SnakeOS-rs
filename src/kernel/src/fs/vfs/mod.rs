@@ -141,6 +141,15 @@ pub trait Vfs: Send {
     /// Remove a regular file (directories are rejected).
     #[allow(dead_code)]
     fn unlink(&mut self, path: &str) -> Result<()>;
+    fn link(&mut self, _old: &str, _new: &str) -> Result<()> {
+        Err(Error::invalid("link unsupported"))
+    }
+    fn rename(&mut self, _old: &str, _new: &str) -> Result<()> {
+        Err(Error::invalid("rename unsupported"))
+    }
+    fn try_lock(&mut self, _h: FileHandle, _mode: u32) -> Result<bool> {
+        Err(Error::invalid("flock unsupported"))
+    }
     /// Write back cached modifications to the medium. In-memory backends keep
     /// the default no-op.
     fn flush(&mut self) -> Result<()> {
@@ -375,6 +384,25 @@ impl MountTable {
     }
 
     #[allow(dead_code)]
+    pub(super) fn change_name(&mut self, old: &str, new: &str, rename: bool) -> Result<()> {
+        let (i, from) = self.resolve(old)?;
+        let (j, to) = self.resolve(new)?;
+        if i != j {
+            return Err(Error::invalid("cross mount"));
+        }
+        let fs = &mut self.mounts[i].fs;
+        if rename {
+            fs.rename(&from, &to)
+        } else {
+            fs.link(&from, &to)
+        }
+    }
+
+    pub(super) fn try_lock(&mut self, h: FileHandle, mode: u32) -> Result<bool> {
+        let i = self.mount_index_by_id(h.mount)?;
+        self.mounts[i].fs.try_lock(h, mode)
+    }
+
     pub fn unlink(&mut self, path: &str) -> Result<()> {
         let (i, rel) = self.resolve(path).map_err(|e| with_path(e, path))?;
         self.mounts[i]

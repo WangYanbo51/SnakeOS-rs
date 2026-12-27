@@ -163,6 +163,19 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_READDIR => with_path(space, f.rdi, f.rsi, |path, space| {
             readdir(space, path, f.rdx, f.r10, f.r8)
         }),
+        SYS_LINK | SYS_RENAME => with_path(space, f.rdi, f.rsi, |old, space| {
+            with_path(space, f.rdx, f.r10, |new, _| {
+                Outcome::Return(
+                    crate::fs::runtime::change_name(old, new, f.rax == SYS_RENAME)
+                        .map(|_| 0)
+                        .map_err(|e| fs_errno(e.kind())),
+                )
+            })
+        }),
+        SYS_FLOCK => Outcome::Return(files.flock(f.rdi as i32, f.rsi as u32)),
+        SYS_MMAP_FILE => {
+            Outcome::Return(files.map_file(space, f.rdi as i32, f.rsi, f.rdx, f.r10 as u32))
+        }
         SYS_STATX => with_path(space, f.rdi, f.rsi, |path, space| {
             let (mount, info) = match crate::fs::runtime::statx(path) {
                 Ok(v) => v,

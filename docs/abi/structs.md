@@ -172,6 +172,9 @@ struct snake_input_event {
 | `O_RDONLY` | 0 | 只读（默认） |
 | `O_WRONLY` | 1 | 只写 |
 | `O_RDWR` | 2 | 读写 |
+| `LOCK_UN` | 0 | 释放锁 |
+| `LOCK_SH` | 1 | 非阻塞共享锁 |
+| `LOCK_EX` | 2 | 非阻塞独占锁 |
 | `O_ACCMODE` | 3 | 访问模式掩码 |
 | `O_CREATE` | 0x100 | 不存在则创建 |
 | `O_TRUNC` | 0x200 | 写打开时截断为 0 |

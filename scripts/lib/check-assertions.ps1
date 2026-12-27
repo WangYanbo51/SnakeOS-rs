@@ -52,7 +52,7 @@ function Add-ModeChecks {
                 ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
-            Add-Check $checks "ABI: all 29 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "29")
+            Add-Check $checks "ABI: all 33 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "33")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
             Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))

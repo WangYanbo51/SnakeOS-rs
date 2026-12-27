@@ -1,6 +1,6 @@
 //! Shared VFS namespace. A volatile /tmp exists with or without a FAT32
-//! root. User programs can mutate ramfs only. Kernel disk writes require
-//! the disk-write feature and flush before returning.
+//! root. Optional FAT saves and the dedicated source volume have separate
+//! write gates. Production defaults to volatile writes only.
 //!
 //! The mount mutex may block. Call from thread context with interrupts on.
 
@@ -15,10 +15,9 @@ use crate::fs::partition;
 use crate::fs::vfs::{DirEntry, FileHandle, FileStat, MountTable, OpenFlags};
 use crate::task::sync::Mutex;
 
-/// Whether this build may write to the mounted volume.
+/// Whether this build may write FAT32.
 ///
-/// `false` in production builds (real-hardware safety: no disk writes, at
-/// most reads), `true` only when the independent `disk-write` feature is on.
+/// The source disk uses its own independent gate.
 /// The `selftest` feature alone never changes this policy.
 pub const WRITE_ENABLED: bool = cfg!(feature = "disk-write");
 
@@ -121,6 +120,7 @@ struct Mounted {
     /// boots, or FAT32 `/` in explicit disk-ELF tests and fallback boots.
     table: MountTable,
     tmp: u32,
+    source: Option<u32>,
     fat_point: &'static str,
     root_name: &'static str,
     disk: Option<Disk>,
@@ -332,7 +332,14 @@ pub fn mount(req: MountRequest) -> Result<bool> {
             table.mount("/", Box::new(super::vfs::RamFs::default()))?;
             "empty"
         };
+        let source = if let Some(fs) = super::vfs::RamFs::source_disk() {
+            crate::report!("fs.source", "mounted");
+            Some(table.mount("/src", Box::new(fs))?)
+        } else {
+            None
+        };
         *MOUNT.lock() = Some(Mounted {
+            source,
             table,
             tmp,
             fat_point,
@@ -412,7 +419,7 @@ impl Mounted {
     }
 
     fn require_write(&self, id: u32, path: &str, kernel: bool) -> Result<u32> {
-        if id == self.tmp {
+        if id == self.tmp || (cfg!(feature = "source-write") && Some(id) == self.source) {
             return Ok(id);
         }
         if WRITE_ENABLED && self.disk.as_ref().is_some_and(|d| d.mount_id == id) {
@@ -471,6 +478,7 @@ pub(crate) fn write_at(
     with_mounted(|m| {
         // The open description carries the write permission checked at open.
         if handle.mount != m.tmp
+            && !(cfg!(feature = "source-write") && Some(handle.mount) == m.source)
             && !(WRITE_ENABLED
                 && m.fat_point == "/mnt"
                 && m.disk.as_ref().is_some_and(|d| d.mount_id == handle.mount))
@@ -498,6 +506,18 @@ pub(crate) fn user_mkdir(path: &str) -> Result<()> {
     })
 }
 
+pub(crate) fn change_name(old: &str, new: &str, rename: bool) -> Result<()> {
+    with_mounted(|m| {
+        m.writable_mount(old, false)?;
+        m.writable_mount(new, false)?;
+        m.table.change_name(old, new, rename)
+    })
+}
+
+pub(crate) fn try_lock(h: FileHandle, mode: u32) -> Result<bool> {
+    with_mounted(|m| m.table.try_lock(h, mode))
+}
+
 pub(crate) fn user_unlink(path: &str) -> Result<()> {
     with_mounted(|m| {
         let id = m.writable_mount(path, false)?;
@@ -506,6 +526,30 @@ pub(crate) fn user_unlink(path: &str) -> Result<()> {
             m.table.flush(id)?;
         }
         Ok(())
+    })
+}
+
+/// Copy one consistent range without consuming the open description's offset.
+pub(crate) fn snapshot(h: FileHandle, offset: u64, len: usize) -> Result<Vec<u8>> {
+    with_mounted(|m| {
+        let size = m.table.size(h)?;
+        if offset.checked_add(len as u64).is_none_or(|end| end > size) {
+            return Err(Error::invalid("mapping past EOF"));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| Error::exhausted("file snapshot"))?;
+        bytes.resize(len, 0);
+        let mut done = 0;
+        while done < len {
+            let n = m.table.read(h, offset + done as u64, &mut bytes[done..])?;
+            if n == 0 {
+                return Err(Error::corrupt("short file mapping"));
+            }
+            done += n;
+        }
+        Ok(bytes)
     })
 }
 

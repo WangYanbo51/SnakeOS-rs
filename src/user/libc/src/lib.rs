@@ -337,6 +337,37 @@ pub fn stat(path: &[u8]) -> Result<types::Stat, Errno> {
     }
 }
 
+fn two_paths(nr: u64, old: &[u8], new: &[u8]) -> Result<(), Errno> {
+    // SAFETY: both readable slices remain live for the call.
+    unsafe {
+        call4(
+            nr,
+            old.as_ptr() as u64,
+            old.len() as u64,
+            new.as_ptr() as u64,
+            new.len() as u64,
+        )
+    }
+    .map(|_| ())
+}
+
+pub fn link(old: &[u8], new: &[u8]) -> Result<(), Errno> {
+    two_paths(syscall::SYS_LINK, old, new)
+}
+pub fn rename(old: &[u8], new: &[u8]) -> Result<(), Errno> {
+    two_paths(syscall::SYS_RENAME, old, new)
+}
+pub fn flock(fd: i32, mode: u32) -> Result<(), Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_FLOCK, fd as u64, mode as u64, 0) }.map(|_| ())
+}
+
+/// Map a private snapshot. The caller owns the returned pages until munmap.
+pub fn mmap_file(fd: i32, offset: u64, len: u64, prot: u32) -> Result<u64, Errno> {
+    // SAFETY: the kernel selects an unused range.
+    unsafe { call4(syscall::SYS_MMAP_FILE, fd as u64, offset, len, prot as u64) }
+}
+
 pub fn statx(path: &[u8]) -> Result<types::Statx, Errno> {
     let mut value = core::mem::MaybeUninit::uninit();
     let out = value.as_mut_ptr() as u64;

@@ -183,3 +183,8 @@ mod tests {
         assert_eq!(seek_position(0, 5, 0, 3), Err(EINVAL));
     }
 }
+
+/// Nonblocking advisory locks, owned by an open description.
+pub const LOCK_UN: u32 = 0;
+pub const LOCK_SH: u32 = 1;
+pub const LOCK_EX: u32 = 2;

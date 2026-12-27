@@ -1,10 +1,13 @@
 """End-to-end host terminal tests. Run after building the kernel and user ELFs."""
 import argparse
+import filecmp
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -12,13 +15,15 @@ from qemu import BUILD, ROOT
 from qemu.serial import TTY_START
 
 
-def session(folder, port, program, bios, steps, as_init=False):
+def session(folder, port, program, bios, steps, as_init=False, disk=None):
     run = folder / (program + ("-init" if as_init else ""))
 
     run.mkdir()
     cmd = [sys.executable, str(Path(ROOT) / "scripts/run-qemu.py"),
            "--run-dir", str(run), "--serial-stdio", "--monitor-port", str(port),
-           "--timeout", "90", "--stall-timeout", "30"]
+           "--timeout", "300" if disk else "90", "--stall-timeout", "150" if disk else "30"]
+    if disk:
+        cmd.extend(["--nvme-disk", str(disk)])
     if as_init:
         cmd.append("--as-init")
     if bios:
@@ -35,9 +40,11 @@ def session(folder, port, program, bios, steps, as_init=False):
             for path, needle, keys in steps:
                 source = log if path == "log" else tty
                 count = 2 if path == "rebooted" else 1
-                deadline = time.monotonic() + 60
+                deadline = time.monotonic() + (180 if disk else 60)
                 while not source.exists() or source.read_bytes().count(needle) < count:
                     if proc.poll() is not None or time.monotonic() >= deadline:
+                        if disk and log.exists():
+                            print(log.read_bytes()[-1024:].decode(errors="replace"))
                         raise RuntimeError(f"{program}: missing {needle!r} in {source}")
                     time.sleep(.05)
                 if keys:
@@ -74,12 +81,47 @@ def session(folder, port, program, bios, steps, as_init=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="test a disposable copy of a rust-src volume")
     parser.add_argument("--port", type=int, default=46128)
     parser.add_argument("--resident", action="store_true", help="test the production shell")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=BUILD, prefix="serial-check-") as folder:
         root = Path(folder)
         try:
+            if args.source:
+                disk = root / "source.img"
+                shutil.copyfile(args.source, disk)
+                if args.resident:
+                    session(root, args.port, "resident", True, [
+                        ("tty", b"snakeos:", b"cat /src/library/core/Cargo.toml\r"),
+                        ("tty", b'name = "core"', b"touch /src/check\r"),
+                        ("tty", b"EROFS", b"reboot\r"),
+                        ("log", b"[report] acpi.action=reboot", b""),
+                        ("rebooted", b"SnakeOS sh - type help", b"shutdown\r"),
+                        ("log", b"[report] acpi.action=poweroff", b""),
+                    ], disk=disk)
+                    if not filecmp.cmp(args.source, disk, shallow=False):
+                        raise RuntimeError("production kernel modified source disk")
+                    print("[serial] source read-only: ok")
+                    return
+                session(root, args.port, "resident", True, [
+                    ("tty", b"snakeos:", b"cat /src/library/core/Cargo.toml\r"),
+                    ("tty", b'name = "core"', b"echo old > /src/dst;echo kept > /src/new;ln /src/new /src/alias;mv /src/new /src/dst;rm /src/alias;cat /src/dst\r"),
+                    ("tty", b"\r\nkept\r\n", b"reboot\r"),
+                    ("log", b"[report] acpi.action=reboot", b""),
+                    ("rebooted", b"SnakeOS sh - type help", b"cat /src/dst\r"),
+                    ("rebooted", b"\r\nkept\r\n", b"shutdown\r"),
+                    ("log", b"[report] acpi.action=poweroff", b""),
+                ], disk=disk)
+                archive = root / "export.tar"
+                subprocess.run([sys.executable, str(Path(ROOT) / "tools/source_tar.py"),
+                                str(disk), str(archive)], check=True)
+                with tarfile.open(archive) as tar:
+                    if (tar.extractfile("dst").read() != b"kept\n" or
+                            {"new", "alias"}.intersection(tar.getnames())):
+                        raise RuntimeError("source journal export mismatch")
+                print("[serial] source replay and export: ok")
+                return
             if not args.resident:
                 session(root, args.port, "TTY", False, [
                     ("tty", b"Type a line", b"Hello\r\n"),

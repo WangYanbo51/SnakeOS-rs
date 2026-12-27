@@ -67,6 +67,25 @@ cd ..
 
 [文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_text(8, 32, "你好，SnakeOS！", 2, 0xffcb7d)`。ASCII 使用内置 8×16 Spleen，中文使用 16×16 [GNU Unifont 16.0.04](https://unifoundry.com/pub/unifont/unifont-16.0.04/) 子集，缺字显示 `?`。点阵和 [OFL 许可](tools/fonts/SnakeCJK-LICENSE.txt) 随镜像分发，离线构建无需下载。[生成脚本](tools/gen_cjk.py) 记录了原始版本和校验值。
 
+## 可选源码卷
+
+`ln old new` 创建硬链接。`mv temp target` 原子替换普通文件。两条命令都要求同一可写挂载，支持 `/tmp` 和 `/src`。`/tmp` 重启清空。
+
+在项目的 Rust 环境中，用新的镜像路径导入源码。`-EnableSource` 单独生成 `build/SnakeOS-source.iso`，默认生产镜像和 `-EnableSaves` 镜像均只读挂载源码卷。
+
+```powershell
+$src = Join-Path (rustc --print sysroot) 'lib/rustlib/src/rust'
+python tools/mksource.py $src build/rust-source.img
+.\scripts\make-iso.ps1 -EnableSource
+python scripts/run-qemu.py --bios --serial-stdio --nvme-disk build/rust-source.img
+```
+
+进入 Shell 后试试 `cat /src/library/core/Cargo.toml`。用 `shutdown` 停机后执行 `python tools/source_tar.py build/rust-source.img build/export.tar` 导出。`python scripts/check_serial.py --source build/rust-source.img` 用副本验证写入、重启和导出。
+
+也可直接导入未压缩的 tar。对于带单个顶层目录的 Rust 发布源码包，使用 `python tools/mksource.py rustc-src.tar build/rust-full.img --strip-root`，保留大小写、Unix 模式和链接目标。切回默认内核后可用 `python scripts/check_serial.py --resident --source build/rust-source.img` 验证只读挂载。
+
+默认日志为 64 MiB，可用 `--journal-mib` 调整。日志写满需要导出后重建。内核暂不跟随符号链接，文件映射是私有快照。详见 [存储设计](docs/DESIGN.md)。
+
 ## 从 FAT32 运行 Rust ELF
 
 在仓库根目录构建用户程序，选择一种启动方式。以下示例使用生产内核和临时数据盘。`--build` 与 `--user-elf` 通过 Cargo 离线运行[宿主校验器](src/logic/examples/check_user_elf.rs)，复用内核的 [ELF 装载规则](docs/abi/arch/x86_64.md#elf-装载规则)。仅生成占位镜像仍只需 Python。
@@ -83,7 +102,7 @@ python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
-- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 29 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 33 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
 - [TTY.ELF](src/user/smoke/src/bin/tty.rs) 在 QEMU 窗口回显一行 ASCII 输入，按回车后显示键盘来源并退出。它从标准输入读取字符，用 `read_event` 从 `/dev/input` 读取原始事件。
 - [SH.ELF](src/user/sh/src/main.rs) 提供前台 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持绝对路径或 `/BIN` 下的短名，最多 8 段管道。
 - [STRESS.ELF](src/user/smoke/src/stress.rs) 验证进程表满后可复用，再测 64 轮子进程回收。预热 1 次、正式测试 16 次非法指令异常均为预期行为。看到 `stress end` 和退出码 0 即通过用户态检查，完整回归还会逐轮核对资源占用。

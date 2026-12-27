@@ -422,6 +422,52 @@ impl FdTable {
         Ok(0)
     }
 
+    pub(super) fn flock(&self, fd: i32, mode: u32) -> Result<i64, Errno> {
+        let Target::File(h) = self.get(fd)?.target() else {
+            return Err(EINVAL);
+        };
+        if !matches!(mode, LOCK_UN | LOCK_SH | LOCK_EX) {
+            return Err(EINVAL);
+        }
+        if runtime::try_lock(h, mode).map_err(|e| fs_errno(e.kind()))? {
+            Ok(0)
+        } else {
+            Err(snake_user_abi::errno::EAGAIN)
+        }
+    }
+
+    pub(super) fn map_file(
+        &self,
+        space: &mut crate::mm::address_space::AddressSpace,
+        fd: i32,
+        offset: u64,
+        len: u64,
+        prot: u32,
+    ) -> Result<i64, Errno> {
+        use snake_user_abi::layout::{MAX_USER_IMAGE, PAGE_SIZE};
+        if len == 0
+            || len > MAX_USER_IMAGE
+            || !offset.is_multiple_of(PAGE_SIZE)
+            || prot & PROT_READ == 0
+            || prot & !(PROT_READ | PROT_WRITE) != 0
+        {
+            return Err(EINVAL);
+        }
+        let h = {
+            let state = self.get(fd)?.file.state.lock();
+            let file = state.as_ref().unwrap();
+            let Target::File(h) = file.target else {
+                return Err(EINVAL);
+            };
+            if file.status & O_ACCMODE == O_WRONLY {
+                return Err(EBADF);
+            }
+            h
+        };
+        let bytes = runtime::snapshot(h, offset, len as usize).map_err(|e| fs_errno(e.kind()))?;
+        space.map_snapshot(&bytes, prot)
+    }
+
     pub(super) fn seek(&self, fd: i32, delta: i64, whence: u32) -> Result<i64, Errno> {
         let slot = self.get(fd)?.file;
         let _io = slot.io.lock();
