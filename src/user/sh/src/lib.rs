@@ -1,5 +1,6 @@
 //! Validate the complete command list before starting any process.
 #![no_std]
+pub mod completion;
 use snake_user_libc::{
     errno::{E2BIG, EINVAL},
     layout::MAX_ARGS,

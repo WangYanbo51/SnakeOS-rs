@@ -129,7 +129,8 @@ pub(super) fn read_line(sh: &Shell) -> Option<Line> {
 
 // Stream directory batches and retain only the longest common prefix.
 fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
-    let before = &line.bytes()[..line.pos];
+    let original = *line;
+    let before = &original.bytes()[..line.pos];
     let start = before
         .iter()
         .rposition(|b| b" \t|&;<>".contains(b))
@@ -143,37 +144,17 @@ fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
             .rev()
             .find(|&&b| b != b' ')
             .is_none_or(|b| b"|&;".contains(b));
-    let mut common = [0; LIMIT];
-    let (mut len, mut count, mut directory) = (0, 0, false);
+    let mut matches = snake_sh::completion::Matches::new(prefix);
+    let mut listed = false;
     let mut add = |name: &[u8], dir: bool| {
-        if !name.starts_with(prefix)
-            || name.len() > LIMIT
-            || !core::str::from_utf8(name).is_ok_and(|s| {
-                s.chars()
-                    .all(|c| !c.is_control() && !c.is_whitespace() && !"'\"\\|;&<>".contains(c))
-            })
-        {
-            return;
-        }
-        if list {
-            if count == 0 {
-                say(b"\n")
+        if matches.add(name, dir) && list {
+            if !listed {
+                say(b"\n");
+                listed = true;
             }
             say(name);
             say(if dir { b"/  " } else { b"  " });
         }
-        if count == 0 {
-            len = name.len();
-            common[..len].copy_from_slice(name);
-            directory = dir;
-        } else {
-            len = common[..len]
-                .iter()
-                .zip(name)
-                .take_while(|(a, b)| a == b)
-                .count()
-        }
-        count += 1;
     };
     if cmd {
         for name in BUILTINS {
@@ -203,18 +184,8 @@ fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
             index += n as u64;
         }
     }
-    if count > 0 && !list {
-        // A shared byte prefix can end inside a multibyte scalar.
-        if let Err(e) = core::str::from_utf8(&common[..len]) {
-            len = e.valid_up_to()
-        }
-        if len < prefix.len() || len - prefix.len() > LIMIT - line.bytes().len() {
-            return false;
-        }
-        line.insert(&common[prefix.len()..len]);
-        if count == 1 && line.pos == line.bytes().len() {
-            line.insert(if directory { b"/" } else { b" " })
-        }
+    if !list {
+        matches.apply(line);
     }
-    list && count != 0
+    listed
 }

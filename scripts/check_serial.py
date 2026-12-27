@@ -86,8 +86,17 @@ def main():
                 ("tty", b"sleeping", b"\x03"),
                 ("tty", b"interrupted", b"echo [report] boot.source=guest\r"),
                 ("tty", b"\r\n[report] boot.source=guest\r\n", b"echo done\x1b[D\x1b[C\r"),
-                ("tty", b"\r\ndone\r\n", b"\x1d" if args.resident else b"exit\r")]
-            if not args.resident:
+                ("tty", b"\r\ndone\r\n", b"cd /tmp;echo keep > msg;cp msg MSG && cat MSG\r"),
+                ("tty", b"\r\nkeep\r\n", b"echo newer > msg;cp msg MSG && cat MSG\r"),
+                ("tty", b"\r\nnewer\r\n", b"cp msg ./msg || cat msg\r"),
+                ("tty", b"\r\nEINVAL\r\nnewer\r\n", b"cat mS\t\t\x03")]
+            steps.append(("tty", b"MSG  ", b"cd /bi\t;pwd\r" if args.resident
+                          else b"cp /BIN/MYAPP.ELF /bin/myapp.elf || myapp\r"))
+            if args.resident:
+                steps.append(("tty", b"\r\n/BIN\r\n", b"cat /utf8\t\r"))
+                steps.append(("tty", "\u4f60\u597d\uff0cSnakeOS".encode(), b"\x1d"))
+            else:
+                steps.append(("tty", b"Hello, from my app!", b"exit\r"))
                 steps.append(("log", b"kernel.ready=1", b"\x1d"))
             session(root, args.port + 1, "resident" if args.resident else "SH", True, steps)
         except Exception:

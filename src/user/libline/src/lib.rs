@@ -36,17 +36,24 @@ impl Line {
         cells
     }
     pub fn insert(&mut self, s: &[u8]) {
-        if core::str::from_utf8(s).is_err() || !self.text().is_char_boundary(self.pos) {
+        self.replace_before_cursor(0, s)
+    }
+    /// Replace whole UTF-8 characters atomically, preserving the cursor suffix.
+    pub fn replace_before_cursor(&mut self, bytes: usize, s: &[u8]) {
+        let Some(start) = self.pos.checked_sub(bytes) else {
+            return;
+        };
+        if !self.text().is_char_boundary(start)
+            || !self.text().is_char_boundary(self.pos)
+            || s.len() > LIMIT - (self.len - bytes)
+            || core::str::from_utf8(s).is_err()
+        {
             return;
         }
-        if s.len() > LIMIT - self.len {
-            return;
-        }
-        self.data
-            .copy_within(self.pos..self.len, self.pos + s.len());
-        self.data[self.pos..self.pos + s.len()].copy_from_slice(s);
-        self.pos += s.len();
-        self.len += s.len();
+        self.data.copy_within(self.pos..self.len, start + s.len());
+        self.data[start..start + s.len()].copy_from_slice(s);
+        self.pos = start + s.len();
+        self.len = self.len - bytes + s.len();
     }
     fn cut(&mut self, start: usize, end: usize) {
         self.data.copy_within(end..self.len, start);
@@ -215,6 +222,18 @@ mod tests {
             e.feed(b, h);
         }
     }
+    #[test]
+    fn replace_before_cursor_checks_both_utf8_boundaries() {
+        let mut l = Line::EMPTY;
+        l.insert("a\u{4e00}z".as_bytes());
+        l.pos = 4;
+        l.replace_before_cursor(1, b"x");
+        l.replace_before_cursor(3, &[0xff]);
+        assert_eq!(l.text(), "a\u{4e00}z");
+        l.replace_before_cursor(3, b"X");
+        assert_eq!((l.text(), l.pos), ("aXz", 2));
+    }
+
     #[test]
     fn edit() {
         let h = History::EMPTY;

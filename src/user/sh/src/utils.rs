@@ -1,7 +1,7 @@
 //! Small utilities executed in pipeline children. Exit closes their private FDs.
 use super::{send, Path};
 use snake_user_libc::{
-    errno::{E2BIG, EINVAL},
+    errno::{E2BIG, EINVAL, ENOENT},
     types::*,
     *,
 };
@@ -79,7 +79,7 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
         (b"cp", [from, to]) => {
             let src = cwd.resolve(from)?;
             let dst = cwd.resolve(to)?;
-            if src.bytes().eq_ignore_ascii_case(dst.bytes()) || stat(src.bytes())?.kind != FT_FILE {
+            if stat(src.bytes())?.kind != FT_FILE || same_file(src.bytes(), dst.bytes())? {
                 return Err(EINVAL);
             }
             let input = open(src.bytes(), O_RDONLY)?;
@@ -135,4 +135,49 @@ pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
         }
         _ => Err(EINVAL),
     }
+}
+
+// Paths are normalized by Path::resolve. Current filesystems have no links.
+// On FAT two spellings can select one short name. Require distinct directory
+// entries before truncating an existing case-only destination.
+fn same_file(src: &[u8], dst: &[u8]) -> Result<bool, Errno> {
+    if src == dst {
+        return Ok(true);
+    }
+    if !src.eq_ignore_ascii_case(dst) {
+        return Ok(false);
+    }
+    match stat(dst) {
+        Err(ENOENT) => return Ok(false),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let mut start = 1;
+    for (a, b) in src[1..]
+        .split(|&c| c == b'/')
+        .zip(dst[1..].split(|&c| c == b'/'))
+    {
+        if a == b {
+            start += a.len() + 1;
+            continue;
+        }
+        let parent = &src[..(start - 1).max(1)];
+        let mut entries = [Dirent::empty(); 4];
+        let (mut index, mut left, mut right) = (0, false, false);
+        loop {
+            let n = readdir(parent, index, &mut entries)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            for item in &entries[..n] {
+                left |= item.name() == a;
+                right |= item.name() == b;
+            }
+            if left && right {
+                return Ok(false);
+            }
+            index += n as u64;
+        }
+    }
+    Ok(true)
 }

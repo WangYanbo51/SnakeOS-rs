@@ -40,7 +40,8 @@ cd ..
 `ls -l` 显示类型、字节数和名称，目录带 `/` 后缀。`touch` 创建空文件，已有文件保留内容，暂不更新时间戳。`cd` 仅改变当前 Shell 的目录，省略路径返回根目录。重定向支持 `<`、`>`、`>>`，两侧可省略空格。命令可用 `|`、`;`、`&&`、`||` 连接，支持引号和反斜杠转义。
 
 - 左右键、Home/End、Delete 和退格编辑当前行。上下键翻阅最近 16 条命令，输入片段后按 Ctrl+R 向前搜索。
-- Tab 补全命令或普通路径，连续两次列出候选。Ctrl+A/E 跳到行首尾，Ctrl+U/K/W 删除光标前、光标后或前一个词，Ctrl+L 清屏，Ctrl+C 取消。
+- Tab 补全当前名称，优先匹配原大小写，再忽略 ASCII 大小写。输入 `cat /utf8` 后按 Tab 可得到 `cat /UTF8.TXT`。连续两次 Tab 列出候选。直接回车遵循文件系统的大小写规则。
+- Ctrl+A/E 跳到行首尾，Ctrl+U/K/W 删除光标前、光标后或前一个词，Ctrl+L 清屏，Ctrl+C 取消。
 - 每行最多 256 个 UTF-8 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。暂不支持变量展开、通配符和后台作业。
 
 根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；若存在 FAT32 卷则挂在 `/mnt`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
