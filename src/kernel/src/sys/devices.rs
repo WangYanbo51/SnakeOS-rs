@@ -1,12 +1,12 @@
 //! Console and raw input share a pump. Never park while holding a queue.
-use super::fd::IoError;
+use super::{fd::IoError, framebuffer};
 use crate::{
     fs::vfs::Device,
     input::{self, Source},
     mm::address_space::AddressSpace,
     task::{process, sync::Mutex},
 };
-use snake_logic::console::Keyboard;
+use snake_logic::console::{viewport::View, Keyboard};
 use snake_user_abi::{errno::EAGAIN, types::*};
 
 struct Queue<const W: usize, const N: usize> {
@@ -52,8 +52,10 @@ struct Streams {
     grabbed: bool,
     keys: Keyboard,
     buttons: [u8; 2],
-    console: Queue<1, 256>,
-    events: Queue<24, 128>,
+    active: usize,
+    enabled: usize,
+    console: [Queue<1, 256>; TTY_COUNT],
+    events: [Queue<24, 128>; TTY_COUNT],
 }
 
 impl Streams {
@@ -62,8 +64,10 @@ impl Streams {
             grabbed: false,
             keys: Keyboard::new(),
             buttons: [0; 2],
-            console: Queue::new(),
-            events: Queue::new(),
+            active: 0,
+            enabled: 1,
+            console: [const { Queue::new() }; TTY_COUNT],
+            events: [const { Queue::new() }; TTY_COUNT],
         }
     }
 
@@ -83,7 +87,7 @@ impl Streams {
         ]) {
             dst.copy_from_slice(&word.to_le_bytes());
         }
-        self.events.push(record);
+        self.events[self.active].push(record);
     }
 
     fn buttons(&mut self, source: Source, next: u8) {
@@ -98,6 +102,26 @@ impl Streams {
     fn feed(&mut self, ev: input::InputEvent) {
         match ev {
             input::InputEvent::Key(k) => {
+                let mut seq = [0; 4];
+                let n = self.keys.translate(k, &mut seq);
+                if !self.grabbed {
+                    if let Some(view) = self.keys.shortcut(k.key) {
+                        if !matches!(view, View::Select(i) if i >= self.enabled) {
+                            if !k.pressed {
+                                return;
+                            }
+                            if framebuffer::view(view) {
+                                if let View::Select(i) = view {
+                                    self.active = i;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if n != 0 {
+                        framebuffer::view(View::Live);
+                    }
+                }
                 self.event(
                     k.source,
                     EV_KEY,
@@ -105,12 +129,11 @@ impl Streams {
                     i32::from(k.pressed),
                     0,
                 );
-                let mut seq = [0; 4];
-                let n = self.keys.translate(k, &mut seq);
+                let queue = &mut self.console[self.active];
                 // On overflow drop a complete sequence, never half an escape.
-                if !self.grabbed && self.console.count + n <= self.console.data.len() {
+                if !self.grabbed && queue.count + n <= queue.data.len() {
                     for &byte in &seq[..n] {
-                        self.console.push([byte]);
+                        queue.push([byte]);
                     }
                 }
             }
@@ -133,11 +156,44 @@ impl Streams {
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams::new());
 
+pub(super) fn enable(index: usize) {
+    let mut streams = STREAMS.lock();
+    streams.enabled = streams.enabled.max(index + 1);
+}
+
+pub(super) fn reset() {
+    let mut streams = STREAMS.lock();
+    if streams.active != 0 {
+        framebuffer::view(View::Select(0));
+    }
+    framebuffer::view(View::Live);
+    streams.active = 0;
+    streams.enabled = 1;
+    for queue in &mut streams.events {
+        queue.count = 0;
+    }
+    for queue in &mut streams.console {
+        queue.count = 0;
+    }
+}
+
+pub(super) fn acquire_display(index: usize) -> Result<framebuffer::Lease, snake_user_abi::Errno> {
+    let streams = STREAMS.lock();
+    if streams.active != index {
+        return Err(snake_user_abi::errno::EBUSY);
+    }
+    let lease = framebuffer::Lease::acquire();
+    drop(streams);
+    lease
+}
+
 fn pump(streams: &mut Streams, poll: fn()) {
     poll();
     for _ in 0..64 {
         // An absolute report can produce three button changes and two axes.
-        if streams.grabbed && streams.events.count + 5 > streams.events.data.len() {
+        if streams.grabbed
+            && streams.events[streams.active].count + 5 > streams.events[streams.active].data.len()
+        {
             break;
         }
         let Some(ev) = input::pop() else { break };
@@ -150,13 +206,16 @@ fn pump(streams: &mut Streams, poll: fn()) {
 pub(super) struct Grab(fn());
 
 impl Grab {
-    pub(super) fn acquire(poll: fn()) -> Result<Self, snake_user_abi::Errno> {
+    pub(super) fn acquire(poll: fn(), terminal: usize) -> Result<Self, snake_user_abi::Errno> {
         let mut streams = STREAMS.lock();
         if streams.grabbed {
             return Err(snake_user_abi::errno::EBUSY);
         }
         pump(&mut streams, poll);
-        streams.events.count = 0;
+        if streams.active != terminal {
+            return Err(snake_user_abi::errno::EBUSY);
+        }
+        streams.events[terminal].count = 0;
         streams.grabbed = true;
         Ok(Self(poll))
     }
@@ -172,7 +231,8 @@ impl Drop for Grab {
             let Some(ev) = input::pop() else { break };
             streams.feed(ev);
         }
-        streams.events.count = 0;
+        let active = streams.active;
+        streams.events[active].count = 0;
         streams.grabbed = false;
     }
 }
@@ -180,6 +240,7 @@ impl Drop for Grab {
 pub(super) struct Reader {
     pub poll: fn(),
     pub owner: bool,
+    pub terminal: usize,
 }
 
 pub(super) fn ready(device: Device, events: u16, reader: Reader) -> u16 {
@@ -195,9 +256,9 @@ pub(super) fn ready(device: Device, events: u16, reader: Reader) -> u16 {
         return 0;
     }
     let (count, output) = if device == Device::Input {
-        (streams.events.count, 0)
+        (streams.events[reader.terminal].count, 0)
     } else {
-        (streams.console.count, POLLOUT)
+        (streams.console[reader.terminal].count, POLLOUT)
     };
     events & (output | if count != 0 { POLLIN } else { 0 })
 }
@@ -229,9 +290,9 @@ pub(super) fn read(
             if device == Device::Input && streams.grabbed && !reader.owner {
                 0
             } else if device == Device::Input {
-                streams.events.deliver(space, addr, limit)?
+                streams.events[reader.terminal].deliver(space, addr, limit)?
             } else {
-                streams.console.deliver(space, addr, limit)?
+                streams.console[reader.terminal].deliver(space, addr, limit)?
             }
         };
         if done != 0 || process::killed(pid) {
@@ -257,14 +318,14 @@ pub(super) fn selftest(space: &mut AddressSpace) {
     let edge = TOP - 12;
     space.write_record(edge, &[42; 12]).unwrap();
     assert!(matches!(
-        streams.events.deliver(space, edge, 24),
+        streams.events[0].deliver(space, edge, 24),
         Err(IoError::UserCopy(EFAULT))
     ));
     let mut bytes = [0; 24];
     assert_eq!(space.copy_from_user(edge, &mut bytes[..12]), Ok(12));
     assert_eq!(&bytes[..12], &[42; 12]);
     assert!(matches!(
-        streams.events.deliver(space, TOP - 24, 25),
+        streams.events[0].deliver(space, TOP - 24, 25),
         Ok(24)
     ));
     assert_eq!(space.copy_from_user(TOP - 24, &mut bytes), Ok(24));
@@ -276,13 +337,19 @@ pub(super) fn selftest(space: &mut AddressSpace) {
     {
         assert_eq!(*raw, word.to_le_bytes());
     }
-    assert_eq!(streams.events.count, 0);
+    assert_eq!(streams.events[0].count, 0);
     assert!(matches!(
-        streams.console.deliver(space, 0, 1),
+        streams.console[0].deliver(space, 0, 1),
         Err(IoError::UserCopy(EFAULT))
     ));
-    assert!(matches!(streams.console.deliver(space, TOP - 3, 1), Ok(1)));
-    assert!(matches!(streams.console.deliver(space, TOP - 2, 4), Ok(2)));
+    assert!(matches!(
+        streams.console[0].deliver(space, TOP - 3, 1),
+        Ok(1)
+    ));
+    assert!(matches!(
+        streams.console[0].deliver(space, TOP - 2, 4),
+        Ok(2)
+    ));
     assert_eq!(space.copy_from_user(TOP - 3, &mut bytes[..3]), Ok(3));
     assert_eq!(&bytes[..3], b"\x1b[D");
     streams.feed(input::InputEvent::Mouse(input::MouseEvent {
@@ -291,6 +358,6 @@ pub(super) fn selftest(space: &mut AddressSpace) {
         buttons: 1,
         source: Source::Ps2,
     }));
-    assert_eq!(streams.events.count, 3);
+    assert_eq!(streams.events[0].count, 3);
     crate::report!("user.devices", "ok");
 }

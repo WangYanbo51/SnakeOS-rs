@@ -12,6 +12,7 @@ use snake_user_abi::{
 #[derive(Clone, Copy)]
 pub(crate) struct Backend {
     pub info: FbInfo,
+    pub view: fn(snake_logic::console::viewport::View),
     pub enter: fn(),
     pub leave: fn(),
     pub stage: fn(usize, usize, &[[u8; 4]]),
@@ -23,6 +24,17 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn install(backend: Backend) {
     *DISPLAY.lock() = Some(backend);
+}
+
+pub(super) fn view(action: snake_logic::console::viewport::View) -> bool {
+    let Some(backend) = *DISPLAY.lock() else {
+        return false;
+    };
+    if BUSY.load(Ordering::Acquire) {
+        return false;
+    }
+    (backend.view)(action);
+    true
 }
 
 pub(super) fn info(space: &mut AddressSpace, arg: u64) -> Result<i64, IoError> {

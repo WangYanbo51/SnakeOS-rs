@@ -107,6 +107,7 @@ pub(super) struct FdTable {
     grab: Option<(&'static Slot, devices::Grab)>,
     display: Option<(&'static Slot, framebuffer::Lease)>,
     output: Output,
+    terminal: usize,
     pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
     slots: [Option<Descriptor>; MAX_FDS],
@@ -118,6 +119,7 @@ impl Clone for FdTable {
             grab: None,
             display: None,
             output: self.output,
+            terminal: self.terminal,
             geometry: self.geometry,
             poll: self.poll,
             slots: self.slots.clone(),
@@ -131,6 +133,7 @@ impl FdTable {
             grab: None,
             display: None,
             output,
+            terminal: 0,
             poll: || {},
             geometry: (0, 0),
             slots: [const { None }; MAX_FDS],
@@ -256,6 +259,7 @@ impl FdTable {
 
     pub(super) fn ioctl(
         &mut self,
+        pid: i64,
         fd: i32,
         request: u32,
         arg: u64,
@@ -265,9 +269,26 @@ impl FdTable {
         let desc = self.get(fd)?;
         let file = desc.file;
         let target = desc.target();
+        if request == IOCTL_TTY_BIND {
+            if !matches!(target, Target::Device(Device::Console)) {
+                return Err(ENOTTY.into());
+            }
+            if pid != 1 {
+                return Err(EPERM.into());
+            }
+            if !(1..=TTY_COUNT as u64).contains(&arg) {
+                return Err(EINVAL.into());
+            }
+            if self.grab.is_some() || self.display.is_some() {
+                return Err(snake_user_abi::errno::EBUSY.into());
+            }
+            self.terminal = arg as usize - 1;
+            devices::enable(self.terminal);
+            return Ok(0);
+        }
         if matches!(target, Target::Device(Device::Input)) && request == IOCTL_INPUT_GRAB {
             if !self.reader(file).owner {
-                self.grab = Some((file, devices::Grab::acquire(self.poll)?));
+                self.grab = Some((file, devices::Grab::acquire(self.poll, self.terminal)?));
             }
             return Ok(0);
         }
@@ -285,7 +306,7 @@ impl FdTable {
                 if self.owns(file) {
                     return Ok(0);
                 }
-                self.display = Some((file, framebuffer::Lease::acquire()?));
+                self.display = Some((file, devices::acquire_display(self.terminal)?));
                 Ok(0)
             }
             IOCTL_FB_PRESENT if self.owns(file) => {
@@ -299,6 +320,7 @@ impl FdTable {
     fn reader(&self, file: &Slot) -> devices::Reader {
         devices::Reader {
             poll: self.poll,
+            terminal: self.terminal,
             owner: self
                 .grab
                 .as_ref()
@@ -543,7 +565,7 @@ impl FdTable {
                         used += 1;
                     }
                 }
-                (self.output)(&buf[..used]);
+                (self.output)(self.terminal, &buf[..used]);
                 Ok(n as i64)
             }
             Target::Device(Device::Null) => Ok(n as i64),
@@ -568,7 +590,7 @@ impl FdTable {
 #[cfg(feature = "selftest")]
 pub(super) fn selftest() {
     use snake_user_abi::errno::EOVERFLOW;
-    let mut parent = FdTable::standard(|_| {});
+    let mut parent = FdTable::standard(|_, _| {});
     let flags = O_RDWR | O_CREATE | O_TRUNC | O_CLOEXEC | O_APPEND;
     let fd = parent.install(Target::Bytes(&[0; 30]), flags).unwrap();
     assert_eq!(fd, 3);

@@ -387,6 +387,12 @@ pub unsafe fn ioctl_raw(fd: i32, request: u32, arg: u64) -> Result<(), Errno> {
     unsafe { call(syscall::SYS_IOCTL, fd as u64, request as u64, arg) }.map(|_| ())
 }
 
+/// Bind PID 1 and its future children to a virtual console (1-based).
+pub fn tty_bind(fd: i32, number: usize) -> Result<(), Errno> {
+    // SAFETY: the argument is an integer, not a user pointer.
+    unsafe { ioctl_raw(fd, types::IOCTL_TTY_BIND, number as u64) }
+}
+
 /// Route raw events to this input file until last close, exec or exit.
 pub fn input_grab(fd: i32) -> Result<(), Errno> {
     // SAFETY: GRAB takes no pointers.

@@ -4,7 +4,9 @@
 #![no_std]
 #![no_main]
 
-use snake_user_libc::{exec, exit, fork, getpid, sleep_ms, status, wait, write};
+use snake_user_libc::{
+    exec, exit, fork, getpid, sleep_ms, status, tty_bind, types::TTY_COUNT, wait, write,
+};
 
 snake_user_libc::entry!(main);
 
@@ -36,8 +38,20 @@ fn wants_verify(initial_stack: *const u8) -> bool {
     }
 }
 
-fn spawn_shell() -> i64 {
-    match fork() {
+fn spawn_shell(terminal: usize) -> i64 {
+    // Only PID 1 may change the binding. The forked child inherits it
+    // independently of the parent's subsequent return to the boot terminal.
+    if terminal != 0 && tty_bind(0, terminal + 1).is_err() {
+        return -1;
+    }
+    let child = fork();
+    if terminal != 0 && child != Ok(0) && tty_bind(0, 1).is_err() {
+        exit(125)
+    }
+    if terminal != 0 && child == Ok(0) {
+        say(b"SnakeOS tty2\n");
+    }
+    match child {
         Ok(0) => match exec(b"/BIN/SH.ELF", &[b"/BIN/SH.ELF"]) {
             Ok(()) => exit(126),
             Err(_) => {
@@ -88,16 +102,20 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
     let mut helper_reaped = false;
     let mut orphan_reaped = false;
     let mut completed = 0;
-    let mut shell = 0;
-    let mut failures = 0;
-    loop {
-        if shell == 0 && (!verify || completed < 2) {
-            shell = spawn_shell();
-            if shell < 0 {
-                say(b"init: shell fork failed\n");
-                shell = 0;
-                retry(&mut failures);
+    let count = if verify { 1 } else { TTY_COUNT };
+    let mut shells = [0; TTY_COUNT];
+    let mut failures = [0; TTY_COUNT];
+    'supervise: loop {
+        for index in 0..count {
+            if shells[index] != 0 || (verify && completed >= 2) {
                 continue;
+            }
+            shells[index] = spawn_shell(index);
+            if shells[index] < 0 {
+                say(b"init: shell fork failed\n");
+                shells[index] = 0;
+                retry(&mut failures[index]);
+                continue 'supervise;
             }
         }
         let mut raw = 0;
@@ -106,18 +124,18 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
             say(b"init: wait failed\n");
             exit(104)
         };
-        if pid == shell {
-            shell = 0;
+        if let Some(index) = shells.iter().position(|&child| child == pid) {
+            shells[index] = 0;
             if raw == status::exited(0) {
-                failures = 0;
+                failures[index] = 0;
                 if verify {
                     completed += 1;
                 }
             } else {
                 say(b"init: abnormal shell exit\n");
-                retry(&mut failures);
+                retry(&mut failures[index]);
             }
-            if !verify || completed < 2 {
+            if index == 0 && (!verify || completed < 2) {
                 say(b"init: respawning shell\n");
             }
         } else if verify {

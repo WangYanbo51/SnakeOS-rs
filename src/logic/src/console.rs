@@ -1,5 +1,6 @@
 //! US keyboard translation for the raw console byte stream.
 pub mod csi;
+pub mod viewport;
 use crate::input::{key_hid_usage, KeyEvent, Source};
 
 #[derive(Default)]
@@ -13,6 +14,19 @@ impl Keyboard {
         Self {
             modifiers: [0; 2],
             caps: false,
+        }
+    }
+
+    pub fn shortcut(&self, key: crate::input::Key) -> Option<viewport::View> {
+        use crate::input::Key;
+        use viewport::View::*;
+        let mods = self.modifiers[0] | self.modifiers[1];
+        match key {
+            Key::F1 if mods & 0x44 != 0 && mods & 0x11 == 0 => Some(Select(0)),
+            Key::F2 if mods & 0x44 != 0 && mods & 0x11 == 0 => Some(Select(1)),
+            Key::PageUp if mods & 0x22 != 0 => Some(Older),
+            Key::PageDown if mods & 0x22 != 0 => Some(Newer),
+            _ => None,
         }
     }
 
@@ -87,6 +101,33 @@ impl Keyboard {
 mod tests {
     use super::*;
     use crate::input::Key;
+    #[test]
+    fn shortcuts_track_both_keyboards() {
+        use viewport::View;
+        let mut k = Keyboard::new();
+        let mut send = |key, pressed, source| {
+            k.translate(
+                KeyEvent {
+                    key,
+                    pressed,
+                    source,
+                },
+                &mut [0; 4],
+            );
+            k.shortcut(Key::F2)
+        };
+        assert_eq!(send(Key::LeftAlt, true, Source::Ps2), Some(View::Select(1)));
+        assert_eq!(send(Key::RightCtrl, true, Source::Usb), None);
+        assert_eq!(
+            send(Key::RightCtrl, false, Source::Usb),
+            Some(View::Select(1))
+        );
+        assert_eq!(send(Key::LeftAlt, false, Source::Ps2), None);
+        send(Key::RightShift, true, Source::Usb);
+        assert_eq!(k.shortcut(Key::PageUp), Some(View::Older));
+        assert_eq!(k.shortcut(Key::PageDown), Some(View::Newer));
+    }
+
     #[test]
     fn keyboard_stream() {
         let mut keyboard = Keyboard::new();

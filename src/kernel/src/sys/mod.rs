@@ -26,7 +26,7 @@ use snake_user_abi::{
     status,
 };
 
-type Output = fn(&[u8]);
+type Output = fn(usize, &[u8]);
 
 fn fork(
     pid: i64,
@@ -136,6 +136,7 @@ pub(crate) unsafe fn run_disk(
     } else {
         process::supervise(image, run)
     };
+    devices::reset();
     let raw = result.map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("disk worker")
@@ -188,7 +189,9 @@ pub(crate) unsafe fn run_initrd_init(
             interrupts::irq_dispatch(&mut image.context.frame)
         })
     };
-    let raw = process::run_init(image, run).map_err(|e| {
+    let result = process::run_init(image, run);
+    devices::reset();
+    let raw = result.map_err(|e| {
         if e == ENOMEM {
             Error::exhausted("initrd init worker")
         } else {

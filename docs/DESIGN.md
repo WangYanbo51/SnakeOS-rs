@@ -197,6 +197,8 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **C-IO-1.1–1.3**　挂载布局由 `runtime::MountRequest` 与引导策略显式选择：普通/生产启动（`fat_root=false`）把经 `snake_logic::initramfs` 全量校验的只读 initramfs 挂在 `/`（`fs.root=initramfs`），首个 FAT32 卷（若存在）挂在 `/mnt`（`fat_mount_point()`），`/tmp` 为限额 ramfs，`/dev` 提供 console、input、null 和 fb0；显式 FAT32 ELF 测试（`post_action` 3/4）保持 FAT32 `/`（`fs.root=fat32`），有效 initramfs 另挂 `/initrd`。标准 FD 指向控制台。内核 FAT32 API与自测经 `fat_mount_point()`/`fat_path()` 定位 FAT32 挂载点，默认用户态 FAT32 与 initramfs 只读（写操作返回 `EROFS`，`Kind::ReadOnly`），`/tmp` 可写，ramfs 掉电清空。`initrd.state` 区分 `ok`/`missing`/`corrupt`（含越界拒绝或 newc 解析失败），`fs.initramfs` 报告自检结果（`ok`/`absent`）。
 - 生产版 `post_action=0` 启动 `/init`，PID 1 用 `wait(-1)` 回收子进程和孤儿。Shell 正常退出立即重启，连续创建失败或异常退出依次等待 250、500、1000、2000 ms，第 5 次失败以状态 125 退出。内核报告 `initrd.pid1=failed` 和 `boot.recovery=console` 并进入恢复界面。
 - `post_action=5` 运行 `/init verify`，要求回收状态 42 的孤儿且 Shell 正常退出两次。成功后 ACPI 关机。自测版 `post_action=0` 进入内核诊断控制台。
+- 生产版 PID 1 在 fork 前用 `IOCTL_TTY_BIND` 选择终端，分别监督两个 Shell。绑定随 FD 表复制并跨 exec 保留。验证模式仍使用单个 Shell。COM1 用 `[user]` 和 `[tty2]` 区分用户输出，COM2 只镜像第一个终端。
+- 每个终端独立维护 UTF-8、CSI、光标、彩色网格和 128 行环形历史。查看历史时新输出继续更新实时网格。输入泵将键盘字节和原始事件送入当前终端的队列，Alt+F1/F2 切换，Shift+PageUp/PageDown 翻页。显示或输入独占期间不切换，后台终端无法申请独占。
 - devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
 - 控制台在用户输出流上增量解析 CSI，保留每格前景色。`libline` 管理编辑状态和历史，`sh` 根据 `tty_size` 重绘，按目录枚举补全。整行语法校验通过后才打开重定向文件，管道按末段退出码判断成功。单独的 `cd`、`exit` 在 Shell 中执行，管道内只影响子进程。
 - Tab 只补全光标前的最后一个路径分量，优先按原大小写匹配前缀，回退到 ASCII 忽略大小写匹配。执行时保持路径原样。当前没有链接，`cp` 覆盖仅大小写不同的已有路径前，须在首个不同分量的父目录中确认两个独立条目。

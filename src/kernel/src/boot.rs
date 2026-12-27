@@ -391,6 +391,7 @@ impl BootContext {
                 format: snake_user_abi::types::FB_XRGB8888,
                 bytes_per_pixel: 4,
             },
+            view: ui::console::view,
             enter: || {
                 ui::console::hide();
                 ui::gfx::with_gfx(|g| {
@@ -731,11 +732,14 @@ fn run_initrd_init(verify: bool) -> error::Result<i32> {
 }
 
 // COM1 always uses tagged lines. Only the optional COM2 terminal sees raw bytes.
-fn user_output(bytes: &[u8]) {
-    static UTF8: crate::arch::sync::IrqLock<snake_font::Utf8> =
-        crate::arch::sync::IrqLock::new(snake_font::Utf8::new());
-    let mut stream = UTF8.lock();
-    if serial::raw_user() {
+fn user_output(terminal: usize, bytes: &[u8]) {
+    static UTF8: crate::arch::sync::IrqLock<[snake_font::Utf8; snake_user_abi::types::TTY_COUNT]> =
+        crate::arch::sync::IrqLock::new(
+            [const { snake_font::Utf8::new() }; snake_user_abi::types::TTY_COUNT],
+        );
+    let mut streams = UTF8.lock();
+    let stream = &mut streams[terminal];
+    if terminal == 0 && serial::raw_user() {
         serial::user_raw(bytes);
     }
     for chunk in bytes.chunks(128) {
@@ -751,14 +755,14 @@ fn user_output(bytes: &[u8]) {
             });
         }
         if let Ok(text) = core::str::from_utf8(&buf[..used]) {
-            render_output(text)
+            render_output(terminal, text)
         }
     }
 }
-fn render_output(text: &str) {
-    ui::console::tty(text);
+fn render_output(terminal: usize, text: &str) {
+    ui::console::tty(terminal, text);
     for line in text.split_terminator(['\r', '\n']) {
-        serial::sink("[user] ");
+        serial::sink(if terminal == 0 { "[user] " } else { "[tty2] " });
         // Never forward terminal control sequences to a host terminal.
         for (i, part) in line.split('\x1b').enumerate() {
             if i != 0 {

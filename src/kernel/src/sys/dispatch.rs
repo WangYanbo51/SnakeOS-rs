@@ -152,7 +152,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
                 .ok_or(ENOSYS),
             _ => Err(EINVAL),
         }),
-        SYS_IOCTL => io(files.ioctl(f.rdi as i32, f.rsi as u32, f.rdx, space)),
+        SYS_IOCTL => io(files.ioctl(pid, f.rdi as i32, f.rsi as u32, f.rdx, space)),
         SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
         SYS_READDIR => with_path(space, f.rdi, f.rsi, |path, space| {
             readdir(space, path, f.rdx, f.r10, f.r8)

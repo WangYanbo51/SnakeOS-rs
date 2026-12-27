@@ -56,9 +56,72 @@ def check_resident_shell(mon, serial_log):
     print("[run] resident shell: cat, pipeline, exit and PID 1 respawn OK")
 
 
-def expect_user(serial_log, message, count=1):
+def check_virtual_terminals(mon, serial_log):
+    """Check routing and actual pixels, including an unfinished command."""
+    def frame(name):
+        path = os.path.join(os.path.dirname(serial_log), name + ".ppm")
+        mon.cmd(f'screendump "{path.replace(os.sep, "/")}"')
+        ppm2png.convert(path, path[:-4] + ".png")
+        return ppm2png.read_ppm(path)[2]
+
+    def key(name):
+        mon.cmd(f"sendkey {name}")
+
+    expect_user(serial_log, b"snakeos:", tag=b"[tty2] ")
+    for ch in ("e", "c", "h", "o", "spc", "a"):
+        key(ch)
+    live = frame("vt1")
+    key("shift-pgup")
+    if frame("older") == live:
+        sys.exit("[run] FAILED: scrollback did not move")
+    key("shift-pgdn")
+    if frame("newer") != live:
+        sys.exit("[run] FAILED: live view not restored")
+    key("alt-f2")
+    send_line(mon, "cd /tmp;locale zh;pwd")
+    expect_user(serial_log, b"/tmp", tag=b"[tty2] ")
+    expect_user(serial_log, b"snakeos:", 2, tag=b"[tty2] ")
+    if frame("vt2") == live:
+        sys.exit("[run] FAILED: tty2 not displayed")
+    key("alt-f1")
+    if frame("back") != live:
+        sys.exit("[run] FAILED: tty1 draft changed in background")
+    send_line(mon, "bc;locale")
+    expect_user(serial_log, b"abc")
+    expect_user(serial_log, b"en_US")
+    key("alt-f2")
+    send_line(mon, "locale")
+    expect_user(serial_log, b"zh_CN", tag=b"[tty2] ")
+    send_line(mon, "sleep 30000")
+    expect_user(serial_log, "\u4f11\u7720\u4e2d".encode(), tag=b"[tty2] ")
+    key("alt-f1")
+    key("ctrl-c")
+    send_line(mon, "echo routed")
+    expect_user(serial_log, b"routed")
+    interrupted = "\u5df2\u4e2d\u65ad".encode()
+    with open(serial_log, "rb") as source:
+        if b"[tty2] " + interrupted in source.read():
+            sys.exit("[run] FAILED: Ctrl+C crossed terminals")
+    key("alt-f2")
+    key("ctrl-c")
+    expect_user(serial_log, interrupted, tag=b"[tty2] ")
+    send_line(mon, "exit")
+    expect_user(serial_log, b"SnakeOS tty2", 2, tag=b"[tty2] ")
+    key("alt-f1")
+    send_line(mon, "gfxtest")
+    expect_user(serial_log, b"gfx frame ready")
+    graphic = frame("vt-graphics")
+    key("alt-f2")
+    if frame("vt-grab") != graphic:
+        sys.exit("[run] FAILED: VT shortcut interrupted graphics")
+    key("ret")
+    expect_user(serial_log, b"gfx console restored")
+    print("[run] VT switch, scrollback, draft, session isolation, respawn and graphics OK")
+
+
+def expect_user(serial_log, message, count=1, tag=b"[user] "):
     deadline = time.monotonic() + 10
-    needle = b"[user] " + message
+    needle = tag + message
     while time.monotonic() < deadline:
         with open(serial_log, "rb") as source:
             if source.read().count(needle) >= count:

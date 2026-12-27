@@ -13,7 +13,7 @@ from qemu.keyboard import send_line
 from qemu.machine import command
 from qemu.monitor import Monitor
 from qemu.probes import (capture, check_initrd_shell, check_resident_shell,
-                         check_shell, check_tty_erase, expect_user)
+                         check_shell, check_tty_erase, check_virtual_terminals, expect_user)
 from qemu.reports import parse_reports, write_summary
 from qemu.serial import SerialInput, SerialRelay, host_console
 import mkdisk
@@ -332,6 +332,7 @@ def run(ap, args, interrupt):
                             send_line(mon, "echo keysok")
                             expect_user(serial_log, b"keysok")
                             expect_user(serial_log, b"snakeos:", 5)
+                            check_virtual_terminals(mon, serial_log)
                             print("[run] shell keyboard check passed")
                     resident_shell_ok = True
                     ok = True

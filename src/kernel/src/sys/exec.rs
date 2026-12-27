@@ -116,7 +116,7 @@ pub(super) fn test_rollback(old: &[u8], new: &[u8]) {
     let mut image = Image::load(old, &[b"original"]).unwrap();
     let rsp = image.context.rsp;
     image.context.frame.rax = 123;
-    let mut files = FdTable::standard(|_| {});
+    let mut files = FdTable::standard(|_, _| {});
     files.fcntl(1, F_SETFD, O_CLOEXEC).unwrap();
     // Fail at the last allocation, after mapping the new PT_LOAD segments.
     let (mut space, entry) = AddressSpace::from_elf(new).unwrap();

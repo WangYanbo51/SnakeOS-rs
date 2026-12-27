@@ -226,6 +226,8 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
+| `IOCTL_TTY_BIND` | 0x5401 | PID 1 选择进程终端，`arg` 直接传编号 1 或 2 |
+| `TTY_COUNT` | 2 | 虚拟终端数量 |
 | `IOCTL_INPUT_GRAB` | 0x4900 | 独占 `/dev/input`，`arg` 传 0 |
 | `IOCTL_FB_GETINFO` | 0x4600 | 查询屏幕，写出 `FbInfo` |
 | `IOCTL_FB_ACQUIRE` | 0x4601 | 独占显示，`arg` 传 0 |

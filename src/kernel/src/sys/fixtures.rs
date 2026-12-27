@@ -169,7 +169,7 @@ fn program() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
-fn output(bytes: &[u8]) {
+fn output(_: usize, bytes: &[u8]) {
     // This is reached via SYS_WRITE. A sleeping lock would panic if
     // dispatch still ran on the IF=0 trap path.
     static CONSOLE: Mutex<()> = Mutex::new(());

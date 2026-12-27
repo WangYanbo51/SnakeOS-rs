@@ -1,8 +1,7 @@
-//! Framebuffer text console: mirrors every `kprint!`/`kprintln!`/`report!`
-//! line onto the screen the way a Linux boot console does on tty0.
+//! Framebuffer virtual terminals. Kernel diagnostics target the boot terminal.
 //!
-//! The console draws from the static log ring in `log` instead of keeping a
-//! duplicate history buffer: log lines produced before the framebuffer is
+//! The boot terminal replays the static log ring. Each virtual terminal keeps
+//! its own live grid and bounded scrollback. Logs before the framebuffer is
 //! mapped (early boot) or while the console is hidden stay in the ring, and
 //! `attach()`/`show()` replay it into the character grid. While visible each
 //! line is drawn incrementally into the back buffer and presented once per
@@ -37,21 +36,31 @@ const PTR_ROWS: [u16; PTR_H] = [
 ];
 const PTR_COLOR: u32 = 0x00FFFFFF;
 
-use snake_logic::console::csi::{Action, Decoder};
+use snake_logic::console::{
+    csi::{Action, Decoder},
+    viewport::{History, Row, View},
+};
+use snake_user_abi::types::TTY_COUNT;
+const SCROLL_ROWS: usize = 128;
 const COLORS: [u32; 17] = [
     FG, 0x161b22, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf, 0x707b8c,
     0xff8585, 0xb5ed96, 0xffdc93, 0x85caff, 0xe196ff, 0x78e6eb, 0xffffff,
 ];
 const TAIL: char = '\x01';
 pub(crate) fn install_font(font: &'static [u8]) {
-    CONSOLE.lock().font = font;
+    for c in &mut BANK.lock().screens {
+        c.font = Some(font);
+    }
 }
 struct Console {
-    font: &'static [u8],
+    font: Option<&'static [u8]>,
     decoder: Decoder,
     cursor: bool,
     fg: u8,
     colors: [[u8; MAX_COLS]; MAX_ROWS],
+    history: History<SCROLL_ROWS>,
+    past: [[char; MAX_COLS]; SCROLL_ROWS],
+    past_colors: [[u8; MAX_COLS]; SCROLL_ROWS],
     /// True once `attach()` bound the grid to the installed `Gfx` surface.
     gfx_ready: bool,
     cols: usize,
@@ -75,25 +84,43 @@ struct Console {
 /// Console state, guarded by the shared IRQ-safe cell. No entry point calls
 /// another console entry point (rendering never logs), so the cell is never
 /// acquired recursively.
-static CONSOLE: IrqLock<Console> = IrqLock::new(Console {
-    font: &[],
-    decoder: Decoder::new(),
-    cursor: false,
-    fg: 0,
-    colors: [[0; MAX_COLS]; MAX_ROWS],
-    gfx_ready: false,
-    cols: 0,
-    rows: 0,
-    scale: 1,
-    cx: 0,
-    cy: 0,
-    cells: [['\0'; MAX_COLS]; MAX_ROWS],
-    visible: false,
-    dirty_top: usize::MAX,
-    dirty_bottom: 0,
-    ptr_on: false,
-    ptr_x: 0,
-    ptr_y: 0,
+struct Bank {
+    active: usize,
+    screens: [Console; TTY_COUNT],
+}
+impl Bank {
+    fn current(&mut self) -> &mut Console {
+        &mut self.screens[self.active]
+    }
+}
+
+static BANK: IrqLock<Bank> = IrqLock::new(Bank {
+    active: 0,
+    screens: [const {
+        Console {
+            history: History::EMPTY,
+            past: [['\0'; MAX_COLS]; SCROLL_ROWS],
+            past_colors: [[0; MAX_COLS]; SCROLL_ROWS],
+            font: None,
+            decoder: Decoder::new(),
+            cursor: false,
+            fg: 0,
+            colors: [[0; MAX_COLS]; MAX_ROWS],
+            gfx_ready: false,
+            cols: 0,
+            rows: 0,
+            scale: 0,
+            cx: 0,
+            cy: 0,
+            cells: [['\0'; MAX_COLS]; MAX_ROWS],
+            visible: false,
+            dirty_top: 0,
+            dirty_bottom: 0,
+            ptr_on: false,
+            ptr_x: 0,
+            ptr_y: 0,
+        }
+    }; TTY_COUNT],
 });
 
 #[inline]
@@ -156,7 +183,7 @@ impl Console {
             g.draw_char(
                 px,
                 py,
-                Glyph::lookup(ch, self.font),
+                Glyph::lookup(ch, self.font.unwrap_or_default()),
                 self.scale,
                 COLORS[self.colors[y][x] as usize],
             );
@@ -189,7 +216,10 @@ impl Console {
             self.cells[self.cy] = ['\0'; MAX_COLS];
             self.clear_row(self.cy, g);
         } else {
-            // Scroll one text row up.
+            // Preserve the evicted row, including wide glyph tails and colors.
+            let slot = self.history.push();
+            self.past[slot] = self.cells[0];
+            self.past_colors[slot] = self.colors[0];
             let rows = self.rows;
             for r in 1..rows {
                 self.cells[r - 1] = self.cells[r];
@@ -208,7 +238,7 @@ impl Console {
     }
 
     fn draw_cursor(&mut self, g: &mut Gfx) {
-        if !self.cursor || !self.visible {
+        if !self.cursor || !self.visible || !self.history.live() {
             return;
         }
         let h = self.line_h();
@@ -330,15 +360,19 @@ impl Console {
         }
         g.clear(BG);
         for y in 0..self.rows {
+            let (chars, colors) = match self.history.row(y) {
+                Row::Past(i) => (&self.past[i], &self.past_colors[i]),
+                Row::Live(i) => (&self.cells[i], &self.colors[i]),
+            };
             for x in 0..self.cols {
-                let ch = self.cells[y][x];
+                let ch = chars[x];
                 if ch != '\0' && ch != TAIL {
                     g.draw_char(
                         (x * self.char_w()) as i32,
                         (y * self.line_h()) as i32,
-                        Glyph::lookup(ch, self.font),
+                        Glyph::lookup(ch, self.font.unwrap_or_default()),
                         self.scale,
-                        COLORS[self.colors[y][x] as usize],
+                        COLORS[colors[x] as usize],
                     );
                 }
             }
@@ -430,27 +464,21 @@ impl Console {
 /// ring. Called by the boot orchestration with the render target it just
 /// installed, so the console does not look up the global surface implicitly.
 pub fn attach(g: &mut Gfx) {
-    let mut c = CONSOLE.lock();
+    let mut bank = BANK.lock();
     let (w, h) = (g.width(), g.height());
     // Use double-size glyphs on high-resolution panels so 4K/1440p remains
     // readable (240 cols max, 67 rows at 4K).
     let scale = if w > 1920 || h > 1200 { 2 } else { 1 };
     let cw = GLYPH_W * scale;
     let lh = GLYPH_H * scale;
-    c.scale = scale;
-    c.cols = (w / cw).clamp(1, MAX_COLS);
-    c.rows = (h / lh).clamp(1, MAX_ROWS);
-    c.cx = 0;
-    c.cy = 0;
-    for row in &mut c.cells {
-        row.fill('\0');
+    for c in &mut bank.screens {
+        c.scale = scale;
+        c.cols = (w / cw).clamp(1, MAX_COLS);
+        c.rows = (h / lh).clamp(1, MAX_ROWS);
+        c.gfx_ready = true;
+        c.dirty_top = usize::MAX;
     }
-    c.gfx_ready = true;
-    c.visible = false;
-    c.ptr_on = false;
-    c.ptr_x = 0;
-    c.ptr_y = 0;
-
+    let c = bank.current();
     // Replay the log ring into the grid without drawing, then paint once.
     c.replay_ring();
     c.visible = true;
@@ -458,11 +486,31 @@ pub fn attach(g: &mut Gfx) {
 }
 
 /// User output updates the live grid even while a graphical program owns it.
-pub(crate) fn tty(s: &str) {
-    write_stream(s, true)
+pub(crate) fn tty(terminal: usize, s: &str) {
+    write_stream(terminal, s, true)
 }
-fn write_stream(s: &str, user: bool) {
-    let mut c = CONSOLE.lock();
+
+pub(crate) fn view(action: View) {
+    let mut bank = BANK.lock();
+    if let View::Select(index) = action {
+        if index == bank.active {
+            return;
+        }
+        bank.current().visible = false;
+        bank.active = index;
+        bank.current().visible = true;
+    } else {
+        let c = bank.current();
+        if !c.history.move_view(action, c.rows) {
+            return;
+        }
+    }
+    gfx::with_gfx(|g| bank.current().render_full(g));
+}
+
+fn write_stream(terminal: usize, s: &str, user: bool) {
+    let mut bank = BANK.lock();
+    let c = &mut bank.screens[terminal];
     if !c.gfx_ready || (!user && !c.visible) {
         return;
     }
@@ -470,7 +518,7 @@ fn write_stream(s: &str, user: bool) {
     // top of it, then put it back after the characters were drawn. If the
     // surface is busy (re-entrant call) only the grid is updated; the next
     // full render repaints it.
-    if !c.visible {
+    if !c.visible || !c.history.live() {
         for b in s.chars() {
             c.output(b, None, user);
         }
@@ -503,7 +551,8 @@ fn write_stream(s: &str, user: bool) {
 /// pixels). The pointer starts at the screen centre on first use and is
 /// clamped to the screen. Only drawn while the console is visible.
 pub fn pointer_move(dx: i32, dy: i32) {
-    let mut c = CONSOLE.lock();
+    let mut bank = BANK.lock();
+    let c = bank.current();
     if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
         gfx::with_gfx(|g| {
             let (w, h) = (g.width() as i32, g.height() as i32);
@@ -527,7 +576,8 @@ pub fn pointer_move(dx: i32, dy: i32) {
 /// Place the console's software mouse pointer from an absolute pointer report
 /// (e.g. tablet / VMware virtual mouse): `x`/`y` in `0..=x_max`/`0..=y_max`.
 pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
-    let mut c = CONSOLE.lock();
+    let mut bank = BANK.lock();
+    let c = bank.current();
     if c.visible && c.gfx_ready && c.cols > 0 && c.rows > 0 {
         gfx::with_gfx(|g| {
             if c.ptr_on {
@@ -552,13 +602,15 @@ pub fn pointer_abs(x: i32, y: i32, x_max: i32, y_max: i32) {
 
 /// Show the console: rebuild the grid from the log ring and present it.
 pub fn show() {
-    let mut c = CONSOLE.lock();
+    let mut bank = BANK.lock();
+    let c = bank.current();
     c.visible = true;
     if !c.gfx_ready {
         return;
     }
     // Rebuild the screen from the ring so the hidden console keeps no
     // duplicate history.
+    c.history = History::EMPTY;
     c.cx = 0;
     c.cy = 0;
     for row in &mut c.cells {
@@ -572,19 +624,20 @@ pub fn show() {
 
 /// Restore the live TTY grid (including user output absent from the log ring).
 pub(crate) fn resume_tty() {
-    let mut c = CONSOLE.lock();
+    let mut bank = BANK.lock();
+    let c = bank.current();
     c.visible = true;
     gfx::with_gfx(|g| c.render_full(g));
 }
 
 /// Suspend console drawing without discarding the live grid.
 pub fn hide() {
-    CONSOLE.lock().visible = false;
+    BANK.lock().current().visible = false;
 }
 
 /// `log` sink: mirror one formatted log piece onto the framebuffer console.
 pub fn sink(s: &str) {
-    write_stream(s, false);
+    write_stream(0, s, false);
 }
 
 /// Standalone input diagnostics for recovery and kernel regression boots.
@@ -638,6 +691,7 @@ pub(crate) fn diagnostics() -> ! {
 }
 
 pub(crate) fn geometry() -> (u16, u16) {
-    let c = CONSOLE.lock();
+    let mut bank = BANK.lock();
+    let c = bank.current();
     (c.rows as u16, c.cols as u16)
 }
