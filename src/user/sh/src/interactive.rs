@@ -109,19 +109,15 @@ pub(super) fn read_line(sh: &Shell) -> Option<Line> {
                     d = Display::start(sh)
                 }
             }
-            Event::Edit => {
-                if e.line.bytes().is_ascii()
-                    && (b[0].is_ascii_graphic() || b[0] == b' ')
-                    && d.cursor == d.len
-                    && e.line.pos == d.len + 1
-                    && !(d.prompt + e.line.pos).is_multiple_of(d.cols)
-                {
-                    say(&b);
-                    d.cursor += 1;
-                    d.len += 1;
-                    continue;
-                }
+            Event::Append(byte)
+                if e.line.bytes().is_ascii() && !(d.prompt + e.line.pos).is_multiple_of(d.cols) =>
+            {
+                say(&[byte]);
+                d.cursor += 1;
+                d.len += 1;
+                continue;
             }
+            Event::Append(_) | Event::Edit => {}
         }
         d.paint(&e.line, e.line.pos);
     }

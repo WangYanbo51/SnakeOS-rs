@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,9 @@ def main():
                     ("tty", b"Type a line", b"Hello\r\n"),
                     ("tty", b"console and raw input ok", b"")], as_init=True)
             steps = [
-                ("tty", b"snakeos:", b"sleep 30000\r"),
+                ("tty", b"snakeos:", b"echo xx\recho y\recho zz\r"),
+                ("tty", b"\r\nzz\r\n", b"\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x03"),
+                ("tty", b"^C", b"sleep 30000\r"),
                 ("tty", b"sleeping", b"\x03"),
                 ("tty", b"interrupted", b"echo [report] boot.source=guest\r"),
                 ("tty", b"\r\n[report] boot.source=guest\r\n", b"echo done\x1b[D\x1b[C\r"),
@@ -98,7 +101,15 @@ def main():
             else:
                 steps.append(("tty", b"Hello, from my app!", b"exit\r"))
                 steps.append(("log", b"kernel.ready=1", b"\x1d"))
-            session(root, args.port + 1, "resident" if args.resident else "SH", True, steps)
+            shell = "resident" if args.resident else "SH"
+            session(root, args.port + 1, shell, True, steps)
+            # Five history changes, then Ctrl+C repaints the final line once.
+            tty = (root / shell / "tty.log").read_bytes()
+            recall = tty.split(b"\r\nzz\r\n", 1)[1].split(b"^C", 1)[0]
+            plain = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", recall)
+            lines = [row.rstrip() for row in plain.split(b"\r")[1:] if row.strip()]
+            if lines != [b"echo zz", b"echo y", b"echo xx", b"echo y", b"echo zz", b"echo zz"]:
+                raise RuntimeError(f"wrong history redraw sequence: {recall!r}")
         except Exception:
             for path in root.glob("*/*"):
                 if path.name in ("stderr", "tty.log", "serial.log"):

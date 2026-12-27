@@ -93,6 +93,8 @@ impl History {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// One printable ASCII byte was appended to the end of the line.
+    Append(u8),
     Edit,
     Cancel,
     Accept,
@@ -207,7 +209,13 @@ impl Editor {
                     h.entries[self.index]
                 }
             }
-            32..=126 => l.insert(&[b]),
+            32..=126 => {
+                let append = l.pos == l.len && l.len < LIMIT;
+                l.insert(&[b]);
+                if append && !changed {
+                    return Append(b);
+                }
+            }
             _ => return Ignore,
         }
         Edit
@@ -258,6 +266,31 @@ mod tests {
         feed(&mut e, &h, b"\x1b[B\x1b[B");
         assert_eq!(e.line.bytes(), b"ch");
     }
+    #[test]
+    fn history_one_byte_longer_requires_repaint() {
+        let mut h = History::EMPTY;
+        for cmd in [b"echo xx".as_slice(), b"echo y", b"echo zz"] {
+            let mut line = Line::EMPTY;
+            line.insert(cmd);
+            h.push(line);
+        }
+        let mut e = Editor::new(&h);
+        for (key, expected) in [
+            (b'A', b"echo zz".as_slice()),
+            (b'A', b"echo y"),
+            (b'A', b"echo xx"),
+            (b'B', b"echo y"),
+            (b'B', b"echo zz"),
+        ] {
+            feed(&mut e, &h, b"\x1b[");
+            assert_eq!(e.feed(key, &h), Event::Edit);
+            assert_eq!(e.line.bytes(), expected);
+        }
+        assert_eq!(e.feed(b'A', &h), Event::Append(b'A'));
+        feed(&mut e, &h, b"\x1b[D");
+        assert_eq!(e.feed(b'B', &h), Event::Edit);
+    }
+
     #[test]
     fn edit_across_visual_rows() {
         let h = History::EMPTY;
