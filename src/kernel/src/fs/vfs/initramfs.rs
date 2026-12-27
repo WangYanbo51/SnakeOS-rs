@@ -115,6 +115,10 @@ impl InitRamFs {
 }
 
 impl Vfs for InitRamFs {
+    fn fs_type(&self) -> &'static str {
+        "initramfs"
+    }
+
     fn lookup(&mut self, path: &str) -> Result<FileStat> {
         self.stat(path)
     }

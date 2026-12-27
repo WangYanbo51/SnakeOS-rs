@@ -296,6 +296,7 @@ fn report_mount(info: Option<FsInfo>) {
 
 /// Namespace layout inputs chosen by the boot orchestrator.
 pub struct MountRequest {
+    pub(crate) system: super::vfs::info::System,
     /// Raw initramfs bytes when a range-checked `EFI_LOADER_DATA` archive is
     /// available; `None` when absent or out of range.
     pub initrd: Option<&'static [u8]>,
@@ -362,6 +363,31 @@ pub fn mount(req: MountRequest) -> Result<bool> {
         } else {
             None
         };
+        table.mount_info(req.system, |id, kind| {
+            if Some(id) == persistent {
+                ("rootfs", "rw")
+            } else if Some(id) == source {
+                (
+                    "sourcefs",
+                    if cfg!(feature = "source-write") {
+                        "rw"
+                    } else {
+                        "ro"
+                    },
+                )
+            } else if id == tmp {
+                (kind, "rw")
+            } else if kind == "devfs" {
+                (kind, "devices")
+            } else if WRITE_ENABLED
+                && fat_point == "/mnt"
+                && disk.as_ref().is_some_and(|d| d.mount_id == id)
+            {
+                (kind, "rw:SAVES")
+            } else {
+                (kind, "ro")
+            }
+        })?;
         *MOUNT.lock() = Some(Mounted {
             source,
             persistent,

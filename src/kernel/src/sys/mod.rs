@@ -123,7 +123,9 @@ pub(crate) unsafe fn run_disk(
         }
     })?;
     process::ensure_supervisor().map_err(|_| Error::exhausted("process table"))?;
+    let name = process::Name::new(path);
     let run = move |pid, image| {
+        process::set_name(pid, name);
         let mut files = fd::FdTable::standard(output);
         files.poll = poll;
         files.geometry = geometry;
@@ -181,7 +183,9 @@ pub(crate) unsafe fn run_initrd_init(
         }
     })?;
     process::ensure_supervisor().map_err(|_| Error::exhausted("process table"))?;
+    let name = process::Name::new("/init");
     let run = move |pid, image| {
+        process::set_name(pid, name);
         let mut files = fd::FdTable::standard(output);
         files.poll = poll;
         files.geometry = geometry;

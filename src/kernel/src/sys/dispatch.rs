@@ -206,7 +206,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
-        SYS_EXEC => exec::exec(image, files, f.rdi, f.rsi, f.rdx, f.r10),
+        SYS_EXEC => exec::exec(pid, image, files, f.rdi, f.rsi, f.rdx, f.r10),
         SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         SYS_WRITE => io(files.write(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {

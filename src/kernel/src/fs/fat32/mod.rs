@@ -819,6 +819,10 @@ impl<D: BlockDevice> Fat32<D> {
 }
 
 impl<D: BlockDevice> Vfs for Fat32<D> {
+    fn fs_type(&self) -> &'static str {
+        "fat32"
+    }
+
     fn lookup(&mut self, path: &str) -> Result<FileStat> {
         self.stat(path)
     }

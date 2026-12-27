@@ -87,6 +87,10 @@ mod selftest_impl {
     }
 
     impl Vfs for MemFs {
+        fn fs_type(&self) -> &'static str {
+            "mock"
+        }
+
         fn lookup(&mut self, path: &str) -> Result<FileStat> {
             self.stat(path)
         }

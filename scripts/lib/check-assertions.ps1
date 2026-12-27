@@ -55,6 +55,7 @@ function Add-ModeChecks {
             Add-Check $checks "ABI: all 33 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "33")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
+            Add-Check $checks "info: process snapshots and system information" ($Text.Contains("[user] procfs and sysfs snapshots ok"))
             Add-Check $checks "devfs: standard streams, null, input and kill" ($Text.Contains("[user] devfs and interruptible stdin ok"))
             Add-Check $checks "ramfs: limits, unlink and descriptor lifetime" ($Text.Contains("[user] ramfs quotas and unlink ok"))
             Add-Check $checks "VFS: read, seek and share offset across fork/exec" ($Text.Contains("[user] VFS shared offset ok"))

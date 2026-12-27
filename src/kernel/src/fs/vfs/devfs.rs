@@ -20,6 +20,10 @@ const NODES: [(&str, Device); 4] = [
 pub(in crate::fs) struct DevFs;
 
 impl Vfs for DevFs {
+    fn fs_type(&self) -> &'static str {
+        "devfs"
+    }
+
     fn lookup(&mut self, path: &str) -> Result<FileStat> {
         self.stat(path)
     }

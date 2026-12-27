@@ -627,7 +627,9 @@ impl BootContext {
             self.boot.post_action,
             boot_abi::POST_ACTION_USER_ELF | boot_abi::POST_ACTION_USER_INIT
         );
+        let system = system_info().unwrap_or_else(|e| fatal(e));
         if let Err(e) = runtime::mount(runtime::MountRequest {
+            system,
             initrd,
             corrupt_hint,
             fat_root,
@@ -718,6 +720,61 @@ fn run_disk_elf(init: bool) -> error::Result<()> {
     report!("user.disk.status", "{}", raw);
     report!("user.disk", "ok");
     Ok(())
+}
+
+// Convert hardware facts to public fields at the assembly point. Never expose
+// BAR addresses or driver state to the filesystem.
+fn system_info() -> error::Result<crate::fs::vfs::info::System> {
+    use crate::fs::vfs::info::{Memory, System, Text};
+    let (_, b, c, d) = cpu::cpuid(0, 0);
+    let mut vendor = [0; 12];
+    for (chunk, word) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([b, d, c]) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    for byte in &mut vendor {
+        if !byte.is_ascii_graphic() && *byte != b' ' {
+            *byte = b'?'
+        }
+    }
+    let mut cpu = Text::default();
+    cpu.append(format_args!(
+        "Architecture: x86_64\nVendor: {}\n",
+        core::str::from_utf8(&vendor).unwrap_or("unknown")
+    ))?;
+    let mut devices = Vec::new();
+    devices
+        .try_reserve_exact(device::with_devices(|ds| ds.len()))
+        .map_err(|_| error::Error::exhausted("PCI snapshot"))?;
+    device::with_devices(|ds| {
+        for d in ds {
+            devices.push((d.pci, d.vendor, d.device, d.name, d.driver));
+        }
+    });
+    let mut pci = Text::default();
+    pci.append(format_args!("BDF VENDOR:DEVICE CLASS DRIVER\n"))?;
+    for (addr, vendor, id, name, driver) in devices {
+        pci.append(format_args!(
+            "{:02x}:{:02x}.{} {vendor:04x}:{id:04x} {name} {}\n",
+            addr.bus,
+            addr.dev,
+            addr.func,
+            driver.unwrap_or("-")
+        ))?;
+    }
+    Ok(System {
+        cpu: cpu.finish(),
+        pci: pci.finish(),
+        memory: || {
+            let phys = heap::with_phys(|p| p.stats())?;
+            let h = heap::stats();
+            Some(Memory {
+                total_kib: phys.total_pages * (PAGE_SIZE as usize / 1024),
+                free_kib: phys.free_pages * (PAGE_SIZE as usize / 1024),
+                heap_kib: h.total_bytes / 1024,
+                heap_used_kib: h.used_bytes / 1024,
+            })
+        },
+    })
 }
 
 fn run_initrd_init(verify: bool) -> error::Result<i32> {

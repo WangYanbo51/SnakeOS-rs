@@ -66,6 +66,62 @@ fn check_devices() {
     say(2, b"devfs and interruptible stdin ok\n");
 }
 
+fn check_information() {
+    use snake_user_libc::{fstat, readdir, statx, unlink};
+    assert_eq!(open(b"/proc/meminfo", O_WRONLY), Err(errno::EROFS));
+    assert_eq!(open(b"/proc/invalid", O_RDONLY), Err(errno::ENOENT));
+    assert_eq!(open(b"/proc/01/status", O_RDONLY), Err(errno::ENOENT));
+    assert_eq!(open(b"/sys/cpu/no", O_RDONLY), Err(errno::ENOTDIR));
+    assert_eq!(unlink(b"/sys/pci"), Err(errno::EROFS));
+    assert_eq!(statx(b"/proc").unwrap().mode, 0o555);
+    let mut entries = [Dirent::empty(); 4];
+    assert_eq!(readdir(b"/sys", 0, &mut entries), Ok(3));
+    assert_eq!(readdir(b"/proc", 4, &mut entries), Ok(1));
+    assert_eq!(entries[0].kind, FT_DIR);
+    let mut buf = [0; 512];
+    for (path, header) in [
+        (
+            b"/proc/processes".as_slice(),
+            b"PID PPID STATE NAME\n".as_slice(),
+        ),
+        (b"/proc/meminfo", b"MemTotal: "),
+        (b"/proc/mounts", b"PATH TYPE MODE\n"),
+        (b"/sys/block", b"ID NAME BLOCKS BLOCK_BYTES\n"),
+        (b"/sys/pci", b"BDF VENDOR:DEVICE"),
+        (b"/sys/cpu", b"Architecture: x86_64"),
+    ] {
+        let fd = open(path, O_RDONLY).unwrap();
+        let n = read(fd, &mut buf).unwrap();
+        assert!(buf[..n].starts_with(header));
+        assert!(fstat(fd).unwrap().size >= n as u64);
+        close(fd).unwrap();
+    }
+    let child = fork().unwrap();
+    if child == 0 {
+        exit(0)
+    }
+    let digits = decimal4(child as usize);
+    let id = &digits[digits.iter().position(|&b| b != b'0').unwrap()..];
+    let mut name = *b"/proc/0000/status";
+    name[6..6 + id.len()].copy_from_slice(id);
+    name.copy_within(10.., 6 + id.len());
+    let path = &name[..13 + id.len()];
+    let fd = open(path, O_RDONLY).unwrap();
+    assert_eq!(read(fd, &mut buf[..2]), Ok(2));
+    assert_eq!(wait(child, None), Ok(child));
+    assert_eq!(statx(path), Err(errno::ENOENT));
+    let n = 2 + read(fd, &mut buf[2..]).unwrap();
+    assert!(buf[..n].starts_with(b"Pid: "));
+    assert_eq!(&buf[5..5 + id.len()], id);
+    assert_eq!(fstat(fd).unwrap().size, n as u64);
+    assert_eq!(lseek(fd, 0, SEEK_SET), Ok(0));
+    let mut again = [0; 128];
+    assert_eq!(read(fd, &mut again), Ok(n));
+    assert_eq!(&buf[..n], &again[..n]);
+    close(fd).unwrap();
+    say(2, b"procfs and sysfs snapshots ok\n");
+}
+
 fn check_workspace() {
     use snake_user_libc::{flock, link, mmap_file, munmap, rename, statx, unlink};
     let a = b"/tmp/a";
@@ -328,6 +384,7 @@ fn initial_stage() -> ! {
 
     io::check();
     check_devices();
+    check_information();
     check_workspace();
     check_tmp();
     check_file();

@@ -67,6 +67,21 @@ cd ..
 
 [文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_text(8, 32, "你好，SnakeOS！", 2, 0xffcb7d)`。ASCII 使用内置 8×16 Spleen，中文使用 16×16 [GNU Unifont 16.0.04](https://unifoundry.com/pub/unifont/unifont-16.0.04/) 子集，缺字显示 `?`。点阵和 [OFL 许可](tools/fonts/SnakeCJK-LICENSE.txt) 随镜像分发，离线构建无需下载。[生成脚本](tools/gen_cjk.py) 记录了原始版本和校验值。
 
+## 查看系统信息
+
+命令可直接在 Shell 使用，也能接管道或重定向。`mount` 只列出现有挂载。
+
+| 命令 | 文件 | 内容 |
+| --- | --- | --- |
+| `ps` | `/proc/processes` | 用户进程 PID、父进程、状态和程序名 |
+| `free` | `/proc/meminfo` | 物理页分配器管理的内存和内核堆，单位 KiB |
+| `mount` | `/proc/mounts` | 挂载点、文件系统类型、写入策略 |
+| `lsblk` | `/sys/block` | 块设备编号、名称、块数和每块字节数 |
+| `lspci` | `/sys/pci` | PCI 地址、厂商及设备编号、类别、驱动 |
+| `lscpu` | `/sys/cpu` | 架构和 CPU 厂商 |
+
+用 `cat /proc/1/status` 查看 PID 1，用 `cat /proc/uptime` 查看启动秒数。两个目录均只读。打开文件时生成快照，重新打开即可刷新。
+
 ## 持久化启动
 
 在项目根目录的 PowerShell 中运行。首次创建 `root.img` 后重复使用，制盘工具拒绝覆盖已有镜像。

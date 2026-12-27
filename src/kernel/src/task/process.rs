@@ -27,7 +27,46 @@ const INIT: i64 = 1;
 // The scheduler need not know about the sys layer's resource types.
 type Runner = alloc::boxed::Box<dyn FnOnce(i64, Image) -> i32 + Send>;
 
+/// Bounded display name from the executable path, never from user argv.
+#[derive(Clone, Copy)]
+pub(crate) struct Name([u8; 48]);
+
+impl Name {
+    pub(crate) fn new(path: &str) -> Self {
+        let stem = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let mut name = Self([0; 48]);
+        let mut pos = 0;
+        for c in stem.chars() {
+            let c = if c.is_control() { '?' } else { c };
+            if pos + c.len_utf8() > name.0.len() {
+                break;
+            }
+            pos += c.encode_utf8(&mut name.0[pos..]).len();
+        }
+        name
+    }
+}
+impl core::fmt::Display for Name {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = core::str::from_utf8(&self.0)
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        f.write_str(if name.is_empty() { "-" } else { name })
+    }
+}
+
+pub(crate) fn set_name(pid: i64, name: Name) {
+    TABLE
+        .lock()
+        .as_mut()
+        .unwrap()
+        .live_mut(pid)
+        .expect("running process")
+        .name = name;
+}
+
 struct Binding {
+    name: Name,
     tid: u64,
     killed: bool,
     interruptible: bool,
@@ -38,6 +77,7 @@ struct Binding {
 impl Binding {
     fn new(tid: u64, pending: Option<(Image, Runner)>) -> Self {
         Self {
+            name: Name([0; 48]),
             tid,
             killed: false,
             interruptible: false,
@@ -120,6 +160,39 @@ pub(crate) fn sleep_ms(pid: i64, ms: i64) -> Result<i64, Errno> {
     Ok(0)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessInfo {
+    pub(crate) name: Name,
+    pub(crate) pid: i64,
+    pub(crate) parent: i64,
+    pub(crate) tid: Option<u64>,
+    pub(crate) state: &'static str,
+}
+
+/// Reserve before disabling interrupts. No table reference escapes this call.
+pub(crate) fn snapshot() -> crate::error::Result<alloc::vec::Vec<ProcessInfo>> {
+    let mut rows = alloc::vec::Vec::new();
+    rows.try_reserve_exact(snake_user_abi::layout::MAX_PROCS)
+        .map_err(|_| crate::error::Error::exhausted("process snapshot"))?;
+    if let Some(table) = TABLE.lock().as_ref() {
+        for (pid, parent, binding) in table.processes() {
+            rows.push(ProcessInfo {
+                name: binding.map_or(Name([0; 48]), |b| b.name),
+                pid,
+                parent,
+                tid: binding.map(|b| b.tid),
+                state: match binding {
+                    None => "zombie",
+                    Some(b) if b.killed => "killed",
+                    Some(b) if b.interruptible => "waiting",
+                    Some(_) => "live",
+                },
+            });
+        }
+    }
+    Ok(rows)
+}
+
 static TABLE: IrqLock<Option<ProcessTable<Binding>>> = IrqLock::new(None);
 static WAITERS: IrqLock<thread::WaitQueue> = IrqLock::new(thread::WaitQueue::new());
 
@@ -170,10 +243,15 @@ pub(crate) fn spawn(
     let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
     // The table guard keeps IF clear until both the TID and image are
     // published. A failed stack allocation consumes neither PID nor slot.
-    TABLE.lock().as_mut().unwrap().spawn(parent, || {
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let inherited = table.live_mut(parent)?.name;
+    table.spawn(parent, || {
         let tid = thread::spawn(worker).map_err(|_| ENOMEM)?;
         thread::detach(tid).expect("new worker cannot have a joiner");
-        Ok(Binding::new(tid, Some((image, run))))
+        let mut binding = Binding::new(tid, Some((image, run)));
+        binding.name = inherited;
+        Ok(binding)
     })
 }
 

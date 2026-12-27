@@ -108,7 +108,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale\nps free mount lsblk lspci lscpu\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -137,6 +137,17 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
                 send(1, arg)?;
             }
             send(1, b"\n")
+        }
+        [cmd @ (b"ps" | b"free" | b"mount" | b"lsblk" | b"lspci" | b"lscpu")] => {
+            let path: &[u8] = match *cmd {
+                b"ps" => b"/proc/processes",
+                b"free" => b"/proc/meminfo",
+                b"mount" => b"/proc/mounts",
+                b"lsblk" => b"/sys/block",
+                b"lspci" => b"/sys/pci",
+                _ => b"/sys/cpu",
+            };
+            cat(open(path, O_RDONLY)?)
         }
         [b"cat"] => cat(0),
         [b"cat", path] => cat(open(cwd.resolve(path)?.bytes(), O_RDONLY)?),

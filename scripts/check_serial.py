@@ -146,7 +146,14 @@ def main():
                 ("tty", "locale 是 Shell 内建命令".encode(), b"cat /tmp/missing\r"),
                 ("tty", "ENOENT 文件或目录不存在".encode(), b"cat >\r"),
                 ("tty", "语法错误".encode(), b"locale en_US;which locale\r"),
-                ("tty", b"locale is a shell builtin", b"cd /tmp;echo keep > msg;cp msg MSG && cat MSG\r"),
+                ("tty", b"locale is a shell builtin", b"ps | cat;free;mount;lsblk;lspci;lscpu\r"),
+                ("tty", b"PID PPID STATE NAME", b""),
+                ("tty", b"MemFree:", b""),
+                ("tty", b"/proc procfs ro", b""),
+                ("tty", b"/sys sysfs ro", b""),
+                ("tty", b"ID NAME BLOCKS BLOCK_BYTES", b""),
+                ("tty", b"BDF VENDOR:DEVICE", b""),
+                ("tty", b"Architecture: x86_64", b"cd /tmp;echo keep > msg;cp msg MSG && cat MSG\r"),
                 ("tty", b"\r\nkeep\r\n", b"echo newer > msg;cp msg MSG && cat MSG\r"),
                 ("tty", b"\r\nnewer\r\n", b"cp msg ./msg || cat msg\r"),
                 ("tty", b"\r\nEINVAL\r\nnewer\r\n", b"cat mS\t\t\x03")]
@@ -169,6 +176,11 @@ def main():
             session(root, args.port + 1, shell, True, steps)
             # Five history changes, then Ctrl+C repaints the final line once.
             tty = (root / shell / "tty.log").read_bytes()
+            if args.resident:
+                if not re.search(rb"\r\n1 0 \w+ init\r\n", tty):
+                    raise RuntimeError("ps omitted init")
+                if len(re.findall(rb"\bSH\.ELF\r\n", tty)) < 2:
+                    raise RuntimeError("ps omitted exec or fork names")
             recall = tty.split(b"\r\nzz\r\n", 1)[1].split(b"^C", 1)[0]
             plain = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", recall)
             lines = [row.rstrip() for row in plain.split(b"\r")[1:] if row.strip()]

@@ -59,6 +59,7 @@ fn copy_argv(
 }
 
 pub(super) fn exec(
+    pid: i64,
     image: &mut Image,
     files: &mut FdTable,
     path_addr: u64,
@@ -95,7 +96,12 @@ pub(super) fn exec(
     for (i, &(start, len)) in ranges.iter().take(argc as usize).enumerate() {
         refs[i] = &bytes[start..start + len];
     }
-    replace(image, files, Image::load(&file, &refs[..argc as usize]))
+    let result = replace(image, files, Image::load(&file, &refs[..argc as usize]));
+    if matches!(result, Outcome::Replaced) {
+        use crate::task::process;
+        process::set_name(pid, process::Name::new(path_str));
+    }
+    result
 }
 
 fn replace(image: &mut Image, files: &mut FdTable, prepared: Result<Image, Errno>) -> Outcome {

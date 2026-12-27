@@ -115,6 +115,7 @@ pub struct FileHandle {
 
 /// Filesystem backend interface.
 pub trait Vfs: Send {
+    fn fs_type(&self) -> &'static str;
     /// Resolve `path` and return its metadata (fails with `Missing` if absent).
     #[allow(dead_code)]
     fn lookup(&mut self, path: &str) -> Result<FileStat>;
@@ -473,6 +474,7 @@ impl MountTable {
 }
 
 mod devfs;
+pub(crate) mod info;
 pub(super) use devfs::DevFs;
 pub use devfs::Device;
 mod initramfs;

@@ -141,6 +141,10 @@ impl RamFs {
 }
 
 impl Vfs for RamFs {
+    fn fs_type(&self) -> &'static str {
+        "ramfs"
+    }
+
     fn lookup(&mut self, path: &str) -> Result<FileStat> {
         self.stat(path)
     }

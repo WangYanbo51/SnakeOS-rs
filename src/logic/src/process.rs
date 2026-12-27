@@ -26,6 +26,19 @@ pub struct ProcessTable<T> {
 }
 
 impl<T> ProcessTable<T> {
+    /// Borrow process metadata without exposing the internal supervisor or
+    /// already consumed exit markers. A missing binding denotes a zombie.
+    pub fn processes(&self) -> impl Iterator<Item = (i64, i64, Option<&T>)> {
+        self.entries.iter().filter_map(|e| {
+            let live = match &e.state {
+                State::Live(binding) => Some(binding),
+                State::Zombie(_) | State::InitExited(Some(_)) => None,
+                State::InitExited(None) => return None,
+            };
+            Some((e.pid, e.parent, live))
+        })
+    }
+
     /// Count live processes and pending statuses. After join, PID 1 keeps
     /// only a terminal marker to prevent restarting init.
     pub fn unreaped(&self) -> usize {
@@ -374,6 +387,21 @@ mod tests {
         assert_eq!(table.exit(pid, status::exited(0)), Ok(20));
         assert!(table.find_live_mut(|tid| *tid == 20).is_none());
         assert_eq!(table.try_wait(1, pid, |_, _| Ok(())), Ok(Some(pid)));
+    }
+
+    #[test]
+    fn process_listing_tracks_exit_and_reap() {
+        let mut t = ProcessTable::new(10).unwrap();
+        let pid = t.spawn(1, || Ok(20)).unwrap();
+        assert_eq!(t.processes().nth(1), Some((pid, 1, Some(&20))));
+        t.exit(pid, status::exited(0)).unwrap();
+        assert_eq!(t.processes().nth(1), Some((pid, 1, None)));
+        t.try_wait(1, pid, |_, _| Ok(())).unwrap();
+        assert_eq!(t.processes().count(), 1);
+        t.finish_init(status::exited(0)).unwrap();
+        assert_eq!(t.processes().next(), Some((1, 0, None)));
+        t.take_init_status();
+        assert_eq!(t.processes().count(), 0);
     }
 
     #[test]
