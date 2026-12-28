@@ -141,6 +141,9 @@ define_syscalls! {
     48 => SYS_THREAD_EXIT, "thread_exit", Stable, (code: U32);
     49 => SYS_THREAD_JOIN, "thread_join", Stable, (tid: U64);
     50 => SYS_SET_TLS, "set_tls", Stable, (base: Ptr);
+    51 => SYS_FUTEX_WAIT, "futex_wait", Stable, (addr: Ptr, expected: U32, timeout_ms: I64);
+    52 => SYS_FUTEX_WAKE, "futex_wake", Stable, (addr: Ptr, count: U32);
+    53 => SYS_FUTEX_CANCEL, "futex_cancel", Stable, (tid: U64);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -321,7 +324,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 50, 6)
+            (28, 29, 53, 6)
         );
     }
 }

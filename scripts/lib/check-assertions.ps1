@@ -54,7 +54,8 @@ function Add-ModeChecks {
         } else {
             Add-Check $checks "kmsg: snapshot, read fault, poll and live error record" ($Text.Contains("[user] kmsg snapshot and follow ok"))
             Add-Check $checks "threads: preemption, TLS and join" ($Text.Contains("[user] threads preemption tls join ok"))
-            Add-Check $checks "ABI: all 50 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "50")
+            Add-Check $checks "threads: futex, mutex and condvar" ($Text.Contains("[user] futex mutex condvar ok"))
+            Add-Check $checks "ABI: all 53 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "53")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))
             Add-Check $checks "info: process snapshots and system information" ($Text.Contains("[user] procfs and sysfs snapshots ok"))

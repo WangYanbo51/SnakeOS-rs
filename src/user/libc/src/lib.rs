@@ -1,6 +1,7 @@
 //! Minimal SnakeOS user runtime and typed syscall wrappers.
 #![no_std]
 pub mod env;
+pub mod sync;
 pub mod thread;
 pub use env::Environment;
 

@@ -68,6 +68,9 @@
 | 48 | `SYS_THREAD_EXIT` | stable | `thread_exit(code: U32)` | 成功不返回 | `EINVAL` |
 | 49 | `SYS_THREAD_JOIN` | stable | `thread_join(tid: U64)` | 线程退出值 | `EINVAL` `ESRCH` `EBUSY` |
 | 50 | `SYS_SET_TLS` | stable | `set_tls(base: Ptr)` | 0 | `EFAULT` `ENOMEM` |
+| 51 | `SYS_FUTEX_WAIT` | stable | `futex_wait(addr: Ptr, expected: U32, timeout_ms: I64)` | 0 | `EINVAL` `EFAULT` `ENOMEM` `EAGAIN` `ETIMEDOUT` `EINTR` |
+| 52 | `SYS_FUTEX_WAKE` | stable | `futex_wake(addr: Ptr, count: U32)` | 实际唤醒数 | `EINVAL` `EFAULT` `ENOMEM` |
+| 53 | `SYS_FUTEX_CANCEL` | stable | `futex_cancel(tid: U64)` | 0 | `ESRCH` `EAGAIN` |
 
 ## 指针参数安全前提表
 
@@ -565,4 +568,28 @@
 - **Args**：`base: Ptr`。
 - **Returns**：0。
 - **Errors**：`EFAULT` `ENOMEM`。
+- **Stability**：stable。
+
+### 51. `SYS_FUTEX_WAIT` — futex_wait
+
+- **What**：原子比较并登记等待，仅限同进程内 4 字节对齐的可读 u32 地址。值不符返回 `EAGAIN`。相对毫秒数为 -1 时无限等待，0 时立即超时，小于 -1 无效。取消或被信号打断返回 `EINTR`。等待期间须保持映射，醒后重查条件。
+- **Args**：`addr: Ptr, expected: U32, timeout_ms: I64`。
+- **Returns**：0。
+- **Errors**：`EINVAL` `EFAULT` `ENOMEM` `EAGAIN` `ETIMEDOUT` `EINTR`。
+- **Stability**：stable。
+
+### 52. `SYS_FUTEX_WAKE` — futex_wake
+
+- **What**：按同一进程内的虚拟地址唤醒至多 count 个等待者。地址要求同 wait。零个等待者时不保存通知，不保证唤醒顺序。
+- **Args**：`addr: Ptr, count: U32`。
+- **Returns**：实际唤醒数。
+- **Errors**：`EINVAL` `EFAULT` `ENOMEM`。
+- **Stability**：stable。
+
+### 53. `SYS_FUTEX_CANCEL` — futex_cancel
+
+- **What**：仅中断指定线程当前的 futex 等待。无此线程返回 `ESRCH`，未等待或已超时返回 `EAGAIN`。不终止线程。
+- **Args**：`tid: U64`。
+- **Returns**：0。
+- **Errors**：`ESRCH` `EAGAIN`。
 - **Stability**：stable。

@@ -127,6 +127,9 @@ pub(super) fn dispatch(
     super::fixtures::record(f.rax);
     let multi = pool.multiple();
     match f.rax {
+        SYS_FUTEX_WAIT => pool.futex_wait(space, f.rdi, f.rsi as u32, f.rdx as i64),
+        SYS_FUTEX_WAKE => Outcome::Return(pool.futex_wake(space, f.rdi, f.rsi as u32)),
+        SYS_FUTEX_CANCEL => Outcome::Return(pool.futex_cancel(f.rdi)),
         SYS_GETTID => Outcome::Return(Ok(pool.id() as i64)),
         SYS_THREAD_CREATE => Outcome::Return(pool.create(pid, space, user)),
         SYS_THREAD_JOIN => pool.join(f.rdi),

@@ -292,7 +292,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。`user.fork` 覆盖 COW 写回 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity`、`user.devices`、`DISK.ELF` 与 `TTY.ELF` | 部分强制 |
 | C-SYS-1.5 | 内存调用与写时复制 | `vma` 宿主测试、`vmem.cow`、`user.fork`、`proc.fork_rollback` | 已强制 |
-| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=50` 与 ABI 守卫 | 部分强制 |
+| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=53` 与 ABI 守卫 | 部分强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | `DISK.ELF`、`tty-usb`、`tty-ps2`、`fs.root`/`initrd.state`/`fs.initramfs` 与 `initrd-*` 链路断言 | 已强制 |
@@ -305,6 +305,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - **启动**　BIOS stage2 处理前 4 GiB E820 和 32 bpp 线性 VBE。BIOS、UEFI 分别解析 ISO/ELF，变更格式时核对两套实现和 `BootConfig` 偏移。ACPI `_S5_` 仅做最小 AML 扫描。
 - **存储**　最多四个 FAT32 数据卷、一个源码卷和一个持久化根卷。扇区 512 B，8.3 短名和 UTF-16 长名，单文件最多 4 GiB−1。EBR 最多扫描 32 个逻辑分区。FAT 时间戳缺 RTC 时回退固定值。initramfs 为未压缩 cpio `newc`（仅普通文件与目录，无符号链接/设备节点，32 MiB 上限），只读且不可增长；FAT32 只在有数据分区时挂载。
 - **输入**　尚未发送 USB 键盘 LED 报告或解码 PS/2 Pause。控制台和输入设备均为多读者竞争消费，键盘布局目前仅输出 US ASCII 和控制序列。
+- **用户同步**　futex 以进程内的虚拟地址为键。每个进程只有一个内核执行线程，比较与登记之间不会运行同进程的用户代码。等待者保存在已有线程槽内，全部阻塞时内核线程睡眠。取消只中断当前等待。libc 互斥锁无竞争时只用原子操作，条件变量在释放锁前读取通知序号，返回前重新加锁。暂不支持跨进程同步和持锁线程异常退出后的锁恢复。
 - **用户态**　单核，仅支持可信程序。每个进程由一个内核线程承载最多 16 个用户线程（含已退出未回收者），在中断或系统调用返回时切换。共享地址空间和 FD，各自保存寄存器、栈、FS 基址与信号屏蔽字。多线程下管道和终端阻塞 I/O、`wait`、`poll` 按约 1 ms 间隔重试，其他阻塞内核操作仍可能暂停整个进程。`wait` 找到僵尸后按父进程预留一次回收，释放表锁并开中断写回状态。成功才回收，失败解除预留并保留僵尸。并发 `try_wait` 遇到预留返回 0。工作线程退出后由 `join` 回收，回收前 `fork` 和 `exec` 系列返回 `EBUSY`。`exit` 或未处理故障终止整个进程。`read_bounded` 从查询大小到关闭文件均持有挂载锁。`exec` 释放锁后构建新映像，成功才替换上下文并关闭 CLOEXEC 描述符。仅支持静态 ELF，`exec` 使用空环境，`execve` 可传递环境变量。
 - **构建**　Clippy 覆盖内核、逻辑库、用户 ABI、BIOS 和用户程序，尚未覆盖 UEFI loader。`mkuser.py --build` 校验用户 ELF。仅自测内核嵌入[进程测试程序](../src/kernel/src/sys/fixtures.rs)。
 
