@@ -15,9 +15,10 @@ pub(crate) use fixtures::selftest;
 use crate::{
     arch::{cpu, interrupts},
     error::{Error, Result},
+    mm::address_space::AddressSpace,
     task::{
         process,
-        user::{Image, Trap},
+        user::{Image, Trap, UserThread},
     },
 };
 use dispatch::Outcome;
@@ -28,39 +29,39 @@ use snake_user_abi::{
 
 type Output = fn(usize, &[u8]);
 
+// Owned by the process, never by the saved CPU context. Keep the
+// potentially blocking descriptor teardown outside IRQ-disabled sections.
+struct ProcessResources {
+    space: AddressSpace,
+    files: fd::FdTable,
+}
+
 fn fork(
     group: Option<i64>,
     pid: i64,
-    image: &mut Image,
-    files: &fd::FdTable,
+    resources: &mut ProcessResources,
+    thread: &UserThread,
 ) -> core::result::Result<i64, snake_user_abi::Errno> {
-    let mut context = image.context.clone();
-    context.frame.rax = 0;
     let child = Image {
-        suspended: image
-            .suspended
-            .as_deref()
-            .map(|saved| {
-                crate::mm::heap::try_box(saved.clone()).ok_or(snake_user_abi::errno::ENOMEM)
-            })
-            .transpose()?,
-        context,
-        space: image.space.fork()?,
+        thread: thread.fork()?,
+        space: resources.space.fork()?,
     };
-    let inherited = files.try_clone()?;
+    let inherited = resources.files.try_clone()?;
     process::spawn_in(pid, child, group, move |pid, image| {
-        execute(pid, image, inherited, |_, image| {
-            interrupts::irq_dispatch(&mut image.context.frame)
+        execute(pid, image, inherited, |_, thread, _| {
+            interrupts::irq_dispatch(&mut thread.context.frame)
         })
     })
 }
 
 fn execute(
     pid: i64,
-    mut image: Image,
-    mut files: fd::FdTable,
-    mut irq: impl FnMut(i64, &mut Image),
+    image: Image,
+    files: fd::FdTable,
+    mut irq: impl FnMut(i64, &mut UserThread, &mut AddressSpace),
 ) -> i32 {
+    let Image { space, mut thread } = image;
+    let mut resources = ProcessResources { space, files };
     cpu::irq_save();
     let raw = loop {
         // IF=0 from the last cancellation check through the user transition.
@@ -68,26 +69,29 @@ fn execute(
         match process::prepare_user(pid) {
             Err(()) => break status::killed(),
             Ok(Some(delivery)) => {
-                if image.enter_handler(delivery).is_err() {
+                if thread
+                    .enter_handler(&mut resources.space, delivery)
+                    .is_err()
+                {
                     break status::faulted(14);
                 }
             }
             Ok(None) => {}
         }
-        match image.resume() {
-            Trap::Irq => irq(pid, &mut image),
+        match thread.resume(&mut resources.space) {
+            Trap::Irq => irq(pid, &mut thread, &mut resources.space),
             Trap::Fault(vector) => break status::faulted(vector),
             Trap::Syscall => {
                 // Kernel CR3, stack and FX state have been restored. No
                 // landing pointer is live, so this thread can block or yield.
                 cpu::sti();
-                let result = dispatch::dispatch(pid, &mut image, &mut files);
+                let result = dispatch::dispatch(pid, &mut resources, &mut thread);
                 let enabled = cpu::irq_save();
                 assert!(enabled, "syscall returned with interrupts masked");
                 match result {
                     Outcome::Killed => break status::killed(),
                     Outcome::Return(value) => {
-                        image.context.frame.rax = value.unwrap_or_else(neg) as u64
+                        thread.context.frame.rax = value.unwrap_or_else(neg) as u64
                     }
                     Outcome::Replaced => continue,
                     Outcome::Exit(code) => break status::exited(code),
@@ -99,7 +103,7 @@ fn execute(
     // Last-close can block on the mount mutex. Check cancellation again
     // after cleanup, before the worker publishes its exit status.
     cpu::sti();
-    drop(files);
+    drop(resources.files);
     cpu::irq_save();
     // A kill delivered inside a terminal syscall takes precedence too.
     let raw = if process::killed(pid) {
@@ -107,7 +111,8 @@ fn execute(
     } else {
         raw
     };
-    drop(image);
+    drop(thread);
+    drop(resources.space);
     if let Some(vector) = status::fault_vector(raw) {
         crate::report!(Error; "proc.fault", "pid={},vector={}", pid, vector);
     }
@@ -143,8 +148,8 @@ pub(crate) unsafe fn run_disk(
         let mut files = fd::FdTable::standard(output);
         files.poll = poll;
         files.geometry = geometry;
-        execute(pid, image, files, |_, image| {
-            interrupts::irq_dispatch(&mut image.context.frame)
+        execute(pid, image, files, |_, thread, _| {
+            interrupts::irq_dispatch(&mut thread.context.frame)
         })
     };
     #[cfg(feature = "selftest")]
@@ -207,8 +212,8 @@ pub(crate) unsafe fn run_initrd_init(
         let mut files = fd::FdTable::standard(output);
         files.poll = poll;
         files.geometry = geometry;
-        execute(pid, image, files, |_, image| {
-            interrupts::irq_dispatch(&mut image.context.frame)
+        execute(pid, image, files, |_, thread, _| {
+            interrupts::irq_dispatch(&mut thread.context.frame)
         })
     };
     let result = process::run_init(image, run);

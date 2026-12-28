@@ -25,7 +25,7 @@ pub(crate) const SUPERVISOR: i64 = 0;
 const INIT: i64 = 1;
 // A fork captures its inherited descriptors in this one-shot runner.
 // The scheduler need not know about the sys layer's resource types.
-type Runner = alloc::boxed::Box<dyn FnOnce(i64, Image) -> i32 + Send>;
+type Runner = alloc::boxed::Box<dyn FnOnce(i64) -> i32 + Send>;
 
 /// Bounded display name from the executable path, never from user argv.
 #[derive(Clone, Copy)]
@@ -71,27 +71,47 @@ mod jobs;
 mod signals;
 pub(crate) use jobs::*;
 pub(crate) use signals::{finish_handler, reset_handlers, sigaction, sigmask, Delivery};
-struct Binding {
+struct Process {
     job: jobs::Job,
     signals: signals::Signals,
     name: Name,
-    tid: u64,
     killed: bool,
-    interruptible: bool,
-    // The worker takes exclusive ownership on first dispatch.
-    pending: Option<(Image, Runner)>,
+    reaping: bool,
+    leader: ThreadBinding,
 }
 
-impl Binding {
-    fn new(tid: u64, pending: Option<(Image, Runner)>) -> Self {
+// The scheduler owns the actual kernel thread. This record holds only
+// its process membership, per-thread signal state and one-shot entry.
+struct ThreadBinding {
+    tid: u64,
+    mask: signals::ThreadMask,
+    interruptible: bool,
+    // The worker takes exclusive ownership on first dispatch.
+    pending: Option<Runner>,
+}
+
+impl ThreadBinding {
+    fn wake_if_interruptible(&self) {
+        if self.interruptible {
+            thread::wake(self.tid);
+        }
+    }
+}
+
+impl Process {
+    fn new(tid: u64, pending: Option<Runner>) -> Self {
         Self {
             job: jobs::Job::default(),
             signals: signals::Signals::default(),
             name: Name([0; 48]),
-            tid,
             killed: false,
-            interruptible: false,
-            pending,
+            reaping: false,
+            leader: ThreadBinding {
+                tid,
+                mask: Default::default(),
+                interruptible: false,
+                pending,
+            },
         }
     }
 
@@ -99,9 +119,7 @@ impl Binding {
     // an uninterruptible I/O operation. Its owner will release those resources.
     fn terminate(&mut self) {
         self.killed = true;
-        if self.interruptible {
-            thread::wake(self.tid);
-        }
+        self.leader.wake_if_interruptible();
     }
 }
 
@@ -122,23 +140,25 @@ pub(crate) fn parked(pid: i64) -> bool {
         .as_mut()
         .unwrap()
         .live_mut(pid)
-        .is_ok_and(|b| b.interruptible)
+        .is_ok_and(|b| b.leader.interruptible)
+}
+
+fn mark_interruptible(pid: i64, value: bool) {
+    debug_assert!(!cpu::interrupts_enabled());
+    let mut guard = TABLE.lock();
+    let owner = guard
+        .as_mut()
+        .unwrap()
+        .live_mut(pid)
+        .expect("active process");
+    owner.leader.interruptible = value;
 }
 
 // One CPU: the kill check, publication as interruptible and switch must be
 // atomic. Never retain a binding reference or table guard across the switch.
 fn park(pid: i64, deadline: Option<u64>) {
     assert!(!cpu::interrupts_enabled());
-    let mark = |value| {
-        TABLE
-            .lock()
-            .as_mut()
-            .unwrap()
-            .live_mut(pid)
-            .unwrap()
-            .interruptible = value;
-    };
-    mark(true);
+    mark_interruptible(pid, true);
     if let Some(tick) = deadline {
         thread::block_until_or_wake(tick);
     } else {
@@ -146,7 +166,7 @@ fn park(pid: i64, deadline: Option<u64>) {
         thread::block_current();
         WAITERS.lock().remove_current();
     }
-    mark(false);
+    mark_interruptible(pid, false);
 }
 
 /// With IF clear, claim one callback or apply a newly unmasked default
@@ -213,12 +233,12 @@ pub(crate) fn snapshot() -> crate::error::Result<alloc::vec::Vec<ProcessInfo>> {
                 name: binding.map_or(Name([0; 48]), |b| b.name),
                 pid,
                 parent,
-                tid: binding.map(|b| b.tid),
+                tid: binding.map(|b| b.leader.tid),
                 state: match binding {
                     None => "zombie",
                     Some(b) if b.killed => "killed",
                     Some(b) if b.job.stopped => "stopped",
-                    Some(b) if b.interruptible => "waiting",
+                    Some(b) if b.leader.interruptible => "waiting",
                     Some(_) => "live",
                 },
             });
@@ -227,7 +247,7 @@ pub(crate) fn snapshot() -> crate::error::Result<alloc::vec::Vec<ProcessInfo>> {
     Ok(rows)
 }
 
-static TABLE: IrqLock<Option<ProcessTable<Binding>>> = IrqLock::new(None);
+static TABLE: IrqLock<Option<ProcessTable<Process>>> = IrqLock::new(None);
 static WAITERS: IrqLock<thread::WaitQueue> = IrqLock::new(thread::WaitQueue::new());
 
 /// Initialize lazily and keep the PID counter across boot tests and disk
@@ -235,13 +255,13 @@ static WAITERS: IrqLock<thread::WaitQueue> = IrqLock::new(thread::WaitQueue::new
 pub(crate) fn ensure_supervisor() -> Result<(), Errno> {
     let mut slot = TABLE.lock();
     if slot.is_none() {
-        *slot = Some(ProcessTable::supervised(Binding::new(
+        *slot = Some(ProcessTable::supervised(Process::new(
             thread::current_tid(),
             None,
         ))?);
     }
     assert_eq!(
-        slot.as_mut().unwrap().live_mut(SUPERVISOR)?.tid,
+        slot.as_mut().unwrap().live_mut(SUPERVISOR)?.leader.tid,
         thread::current_tid()
     );
     Ok(())
@@ -260,7 +280,7 @@ pub(crate) fn assert_idle() {
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
     assert_eq!(
-        table.live_mut(SUPERVISOR).unwrap().tid,
+        table.live_mut(SUPERVISOR).unwrap().leader.tid,
         thread::current_tid()
     );
     assert_eq!(
@@ -283,7 +303,10 @@ pub(crate) fn spawn_in(
     group: Option<i64>,
     run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
 ) -> Result<i64, Errno> {
-    let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
+    // Retain ownership until worker allocation succeeds. On failure
+    // the table guard must drop before the captured resources do.
+    let mut pending: Option<Runner> =
+        Some(crate::mm::heap::try_box(move |pid| run(pid, image)).ok_or(ENOMEM)?);
     // The table guard keeps IF clear until both the TID and image are
     // published. A failed stack allocation consumes neither PID nor slot.
     let mut guard = TABLE.lock();
@@ -293,14 +316,16 @@ pub(crate) fn spawn_in(
     // A group termination can race an in-flight fork before publication.
     let cancelled = owner.killed;
     let signals = owner.signals.inherited();
+    let mask = owner.leader.mask;
     let job = jobs::inherit(table, parent, group)?;
     let pid = table.spawn(parent, || {
         let tid = thread::spawn(worker).map_err(|_| ENOMEM)?;
         thread::detach(tid).expect("new worker cannot have a joiner");
-        let mut binding = Binding::new(tid, Some((image, run)));
+        let mut binding = Process::new(tid, pending.take());
         binding.name = inherited;
         binding.killed = cancelled;
         binding.signals = signals;
+        binding.leader.mask = mask;
         binding.job = job;
         Ok(binding)
     })?;
@@ -316,17 +341,20 @@ pub(crate) fn run_init(
     image: Image,
     run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
 ) -> Result<i32, Errno> {
-    let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
+    // Retain ownership until worker allocation succeeds. On failure
+    // the table guard must drop before the captured resources do.
+    let mut pending: Option<Runner> =
+        Some(crate::mm::heap::try_box(move |pid| run(pid, image)).ok_or(ENOMEM)?);
     let tid = {
         let mut guard = TABLE.lock();
         let table = guard.as_mut().unwrap();
         table.start_init(|| {
-            Ok(Binding::new(
+            Ok(Process::new(
                 thread::spawn(worker).map_err(|_| ENOMEM)?,
-                Some((image, run)),
+                pending.take(),
             ))
         })?;
-        table.live_mut(INIT)?.tid
+        table.live_mut(INIT)?.leader.tid
     };
     thread::join(tid).expect("boot is the sole init joiner");
     // No more spawns are permitted after finish_init. Drain adopted children
@@ -341,7 +369,7 @@ pub(crate) fn run_init(
     #[cfg(feature = "selftest")]
     {
         assert!(table.live_mut(INIT).is_err());
-        assert!(table.find_live_mut(|b| b.tid == tid).is_none());
+        assert!(table.find_live_mut(|b| b.leader.tid == tid).is_none());
         assert_eq!(table.take_init_status(), None);
         drop(guard);
         ensure_supervisor()?;
@@ -352,8 +380,8 @@ pub(crate) fn run_init(
 }
 
 fn worker() {
-    let (pid, (image, run)) = take_image();
-    let raw = run(pid, image);
+    let (pid, run) = take_runner();
+    let raw = run(pid);
     cpu::irq_save();
     if pid == INIT {
         let mut guard = TABLE.lock();
@@ -363,21 +391,21 @@ fn worker() {
             survivor.terminate();
         }
         drop(guard);
-        assert_eq!(owner.tid, thread::current_tid());
+        assert_eq!(owner.leader.tid, thread::current_tid());
         thread::exit()
     }
     exit(pid, raw)
 }
 
-fn take_image() -> (i64, (Image, Runner)) {
+fn take_runner() -> (i64, Runner) {
     let tid = thread::current_tid();
     let mut guard = TABLE.lock();
     let (pid, binding) = guard
         .as_mut()
         .unwrap()
-        .find_live_mut(|b| b.tid == tid)
+        .find_live_mut(|b| b.leader.tid == tid)
         .unwrap();
-    (pid, binding.pending.take().expect("first dispatch"))
+    (pid, binding.leader.pending.take().expect("first dispatch"))
 }
 
 fn exit(pid: i64, raw: i32) -> ! {
@@ -390,8 +418,8 @@ fn exit(pid: i64, raw: i32) -> ! {
             }
         }
     }
-    assert_eq!(binding.tid, thread::current_tid());
-    assert!(binding.pending.is_none());
+    assert_eq!(binding.leader.tid, thread::current_tid());
+    assert!(binding.leader.pending.is_none());
     // Reparenting may also make an orphan immediately waitable by PID 1.
     POLL.notify();
     WAITERS.lock().wake_all();
@@ -406,16 +434,44 @@ pub(crate) fn wait(
     target: i64,
     deliver: impl FnOnce(i32) -> Result<(), Errno>,
 ) -> Result<Option<i64>, Errno> {
+    wait_inner(parent, target, false, deliver)
+}
+
+fn reserve_exit(parent: i64, target: i64) -> Result<Option<(i64, i32)>, Errno> {
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let Some(saved) = table.waitable(parent, target)? else {
+        return Ok(None);
+    };
+    let owner = table.live_mut(parent)?;
+    if owner.reaping {
+        return Ok(None);
+    }
+    owner.reaping = true;
+    Ok(Some(saved))
+}
+
+// Reserve only after a matching zombie exists. No reference or IRQ lock
+// spans the fallible copy. A competing try_wait must never block.
+fn wait_inner(
+    parent: i64,
+    target: i64,
+    nonblocking: bool,
+    deliver: impl FnOnce(i32) -> Result<(), Errno>,
+) -> Result<Option<i64>, Errno> {
     assert!(cpu::interrupts_enabled());
     let was = cpu::irq_save();
     let result = loop {
         if killed(parent) {
             break Ok(None);
         }
-        let attempt = TABLE.lock().as_ref().unwrap().waitable(parent, target);
-        match attempt {
+        match reserve_exit(parent, target) {
             Ok(Some(saved)) => break Ok(Some(saved)),
             Err(error) => break Err(error),
+            Ok(None) if nonblocking => {
+                cpu::irq_restore(was);
+                return Ok(Some(0));
+            }
             Ok(None) if signals::interrupted(parent) => break Err(snake_user_abi::errno::EINTR),
             Ok(None) => {
                 #[cfg(feature = "selftest")]
@@ -431,13 +487,12 @@ pub(crate) fn wait(
     let Some((child, raw)) = result? else {
         return Ok(None);
     };
-    // The process has one owner thread. Other parents can move slots
-    // while user memory is materialized, but cannot reap this child.
-    let tid = thread::current_tid();
-    assert_eq!(TABLE.lock().as_mut().unwrap().live_mut(parent)?.tid, tid);
-    deliver(raw)?;
+    let delivered = deliver(raw);
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
+    table.live_mut(parent)?.reaping = false;
+    WAITERS.lock().wake_all();
+    delivered?;
     if table.live_mut(parent)?.killed {
         return Ok(None);
     }
@@ -445,7 +500,7 @@ pub(crate) fn wait(
         assert_eq!(status, raw);
         Ok(())
     })?;
-    Ok(Some(reaped.expect("single reaper lost a zombie")))
+    Ok(Some(reaped.expect("reserved zombie disappeared")))
 }
 
 /// The boot supervisor reaps reparented children as well as the foreground

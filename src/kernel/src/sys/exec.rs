@@ -2,12 +2,12 @@
 //! Failure leaves the old image, context and FD table untouched.
 use super::{
     dispatch::{fs_errno, read_user, Outcome},
-    fd::FdTable,
+    ProcessResources,
 };
 use crate::{
     fs::runtime::{self, BoundedFile},
     mm::address_space::AddressSpace,
-    task::user::Image,
+    task::user::{Image, UserThread},
 };
 use alloc::vec::Vec;
 use snake_user_abi::{
@@ -58,8 +58,8 @@ fn copy_argv(
     Ok((bytes, ranges))
 }
 
-pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
-    let f = &image.context.frame;
+pub(super) fn exec(pid: i64, resources: &mut ProcessResources, thread: &mut UserThread) -> Outcome {
+    let f = &thread.context.frame;
     let (path_addr, path_len, argv, argc) = (f.rdi, f.rsi, f.rdx, f.r10);
     let (envp, envc) = if f.rax == snake_user_abi::syscall::SYS_EXECVE {
         (f.r8, f.r9)
@@ -69,16 +69,20 @@ pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome 
     if path_len == 0 || path_len > MAX_PATH as u64 {
         return Outcome::Return(Err(EINVAL));
     }
-    let (bytes, ranges) = match copy_argv(&mut image.space, argv, argc) {
+    let (bytes, ranges) = match copy_argv(&mut resources.space, argv, argc) {
         Ok(copied) => copied,
         Err(outcome) => return outcome,
     };
-    let (env_bytes, env_ranges) = match copy_argv(&mut image.space, envp, envc) {
+    let (env_bytes, env_ranges) = match copy_argv(&mut resources.space, envp, envc) {
         Ok(copied) => copied,
         Err(outcome) => return outcome,
     };
-    let path = match super::dispatch::read_path(&mut image.space, path_addr, path_len, files.cwd())
-    {
+    let path = match super::dispatch::read_path(
+        &mut resources.space,
+        path_addr,
+        path_len,
+        resources.files.cwd(),
+    ) {
         Ok(path) => path,
         Err(outcome) => return outcome,
     };
@@ -98,8 +102,8 @@ pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome 
         env[i] = &env_bytes[start..start + len];
     }
     let result = replace(
-        image,
-        files,
+        resources,
+        thread,
         Image::load_env(&file, &refs[..argc as usize], &env[..envc as usize]),
     );
     if matches!(result, Outcome::Replaced) {
@@ -110,14 +114,19 @@ pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome 
     result
 }
 
-fn replace(image: &mut Image, files: &mut FdTable, prepared: Result<Image, Errno>) -> Outcome {
+fn replace(
+    resources: &mut ProcessResources,
+    thread: &mut UserThread,
+    prepared: Result<Image, Errno>,
+) -> Outcome {
     let next = match prepared {
         Ok(next) => next,
         Err(e) => return Outcome::Return(Err(if e == ENOMEM { ENOMEM } else { ENOEXEC })),
     };
     // The owner is on the kernel root. No fallible operations after this point.
-    *image = next;
-    files.close_on_exec();
+    resources.space = next.space;
+    *thread = next.thread;
+    resources.files.close_on_exec();
     #[cfg(feature = "selftest")]
     if super::fixtures::TRACE_DISK.load(core::sync::atomic::Ordering::Relaxed) {
         crate::report!("user.exec", "ok");
@@ -128,24 +137,27 @@ fn replace(image: &mut Image, files: &mut FdTable, prepared: Result<Image, Errno
 #[cfg(feature = "selftest")]
 pub(super) fn test_rollback(old: &[u8], new: &[u8]) {
     use snake_user_abi::types::{F_GETFD, F_SETFD, O_CLOEXEC};
-    let mut image = Image::load(old, &[b"original"]).unwrap();
-    let rsp = image.context.rsp;
-    image.context.frame.rax = 123;
-    let mut files = FdTable::standard(|_, _| {});
-    files.fcntl(1, F_SETFD, O_CLOEXEC).unwrap();
+    let Image { space, mut thread } = Image::load(old, &[b"original"]).unwrap();
+    let mut resources = ProcessResources {
+        space,
+        files: super::fd::FdTable::standard(|_, _| {}),
+    };
+    let rsp = thread.context.rsp;
+    thread.context.frame.rax = 123;
+    resources.files.fcntl(1, F_SETFD, O_CLOEXEC).unwrap();
     // Fail at the last allocation, after mapping the new PT_LOAD segments.
     let (mut space, entry) = AddressSpace::from_elf(new).unwrap();
     space.fail_next_frame = true;
     let prepared = Image::with_stack(space, entry, &[], &[]);
     assert!(matches!(
-        replace(&mut image, &mut files, prepared),
+        replace(&mut resources, &mut thread, prepared),
         Outcome::Return(Err(ENOMEM))
     ));
-    assert_eq!(image.context.frame.rax, 123);
-    assert_eq!(image.context.rsp, rsp);
+    assert_eq!(thread.context.frame.rax, 123);
+    assert_eq!(thread.context.rsp, rsp);
     let mut argc = [0; 8];
-    assert_eq!(image.space.copy_from_user(rsp, &mut argc), Ok(8));
+    assert_eq!(resources.space.copy_from_user(rsp, &mut argc), Ok(8));
     assert_eq!(u64::from_le_bytes(argc), 1);
-    assert_eq!(files.fcntl(1, F_GETFD, 0), Ok(O_CLOEXEC as i64));
+    assert_eq!(resources.files.fcntl(1, F_GETFD, 0), Ok(O_CLOEXEC as i64));
     crate::report!("user.exec_rollback", "ok");
 }

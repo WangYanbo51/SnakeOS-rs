@@ -1,6 +1,6 @@
 //! Process groups are scoped to one controlling terminal. The session
 //! leader owns the foreground selection. No table guard spans a switch.
-use super::{cpu, killed, park, thread, wait, Binding, Errno, ProcessTable, INIT, TABLE};
+use super::{cpu, killed, park, wait_inner, Errno, Process, ProcessTable, INIT, TABLE};
 use snake_user_abi::{
     errno::{EINVAL, EPERM, ESRCH},
     status::*,
@@ -16,7 +16,7 @@ pub(super) struct Job {
     reported: bool,
 }
 
-type Table = ProcessTable<Binding>;
+type Table = ProcessTable<Process>;
 
 pub(crate) fn setsid(pid: i64, terminal: usize) -> Result<i64, Errno> {
     let mut guard = TABLE.lock();
@@ -133,16 +133,14 @@ pub(crate) fn kill(pid: i64, target: i64) -> Result<i64, Errno> {
     Ok(0)
 }
 
-fn deliver(b: &mut Binding, sig: i32) {
+fn deliver(b: &mut Process, sig: i32) {
     if super::signals::post(b, sig) {
         return;
     }
     match sig {
         SIGCONT | SIGSTOP | SIGTSTP => {
             b.job.set_stopped(sig != SIGCONT);
-            if b.interruptible {
-                thread::wake(b.tid);
-            }
+            b.leader.wake_if_interruptible();
         }
         _ => b.terminate(),
     }
@@ -278,7 +276,7 @@ pub(crate) fn try_wait(
         }
     };
     match stopped {
-        None => wait(parent, target, copy),
+        None => wait_inner(parent, target, true, copy),
         Some(false) => Ok(Some(0)),
         Some(true) => {
             copy(STOPPED)?;

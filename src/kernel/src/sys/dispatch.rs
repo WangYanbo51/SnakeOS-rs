@@ -7,7 +7,7 @@ use super::{
 use crate::{
     error::Kind,
     mm::address_space::AddressSpace,
-    task::{process, thread, user::Image},
+    task::{process, thread, user::UserThread},
 };
 use snake_user_abi::{
     errno::{
@@ -112,10 +112,14 @@ fn with_path(
     }
 }
 
-pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
+pub(super) fn dispatch(
+    pid: i64,
+    resources: &mut super::ProcessResources,
+    user: &mut UserThread,
+) -> Outcome {
     assert!(crate::task::sync::blocking_allowed());
-    let f = &image.context.frame;
-    let space = &mut image.space;
+    let f = &user.context.frame;
+    let super::ProcessResources { space, files } = resources;
     #[cfg(feature = "selftest")]
     super::fixtures::record(f.rax);
     match f.rax {
@@ -135,10 +139,9 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         }
         SYS_SIGMASK => Outcome::Return(process::sigmask(pid, f.rdi)),
         SYS_SIGRETURN => {
-            let Some(saved) = image.suspended.take() else {
-                return Outcome::Return(Err(EINVAL));
-            };
-            image.context = *saved;
+            if let Err(e) = user.restore_handler() {
+                return Outcome::Return(Err(e));
+            }
             process::finish_handler(pid);
             Outcome::Replaced
         }
@@ -147,8 +150,8 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_FORK | SYS_FORKPG => Outcome::Return(super::fork(
             (f.rax == SYS_FORKPG).then_some(f.rdi as i64),
             pid,
-            image,
-            files,
+            resources,
+            user,
         )),
         SYS_SETSID => Outcome::Return(process::setsid(pid, files.terminal)),
         SYS_GETPGID => Outcome::Return(Ok(process::getpgid(pid))),
@@ -279,7 +282,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
-        SYS_EXEC | SYS_EXECVE => exec::exec(pid, image, files),
+        SYS_EXEC | SYS_EXECVE => exec::exec(pid, resources, user),
         SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         SYS_WRITE => io(files.write(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {

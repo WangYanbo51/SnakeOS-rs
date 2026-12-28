@@ -1,6 +1,6 @@
 //! Coalesce catchable signals. TABLE serializes posting, changing the
 //! mask and reserving a delivery. User memory is touched only after unlock.
-use super::{thread, Binding, Errno, TABLE};
+use super::{Errno, Process, TABLE};
 use snake_user_abi::{errno::EINVAL, status::*};
 
 const CATCHABLE: [i32; 3] = [SIGINT, SIGTERM, SIGTSTP];
@@ -15,8 +15,12 @@ struct Action {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Signals {
     actions: [Action; 3],
-    mask: u64,
     pending: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ThreadMask {
+    blocked: u64,
     saved_mask: Option<u64>,
 }
 
@@ -24,16 +28,16 @@ impl Signals {
     pub(super) fn inherited(self) -> Self {
         Self { pending: 0, ..self }
     }
-    fn ready(&self) -> u64 {
-        if self.saved_mask.is_some() {
+    fn ready(&self, thread: ThreadMask) -> u64 {
+        if thread.saved_mask.is_some() {
             0
         } else {
-            self.pending & !self.mask
+            self.pending & !thread.blocked
         }
     }
 }
 
-pub(super) fn post(b: &mut Binding, sig: i32) -> bool {
+pub(super) fn post(b: &mut Process, sig: i32) -> bool {
     if sig == SIGCONT {
         b.signals.pending &= !(1 << SIGTSTP);
     }
@@ -41,26 +45,20 @@ pub(super) fn post(b: &mut Binding, sig: i32) -> bool {
         return false;
     };
     let state = &mut b.signals;
-    if state.actions[i].entry == 0 && state.mask & (1 << sig) == 0 {
+    if state.actions[i].entry == 0 && b.leader.mask.blocked & (1 << sig) == 0 {
         return false;
     }
     state.pending |= 1 << sig;
-    if state.ready() != 0 && b.interruptible {
-        thread::wake(b.tid);
+    if state.ready(b.leader.mask) != 0 {
+        b.leader.wake_if_interruptible();
     }
     true
 }
 
 pub(super) fn interrupted(pid: i64) -> bool {
-    TABLE
-        .lock()
-        .as_mut()
-        .unwrap()
-        .live_mut(pid)
-        .unwrap()
-        .signals
-        .ready()
-        != 0
+    let mut guard = TABLE.lock();
+    let b = guard.as_mut().unwrap().live_mut(pid).unwrap();
+    b.signals.ready(b.leader.mask) != 0
 }
 
 pub(crate) fn sigaction(pid: i64, sig: i32, callback: u64, entry: u64) -> Result<i64, Errno> {
@@ -80,23 +78,24 @@ pub(crate) fn sigmask(pid: i64, mask: u64) -> Result<i64, Errno> {
         return Err(EINVAL);
     }
     let mut guard = TABLE.lock();
-    let state = &mut guard.as_mut().unwrap().live_mut(pid)?.signals;
-    Ok(core::mem::replace(&mut state.mask, mask) as i64)
+    let state = &mut guard.as_mut().unwrap().live_mut(pid)?.leader.mask;
+    Ok(core::mem::replace(&mut state.blocked, mask) as i64)
 }
 
 pub(crate) fn reset_handlers(pid: i64) {
     let mut guard = TABLE.lock();
-    let state = &mut guard.as_mut().unwrap().live_mut(pid).unwrap().signals;
-    state.actions = [Action::default(); 3];
+    let state = &mut guard.as_mut().unwrap().live_mut(pid).unwrap();
+    state.signals.actions = [Action::default(); 3];
+    let state = &mut state.leader.mask;
     if let Some(old) = state.saved_mask.take() {
-        state.mask = old;
+        state.blocked = old;
     }
 }
 
 pub(crate) fn finish_handler(pid: i64) {
     let mut guard = TABLE.lock();
-    let state = &mut guard.as_mut().unwrap().live_mut(pid).unwrap().signals;
-    state.mask = state.saved_mask.take().expect("saved signal context");
+    let state = &mut guard.as_mut().unwrap().live_mut(pid).unwrap().leader.mask;
+    state.blocked = state.saved_mask.take().expect("saved signal context");
 }
 
 pub(crate) struct Delivery {
@@ -105,9 +104,9 @@ pub(crate) struct Delivery {
     pub(crate) entry: u64,
 }
 
-pub(super) fn take(b: &mut Binding) -> Option<Delivery> {
+pub(super) fn take(b: &mut Process) -> Option<Delivery> {
     let state = &mut b.signals;
-    let ready = state.ready();
+    let ready = state.ready(b.leader.mask);
     if ready == 0 {
         return None;
     }
@@ -122,7 +121,7 @@ pub(super) fn take(b: &mut Binding) -> Option<Delivery> {
         }
         return None;
     }
-    state.saved_mask = Some(state.mask);
+    b.leader.mask.saved_mask = Some(b.leader.mask.blocked);
     Some(Delivery {
         sig,
         callback: action.callback,

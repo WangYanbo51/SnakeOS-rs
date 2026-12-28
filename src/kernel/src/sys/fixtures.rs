@@ -214,8 +214,7 @@ fn probe() -> Image {
     context.frame.rflags = 0x202;
     Image {
         space,
-        context,
-        suspended: None,
+        thread: super::UserThread::new(context),
     }
 }
 
@@ -225,14 +224,17 @@ fn elf(bytes: &[u8]) -> Image {
 
 fn run_probe<const BIT: u64>(pid: i64, image: Image) -> i32 {
     let mut ticks = 0;
-    execute(pid, image, fd::FdTable::standard(output), |pid, image| {
-        preempt(BIT, &mut ticks, pid, &mut image.context, &mut image.space)
-    })
+    execute(
+        pid,
+        image,
+        fd::FdTable::standard(output),
+        |pid, thread, space| preempt(BIT, &mut ticks, pid, &mut thread.context, space),
+    )
 }
 
 fn run_test(pid: i64, image: Image) -> i32 {
-    execute(pid, image, fd::FdTable::standard(output), |_, image| {
-        interrupts::irq_dispatch(&mut image.context.frame)
+    execute(pid, image, fd::FdTable::standard(output), |_, thread, _| {
+        interrupts::irq_dispatch(&mut thread.context.frame)
     })
 }
 
@@ -252,11 +254,18 @@ fn reap(pid: i64) -> Result<i32> {
 fn wait_oom(pid: i64, mut image: Image) -> i32 {
     let child = process::spawn(pid, elf(FAULT), |_, _| status::exited(19)).unwrap();
     image.space.fail_next_frame = true;
-    image.context.frame.rax = SYS_WAIT;
-    image.context.frame.rdi = child as u64;
-    image.context.frame.rsi = snake_user_abi::layout::USER_STACK_BASE;
+    image.thread.context.frame.rax = SYS_WAIT;
+    image.thread.context.frame.rdi = child as u64;
+    image.thread.context.frame.rsi = snake_user_abi::layout::USER_STACK_BASE;
     assert!(matches!(
-        dispatch::dispatch(pid, &mut image, &mut fd::FdTable::standard(output)),
+        dispatch::dispatch(
+            pid,
+            &mut super::ProcessResources {
+                space: image.space,
+                files: fd::FdTable::standard(output)
+            },
+            &mut image.thread
+        ),
         Outcome::Fault(14)
     ));
     // A failed copy may neither reap nor change the zombie. Leave it
@@ -265,6 +274,11 @@ fn wait_oom(pid: i64, mut image: Image) -> i32 {
         process::wait(pid, child, |raw| {
             assert!(cpu::interrupts_enabled());
             assert_eq!(raw, status::exited(19));
+            // Model a second reaper during the unlocked status copy.
+            assert_eq!(
+                process::try_wait(pid, child, |_| unreachable!()),
+                Ok(Some(0))
+            );
             Err(snake_user_abi::errno::EFAULT)
         }),
         Err(snake_user_abi::errno::EFAULT)
@@ -286,19 +300,25 @@ pub(crate) fn selftest() -> Result<()> {
 
     process::ensure_supervisor().unwrap();
     // A failed worker publication leaves a sole COW owner able to write.
-    let mut original = elf(HELLO);
-    let fds = fd::FdTable::standard(output);
-    let rsp = original.context.rsp;
+    let Image {
+        space,
+        thread: caller,
+    } = elf(HELLO);
+    let mut original = super::ProcessResources {
+        space,
+        files: fd::FdTable::standard(output),
+    };
+    let rsp = caller.context.rsp;
     let was = cpu::irq_save();
     thread::fail_next_tcb();
-    let result = super::fork(None, process::SUPERVISOR, &mut original, &fds);
+    let result = super::fork(None, process::SUPERVISOR, &mut original, &caller);
     cpu::irq_restore(was);
     assert_eq!(result, Err(ENOMEM));
     original
         .space
         .write_record(rsp, &0u64.to_le_bytes())
         .unwrap();
-    drop((original, fds));
+    drop((original, caller));
     process::assert_idle();
     fd::assert_idle();
     crate::report!("proc.fork_rollback", "ok");
@@ -338,8 +358,8 @@ pub(crate) fn selftest() -> Result<()> {
     let mut files = fd::FdTable::standard(output);
     assert_eq!(files.input(b"ABCD"), Ok(3));
     let result = process::supervise(elf(FORK), move |pid, image| {
-        execute(pid, image, files, |_, image| {
-            interrupts::irq_dispatch(&mut image.context.frame)
+        execute(pid, image, files, |_, thread, _| {
+            interrupts::irq_dispatch(&mut thread.context.frame)
         })
     });
     assert_eq!(result, Ok(status::exited(0)));
