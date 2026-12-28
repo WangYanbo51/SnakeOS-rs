@@ -15,6 +15,7 @@ snake_user_libc::entry!(main);
 
 mod exec_stack;
 mod io;
+mod ipc;
 mod resources;
 mod threads;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -553,6 +554,7 @@ fn initial_stage() -> ! {
     say(1, b"exec errors preserved\n");
 
     io::check();
+    ipc::check();
     check_devices();
     check_kmsg();
     check_information();

@@ -36,6 +36,11 @@ path = "src/wait.rs"
 name = "rust-stress"
 path = "src/stress.rs"
 
+[[bin]]
+name = "ipc-service"
+path = "src/ipc_service.rs"
+
 [dependencies]
+snake-user-libipc = { path = "../libipc" }
 snake-user-libgfx = { path = "../libgfx" }
 snake-user-libc = { path = "../libc" }

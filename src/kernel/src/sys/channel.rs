@@ -1,6 +1,6 @@
 //! Process-independent message pairs. One endpoint per open description.
 //! The last close discards only its inbox, leaving peer messages drainable.
-use super::fd::IoError;
+use super::fd::{Descriptor, IoError};
 use crate::{
     mm::address_space::AddressSpace,
     task::{process, sync::Mutex},
@@ -14,6 +14,7 @@ use snake_user_abi::{
 };
 
 struct Message {
+    handle: Option<Descriptor>,
     bytes: [u8; CHANNEL_MESSAGE_MAX],
     len: usize,
 }
@@ -106,6 +107,53 @@ impl End {
         }
     }
 
+    // A descriptor record occupies a normal FIFO slot. The caller validates
+    // the target type and reserves a destination slot before consuming it.
+    pub(super) fn send_fd(
+        self,
+        pid: i64,
+        nonblock: bool,
+        source: &Descriptor,
+    ) -> Result<i64, IoError> {
+        self.transfer(pid, nonblock, |queues| {
+            let peer = queues[1 - self.side].as_mut().ok_or(EPIPE)?;
+            if peer.len() == CHANNEL_DEPTH {
+                return Ok(None);
+            }
+            peer.push_back(Message {
+                handle: Some(source.clone()),
+                bytes: [0; CHANNEL_MESSAGE_MAX],
+                len: 0,
+            });
+            Ok(Some(1))
+        })
+        .map(|_| 0)
+    }
+
+    pub(super) fn recv_fd(
+        self,
+        pid: i64,
+        nonblock: bool,
+        dest: &mut Option<Descriptor>,
+    ) -> Result<(), IoError> {
+        self.transfer(pid, nonblock, |queues| {
+            let closed = queues[1 - self.side].is_none();
+            let inbox = queues[self.side].as_mut().unwrap();
+            let Some(message) = inbox.front() else {
+                return if closed { Err(EPIPE.into()) } else { Ok(None) };
+            };
+            if message.handle.is_none() {
+                return Err(snake_user_abi::errno::EINVAL.into());
+            }
+            *dest = inbox.pop_front().unwrap().handle;
+            Ok(Some(1))
+        })?;
+        if dest.is_none() {
+            return Err(snake_user_abi::errno::EINTR.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn send(
         self,
         pid: i64,
@@ -123,6 +171,7 @@ impl End {
                 return Ok(None);
             }
             let mut message = Message {
+                handle: None,
                 bytes: [0; CHANNEL_MESSAGE_MAX],
                 len,
             };
@@ -152,6 +201,9 @@ impl End {
             let Some(message) = inbox.front() else {
                 return Ok(closed.then_some(0));
             };
+            if message.handle.is_some() {
+                return Err(snake_user_abi::errno::EINVAL.into());
+            }
             let n = message.len;
             if n > len {
                 return Err(E2BIG.into());

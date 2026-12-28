@@ -156,6 +156,7 @@ pub const MAX_PROCS: usize = 32;
 pub const PIPE_CAPACITY: usize = 4096;
 pub const CHANNEL_MESSAGE_MAX: usize = 512;
 pub const CHANNEL_DEPTH: usize = 8;
+pub const SHM_MAX_BYTES: u64 = 65536;
 
 /// Largest user image file footprint (sum of `PT_LOAD` `p_filesz` bytes).
 /// See `docs/abi/arch/x86_64.md`.

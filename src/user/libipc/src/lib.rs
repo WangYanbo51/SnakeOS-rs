@@ -1,4 +1,4 @@
-//! Blocking framed messages for one reader and one writer per pipe.
+//! Framed pipe streams and atomic channel packets. Use the matching API for each transport.
 //! Wire order: "SI", version, opcode, id (u32 LE), length (u32 LE), payload.
 #![no_std]
 use snake_user_libc::{
@@ -6,7 +6,9 @@ use snake_user_libc::{
     read, write, Errno,
 };
 
-pub const LIMIT: usize = 512;
+pub const LIMIT: usize = snake_user_libc::layout::CHANNEL_MESSAGE_MAX;
+pub const PACKET_LIMIT: usize = LIMIT - HEADER;
+pub use snake_user_libc::{channel, recv_fd, send_fd, shm_create};
 const HEADER: usize = 12;
 
 fn header(op: u8, id: u32, n: usize) -> Result<[u8; HEADER], Errno> {
@@ -43,6 +45,49 @@ pub struct Message<'a> {
     pub data: &'a [u8],
 }
 
+/// One logical packet per channel record. Never split the header and payload.
+pub fn send_packet(fd: i32, op: u8, id: u32, data: &[u8]) -> Result<(), Errno> {
+    if data.len() > PACKET_LIMIT {
+        return Err(E2BIG);
+    }
+    let mut buf = [0; LIMIT];
+    let n = HEADER + data.len();
+    buf[..HEADER].copy_from_slice(&header(op, id, data.len())?);
+    buf[HEADER..n].copy_from_slice(data);
+    if write(fd, &buf[..n])? == n {
+        Ok(())
+    } else {
+        Err(EIO)
+    }
+}
+
+pub fn receive_packet(fd: i32, buf: &mut [u8; LIMIT]) -> Result<Option<Message<'_>>, Errno> {
+    let n = read(fd, buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    parse_packet(&buf[..n]).map(Some)
+}
+
+fn parse_packet(buf: &[u8]) -> Result<Message<'_>, Errno> {
+    let h = buf.first_chunk::<HEADER>().ok_or(EINVAL)?;
+    let (op, id, len) = fields(h)?;
+    let data = &buf[HEADER..];
+    if data.len() != len {
+        return Err(EINVAL);
+    }
+    Ok(Message { op, id, data })
+}
+
+fn fields(h: &[u8; HEADER]) -> Result<(u8, u32, usize), Errno> {
+    if &h[..3] != b"SI\x01" {
+        return Err(EINVAL);
+    }
+    let id = u32::from_le_bytes(h[4..8].try_into().unwrap());
+    let len = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+    Ok((h[3], id, len))
+}
+
 /// Only EOF between messages is clean. Close the stream on any decoding error.
 pub fn receive(fd: i32, buf: &mut [u8; LIMIT]) -> Result<Option<Message<'_>>, Errno> {
     decode(buf, |dst| read(fd, dst))
@@ -61,11 +106,7 @@ fn decode(
         }
         used += n;
     }
-    if &h[..3] != b"SI\x01" {
-        return Err(EINVAL);
-    }
-    let id = u32::from_le_bytes(h[4..8].try_into().unwrap());
-    let len = u32::from_le_bytes(h[8..].try_into().unwrap()) as usize;
+    let (op, id, len) = fields(&h)?;
     let data = buf.get_mut(..len).ok_or(E2BIG)?;
     let mut used = 0;
     while used < len {
@@ -75,7 +116,7 @@ fn decode(
         }
         used += n;
     }
-    Ok(Some(Message { op: h[3], id, data }))
+    Ok(Some(Message { op, id, data }))
 }
 
 #[cfg(test)]
@@ -98,6 +139,9 @@ mod tests {
         let mut bytes = [0; HEADER + 2];
         bytes[..HEADER].copy_from_slice(&header(1, 42, 2).unwrap());
         bytes[HEADER..].copy_from_slice(b"ok");
+        assert_eq!(parse_packet(&bytes).unwrap().data, b"ok");
+        assert!(parse_packet(&bytes[..HEADER + 1]).is_err());
+        assert!(parse_packet(&bytes[..HEADER - 1]).is_err());
         assert_eq!(parse(&[]), Ok(false));
         assert_eq!(parse(&bytes), Ok(true));
         for i in 1..bytes.len() {

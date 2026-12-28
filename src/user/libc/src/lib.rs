@@ -426,7 +426,8 @@ pub fn flock(fd: i32, mode: u32) -> Result<(), Errno> {
     unsafe { call(syscall::SYS_FLOCK, fd as u64, mode as u64, 0) }.map(|_| ())
 }
 
-/// Map a private snapshot. The caller owns the returned pages until munmap.
+/// Map a private file snapshot or shared pages from shm_create.
+/// The mapping remains valid after close, until munmap or image replacement.
 pub fn mmap_file(fd: i32, offset: u64, len: u64, prot: u32) -> Result<u64, Errno> {
     // SAFETY: the kernel selects an unused range.
     unsafe { call4(syscall::SYS_MMAP_FILE, fd as u64, offset, len, prot as u64) }
@@ -464,6 +465,24 @@ pub fn pipe(flags: u32) -> Result<types::PipeFds, Errno> {
 /// Both ends support read/write. Each nonempty write sends one message.
 pub fn channel(flags: u32) -> Result<[i32; 2], Errno> {
     fd_pair(syscall::SYS_CHANNEL, flags)
+}
+
+/// Queue a reference to an open file or shared memory without consuming it.
+pub fn send_fd(channel: i32, fd: i32) -> Result<(), Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_SEND_FD, channel as u64, fd as u64, 0) }.map(|_| ())
+}
+
+/// Receive the next descriptor record with CLOEXEC set.
+pub fn recv_fd(channel: i32) -> Result<i32, Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_RECV_FD, channel as u64, 0, 0) }.map(|fd| fd as i32)
+}
+
+/// Create a page-aligned shared object. Map it with mmap_file.
+pub fn shm_create(len: u64) -> Result<i32, Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_SHM_CREATE, len, 0, 0) }.map(|fd| fd as i32)
 }
 
 fn fd_pair(nr: u64, flags: u32) -> Result<[i32; 2], Errno> {

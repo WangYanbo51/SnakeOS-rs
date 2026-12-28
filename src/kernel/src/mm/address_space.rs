@@ -26,6 +26,41 @@ enum State {
     LazyShared,
 }
 
+/// A handle owns page identities. Each mapping takes independent references,
+/// including pages whose physical frame has not yet been allocated.
+pub(crate) struct SharedMemory(Vec<Page>);
+
+impl SharedMemory {
+    pub(crate) fn new(len: u64) -> Result<Self, Errno> {
+        if len == 0 || len > snake_user_abi::layout::SHM_MAX_BYTES || !len.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(EINVAL);
+        }
+        let count = (len / PAGE_SIZE) as usize;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        for _ in 0..count {
+            pages.push(Page::new()?);
+        }
+        Ok(Self(pages))
+    }
+
+    pub(crate) fn range(&self, offset: u64, len: u64) -> Result<Self, Errno> {
+        let end = offset.checked_add(len).ok_or(EINVAL)?;
+        if len == 0 || !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+        let pages = self
+            .0
+            .get((offset / PAGE_SIZE) as usize..(end / PAGE_SIZE) as usize)
+            .ok_or(EINVAL)?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(pages.len()).map_err(|_| ENOMEM)?;
+        copy.extend_from_slice(pages);
+        Ok(Self(copy))
+    }
+}
+
 struct Leaf {
     va: u64,
     page: Page,
@@ -158,6 +193,30 @@ impl AddressSpace {
     ) -> Result<i64, Errno> {
         let start = self.areas.placement(addr, len, prot, flags)?;
         self.change(start, len, Some(prot), flags & MAP_SHARED != 0)?;
+        Ok(start as i64)
+    }
+
+    pub(crate) fn map_shared(&mut self, memory: SharedMemory, prot: u32) -> Result<i64, Errno> {
+        let count = memory.0.len();
+        let len = count as u64 * PAGE_SIZE;
+        let start = self.areas.placement(
+            0,
+            len,
+            prot,
+            MAP_SHARED | snake_user_abi::types::MAP_ANONYMOUS,
+        )?;
+        let next = self.areas.map(start, len, prot, false)?;
+        self.frames.try_reserve(count).map_err(|_| ENOMEM)?;
+        let pos = self.frames.partition_point(|f| f.va < start);
+        for (i, page) in memory.0.into_iter().enumerate() {
+            self.frames.push(Leaf {
+                va: start + i as u64 * PAGE_SIZE,
+                page,
+                state: State::LazyShared,
+            });
+        }
+        self.frames[pos..].rotate_right(count);
+        self.areas = next;
         Ok(start as i64)
     }
 

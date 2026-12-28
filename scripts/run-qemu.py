@@ -84,6 +84,10 @@ def run(ap, args, interrupt):
                 with open(child, "rb") as source:
                     exec_target = source.read(mkuser.MAX_USER_IMAGE + 1)
                 mkuser.validate_user_elf(exec_target, child)
+                service = os.path.join(os.path.dirname(fixture), "IPCSVC.ELF")
+                with open(service, "rb") as source:
+                    tools["IPCSVC.ELF"] = source.read(mkuser.MAX_USER_IMAGE + 1)
+                mkuser.validate_user_elf(tools["IPCSVC.ELF"], service)
             # Keep the directory alive until QEMU has released the image.
             program_dir = tempfile.TemporaryDirectory(dir=run_dir, prefix="elf-")
             disk = os.path.join(program_dir.name, "program.img")

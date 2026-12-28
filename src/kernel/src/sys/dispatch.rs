@@ -350,9 +350,17 @@ pub(super) fn dispatch(
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC | SYS_EXECVE => exec::exec(pid, resources, user),
-        SYS_READ | SYS_WRITE => {
+        SYS_SHM_CREATE => Outcome::Return(files.shm_create(f.rdi)),
+        SYS_SEND_FD | SYS_RECV_FD | SYS_READ | SYS_WRITE => {
             let fd = f.rdi as i32;
-            let result = if f.rax == SYS_READ {
+            let result = if matches!(f.rax, SYS_SEND_FD | SYS_RECV_FD) {
+                files.pass_fd(
+                    pid,
+                    multi,
+                    fd,
+                    (f.rax == SYS_SEND_FD).then_some(f.rsi as i32),
+                )
+            } else if f.rax == SYS_READ {
                 files.read(multi, pid, fd, space, f.rsi, f.rdx)
             } else {
                 files.write(multi, pid, fd, space, f.rsi, f.rdx)

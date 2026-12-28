@@ -66,6 +66,7 @@ USER_BINARIES = (
     ("snake-smoke", "gfxtest", "GFXTEST.ELF"),
     ("snake-smoke", "rust-stress", "STRESS.ELF"),
     ("snake-smoke", "disk-hello", "DISK.ELF"),
+    ("snake-smoke", "ipc-service", "IPCSVC.ELF"),
     ("snake-smoke", "exec-child", "EXEC.ELF"),
     ("snake-smoke", "rust-hello", "RUSTHEL.ELF"),
     ("snake-smoke", "rust-wait", "WAIT.ELF"),

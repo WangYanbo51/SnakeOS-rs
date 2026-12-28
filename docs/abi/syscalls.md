@@ -35,7 +35,6 @@
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` `EINTR` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
-| `SYS_CHANNEL` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户 | 写入两个双向 FD，复制失败时回收两端。 |
 | 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 模式位或 0 | `EBADF` `EFAULT` `ENOTTY` `EBUSY` `EPERM` `EINVAL` `ENOTSUP` |
 | 19 | `SYS_TIME_MS` | stable | `time_ms(clock_id: U32)` | 毫秒数 | `EINVAL` `ENOSYS` |
 | 20 | `SYS_DUP2` | stable | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
@@ -76,6 +75,9 @@
 | 55 | `SYS_GETRLIMIT` | stable | `getrlimit(resource: U32)` | 当前软限制 | `EINVAL` |
 | 56 | `SYS_SETRLIMIT` | stable | `setrlimit(resource: U32, limit: U64)` | 0 | `EINVAL` |
 | 57 | `SYS_CHANNEL` | stable | `channel(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
+| 58 | `SYS_SEND_FD` | stable | `send_fd(channel: I32, fd: I32)` | 0 | `EBADF` `EINVAL` `EPERM` `EAGAIN` `EPIPE` `EINTR` |
+| 59 | `SYS_RECV_FD` | stable | `recv_fd(channel: I32)` | 新 FD | `EBADF` `EINVAL` `EMFILE` `EAGAIN` `EPIPE` `EINTR` |
+| 60 | `SYS_SHM_CREATE` | stable | `shm_create(len: U64)` | 共享内存 FD | `EINVAL` `ENOMEM` `EMFILE` |
 
 ## 指针参数安全前提表
 
@@ -101,6 +103,7 @@
 | `SYS_TRY_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL，暂停或退出才写入 | `EFAULT` |
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
 | `SYS_PIPE` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户（仅数组） | 写入 `[read_end, write_end]`；`flags` 仅允许 `O_NONBLOCK`/`O_CLOEXEC`（按 `u32` 取低 32 位），其他位 `EINVAL`；校验顺序 `flags` → `EMFILE` → `ENOMEM` → `EFAULT`，任一失败不安装任何 fd | `EFAULT` `EINVAL` |
+| `SYS_CHANNEL` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户 | 写入两个双向 FD，复制失败时回收两端。 |
 | `SYS_IOCTL` | `arg` | 按请求 | TTY 写出 `TtySize`，input 获取独占权，fb0 写出 `FbInfo`、获取显示权或读入 `FbPresent` 和像素 | `EFAULT` `ENOTTY` `EINVAL` |
 | `SYS_READDIR` | `path`、`entries` | 路径输入、目录项输出 | 按完整 `Dirent` 写出，最多 64 项 | `EFAULT` |
 | `SYS_STATX` | `path`、`statx` | 路径输入、元数据输出 | 写出完整 `Statx` | `EFAULT` |
@@ -194,7 +197,7 @@
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），默认按字节读取，内核默认不回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`E2BIG`（通道非空缓冲区容不下队首消息）、`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录，或控制组交出前台后尝试读取终端）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
+- **Errors**：`E2BIG`（通道非空缓冲区容不下队首消息）、`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录，或控制组交出前台后尝试读取终端）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24` 或通道队首为句柄）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：stable。
 
@@ -426,7 +429,7 @@
 
 ### 33. `SYS_MMAP_FILE` — mmap_file
 
-- **What**：创建私有文件快照，不改变文件位置。关闭描述符不影响映射，修改不写回，使用 `munmap` 释放。
+- **What**：普通文件创建私有快照，不改变偏移量，修改不写回。共享内存 FD 映射同一组页，长度和偏移均须按页对齐。关闭描述符不影响映射，使用 `munmap` 释放。
 - **Args**：`fd` 必须可读，`offset` 按页对齐。`len` 为 1 到 `MAX_USER_IMAGE` 字节，范围不能超出文件。`prot` 为 `PROT_READ` 或 `PROT_READ | PROT_WRITE`。
 - **Returns**：成功返回映射地址。
 - **Errors**：`EINVAL` `EBADF` `ENOMEM` `EIO`。
@@ -625,8 +628,32 @@
 
 ### 57. `SYS_CHANNEL` — channel
 
-- **What**：创建两个 `O_RDWR` 消息端点，`fstat` 返回 `FT_PIPE`。每方向独立 FIFO，最多 `CHANNEL_DEPTH` 条，每条最多 `CHANNEL_MESSAGE_MAX` 字节。每次非空 `write` 完整发送一条，`read` 最多取一条。长度为 0 时无操作。缓冲区过小返回 `E2BIG`，用户复制失败返回 `EFAULT`，均不改变队列。
+- **What**：创建两个 `O_RDWR` 消息端点，`fstat` 返回 `FT_PIPE`。每方向独立 FIFO，最多 `CHANNEL_DEPTH` 条，每条最多 `CHANNEL_MESSAGE_MAX` 字节。每次非空 `write` 完整发送一条，`read` 最多取一条。句柄与数据共用队列，`POLLIN` 表示有记录。`read` 遇到句柄时返回 `EINVAL` 并保留该记录。长度为 0 时无操作。缓冲区过小返回 `E2BIG`，用户复制失败返回 `EFAULT`，均不改变队列。
 - **Args**：`fds` 指向两个 `i32`，`flags` 仅支持 `O_NONBLOCK` 和 `O_CLOEXEC`。
 - **Returns**：0。空读或满写会等待，非阻塞时返回 `EAGAIN`。`poll` 按消息和空位报告 `POLLIN`、`POLLOUT`。对端最后一个引用关闭时报告 `POLLHUP`，可同时有 `POLLIN`。读完积压消息后返回 EOF，写入返回 `EPIPE`。
 - **Errors**：`EFAULT` `EINVAL` `EMFILE` `ENOMEM`。
+- **Stability**：stable。
+
+### 58. `SYS_SEND_FD` — send_fd
+
+- **What**：向通道排入一个打开文件描述的引用，发送方保留原 FD。仅接受普通文件和共享内存，其他类型返回 `EPERM`。共享访问模式、状态标志和偏移量。记录与字节消息共用 FIFO，满时等待，非阻塞返回 `EAGAIN`。对端已关闭返回 `EPIPE`。
+- **Args**：`channel: I32, fd: I32`。
+- **Returns**：0。
+- **Errors**：`EBADF` `EINVAL` `EPERM` `EAGAIN` `EPIPE` `EINTR`。
+- **Stability**：stable。
+
+### 59. `SYS_RECV_FD` — recv_fd
+
+- **What**：取出队首句柄，接收端设置 `O_CLOEXEC`。队首为字节消息返回 `EINVAL`，描述符表满返回 `EMFILE`，均保留队列。空队列等待，非阻塞时返回 `EAGAIN`，对端关闭且无记录时返回 `EPIPE`。
+- **Args**：`channel: I32`。
+- **Returns**：新 FD。
+- **Errors**：`EBADF` `EINVAL` `EMFILE` `EAGAIN` `EPIPE` `EINTR`。
+- **Stability**：stable。
+
+### 60. `SYS_SHM_CREATE` — shm_create
+
+- **What**：创建零初始化的共享对象，长度必须为正、按页对齐且不超过 `SHM_MAX_BYTES`。初始为 `O_RDWR | O_CLOEXEC`，`fstat` 返回 `FT_FILE` 和对象大小。使用 `mmap_file` 访问，不支持直接读写或定位。关闭最后一个句柄后已有映射继续有效。
+- **Args**：`len: U64`。
+- **Returns**：共享内存 FD。
+- **Errors**：`EINVAL` `ENOMEM` `EMFILE`。
 - **Stability**：stable。

@@ -55,6 +55,7 @@ version = "0.1.0"
 dependencies = [
  "snake-user-libc",
  "snake-user-libgfx",
+ "snake-user-libipc",
 ]
 
 [[package]]

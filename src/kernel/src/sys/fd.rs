@@ -3,6 +3,7 @@
 //! metadata lock while copying user memory or calling a backend.
 use super::{devices, dispatch::fs_errno, framebuffer, Output};
 use crate::arch::sync::IrqLock;
+use crate::mm::address_space::SharedMemory;
 use crate::{
     fs::{
         runtime,
@@ -35,6 +36,7 @@ enum Target {
     File(FileHandle),
     Pipe(super::pipe::End),
     Channel(super::channel::End),
+    Shared(u64),
     Device(Device),
     Kmsg {
         snapshot_end: u64,
@@ -61,13 +63,14 @@ static FILES: [Slot; CAPACITY] = [const {
 }; CAPACITY];
 
 struct OpenFile {
+    memory: Option<SharedMemory>,
     refs: usize,
     target: Target,
     status: u32,
     offset: u64,
 }
 
-struct Descriptor {
+pub(super) struct Descriptor {
     file: &'static Slot,
     flags: u32,
 }
@@ -88,24 +91,26 @@ impl Clone for Descriptor {
     }
 }
 
+impl Target {
+    fn release(self) {
+        match self {
+            Target::Channel(end) => end.close(),
+            Target::Pipe(end) => end.close(),
+            Target::File(handle) => runtime::close_file(handle).expect("live VFS handle"),
+            _ => {}
+        }
+    }
+}
+
 impl Drop for Descriptor {
     fn drop(&mut self) {
         let mut slot = self.file.state.lock();
         let file = slot.as_mut().unwrap();
         file.refs -= 1;
         if file.refs == 0 {
-            let target = file.target;
-            *slot = None;
+            let closed = slot.take().unwrap();
             drop(slot);
-            if let Target::Channel(end) = target {
-                end.close();
-            }
-            if let Target::Pipe(end) = target {
-                end.close();
-            }
-            if let Target::File(handle) = target {
-                runtime::close_file(handle).expect("live VFS handle");
-            }
+            closed.target.release();
         }
     }
 }
@@ -155,7 +160,12 @@ impl FdTable {
 }
 
 impl FdTable {
+    #[cfg(feature = "selftest")]
     pub(super) fn standard(output: Output) -> Self {
+        Self::try_standard(output).expect("fixture standard descriptors")
+    }
+
+    pub(super) fn try_standard(output: Output) -> Result<Self, Errno> {
         let mut table = Self {
             grab: None,
             display: None,
@@ -170,11 +180,9 @@ impl FdTable {
             slots: [const { None }; MAX_FDS],
         };
         for mode in [O_RDONLY, O_WRONLY, O_WRONLY] {
-            table
-                .install(Target::Device(Device::Console), mode)
-                .expect("three standard slots");
+            table.install(Target::Device(Device::Console), mode)?;
         }
-        table
+        Ok(table)
     }
 
     // The caller validates open flags against the backend before installation.
@@ -192,6 +200,7 @@ impl FdTable {
             if slot.is_none() {
                 *slot = Some(OpenFile {
                     refs: 1,
+                    memory: None,
                     target,
                     status: flags & (O_ACCMODE | O_APPEND | O_NONBLOCK),
                     offset,
@@ -278,13 +287,20 @@ impl FdTable {
             let [r, w] = super::pipe::create()?;
             [(Target::Pipe(r), O_RDONLY), (Target::Pipe(w), O_WRONLY)]
         };
-        // The global description pool covers every slot of every process.
-        let a = self
-            .install(first, flags | left)
-            .expect("reserved first endpoint");
-        let b = self
-            .install(second, flags | right)
-            .expect("reserved second endpoint");
+        // Queued descriptors can outlive the sender's slot. The global
+        // open-description pool can therefore fill before the local table.
+        let a = self.install(first, flags | left).inspect_err(|_| {
+            first.release();
+            second.release();
+        })?;
+        let b = match self.install(second, flags | right) {
+            Ok(b) => b,
+            Err(e) => {
+                second.release();
+                self.close(a)?;
+                return Err(e.into());
+            }
+        };
         let mut pair = [0; 8];
         pair[..4].copy_from_slice(&a.to_le_bytes());
         pair[4..].copy_from_slice(&b.to_le_bytes());
@@ -294,6 +310,42 @@ impl FdTable {
             return Err(IoError::UserCopy(e));
         }
         Ok(0)
+    }
+
+    pub(super) fn shm_create(&mut self, len: u64) -> Result<i64, Errno> {
+        let memory = SharedMemory::new(len)?;
+        let fd = self.install(Target::Shared(len), O_RDWR | O_CLOEXEC)?;
+        self.get(fd)?.file.state.lock().as_mut().unwrap().memory = Some(memory);
+        Ok(fd as i64)
+    }
+
+    pub(super) fn pass_fd(
+        &mut self,
+        pid: i64,
+        probe: bool,
+        fd: i32,
+        source: Option<i32>,
+    ) -> Result<i64, IoError> {
+        let Target::Channel(end) = self.target(fd)? else {
+            return Err(EINVAL.into());
+        };
+        let nonblock = probe || self.fcntl(fd, F_GETFL, 0)? as u32 & O_NONBLOCK != 0;
+        if let Some(source) = source {
+            let desc = self.get(source)?;
+            // Never queue another endpoint: cycles would prevent last-close.
+            if !matches!(desc.target(), Target::File(_) | Target::Shared(_)) {
+                return Err(snake_user_abi::errno::EPERM.into());
+            }
+            return end.send_fd(pid, nonblock, desc);
+        }
+        let index = self.slots[..self.limit]
+            .iter()
+            .position(Option::is_none)
+            .ok_or(EMFILE)?;
+        let dest = &mut self.slots[index];
+        end.recv_fd(pid, nonblock, dest)?;
+        dest.as_mut().unwrap().flags = O_CLOEXEC;
+        Ok(index as i64)
     }
 
     fn target(&self, fd: i32) -> Result<Target, Errno> {
@@ -318,6 +370,7 @@ impl FdTable {
         match desc.target() {
             Target::Pipe(end) => end.ready(events),
             Target::Channel(end) => end.ready(events),
+            Target::Shared(_) => 0,
             Target::Kmsg { .. } => {
                 let (offset, status) = {
                     let slot = desc.file.state.lock();
@@ -486,6 +539,7 @@ impl FdTable {
         Ok(match self.target(fd)? {
             Target::Pipe(_) | Target::Channel(_) => (0, FT_PIPE),
             Target::Kmsg { .. } | Target::Device(_) => (0, FT_CHARDEV),
+            Target::Shared(len) => (len, FT_FILE),
             Target::Bytes(b) => (b.len() as u64, FT_FILE),
             Target::File(h) => (runtime::size(h).map_err(|e| fs_errno(e.kind()))?, FT_FILE),
         })
@@ -575,6 +629,11 @@ impl FdTable {
         let h = {
             let state = self.get(fd)?.file.state.lock();
             let file = state.as_ref().unwrap();
+            if let Some(memory) = &file.memory {
+                let range = memory.range(offset, len)?;
+                drop(state);
+                return space.map_shared(range, prot);
+            }
             let Target::File(h) = file.target else {
                 return Err(EINVAL);
             };
@@ -599,9 +658,11 @@ impl FdTable {
             (file.target, file.offset)
         };
         let size = match target {
-            Target::Kmsg { .. } | Target::Pipe(_) | Target::Channel(_) | Target::Device(_) => {
-                return Err(ESPIPE)
-            }
+            Target::Shared(_)
+            | Target::Kmsg { .. }
+            | Target::Pipe(_)
+            | Target::Channel(_)
+            | Target::Device(_) => return Err(ESPIPE),
             Target::Bytes(bytes) => bytes.len() as u64,
             Target::File(h) if whence == SEEK_END => {
                 runtime::size(h).map_err(|e| fs_errno(e.kind()))?
@@ -644,6 +705,7 @@ impl FdTable {
         addr.checked_add(len).ok_or(EFAULT)?;
         let mut buf = [0; 512];
         let bytes = match target {
+            Target::Shared(_) => return Err(EBADF.into()),
             Target::Channel(end) => {
                 drop(io);
                 return end.receive(
@@ -753,7 +815,10 @@ impl FdTable {
                 len as usize,
             );
         }
-        if matches!(target, Target::Device(Device::Framebuffer)) {
+        if matches!(
+            target,
+            Target::Device(Device::Framebuffer) | Target::Shared(_)
+        ) {
             return Err(EBADF.into());
         }
         let mut buf = [0; 512];
@@ -787,6 +852,7 @@ impl FdTable {
             Target::Device(Device::Null) => Ok(n as i64),
             Target::Pipe(_)
             | Target::Channel(_)
+            | Target::Shared(_)
             | Target::Kmsg { .. }
             | Target::Device(Device::Input | Device::Framebuffer | Device::Kmsg)
             | Target::Bytes(_) => Err(EBADF.into()),

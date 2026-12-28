@@ -169,7 +169,7 @@ python tools/mkuser.py --build
 - 等待子进程时可以在控制台 fd 上请求 `POLLCHILD`，随后用 `try_wait` 查询状态。管道读写和关闭会唤醒阻塞的对端。
 - 用户线程用 `snake_user_libc::thread::spawn(|n| n as u32 + 1, 41)` 创建，取出句柄后调用 `join()` 得到 `Ok(42)`。丢弃句柄会保留栈、TLS 和线程槽直到进程退出。共享数据可用 [Mutex 和 Condvar](src/user/libc/src/sync.rs) 保护，等待返回后需重新检查条件。示例见 [threads.rs](src/user/smoke/src/threads.rs)。
 - 用户程序可以用 `sigaction` 捕获 `SIGINT`、`SIGTERM` 和 `SIGTSTP`，用 `sigmask` 屏蔽信号。被回调打断的等待可能返回 `EINTR`。示例见 [check_handlers](src/user/smoke/src/disk.rs)。
-- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 57 项调用，包括多线程共享文件偏移、资源限制、随机源、设备、时钟、匿名管道、双向消息通道、线程抢占与 TLS、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
+- [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 60 项调用，包括多线程共享文件偏移、资源限制、随机源、设备、时钟、匿名管道、双向消息通道、线程抢占与 TLS、`poll` 和 `exec` 回滚。测试盘配套提供 `/BIN/INIT.ELF` 和 [IPCSVC.ELF](src/user/smoke/src/ipc_service.rs)，后者通过通道接收只读文件和共享内存，计算后返回结果。
 - 程序默认逐字节读取终端。用 `set_tty_mode(0, TTY_ICANON | TTY_ECHO)` 开启整行输入和回显，`set_tty_mode(0, 0)` 恢复。Ctrl+U 清行，Ctrl+D 提交当前内容，空行时表示 EOF。
 - [TTY.ELF](src/user/smoke/src/bin/tty.rs) 演示规范行输入和回显。输入 `Hex`，按退格再输入 `llo`，回车后应看到 `line: Hello` 和键盘来源。
 - [SH.ELF](src/user/sh/src/main.rs) 提供交互式 Shell。试试 `myapp | cat`、`echo hello > /tmp/msg`、`cat /tmp/msg` 和 `sleep 30000`。Ctrl+C 终止前台管道，`exit` 返回内核。脚本为此镜像配套 `/BIN/MYAPP.ELF`。命令支持显式路径或 `PATH` 下的短名，最多 8 段管道。
