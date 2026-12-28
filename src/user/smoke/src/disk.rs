@@ -309,7 +309,15 @@ fn check_file() {
     assert_eq!(open(b"/BIN", u32::MAX), Err(errno::EISDIR));
     assert_eq!(open(b"/BIN/HELLO.ELF/x", 0), Err(errno::ENOTDIR));
     assert_eq!(open(b"/BIN/MISSING", 0), Err(errno::ENOENT));
-    assert_eq!(open(b"relative", 0), Err(errno::EINVAL));
+    assert_eq!(open(b"relative", 0), Err(errno::ENOENT));
+    assert_eq!(snake_user_libc::getcwd(&mut []), Err(errno::E2BIG));
+    assert_eq!(
+        snake_user_libc::chdir(b"/BIN/HELLO.ELF"),
+        Err(errno::ENOTDIR)
+    );
+    assert_eq!(snake_user_libc::chdir(b"/tmp/../BIN"), Ok(()));
+    assert_eq!(snake_user_libc::stat(b"HELLO.ELF").unwrap().kind, FT_FILE);
+    assert_eq!(snake_user_libc::chdir(b".."), Ok(()));
     assert_eq!(open(&[b'x'; MAX_PATH + 1], 0), Err(errno::ENAMETOOLONG));
     assert_eq!(open(path, O_APPEND), Err(errno::EINVAL));
     assert_eq!(open(path, O_WRONLY), Err(errno::EROFS));
@@ -345,7 +353,7 @@ fn initial_stage() -> ! {
     assert_eq!(exec(b"/BIN/NOPE.ELF", &[b"x"]), Err(errno::ENOENT));
     assert_eq!(exec(b"/BIN", &[b"x"]), Err(errno::EISDIR));
     assert_eq!(exec(b"/BIN/../BIN", &[b"x"]), Err(errno::EISDIR));
-    assert_eq!(exec(b"BIN/HELLO.ELF", &[b"x"]), Err(errno::EINVAL));
+    assert_eq!(exec(b"BIN/MISSING.ELF", &[b"x"]), Err(errno::ENOENT));
     assert_eq!(exec(b"", &[b"x"]), Err(errno::EINVAL));
     assert_eq!(exec(b"/BIN/TXT.ELF", &[b"x"]), Err(errno::ENOEXEC));
     assert_eq!(exec(b"/BIN/HE\0LLO", &[]), Err(errno::EINVAL));
@@ -390,6 +398,7 @@ fn initial_stage() -> ! {
     check_workspace();
     check_tmp();
     check_file();
+    snake_user_libc::chdir(b"/tmp").unwrap();
     let child = fork().unwrap();
     if child != 0 {
         let mut raw = -1;
@@ -399,6 +408,9 @@ fn initial_stage() -> ! {
         assert_eq!(fcntl(3, F_GETFD, 0), Ok(O_CLOEXEC));
         assert_eq!(BSS.load(SeqCst), 0);
         assert_eq!(DATA.load(SeqCst), 1234);
+        let mut parent_dir = [0; 4];
+        assert_eq!(snake_user_libc::getcwd(&mut parent_dir), Ok(4));
+        assert_eq!(&parent_dir, b"/tmp");
         assert_eq!(lseek(5, 0, SEEK_CUR), Ok(4));
         close(6).unwrap();
         close(5).unwrap();
@@ -411,9 +423,16 @@ fn initial_stage() -> ! {
     BSS.store(45, SeqCst);
     DATA.store(90, SeqCst);
     let mut pid_buf = [0u8; 20];
-    let _ = exec(
-        b"/BIN/INIT.ELF",
+    let mut inherited = [0; 4];
+    assert_eq!(snake_user_libc::getcwd(&mut inherited), Ok(4));
+    assert_eq!(&inherited, b"/tmp");
+    snake_user_libc::chdir(b"../BIN").unwrap();
+    let mut env = snake_user_libc::Environment::EMPTY;
+    env.set(b"LANG", b"zh_CN").unwrap();
+    let _ = snake_user_libc::execve(
+        b"INIT.ELF",
         &[b"exec-child", exec_stack::decimal(child_pid, &mut pid_buf)],
+        &env,
     );
     exit(102)
 }
@@ -430,10 +449,10 @@ extern "C" fn main(initial_stack: *const u8) -> ! {
     // SAFETY: the entry trampoline forwards the initial stack.
     unsafe {
         if initial_stack.cast::<u64>().read() == 0 {
-            exec_stack::check(initial_stack, &[], USER_BASE);
+            exec_stack::check(initial_stack, &[], USER_BASE, 0);
             after_empty_exec()
         }
-        exec_stack::check(initial_stack, &[b"/BIN/HELLO.ELF"], USER_BASE);
+        exec_stack::check(initial_stack, &[b"/BIN/HELLO.ELF"], USER_BASE, 0);
     }
     initial_stage()
 }

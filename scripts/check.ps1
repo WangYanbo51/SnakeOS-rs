@@ -337,7 +337,7 @@ try {
     }
 
     $userTests = Invoke-Capture -Exe $cargo -LogPath (Join-Path $baseline "test-user-libs.log") -Arguments @(
-        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "-p", "snake-game", "-p", "snake-user-libline", "-p", "snake-user-liblocale", "-p", "snake-sh", "-p", "snake-coreutils", "--lib"
+        "test", "--manifest-path", "src/user/Cargo.toml", "--locked", "--offline", "-p", "snake-user-libgfx", "-p", "snake-game", "-p", "snake-user-libline", "-p", "snake-user-liblocale", "-p", "snake-sh", "-p", "snake-coreutils", "-p", "snake-user-libipc", "--lib"
     )
     if ($userTests.ExitCode -ne 0) {
         Write-Host $userTests.Text

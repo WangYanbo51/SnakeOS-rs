@@ -5,28 +5,33 @@ use snake_user_abi::{
     Errno, USER_ABI_VERSION,
 };
 
-/// Arguments exclude their trailing NUL. ABI v1 has no environment entries.
+/// Arguments exclude their trailing NUL. Legacy exec supplies an empty environment.
 /// Validate all input before writing. Discard the image on a writer error.
 pub fn write_initial(
     entry: u64,
     args: &[&[u8]],
+    env: &[&[u8]],
     mut write: impl FnMut(u64, &[u8]) -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    if args.len() >= MAX_ARGS {
+    if args.len() >= MAX_ARGS || env.len() >= MAX_ARGS {
         return Err(E2BIG);
     }
-    let mut remaining = MAX_ARG_BYTES;
-    for arg in args {
-        if arg.len() >= remaining {
-            return Err(E2BIG);
+    let mut total = 0;
+    for list in [args, env] {
+        let mut remaining = MAX_ARG_BYTES;
+        for arg in list {
+            if arg.len() >= remaining {
+                return Err(E2BIG);
+            }
+            if arg.contains(&0) {
+                return Err(EINVAL);
+            }
+            remaining -= arg.len() + 1;
         }
-        if arg.contains(&0) {
-            return Err(EINVAL);
-        }
-        remaining -= arg.len() + 1;
-    }
 
-    // argc, argv pointers, argv NULL, envp NULL, then auxv.
+        total += MAX_ARG_BYTES - remaining;
+    }
+    // argc, argv and envp (both NULL-terminated), then auxv.
     let auxv = [
         AT_PAGESZ,
         PAGE_SIZE,
@@ -37,23 +42,27 @@ pub fn write_initial(
         AT_NULL,
         0,
     ];
-    let mut string = USER_STACK_TOP - (MAX_ARG_BYTES - remaining) as u64;
-    let header = (3 + args.len() + auxv.len()) as u64 * 8;
+    let mut string = USER_STACK_TOP - total as u64;
+    let header = (3 + args.len() + env.len() + auxv.len()) as u64 * 8;
     let rsp = (string - header) & !(USER_STACK_ALIGN - 1);
     if rsp < USER_STACK_BASE {
         return Err(E2BIG);
     }
     write(rsp, &(args.len() as u64).to_le_bytes())?;
     let mut slot = rsp + 8;
-    for arg in args {
-        write(slot, &string.to_le_bytes())?;
+    for list in [args, env] {
+        for arg in list {
+            write(slot, &string.to_le_bytes())?;
+            slot += 8;
+            write(string, arg)?;
+            string += arg.len() as u64;
+            write(string, &[0])?;
+            string += 1;
+        }
+        write(slot, &0u64.to_le_bytes())?;
         slot += 8;
-        write(string, arg)?;
-        string += arg.len() as u64;
-        write(string, &[0])?;
-        string += 1;
     }
-    for word in [0, 0].into_iter().chain(auxv) {
+    for word in auxv {
         write(slot, &word.to_le_bytes())?;
         slot += 8;
     }
@@ -75,7 +84,7 @@ mod tests {
             &[b"".as_slice(); MAX_ARGS - 1],
         ] {
             let mut stack = vec![0xcc; USER_STACK_SIZE as usize];
-            let rsp = write_initial(123, args, |addr, bytes| {
+            let rsp = write_initial(123, args, &[], |addr, bytes| {
                 let offset = (addr - USER_STACK_BASE) as usize;
                 stack[offset..offset + bytes.len()].copy_from_slice(bytes);
                 Ok(())
@@ -113,10 +122,10 @@ mod tests {
 
     #[test]
     fn reject_before_writing() {
-        let check = |args: &[&[u8]]| write_initial(0, args, |_, _| panic!("unexpected write"));
+        let check = |args: &[&[u8]]| write_initial(0, args, &[], |_, _| panic!("unexpected write"));
         assert_eq!(check(&[b"".as_slice(); MAX_ARGS]), Err(E2BIG));
         assert_eq!(check(&[&[1; MAX_ARG_BYTES - 1], b""]), Err(E2BIG));
         assert_eq!(check(&[b"ok", b"a\0b"]), Err(EINVAL));
-        assert_eq!(write_initial(0, &[], |_, _| Err(ENOMEM)), Err(ENOMEM));
+        assert_eq!(write_initial(0, &[], &[], |_, _| Err(ENOMEM)), Err(ENOMEM));
     }
 }

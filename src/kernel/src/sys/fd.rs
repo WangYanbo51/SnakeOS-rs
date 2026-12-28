@@ -110,12 +110,26 @@ pub(super) struct FdTable {
     terminal: usize,
     pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
+    // Empty denotes the initial root without an allocation.
+    pub(super) cwd: alloc::string::String,
     slots: [Option<Descriptor>; MAX_FDS],
 }
 
-impl Clone for FdTable {
-    fn clone(&self) -> Self {
-        Self {
+impl FdTable {
+    pub(super) fn cwd(&self) -> &str {
+        if self.cwd.is_empty() {
+            "/"
+        } else {
+            &self.cwd
+        }
+    }
+    pub(super) fn try_clone(&self) -> Result<Self, Errno> {
+        let mut cwd = alloc::string::String::new();
+        cwd.try_reserve_exact(self.cwd.len())
+            .map_err(|_| snake_user_abi::errno::ENOMEM)?;
+        cwd.push_str(&self.cwd);
+        Ok(Self {
+            cwd,
             grab: None,
             display: None,
             output: self.output,
@@ -123,7 +137,7 @@ impl Clone for FdTable {
             geometry: self.geometry,
             poll: self.poll,
             slots: self.slots.clone(),
-        }
+        })
     }
 }
 
@@ -136,6 +150,7 @@ impl FdTable {
             terminal: 0,
             poll: || {},
             geometry: (0, 0),
+            cwd: alloc::string::String::new(),
             slots: [const { None }; MAX_FDS],
         };
         for mode in [O_RDONLY, O_WRONLY, O_WRONLY] {
@@ -643,7 +658,7 @@ pub(super) fn selftest() {
     let fd = parent.install(Target::Bytes(&[0; 30]), flags).unwrap();
     assert_eq!(fd, 3);
     let shared = parent.get(fd).unwrap().file;
-    let mut child = parent.clone();
+    let mut child = parent.try_clone().unwrap();
     assert_eq!(child.dup2(fd, 1), Ok(1));
     assert_eq!(child.fcntl(1, F_GETFD, 0), Ok(0));
     assert_eq!(child.fcntl(fd, F_GETFD, 0), Ok(O_CLOEXEC as i64));

@@ -1,4 +1,4 @@
-//! Shell-local working directory. Kernel path arguments remain absolute.
+//! User-side snapshot of the process directory for display and path joining.
 use super::{send, EINVAL};
 use snake_user_libc::{
     close,
@@ -19,6 +19,12 @@ impl Path {
         let mut bytes = [0; MAX_PATH];
         bytes[0] = b'/';
         Self { bytes, len: 1 }
+    }
+
+    pub fn current() -> Result<Self, Errno> {
+        let mut path = Self::root();
+        path.len = snake_user_libc::getcwd(&mut path.bytes)?;
+        Ok(path)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -63,7 +69,7 @@ impl Path {
             [p] if !p.is_empty() => p,
             _ => return Err(EINVAL),
         })?;
-        directory(next.bytes())?;
+        snake_user_libc::chdir(next.bytes())?;
         *self = next;
         Ok(())
     }

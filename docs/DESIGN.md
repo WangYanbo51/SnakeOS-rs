@@ -5,7 +5,7 @@ SnakeOS 是以 Rust 为主要开发语言的通用操作系统。采用 Unix 风
 - 内核以版本化的系统调用、定宽整数和明确的 C 布局为边界。原生 Rust SDK 在用户态封装句柄、所有权和错误。libc、Rust std 负责适配标准接口。
 - 兼容性按使用习惯、源码重编译、二进制兼容分层验收。优先满足 Rust 工具链和常用 Unix 软件的源码移植需求。Linux 二进制兼容留待自举后评估。
 - 设备机制和资源隔离由内核提供，语言、输入法、包管理、桌面及应用策略放在用户态。诊断键和错误码保持稳定，翻译仅影响面向用户的文本。
-- `src/user/coreutils/src/bin` 中每个入口独立链接为 `/BIN/*.ELF`，构建脚本按文件名收集。Shell 保留会话内建命令。12.1 前仅向随附工具用 `argv[0]` 传递 `snake-sh:<语言>:<工作目录>`，普通调用默认根目录和英文，其他程序的参数保持原样。
+- `src/user/coreutils/src/bin` 中每个入口独立链接为 `/BIN/*.ELF`，构建脚本按文件名收集。Shell 保留会话内建命令。进程的工作目录与 FD 表同寿命，fork 时独立复制，替换映像时保留。Shell 使用 `execve` 传递环境，所有程序保留原始 `argv[0]`。`LC_ALL`、`LC_MESSAGES`、`LANG` 依次决定消息语言，`TZ` 和其他 `LC_*` 暂只传递。
 - `edit` 采用 UTF-8 字节偏移和字符显示列定位。保存以 `O_CREATE | O_EXCL` 新建同目录临时文件，写入、同步、关闭成功后用 `rename` 替换。硬链接的其他名称保留旧内容。未检测并发编辑冲突，后保存者覆盖同一路径。
 - 用户态 `liblocale` 按消息常量选择译文，缺失时回退英文。Shell 持有会话语言，独立执行 `locale zh_CN` 或 `locale en_US` 可更改设置，管道内的更改随子进程退出而失效。命令名、路径、文件内容和 errno 名称保持原样。
 
@@ -16,6 +16,14 @@ SnakeOS 是以 Rust 为主要开发语言的通用操作系统。采用 Unix 风
 - **G3** 进入 `kmain` 时 IF=0；GDT/IDT、页表、ACPI 解析等只能在关中断下完成的初始化在开中断前结束。
 - **G4** 生产构建不带 `selftest` 特性；回归构建带 `selftest`。写盘策略必须与 `selftest` 正交（见 C-FS-1）。
 - **G5** 固件经 `BootConfig` 一次性交接，内核随后独立运行。
+
+### 新服务的边界
+
+SnakeOS 保留现有调度、内存、驱动和文件系统。新增功能先评估能否作为独立 Ring 3 ELF 运行。内核检查资源访问和凭据，用户态决定服务启动、重试、输入法和桌面策略。可选服务故障不得阻断启动、诊断和恢复。
+
+首个示例在 [services/log](../src/user/services/log)。`logger` 创建两条 `O_CLOEXEC` 管道并 fork，子进程用 `dup2` 将请求读端和应答写端放到 0、1，再执行 `/BIN/LOGD.ELF`。父进程关闭不用的端点，逐条请求并核对应答，关闭写端后等待子进程。服务读到 EOF 后退出。它只写 `/tmp/logd.log`，不接管内核日志。
+
+[libipc](../src/user/libipc/src/lib.rs) 使用单读者、单写者阻塞字节流。帧头以两字节 `SI` 开始，版本号 1 和操作码各占一字节，再跟小端 u32 请求号和负载长度，负载上限 512 字节。日志请求为一行 UTF-8，应答为小端 i32 错误码，0 表示成功。截断帧、版本不符或超长帧结束连接。当前没有服务发现、客户端授权、超时或自动重启。独立地址空间不限制进程访问其他可写文件。
 
 ## 2. 设计原则
 
@@ -145,7 +153,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 
 **C-FS-3 挂载与分区唯一事实来源**
 
-分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。路径解析拒绝相对路径、空路径、NUL 与超长路径。无 FAT32 卷时仍挂载 `/tmp`，Snake 使用内存存档。
+分区探测结果只产出一份并被挂载使用。挂载经 `MountTable`/VFS 抽象完成。系统调用按工作目录解析相对路径，VFS 只接收绝对路径，拒绝空路径、NUL 与超长路径。无 FAT32 卷时仍挂载 `/tmp`，Snake 使用内存存档。
 
 **C-FS-4 块设备句柄稳定且锁不跨 I/O**
 
@@ -224,7 +232,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - 用户态写权限按规范化后的挂载点判断。FAT32 默认只读，启用 `disk-write` 时仅独立数据卷的 `/mnt/SAVES` 子树允许用户写入，`/tmp` 可写。`SEEK_END` 查询当前文件大小，追加在同一挂载锁内定位并写入。`unlink` 立即移除名字，旧句柄关闭前仍占用条目和字节配额。
 - 绝对路径最多 1024 个 UTF-8 字节，每个分量最多 255 字节。initramfs、ramfs 和 devfs 区分大小写。FAT32 的 8.3 别名忽略 ASCII 大小写，长名按 Unicode 单字符大写比较，不展开多字符映射，也不做规范化。
 - FAT32 创建时先写长名记录，最后写短名目录项。枚举时校验顺序、校验和及 UTF-16，长名损坏或超出分量上限时显示短名。文件编号来自短名目录项位置，删除后可能复用。
-- `SYS_READDIR` 每次在挂载锁内读取目录并合并直接挂载点，释放锁后逐条复制 `Dirent`。按序号分批读取，目录变化时不保证跨批次快照一致。当前目录保存在 Shell 内，内核仍接收绝对路径。
+- `SYS_READDIR` 每次在挂载锁内读取目录并合并直接挂载点，释放锁后逐条复制 `Dirent`。按序号分批读取，目录变化时不保证跨批次快照一致。当前目录保存规范化字符串，暂不跟随目录改名或符号链接。
 - **C-IPC-1**　管道用有界缓冲，最后一个写端关闭后读尽返回 EOF，无读端写入返回 `EPIPE`。阻塞等待与 `poll` 必须观察端点关闭。 管道容量 4096 字节，按打开文件描述跟踪两端。等待时释放队列锁，每个 tick 复查就绪状态。
 
 ## 6. 契约状态汇总
@@ -275,7 +283,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。`user.fork` 覆盖 COW 写回 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity`、`user.devices`、`DISK.ELF` 与 `TTY.ELF` | 部分强制 |
 | C-SYS-1.5 | 内存调用与写时复制 | `vma` 宿主测试、`vmem.cow`、`user.fork`、`proc.fork_rollback` | 已强制 |
-| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=33` 与 ABI 守卫 | 部分强制 |
+| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=36` 与 ABI 守卫 | 部分强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | `DISK.ELF`、`tty-usb`、`tty-ps2`、`fs.root`/`initrd.state`/`fs.initramfs` 与 `initrd-*` 链路断言 | 已强制 |

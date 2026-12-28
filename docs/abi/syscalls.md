@@ -31,7 +31,7 @@
 | 11 | `SYS_MMAP` | stable | `mmap(addr: Ptr, len: U64, prot: U32, flags: U32)` | 映射基址 | `EINVAL` `ENOMEM` |
 | 12 | `SYS_MUNMAP` | stable | `munmap(addr: Ptr, len: U64)` | 0 | `EINVAL` |
 | 13 | `SYS_FORK` | stable | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` |
-| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
+| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
@@ -51,6 +51,9 @@
 | 31 | `SYS_RENAME` | stable | `rename(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO` |
 | 32 | `SYS_FLOCK` | stable | `flock(fd: I32, mode: U32)` | 0 | `EINVAL` `EBADF` `EAGAIN` `EIO` |
 | 33 | `SYS_MMAP_FILE` | stable | `mmap_file(fd: I32, offset: U64, len: U64, prot: U32)` | 映射地址 | `EINVAL` `EBADF` `ENOMEM` `EIO` |
+| 34 | `SYS_CHDIR` | stable | `chdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
+| 35 | `SYS_GETCWD` | stable | `getcwd(buf: Ptr, len: U64)` | 字节数 | `EFAULT` `E2BIG` |
+| 36 | `SYS_EXECVE` | stable | `execve(path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
 
 ## 指针参数安全前提表
 
@@ -70,7 +73,7 @@
 | --- | --- | --- | --- | --- |
 | `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
 | `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 按传输提交规则逐页写出；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
-| `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
+| `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对或相对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc` 按完整 `u64` 判定且 `argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `EINVAL` `E2BIG` |
 | `SYS_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL；非 NULL 时写入 `i32` 退出状态；写失败则子进程保持僵尸 | `EFAULT` |
@@ -171,7 +174,7 @@
 - **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`（阶段 7 无目录枚举调用）。
 - **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_EXCL`（须配合 O_CREATE，否则 EINVAL。可写挂载上目标已存在时返回 EEXIST）/`O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
 - **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭（可用 `SYS_FCNTL` `F_SETFD` 改）；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`（可用 `SYS_FCNTL` `F_SETFL` 改）。`/dev/input` **仅允许 `O_RDONLY`**（`O_WRONLY`/`O_RDWR` 返回 `EINVAL`，`O_NONBLOCK`/`O_CLOEXEC` 允许叠加），打开后只经 `SYS_READ`/`SYS_POLL`/`SYS_CLOSE`/`SYS_FCNTL` 访问。
-- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空/相对路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
+- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：stable。
 
@@ -226,10 +229,10 @@
 
 ### 14. `SYS_EXEC` — exec
 
-- **What**：用磁盘上的 ELF 映像替换当前进程映像（仅静态非 PIE `ET_EXEC`，路径约定 `/BIN/*.ELF`，加载器要求映像带 ABI note，见 `arch/x86_64.md`）。
+- **What**：用磁盘上的 ELF 映像替换当前进程映像（仅静态非 PIE `ET_EXEC`，相对路径基于进程工作目录，加载器要求映像带 ABI note，见 `arch/x86_64.md`）。
 - **Args**：`path`、`path_len`、`argv`（用户指针数组，`argc == 0` 时可为 0）、`argc`（完整 `u64`，要求 `< MAX_ARGS`）。
 - **Returns**：成功不返回；失败时旧映像保持完整。ELF `PT_LOAD` 段（含 BSS 零尾）在装载时直接映射并清零/写入初值（按页合并权限、W^X）；内核写入结尾 NULL 并构造初始栈（`argc/argv/NULL/envp NULL/auxv`，见 `arch/x86_64.md`），进入 `e_entry` 时 `rsp % 16 == 0`，故 `e_entry` 须为汇编 `_start` 蹦床（推荐 `snake_user_libc::entry!`）；成功时关闭带 `O_CLOEXEC` 的 FD。
-- **Errors**：`EFAULT`（非法用户地址）、`EINVAL`（路径非绝对 UTF-8、含 NUL、为空、超过 `MAX_PATH`、组件超过 255 字节，或 `argc > 0` 且 `argv == 0`）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
+- **Errors**：`EFAULT`（非法用户地址）、`EINVAL`（路径非 UTF-8、含 NUL、为空、超过 `MAX_PATH`，或 `argc > 0` 且 `argv == 0`）、`ENAMETOOLONG`（分量或解析后的路径超限）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
 - **Safety**：先复制指针数组，再逐页读到各字符串的 NUL。读取旧映像时若合法用户页物化失败，进程以 `faulted(14)` 终止。普通错误保留原映像和全部 FD。
 - **Stability**：stable。
 
@@ -349,7 +352,7 @@
 ### 28. `SYS_READDIR` — readdir
 
 - **What**：按目录顺序枚举直接子项，包含直接挂载点，省略 `.` 和 `..`。
-- **Args**：`path` 和 `path_len` 指定绝对路径，`start` 是从 0 开始的条目序号，`entries` 指向容量为 `count` 的 `Dirent` 数组。
+- **Args**：`path` 和 `path_len` 指定绝对或相对路径，`start` 是从 0 开始的条目序号，`entries` 指向容量为 `count` 的 `Dirent` 数组。
 - **Returns**：本次写出的条目数，最多 64。容量为 0 或到达末尾时返回 0。下次按返回值推进序号，跨调用修改目录可能造成遗漏或重复。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：逐条验证整个输出范围，首条地址无效返回 `EFAULT`，后续地址无效返回已写条目数。用户页物化失败按通用规则处理。
@@ -358,7 +361,7 @@
 ### 29. `SYS_STATX` — statx
 
 - **What**：查询文件身份、类型、长度、权限位和所有者。
-- **Args**：`path` 和 `path_len` 指定绝对路径，`statx` 指向可写的 `Statx`。
+- **Args**：`path` 和 `path_len` 指定绝对或相对路径，`statx` 指向可写的 `Statx`。
 - **Returns**：成功返回 0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：先复制路径，再验证并写出 40 字节，地址无效返回 `EFAULT`。
@@ -367,7 +370,7 @@
 ### 30. `SYS_LINK` — link
 
 - **What**：创建普通文件的硬链接，目标必须不存在。
-- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对或相对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
@@ -376,7 +379,7 @@
 ### 31. `SYS_RENAME` — rename
 
 - **What**：原子移动或替换普通文件。若两路径已指向同一对象则成功且保留两名称。旧目标的打开句柄继续有效。
-- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
+- **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对或相对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
 - **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
@@ -398,4 +401,31 @@
 - **Returns**：成功返回映射地址。
 - **Errors**：`EINVAL` `EBADF` `ENOMEM` `EIO`。
 - **Safety**：内核选择空闲地址，按页向上取整并清零尾部，禁止执行。
+- **Stability**：stable。
+
+### 34. `SYS_CHDIR` — chdir
+
+- **What**：更新当前进程的工作目录。初始为 `/`，fork 复制，exec 与 execve 保留。所有路径调用均支持相对路径，按规范化后的目录字符串解析。
+- **Args**：`path` 和 `path_len` 指定 UTF-8 路径。
+- **Returns**：成功返回 0。
+- **Errors**：`EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
+- **Safety**：确认目标为目录后才提交修改。
+- **Stability**：stable。
+
+### 35. `SYS_GETCWD` — getcwd
+
+- **What**：读取当前工作目录。
+- **Args**：`buf` 指向 `len` 字节可写缓冲区。
+- **Returns**：绝对路径的 UTF-8 字节数，不写结尾 NUL。
+- **Errors**：`E2BIG`（容量不足）、`EFAULT`（用户地址无效）。
+- **Safety**：先检查容量再写入。
+- **Stability**：stable。
+
+### 36. `SYS_EXECVE` — execve
+
+- **What**：与 `SYS_EXEC` 一样替换进程映像，额外传递环境。旧调用仍提供空环境。
+- **Args**：前四项与 `SYS_EXEC` 相同，`envp` 指向 `envc` 个 NUL 结尾字符串指针。两个向量分别最多 15 项、4096 字节（含 NUL）。用户态约定 `NAME=value`。
+- **Returns**：成功不返回。
+- **Errors**：`EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO`。
+- **Safety**：依次复制参数和环境，构造新栈成功后才替换旧映像。
 - **Stability**：stable。

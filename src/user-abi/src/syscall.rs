@@ -124,6 +124,9 @@ define_syscalls! {
     31 => SYS_RENAME, "rename", Stable, (old: Ptr, old_len: U64, new: Ptr, new_len: U64);
     32 => SYS_FLOCK, "flock", Stable, (fd: I32, mode: U32);
     33 => SYS_MMAP_FILE, "mmap_file", Stable, (fd: I32, offset: U64, len: U64, prot: U32);
+    34 => SYS_CHDIR, "chdir", Stable, (path: Ptr, path_len: U64);
+    35 => SYS_GETCWD, "getcwd", Stable, (buf: Ptr, len: U64);
+    36 => SYS_EXECVE, "execve", Stable, (path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -304,7 +307,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 33, 6)
+            (28, 29, 36, 6)
         );
     }
 }

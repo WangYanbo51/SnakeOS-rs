@@ -70,7 +70,7 @@ extern "C" fn main(stack: *const u8) -> ! {
         let id = exec_stack::decimal(getpid().unwrap(), &mut buf);
         let args: [&[u8]; 3] = [b"child", id, b"fault"];
         assert!(matches!(argc, 2 | 3));
-        unsafe { exec_stack::check(stack, &args[..argc as usize], USER_BASE) };
+        unsafe { exec_stack::check(stack, &args[..argc as usize], USER_BASE, 0) };
         assert_eq!(fcntl(3, F_GETFD, 0), Err(errno::EBADF));
         assert_eq!(fcntl(MAX_FDS as i32 - 1, F_GETFD, 0), Ok(0));
         // Exit and #UD must both release the last reference to a real handle.
@@ -81,7 +81,7 @@ extern "C" fn main(stack: *const u8) -> ! {
         }
         exit(37)
     }
-    unsafe { exec_stack::check(stack, &[PATH], USER_BASE) };
+    unsafe { exec_stack::check(stack, &[PATH], USER_BASE, 0) };
     for fd in 3..MAX_FDS as i32 {
         assert_eq!(dup2(1, fd), Ok(fd));
     }

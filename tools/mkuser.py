@@ -55,9 +55,13 @@ STUB_CODE = b"\xEB\xFE"
 # (package, cargo output binary, staged /BIN name) for --build.
 COREUTILS = sorted(name[:-3] for name in os.listdir(os.path.join(USER_DIR, "coreutils", "src", "bin"))
                    if name.endswith(".rs"))
-TOOL_ELFS = tuple(name.upper() + ".ELF" for name in COREUTILS)
+SHELL_TOOLS = tuple(("snake-coreutils", name, name.upper() + ".ELF") for name in COREUTILS) + (
+    ("snake-log", "logger", "LOGGER.ELF"),
+    ("snake-log", "logd", "LOGD.ELF"),
+)
+TOOL_ELFS = tuple(elf for _, _, elf in SHELL_TOOLS)
 USER_BINARIES = (
-    *(("snake-coreutils", name, elf) for name, elf in zip(COREUTILS, TOOL_ELFS)),
+    *SHELL_TOOLS,
     ("snake-smoke", "tty", "TTY.ELF"),
     ("snake-smoke", "gfxtest", "GFXTEST.ELF"),
     ("snake-smoke", "rust-stress", "STRESS.ELF"),

@@ -39,7 +39,7 @@ fn fork(
         context,
         space: image.space.fork()?,
     };
-    let inherited = files.clone();
+    let inherited = files.try_clone()?;
     process::spawn(pid, child, move |pid, image| {
         execute(pid, image, inherited, |_, image| {
             interrupts::irq_dispatch(&mut image.context.frame)

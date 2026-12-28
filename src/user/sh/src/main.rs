@@ -1,4 +1,4 @@
-//! Small foreground shell. Commands use absolute paths or /BIN/<name>.ELF.
+//! Foreground shell. Explicit paths bypass PATH search.
 #![no_std]
 #![no_main]
 
@@ -16,6 +16,7 @@ use snake_sh::{Script, Token};
 use snake_user_libline::History;
 struct Shell {
     locale: Locale,
+    env: Environment,
     resident: bool,
     cwd: Path,
     history: History,
@@ -67,7 +68,19 @@ fn report_error(locale: Locale, code: Errno) {
 
 fn set_locale(sh: &mut Shell, args: &[&[u8]]) -> Result<(), Errno> {
     let [tag] = args else { return Err(EINVAL) };
-    sh.locale = Locale::parse(tag).ok_or(EINVAL)?;
+    let locale = Locale::parse(tag).ok_or(EINVAL)?;
+    sh.env.set(b"LANG", locale.name().as_bytes())?;
+    sh.locale = snake_coreutils::message_locale(&sh.env);
+    Ok(())
+}
+
+fn update_env(sh: &mut Shell, args: &[&[u8]]) -> Result<(), Errno> {
+    match args {
+        [b"export", pair] => sh.env.assign(pair)?,
+        [b"unset", key] => sh.env.unset(key)?,
+        _ => return Err(EINVAL),
+    }
+    sh.locale = snake_coreutils::message_locale(&sh.env);
     Ok(())
 }
 
@@ -80,13 +93,21 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [] => Err(EINVAL),
         [b"cd", rest @ ..] => cwd.cd(rest),
         [b"exit"] => Ok(()),
+        [b"export" | b"unset", ..] => update_env(sh, args),
+        [b"env"] => {
+            for entry in sh.env.iter() {
+                send(1, entry)?;
+                send(1, b"\n")?
+            }
+            Ok(())
+        }
         [b"poweroff" | b"shutdown" | b"reboot", ..] => Err(EINVAL),
         [b"clear"] => send(1, b"\x1b[2J\x1b[H"),
         [b"help"] => {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale\nps free mount lsblk lspci lscpu\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -104,7 +125,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         }
         [b"true"] => Ok(()),
         [b"false"] => exit(1),
-        [b"which", name] => utils::which(cwd, name, sh.locale),
+        [b"which", name] => utils::which(cwd, name, sh.locale, &sh.env),
         [b"pwd"] => {
             send(1, cwd.bytes())?;
             send(1, b"\n")
@@ -118,9 +139,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             say(sh.locale.get(messages::SLEEPING));
             sleep_ms(ms)
         }
-        [name, ..] => {
-            snake_coreutils::launch(utils::program(cwd, name)?.bytes(), args, cwd, sh.locale)
-        }
+        [name, ..] => execve(utils::program(cwd, name, &sh.env)?.bytes(), args, &sh.env),
     }
 }
 
@@ -211,10 +230,13 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
             say(sh.locale.get(message));
             exit(request as u8)
         }
-        if matches!(cmd, b"cd" | b"exit") || (cmd == b"locale" && next_word().is_some()) {
+        if matches!(cmd, b"cd" | b"exit" | b"export" | b"unset")
+            || (cmd == b"locale" && next_word().is_some())
+        {
             let mut words = [&b""[..]; layout::MAX_ARGS - 1];
             let n = args(s, part, &sh.cwd, &mut words, false)?;
             match cmd {
+                b"export" | b"unset" => update_env(sh, &words[..n])?,
                 b"cd" => sh.cwd.cd(&words[1..n])?,
                 b"locale" => set_locale(sh, &words[1..n])?,
                 _ if n != 1 => return Err(EINVAL),
@@ -290,16 +312,20 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
     Ok(success && !interrupted)
 }
 
-fn execute(s: &Script, sh: &mut Shell) {
+fn execute(s: &mut Script, sh: &mut Shell) {
     let mut start = 0;
     let mut run = true;
     let mut success = true;
-    for (i, t) in s.tokens().iter().enumerate() {
+    for i in 0..s.tokens().len() {
+        let t = s.tokens()[i];
         if !matches!(t, Token::And | Token::Or | Token::End) {
             continue;
         }
         if run {
-            success = match pipeline(s, &s.tokens()[start..i], sh) {
+            success = match s
+                .expand(start, i, &sh.env)
+                .and_then(|_| pipeline(s, &s.tokens()[start..i], sh))
+            {
                 Ok(ok) => ok,
                 Err(e) => {
                     report_error(sh.locale, e);
@@ -330,12 +356,23 @@ fn configured_locale() -> Option<Locale> {
 
 extern "C" fn main(stack: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
+    // SAFETY: stack comes directly from the ELF entry point.
+    let mut env = unsafe { Environment::from_stack(stack) }.unwrap_or_else(|_| exit(2));
+    if env.get(b"PATH").is_none() {
+        env.set(b"PATH", b"/BIN").unwrap_or_else(|_| exit(2))
+    }
+    if env.get(b"LANG").is_none() {
+        let tag = configured_locale().unwrap_or_default();
+        env.set(b"LANG", tag.name().as_bytes())
+            .unwrap_or_else(|_| exit(2))
+    }
     let mut sh = Shell {
-        locale: configured_locale().unwrap_or_default(),
+        locale: snake_coreutils::message_locale(&env),
+        env,
         // SAFETY: stack comes directly from the ELF entry point.
         resident: unsafe { first_arg_is(stack, b"--resident") },
         raw,
-        cwd: Path::root(),
+        cwd: Path::current().unwrap(),
         history: History::EMPTY,
     };
     say(sh.locale.get(messages::WELCOME));
@@ -345,7 +382,7 @@ extern "C" fn main(stack: *const u8) -> ! {
         };
         sh.history.push(line);
         match Script::parse(line.bytes()) {
-            Ok(s) => execute(&s, &mut sh),
+            Ok(mut s) => execute(&mut s, &mut sh),
             Err(E2BIG) => report_error(sh.locale, E2BIG),
             Err(_) => say(sh.locale.get(messages::SYNTAX)),
         }

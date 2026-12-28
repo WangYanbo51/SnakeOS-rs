@@ -11,28 +11,6 @@ use snake_user_libc::{
 };
 use snake_user_liblocale::Locale;
 
-pub const TOOLS: &[&[u8]] = &[
-    b"LS.ELF",
-    b"MKDIR.ELF",
-    b"RM.ELF",
-    b"TOUCH.ELF",
-    b"CAT.ELF",
-    b"ECHO.ELF",
-    b"LN.ELF",
-    b"MV.ELF",
-    b"CP.ELF",
-    b"WC.ELF",
-    b"HEAD.ELF",
-    b"STAT.ELF",
-    b"UPTIME.ELF",
-    b"PS.ELF",
-    b"FREE.ELF",
-    b"MOUNT.ELF",
-    b"LSBLK.ELF",
-    b"LSPCI.ELF",
-    b"LSCPU.ELF",
-    b"EDIT.ELF",
-];
 pub fn send(fd: i32, mut bytes: &[u8]) -> Result<(), Errno> {
     while !bytes.is_empty() {
         let n = write(fd, bytes)?;
@@ -198,26 +176,13 @@ pub fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Result<(),
     }
 }
 
-// Until process cwd/env inheritance (12.1), only bundled tools use this
-// private argv[0]. Other programs receive their original argv unchanged.
-const PREFIX: &[u8] = b"snake-sh:";
-pub fn launch(path: &[u8], args: &[&[u8]], cwd: &Path, locale: Locale) -> Result<(), Errno> {
-    let Some(file) = path.strip_prefix(b"/BIN/") else {
-        return exec(path, args);
-    };
-    if !TOOLS.iter().any(|t| file.eq_ignore_ascii_case(t)) {
-        return exec(path, args);
-    }
-    let mut ctx = [0; layout::MAX_PATH + 16];
-    let mut n = 0;
-    for part in [PREFIX, locale.name().as_bytes(), b":", cwd.bytes()] {
-        ctx[n..n + part.len()].copy_from_slice(part);
-        n += part.len()
-    }
-    let mut argv = [&b""[..]; layout::MAX_ARGS];
-    argv[..args.len()].copy_from_slice(args);
-    argv[0] = &ctx[..n];
-    exec(path, &argv[..args.len()])
+pub fn message_locale(env: &Environment) -> Locale {
+    [b"LC_ALL".as_slice(), b"LC_MESSAGES", b"LANG"]
+        .into_iter()
+        .filter_map(|k| env.get(k))
+        .find(|v| !v.is_empty())
+        .and_then(Locale::parse)
+        .unwrap_or_default()
 }
 
 type Tool = fn(&Path, &[&[u8]], Locale) -> Result<(), Errno>;
@@ -235,15 +200,10 @@ pub unsafe fn start(stack: *const u8, tool: Tool) -> ! {
     for (i, arg) in args[..count].iter_mut().enumerate() {
         *arg = unsafe { core::ffi::CStr::from_ptr(words.add(1 + i).read() as *const _) }.to_bytes()
     }
-    let mut cwd = Path::root();
-    let mut locale = Locale::default();
-    if let Some(ctx) = args[0].strip_prefix(PREFIX) {
-        if let Some(i) = ctx.iter().position(|&b| b == b':') {
-            let (tag, path) = (&ctx[..i], &ctx[i + 1..]);
-            locale = Locale::parse(tag).unwrap_or_default();
-            cwd = cwd.resolve(path).unwrap_or_else(|_| exit(2))
-        }
-    }
+    let cwd = Path::current().unwrap_or_else(|_| exit(2));
+    // SAFETY: start receives the original ELF entry stack.
+    let env = unsafe { Environment::from_stack(stack) }.unwrap_or_else(|_| exit(2));
+    let locale = message_locale(&env);
     if let Err(e) = tool(&cwd, &args[1..count.max(1)], locale) {
         let _ = send(2, errno::errno_name(e).as_bytes());
         let _ = send(2, messages::error_suffix(locale, e));

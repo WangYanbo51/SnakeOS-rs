@@ -157,7 +157,13 @@ fn complete(sh: &Shell, line: &mut Line, list: bool) -> bool {
             add(name, false)
         }
     }
-    if let Ok(base) = sh.cwd.resolve(if cmd { b"/BIN" } else { &token[..split] }) {
+    let dirs = super::utils::search_dirs(&sh.env)
+        .filter(|_| cmd)
+        .chain((!cmd).then_some(&token[..split]));
+    for dir in dirs {
+        let Ok(base) = sh.cwd.resolve(dir) else {
+            continue;
+        };
         let mut entries = [Dirent::empty(); 4];
         let mut index = 0;
         while let Ok(n) = readdir(base.bytes(), index, &mut entries) {

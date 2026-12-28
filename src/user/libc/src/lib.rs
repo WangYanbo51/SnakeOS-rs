@@ -1,5 +1,7 @@
 //! Minimal SnakeOS user runtime and typed syscall wrappers.
 #![no_std]
+pub mod env;
+pub use env::Environment;
 
 /// Compare argv[1] without retaining a reference into the startup stack.
 ///
@@ -32,11 +34,40 @@ unsafe fn call4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> Result<u64, Errno> {
 }
 
 unsafe fn call5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> Result<u64, Errno> {
+    unsafe { call6(nr, [a, b, c, d, e, 0]) }
+}
+
+unsafe fn call6(nr: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, Errno> {
     let result: i64;
     core::arch::asm!("syscall", inlateout("rax") nr=>result,
-        in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,in("r8") e,
+        in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,in("r8") e,in("r9") f,
         lateout("rcx") _,lateout("r11") _,options(nostack));
     errno::check(result)
+}
+
+pub fn chdir(path: &[u8]) -> Result<(), Errno> {
+    unsafe {
+        call(
+            syscall::SYS_CHDIR,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            0,
+        )
+    }
+    .map(|_| ())
+}
+
+/// Returns the byte count, without a trailing NUL.
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, Errno> {
+    unsafe {
+        call(
+            syscall::SYS_GETCWD,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            0,
+        )
+    }
+    .map(|v| v as usize)
 }
 
 pub fn getpid() -> Result<u64, Errno> {
@@ -209,6 +240,14 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, Errno> {
 /// Replace the current process image from a disk ELF. Success never returns;
 /// failure leaves the current image and descriptors unchanged.
 pub fn exec(path: &[u8], argv: &[&[u8]]) -> Result<(), Errno> {
+    execute(path, argv, None)
+}
+
+pub fn execve(path: &[u8], argv: &[&[u8]], env: &Environment) -> Result<(), Errno> {
+    execute(path, argv, Some(env))
+}
+
+fn execute(path: &[u8], argv: &[&[u8]], env: Option<&Environment>) -> Result<(), Errno> {
     if argv.len() >= layout::MAX_ARGS {
         return Err(errno::E2BIG);
     }
@@ -236,6 +275,29 @@ pub fn exec(path: &[u8], argv: &[&[u8]]) -> Result<(), Errno> {
     } else {
         ptrs.as_ptr() as u64
     };
+    if let Some(env) = env {
+        let mut entries = [0u64; layout::MAX_ARGS];
+        let mut n = 0;
+        for entry in env.iter() {
+            entries[n] = entry.as_ptr() as u64;
+            n += 1;
+        }
+        // SAFETY: both pointer vectors reference live NUL-terminated strings.
+        return unsafe {
+            call6(
+                syscall::SYS_EXECVE,
+                [
+                    path.as_ptr() as u64,
+                    path.len() as u64,
+                    argp,
+                    argv.len() as u64,
+                    entries.as_ptr() as u64,
+                    n as u64,
+                ],
+            )
+        }
+        .map(|_| ());
+    }
     // SAFETY: ptrs and storage live for the duration of the syscall.
     unsafe {
         exec_raw(

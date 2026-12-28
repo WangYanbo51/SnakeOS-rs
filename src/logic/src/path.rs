@@ -45,11 +45,17 @@ impl PathError {
 /// Normalize an absolute path. Returns the canonical absolute path, or the
 /// reason it was rejected.
 pub fn normalize(path: &str) -> Result<String, PathError> {
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err(PathError::NotAbsolute);
+    }
+    resolve("/", path)
+}
+
+/// Resolve against a canonical working directory without growing an
+/// intermediate concatenation for long paths starting with "..".
+pub fn resolve(cwd: &str, path: &str) -> Result<String, PathError> {
     if path.is_empty() {
         return Err(PathError::Empty);
-    }
-    if !path.starts_with('/') {
-        return Err(PathError::NotAbsolute);
     }
     if path.len() > MAX_PATH_LEN {
         return Err(PathError::TooLong);
@@ -57,10 +63,15 @@ pub fn normalize(path: &str) -> Result<String, PathError> {
     if path.contains('\0') {
         return Err(PathError::Nul);
     }
-    // Normalization never grows the input. Pop components in place.
+    let base = if path.starts_with('/') || cwd == "/" {
+        ""
+    } else {
+        cwd
+    };
     let mut out = String::new();
-    out.try_reserve_exact(path.len())
+    out.try_reserve_exact((base.len() + 1 + path.len()).min(MAX_PATH_LEN))
         .map_err(|_| PathError::NoMemory)?;
+    out.push_str(base);
     for comp in path.split('/') {
         match comp {
             "" | "." => {}
@@ -68,6 +79,9 @@ pub fn normalize(path: &str) -> Result<String, PathError> {
             c => {
                 if c.len() > MAX_COMPONENT_LEN {
                     return Err(PathError::ComponentTooLong);
+                }
+                if out.len() + 1 + c.len() > MAX_PATH_LEN {
+                    return Err(PathError::TooLong);
                 }
                 out.push('/');
                 out.push_str(c);
@@ -84,9 +98,6 @@ pub fn normalize(path: &str) -> Result<String, PathError> {
 pub fn split_parent(path: &str) -> Result<(&str, &str), PathError> {
     if path == "/" {
         return Err(PathError::NoParent);
-    }
-    if !path.starts_with('/') {
-        return Err(PathError::NotAbsolute);
     }
     let idx = path.rfind('/').ok_or(PathError::NotAbsolute)?;
     let parent = if idx == 0 { "/" } else { &path[..idx] };
@@ -116,6 +127,15 @@ mod tests {
         assert_eq!(MAX_PATH_LEN, 1024);
     }
 
+    #[test]
+    fn relative_paths() {
+        assert_eq!(resolve("/tmp/a", "../../../../BIN").unwrap(), "/BIN");
+        assert_eq!(resolve("/tmp", "/etc").unwrap(), "/etc");
+        assert_eq!(resolve("/tmp", "../.").unwrap(), "/");
+        let cwd = "/abc".repeat(MAX_PATH_LEN / 4);
+        assert_eq!(resolve(&cwd, "x"), Err(PathError::TooLong));
+        assert_eq!(resolve(&cwd, "../abc").unwrap(), cwd);
+    }
     #[test]
     fn normalizes_common_paths() {
         assert_eq!(normalize("/").unwrap(), "/");

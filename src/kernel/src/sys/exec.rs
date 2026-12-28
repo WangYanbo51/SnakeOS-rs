@@ -58,15 +58,14 @@ fn copy_argv(
     Ok((bytes, ranges))
 }
 
-pub(super) fn exec(
-    pid: i64,
-    image: &mut Image,
-    files: &mut FdTable,
-    path_addr: u64,
-    path_len: u64,
-    argv: u64,
-    argc: u64,
-) -> Outcome {
+pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
+    let f = &image.context.frame;
+    let (path_addr, path_len, argv, argc) = (f.rdi, f.rsi, f.rdx, f.r10);
+    let (envp, envc) = if f.rax == snake_user_abi::syscall::SYS_EXECVE {
+        (f.r8, f.r9)
+    } else {
+        (0, 0)
+    };
     if path_len == 0 || path_len > MAX_PATH as u64 {
         return Outcome::Return(Err(EINVAL));
     }
@@ -74,18 +73,16 @@ pub(super) fn exec(
         Ok(copied) => copied,
         Err(outcome) => return outcome,
     };
-    let mut raw_path = [0u8; MAX_PATH];
-    if let Err(outcome) = read_user(
-        &mut image.space,
-        path_addr,
-        &mut raw_path[..path_len as usize],
-    ) {
-        return outcome;
-    }
-    let Ok(path_str) = core::str::from_utf8(&raw_path[..path_len as usize]) else {
-        return Outcome::Return(Err(EINVAL));
+    let (env_bytes, env_ranges) = match copy_argv(&mut image.space, envp, envc) {
+        Ok(copied) => copied,
+        Err(outcome) => return outcome,
     };
-    // VFS validates and normalizes the absolute path under the mount lock.
+    let path = match super::dispatch::read_path(&mut image.space, path_addr, path_len, files.cwd())
+    {
+        Ok(path) => path,
+        Err(outcome) => return outcome,
+    };
+    let path_str = path.as_str();
     let file = match runtime::read_bounded(path_str, MAX_USER_IMAGE) {
         Ok(BoundedFile::Bytes(file)) => file,
         Ok(BoundedFile::Directory) => return Outcome::Return(Err(EISDIR)),
@@ -96,7 +93,15 @@ pub(super) fn exec(
     for (i, &(start, len)) in ranges.iter().take(argc as usize).enumerate() {
         refs[i] = &bytes[start..start + len];
     }
-    let result = replace(image, files, Image::load(&file, &refs[..argc as usize]));
+    let mut env = [&[][..]; MAX_ARGS];
+    for (i, &(start, len)) in env_ranges.iter().take(envc as usize).enumerate() {
+        env[i] = &env_bytes[start..start + len];
+    }
+    let result = replace(
+        image,
+        files,
+        Image::load_env(&file, &refs[..argc as usize], &env[..envc as usize]),
+    );
     if matches!(result, Outcome::Replaced) {
         use crate::task::process;
         process::set_name(pid, process::Name::new(path_str));
@@ -130,7 +135,7 @@ pub(super) fn test_rollback(old: &[u8], new: &[u8]) {
     // Fail at the last allocation, after mapping the new PT_LOAD segments.
     let (mut space, entry) = AddressSpace::from_elf(new).unwrap();
     space.fail_next_frame = true;
-    let prepared = Image::with_stack(space, entry, &[]);
+    let prepared = Image::with_stack(space, entry, &[], &[]);
     assert!(matches!(
         replace(&mut image, &mut files, prepared),
         Outcome::Return(Err(ENOMEM))

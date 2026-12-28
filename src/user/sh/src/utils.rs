@@ -8,6 +8,9 @@ use snake_user_libc::{
 use snake_user_liblocale::Locale;
 pub(super) const BUILTINS: &[&[u8]] = &[
     b"cd",
+    b"export",
+    b"unset",
+    b"env",
     b"pwd",
     b"sleep",
     b"exit",
@@ -23,7 +26,7 @@ pub(super) const BUILTINS: &[&[u8]] = &[
     b"reboot",
 ];
 
-pub(super) fn program(cwd: &Path, name: &[u8]) -> Result<Path, Errno> {
+pub(super) fn program(cwd: &Path, name: &[u8], env: &Environment) -> Result<Path, Errno> {
     if name.is_empty() {
         return Err(EINVAL);
     }
@@ -36,22 +39,44 @@ pub(super) fn program(cwd: &Path, name: &[u8]) -> Result<Path, Errno> {
     } else {
         b".ELF"
     };
-    let end = 5 + name.len();
-    if end + suffix.len() > path.len() {
+    let end = name.len() + suffix.len();
+    if end > path.len() {
         return Err(E2BIG);
     }
-    path[..5].copy_from_slice(b"/BIN/");
-    path[5..end].copy_from_slice(name);
-    path[end..end + suffix.len()].copy_from_slice(suffix);
-    path.make_ascii_uppercase();
-    cwd.resolve(&path[..end + suffix.len()])
+    path[..name.len()].copy_from_slice(name);
+    path[name.len()..end].copy_from_slice(suffix);
+    for dir in search_dirs(env) {
+        let base = cwd.resolve(dir)?;
+        let mut upper = path;
+        upper[..end].make_ascii_uppercase();
+        for file in [name, &upper[..end], &path[..end]] {
+            let candidate = base.resolve(file)?;
+            match stat(candidate.bytes()) {
+                Ok(info) if info.kind == FT_FILE => return Ok(candidate),
+                Ok(_) | Err(errno::ENOENT | errno::ENOTDIR) => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(errno::ENOENT)
 }
-pub(super) fn which(cwd: &Path, name: &[u8], locale: Locale) -> Result<(), Errno> {
+pub(super) fn search_dirs(env: &Environment) -> impl Iterator<Item = &[u8]> {
+    env.get(b"PATH")
+        .unwrap_or_default()
+        .split(|&c| c == b':')
+        .filter(|s| !s.is_empty())
+}
+pub(super) fn which(
+    cwd: &Path,
+    name: &[u8],
+    locale: Locale,
+    env: &Environment,
+) -> Result<(), Errno> {
     if BUILTINS.contains(&name) {
         send(1, name)?;
         return send(1, locale.get(messages::BUILTIN));
     }
-    let path = program(cwd, name)?;
+    let path = program(cwd, name, env)?;
     if stat(path.bytes())?.kind != FT_FILE {
         return Err(EINVAL);
     }

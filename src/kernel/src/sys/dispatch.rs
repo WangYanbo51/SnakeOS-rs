@@ -73,33 +73,43 @@ pub(super) fn fs_errno(kind: Kind) -> Errno {
     }
 }
 
-fn with_path(
+pub(super) fn read_path(
     space: &mut AddressSpace,
     addr: u64,
     len: u64,
-    action: impl FnOnce(&str, &mut AddressSpace) -> Outcome,
-) -> Outcome {
+    cwd: &str,
+) -> Result<alloc::string::String, Outcome> {
+    use snake_logic::path::{resolve, PathError};
     if len > MAX_PATH as u64 {
-        return Outcome::Return(Err(ENAMETOOLONG));
+        return Err(Outcome::Return(Err(ENAMETOOLONG)));
     }
     if len == 0 {
-        return Outcome::Return(Err(EINVAL));
+        return Err(Outcome::Return(Err(EINVAL)));
     }
     let mut buf = [0; MAX_PATH];
-    let path = &mut buf[..len as usize];
-    if let Err(outcome) = read_user(space, addr, path) {
-        return outcome;
+    let bytes = &mut buf[..len as usize];
+    read_user(space, addr, bytes)?;
+    let raw = core::str::from_utf8(bytes).map_err(|_| Outcome::Return(Err(EINVAL)))?;
+    resolve(cwd, raw).map_err(|e| {
+        Outcome::Return(Err(match e {
+            PathError::TooLong | PathError::ComponentTooLong => ENAMETOOLONG,
+            PathError::NoMemory => ENOMEM,
+            _ => EINVAL,
+        }))
+    })
+}
+
+fn with_path(
+    space: &mut AddressSpace,
+    files: &mut FdTable,
+    addr: u64,
+    len: u64,
+    action: impl FnOnce(&str, &mut AddressSpace, &mut FdTable) -> Outcome,
+) -> Outcome {
+    match read_path(space, addr, len, files.cwd()) {
+        Ok(path) => action(&path, space, files),
+        Err(outcome) => outcome,
     }
-    let Ok(path) = core::str::from_utf8(path) else {
-        return Outcome::Return(Err(EINVAL));
-    };
-    if path
-        .split('/')
-        .any(|part| part.len() > snake_user_abi::layout::MAX_NAME)
-    {
-        return Outcome::Return(Err(ENAMETOOLONG));
-    }
-    action(path, space)
 }
 
 pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome {
@@ -136,10 +146,31 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             Ok(None) => Outcome::Killed,
             Err(e) => user_copy(Err(e)),
         },
-        SYS_OPEN => with_path(space, f.rdi, f.rsi, |path, _| {
+        SYS_CHDIR => {
+            let path = match read_path(space, f.rdi, f.rsi, files.cwd()) {
+                Ok(p) => p,
+                Err(o) => return o,
+            };
+            Outcome::Return(match crate::fs::runtime::stat(&path) {
+                Ok(info) if info.kind == crate::fs::vfs::FileKind::Directory => {
+                    files.cwd = path;
+                    Ok(0)
+                }
+                Ok(_) => Err(ENOTDIR),
+                Err(e) => Err(fs_errno(e.kind())),
+            })
+        }
+        SYS_GETCWD => {
+            let path = files.cwd().as_bytes();
+            if f.rsi < path.len() as u64 {
+                return Outcome::Return(Err(snake_user_abi::errno::E2BIG));
+            }
+            user_copy(space.write_record(f.rdi, path).map(|_| path.len() as i64))
+        }
+        SYS_OPEN => with_path(space, files, f.rdi, f.rsi, |path, _, files| {
             Outcome::Return(files.open(path, f.rdx as u32).map(i64::from))
         }),
-        SYS_MKDIR | SYS_UNLINK => with_path(space, f.rdi, f.rsi, |path, _| {
+        SYS_MKDIR | SYS_UNLINK => with_path(space, files, f.rdi, f.rsi, |path, _, _| {
             use crate::fs::runtime;
             let op = if f.rax == SYS_MKDIR {
                 runtime::user_mkdir
@@ -160,11 +191,11 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         }),
         SYS_IOCTL => io(files.ioctl(pid, f.rdi as i32, f.rsi as u32, f.rdx, space)),
         SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
-        SYS_READDIR => with_path(space, f.rdi, f.rsi, |path, space| {
+        SYS_READDIR => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
             readdir(space, path, f.rdx, f.r10, f.r8)
         }),
-        SYS_LINK | SYS_RENAME => with_path(space, f.rdi, f.rsi, |old, space| {
-            with_path(space, f.rdx, f.r10, |new, _| {
+        SYS_LINK | SYS_RENAME => with_path(space, files, f.rdi, f.rsi, |old, space, files| {
+            with_path(space, files, f.rdx, f.r10, |new, _, _| {
                 Outcome::Return(
                     crate::fs::runtime::change_name(old, new, f.rax == SYS_RENAME)
                         .map(|_| 0)
@@ -176,7 +207,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_MMAP_FILE => {
             Outcome::Return(files.map_file(space, f.rdi as i32, f.rsi, f.rdx, f.r10 as u32))
         }
-        SYS_STATX => with_path(space, f.rdi, f.rsi, |path, space| {
+        SYS_STATX => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
             let (mount, info) = match crate::fs::runtime::statx(path) {
                 Ok(v) => v,
                 Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
@@ -196,7 +227,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
             bytes[24..28].copy_from_slice(&mode.to_le_bytes());
             user_copy(space.write_record(f.rdx, &bytes).map(|_| 0))
         }),
-        SYS_STAT => with_path(space, f.rdi, f.rsi, |path, space| {
+        SYS_STAT => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
             let info = crate::fs::runtime::stat(path)
                 .map(|s| (s.size, file_type(s.kind)))
                 .map_err(|e| fs_errno(e.kind()));
@@ -206,7 +237,7 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
         SYS_DUP2 => Outcome::Return(files.dup2(f.rdi as i32, f.rsi as i32)),
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
-        SYS_EXEC => exec::exec(pid, image, files, f.rdi, f.rsi, f.rdx, f.r10),
+        SYS_EXEC | SYS_EXECVE => exec::exec(pid, image, files),
         SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         SYS_WRITE => io(files.write(pid, f.rdi as i32, space, f.rsi, f.rdx)),
         _ => {

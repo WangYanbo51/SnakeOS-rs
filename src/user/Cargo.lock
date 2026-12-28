@@ -31,6 +31,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "snake-log"
+version = "0.1.0"
+dependencies = [
+ "snake-coreutils",
+ "snake-user-libc",
+ "snake-user-libipc",
+]
+
+[[package]]
 name = "snake-sh"
 version = "0.1.0"
 dependencies = [
@@ -64,6 +73,13 @@ name = "snake-user-libgfx"
 version = "0.1.0"
 dependencies = [
  "snake-font",
+ "snake-user-libc",
+]
+
+[[package]]
+name = "snake-user-libipc"
+version = "0.1.0"
+dependencies = [
  "snake-user-libc",
 ]
 

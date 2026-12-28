@@ -22,7 +22,12 @@ extern "C" fn main(stack: *const u8) -> ! {
     let pid = exec_stack::decimal(getpid().unwrap(), &mut buf);
     // SAFETY: the entry trampoline forwards the initial stack.
     unsafe {
-        exec_stack::check(stack, &[b"exec-child", pid], USER_BASE + 16);
+        let env = snake_user_libc::Environment::from_stack(stack).unwrap();
+        assert_eq!(env.get(b"LANG"), Some(b"zh_CN".as_slice()));
+        let mut cwd = [0; 4];
+        assert_eq!(snake_user_libc::getcwd(&mut cwd), Ok(4));
+        assert_eq!(&cwd, b"/BIN");
+        exec_stack::check(stack, &[b"exec-child", pid], USER_BASE + 16, 1);
     }
     assert_eq!(fcntl(3, F_GETFD, 0), Err(errno::EBADF));
     assert_eq!(close(3), Err(errno::EBADF));

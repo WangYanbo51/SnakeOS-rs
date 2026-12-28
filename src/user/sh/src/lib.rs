@@ -21,6 +21,9 @@ pub enum Token {
 use Token::*;
 pub struct Script {
     bytes: [u8; LIMIT],
+    expanded: [u8; LIMIT],
+    vars: [u8; LIMIT],
+    ready: bool,
     tokens: [Token; LIMIT + 1],
     len: usize,
 }
@@ -30,7 +33,41 @@ impl Script {
     }
     pub fn word(&self, t: Token) -> &[u8] {
         let Word(a, b) = t else { unreachable!() };
-        &self.bytes[a..b]
+        if self.ready {
+            &self.expanded[a..b]
+        } else {
+            &self.bytes[a..b]
+        }
+    }
+    /// Expand just before each pipeline. Expanded bytes never become operators.
+    pub fn expand(
+        &mut self,
+        start: usize,
+        end: usize,
+        env: &snake_user_libc::Environment,
+    ) -> Result<(), Errno> {
+        let mut used = 0;
+        for t in &mut self.tokens[start..end] {
+            let Word(mut i, last) = *t else { continue };
+            let first = used;
+            while i < last {
+                let n = self.vars[i] as usize;
+                let value = if n == 0 {
+                    &self.bytes[i..i + 1]
+                } else {
+                    env.get(&self.bytes[i + 1..i + 1 + n]).unwrap_or_default()
+                };
+                self.expanded
+                    .get_mut(used..used + value.len())
+                    .ok_or(E2BIG)?
+                    .copy_from_slice(value);
+                i += n + 1;
+                used += value.len();
+            }
+            *t = Word(first, used);
+        }
+        self.ready = true;
+        Ok(())
     }
     pub fn parse(line: &[u8]) -> Result<Self, Errno> {
         if line.len() > LIMIT {
@@ -38,6 +75,9 @@ impl Script {
         }
         let mut s = Self {
             bytes: [0; LIMIT],
+            expanded: [0; LIMIT],
+            vars: [0; LIMIT],
+            ready: false,
             tokens: [End; LIMIT + 1],
             len: 0,
         };
@@ -83,6 +123,18 @@ impl Script {
                         if quote != 0 && ch == quote {
                             quote = 0;
                             continue;
+                        }
+                        if ch == b'$' && quote != b'\'' {
+                            let name = &line[i..];
+                            if name
+                                .first()
+                                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                            {
+                                s.vars[used] = name
+                                    .iter()
+                                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                                    .count() as u8;
+                            }
                         }
                         if ch == b'\\' && quote != b'\'' {
                             let escaped = *line.get(i).ok_or(EINVAL)?;
@@ -141,6 +193,23 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn variables_are_data() {
+        let mut e = snake_user_libc::Environment::EMPTY;
+        e.set(b"A", b"x | y").unwrap();
+        let mut s = Script::parse(br#"echo '$A' "$A" \$A $A/$A"#).unwrap();
+        s.expand(0, 5, &e).unwrap();
+        for (i, v) in [b"echo".as_slice(), b"$A", b"x | y", b"$A", b"x | y/x | y"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(s.word(s.tokens()[i]), *v);
+        }
+        assert_eq!(e.set(b"A", &[0x41; 4096]), Err(E2BIG));
+        assert_eq!(e.get(b"A"), Some(b"x | y".as_slice()));
+        e.unset(b"A").unwrap();
+        assert_eq!(e.get(b"A"), None);
+    }
     #[test]
     fn quoted() {
         let s = Script::parse(br#"echo 'a|b' "c d"e '' x\ y>>log&&cat<log||pwd;"#).unwrap();
