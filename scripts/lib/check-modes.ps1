@@ -238,6 +238,7 @@ function Get-CheckModes {
             $shell.RunArgs += @("--shell-test", "--user-elf", (Join-Path $PSScriptRoot "..\..\build\user\SH.ELF"))
             $modes += $shell
         }
+        if ($mode.Nvme) { $mode.RunArgs += "--rdrand" }
         $mode.RunArgs += @("--user-elf", $program)
         $modes += @($mode, $stress, $tty)
     }

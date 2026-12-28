@@ -71,6 +71,9 @@
 | 51 | `SYS_FUTEX_WAIT` | stable | `futex_wait(addr: Ptr, expected: U32, timeout_ms: I64)` | 0 | `EINVAL` `EFAULT` `ENOMEM` `EAGAIN` `ETIMEDOUT` `EINTR` |
 | 52 | `SYS_FUTEX_WAKE` | stable | `futex_wake(addr: Ptr, count: U32)` | 实际唤醒数 | `EINVAL` `EFAULT` `ENOMEM` |
 | 53 | `SYS_FUTEX_CANCEL` | stable | `futex_cancel(tid: U64)` | 0 | `ESRCH` `EAGAIN` |
+| 54 | `SYS_GETRANDOM` | stable | `getrandom(buf: Ptr, len: U64)` | 写入字节数 | `EINVAL` `EFAULT` `ENOSYS` `EAGAIN` |
+| 55 | `SYS_GETRLIMIT` | stable | `getrlimit(resource: U32)` | 当前软限制 | `EINVAL` |
+| 56 | `SYS_SETRLIMIT` | stable | `setrlimit(resource: U32, limit: U64)` | 0 | `EINVAL` |
 
 ## 指针参数安全前提表
 
@@ -592,4 +595,28 @@
 - **Args**：`tid: U64`。
 - **Returns**：0。
 - **Errors**：`ESRCH` `EAGAIN`。
+- **Stability**：stable。
+
+### 54. `SYS_GETRANDOM` — getrandom
+
+- **What**：一次读取至多 `MAX_RANDOM_BYTES` 字节，超长返回 `EINVAL`，长度为零时直接返回 0。x86_64 使用 RDRAND，不支持返回 `ENOSYS`，重试耗尽返回 `EAGAIN`，两者均不写缓冲区。
+- **Args**：`buf: Ptr, len: U64`。
+- **Returns**：写入字节数。
+- **Errors**：`EINVAL` `EFAULT` `ENOSYS` `EAGAIN`。
+- **Stability**：stable。
+
+### 55. `SYS_GETRLIMIT` — getrlimit
+
+- **What**：查询进程的 `RLIMIT_NOFILE` 或 `RLIMIT_THREADS`。初始值分别为 `MAX_FDS` 和 `MAX_THREADS`。
+- **Args**：`resource: U32`。
+- **Returns**：当前软限制。
+- **Errors**：`EINVAL`。
+- **Stability**：stable。
+
+### 56. `SYS_SETRLIMIT` — setrlimit
+
+- **What**：软限制可在 1 至对应硬上限之间调整。`fork` 复制，`exec` 保留。降低限制不关闭已有描述符或终止线程。新分配的 FD 必须小于限制，超限 `open`、`pipe` 返回 `EMFILE`，`dup2` 新目标越界返回 `EBADF`。线程数含主线程及未回收线程，达到限制后创建返回 `EAGAIN`。
+- **Args**：`resource: U32, limit: U64`。
+- **Returns**：0。
+- **Errors**：`EINVAL`。
 - **Stability**：stable。

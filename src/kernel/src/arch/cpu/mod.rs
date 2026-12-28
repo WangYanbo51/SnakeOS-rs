@@ -28,6 +28,7 @@
 
 mod crash;
 mod features;
+pub(crate) use features::hardware_random;
 mod gdt;
 mod idt;
 mod io;

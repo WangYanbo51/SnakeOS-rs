@@ -312,7 +312,13 @@ pub(crate) fn selftest() -> Result<()> {
     let rsp = caller.context.rsp;
     let was = cpu::irq_save();
     thread::fail_next_tcb();
-    let result = super::fork(None, process::SUPERVISOR, &mut original, &caller);
+    let result = super::fork(
+        snake_user_abi::layout::MAX_THREADS,
+        None,
+        process::SUPERVISOR,
+        &mut original,
+        &caller,
+    );
     cpu::irq_restore(was);
     assert_eq!(result, Err(ENOMEM));
     original

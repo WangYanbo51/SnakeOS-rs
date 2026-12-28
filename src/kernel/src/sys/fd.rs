@@ -117,6 +117,7 @@ pub(super) struct FdTable {
     pub(super) poll: fn(),
     // Empty denotes the initial root without an allocation.
     pub(super) cwd: alloc::string::String,
+    pub(super) limit: usize,
     slots: [Option<Descriptor>; MAX_FDS],
 }
 
@@ -143,6 +144,7 @@ impl FdTable {
             terminal: self.terminal,
             geometry: self.geometry,
             poll: self.poll,
+            limit: self.limit,
             slots: self.slots.clone(),
         })
     }
@@ -160,6 +162,7 @@ impl FdTable {
             poll: || {},
             geometry: (0, 0),
             cwd: alloc::string::String::new(),
+            limit: MAX_FDS,
             slots: [const { None }; MAX_FDS],
         };
         for mode in [O_RDONLY, O_WRONLY, O_WRONLY] {
@@ -176,7 +179,10 @@ impl FdTable {
     }
 
     fn install_at(&mut self, target: Target, flags: u32, offset: u64) -> Result<i32, Errno> {
-        let fd = self.slots.iter().position(Option::is_none).ok_or(EMFILE)?;
+        let fd = self.slots[..self.limit]
+            .iter()
+            .position(Option::is_none)
+            .ok_or(EMFILE)?;
         for file in &FILES {
             let mut slot = file.state.lock();
             if slot.is_none() {
@@ -234,7 +240,7 @@ impl FdTable {
         if stat.is_none() && !access.create {
             return Err(ENOENT);
         }
-        if self.slots.iter().all(Option::is_some) {
+        if self.slots[..self.limit].iter().all(Option::is_some) {
             return Err(EMFILE);
         }
         let handle = runtime::open_checked(path, access, flags & O_EXCL != 0)
@@ -253,7 +259,12 @@ impl FdTable {
         if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
             return Err(EINVAL.into());
         }
-        if self.slots.iter().filter(|d| d.is_none()).count() < 2 {
+        if self.slots[..self.limit]
+            .iter()
+            .filter(|d| d.is_none())
+            .count()
+            < 2
+        {
             return Err(EMFILE.into());
         }
         let [r, w] = super::pipe::create()?;
@@ -488,6 +499,9 @@ impl FdTable {
     pub(super) fn dup2(&mut self, old: i32, new: i32) -> Result<i64, Errno> {
         let source = self.get(old)?;
         if old != new {
+            if new as usize >= self.limit {
+                return Err(EBADF);
+            }
             let mut copy = source.clone();
             copy.flags = 0;
             *self.slots.get_mut(new as usize).ok_or(EBADF)? = Some(copy);

@@ -146,6 +146,8 @@ pub const MAX_ARG_BYTES: usize = 4096;
 
 /// Maximum open file descriptors per process (0, 1, 2 are console/pipe ends).
 pub const MAX_FDS: usize = 32;
+pub const MAX_THREADS: usize = 16;
+pub const MAX_RANDOM_BYTES: usize = 256;
 
 /// Maximum live processes (kernel threads are not counted).
 pub const MAX_PROCS: usize = 32;

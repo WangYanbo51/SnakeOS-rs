@@ -84,6 +84,9 @@ def parser():
              "(legacy = PIC/PIT only, apic = APIC-only, auto = kernel detects)",
     )
     ap.add_argument(
+        "--rdrand", action="store_true", help="expose RDRAND to the guest CPU",
+    )
+    ap.add_argument(
         "--x2apic",
         action="store_true",
         help="expose x2APIC to the guest CPU (-cpu qemu64,+x2apic)",

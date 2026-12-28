@@ -38,6 +38,7 @@ struct ProcessResources {
 }
 
 fn fork(
+    thread_limit: usize,
     group: Option<i64>,
     pid: i64,
     resources: &mut ProcessResources,
@@ -49,7 +50,7 @@ fn fork(
     };
     let inherited = resources.files.try_clone()?;
     process::spawn_in(pid, child, group, move |pid, image| {
-        execute(pid, image, inherited, |_, thread, _| {
+        execute_with_limit(thread_limit, pid, image, inherited, |_, thread, _| {
             interrupts::irq_dispatch(&mut thread.context.frame)
         })
     })
@@ -59,11 +60,22 @@ fn execute(
     pid: i64,
     image: Image,
     files: fd::FdTable,
+    irq: impl FnMut(i64, &mut UserThread, &mut AddressSpace),
+) -> i32 {
+    execute_with_limit(snake_user_abi::layout::MAX_THREADS, pid, image, files, irq)
+}
+
+fn execute_with_limit(
+    thread_limit: usize,
+    pid: i64,
+    image: Image,
+    files: fd::FdTable,
     mut irq: impl FnMut(i64, &mut UserThread, &mut AddressSpace),
 ) -> i32 {
     let Image { space, mut thread } = image;
     let mut resources = ProcessResources { space, files };
     let mut pool = threads::Pool::new();
+    pool.limit = thread_limit;
     cpu::irq_save();
     let raw = loop {
         // IF=0 from the last cancellation check through the user transition.

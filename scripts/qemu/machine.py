@@ -17,6 +17,8 @@ def command(args, img, serial_log, tty_log):
     if not (args.resident_shell and args.interactive):
         cmd.append("-no-reboot")
     cpu = "qemu64,+smep,+smap"
+    if args.rdrand:
+        cpu += ",+rdrand"
     if args.x2apic:
         cpu += ",+x2apic"
     cmd += ["-cpu", cpu]

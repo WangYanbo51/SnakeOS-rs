@@ -186,3 +186,19 @@ pub fn features() -> FeatureSet {
         smap_enabled: smap_enabled(),
     }
 }
+
+/// None means unsupported. A transient failure never publishes a partial block.
+pub(crate) fn hardware_random(bytes: &mut [u8]) -> Option<bool> {
+    if cpuid(1, 0).2 & (1 << 30) == 0 {
+        return None;
+    }
+    for chunk in bytes.chunks_mut(8) {
+        let mut value = 0;
+        // SAFETY: CPUID above established RDRAND support on this CPU.
+        if !(0..10).any(|_| unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1) {
+            return Some(false);
+        }
+        chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
+    }
+    Some(true)
+}

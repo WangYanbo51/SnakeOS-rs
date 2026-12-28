@@ -144,6 +144,9 @@ define_syscalls! {
     51 => SYS_FUTEX_WAIT, "futex_wait", Stable, (addr: Ptr, expected: U32, timeout_ms: I64);
     52 => SYS_FUTEX_WAKE, "futex_wake", Stable, (addr: Ptr, count: U32);
     53 => SYS_FUTEX_CANCEL, "futex_cancel", Stable, (tid: U64);
+    54 => SYS_GETRANDOM, "getrandom", Stable, (buf: Ptr, len: U64);
+    55 => SYS_GETRLIMIT, "getrlimit", Stable, (resource: U32);
+    56 => SYS_SETRLIMIT, "setrlimit", Stable, (resource: U32, limit: U64);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -324,7 +327,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 53, 6)
+            (28, 29, 56, 6)
         );
     }
 }

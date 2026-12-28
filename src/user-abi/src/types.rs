@@ -289,3 +289,7 @@ mod key_tests {
         }
     }
 }
+
+/// Per-process soft limits. Hard ceilings are defined in layout.
+pub const RLIMIT_NOFILE: u32 = 1;
+pub const RLIMIT_THREADS: u32 = 2;

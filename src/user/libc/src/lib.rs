@@ -656,3 +656,27 @@ pub fn sigaction(sig: i32, handler: Option<extern "C" fn(i32)>) -> Result<(), Er
     // SAFETY: both addresses refer to static code with the specified ABI.
     unsafe { call(syscall::SYS_SIGACTION, sig as u64, callback, entry) }.map(|_| ())
 }
+
+/// Fill up to MAX_RANDOM_BYTES from the CPU, or return an explicit error.
+pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: exclusive output slice for the duration of the call.
+    unsafe {
+        call(
+            syscall::SYS_GETRANDOM,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            0,
+        )
+    }
+    .map(|n| n as usize)
+}
+
+pub fn getrlimit(resource: u32) -> Result<usize, Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_GETRLIMIT, resource as u64, 0, 0) }.map(|n| n as usize)
+}
+
+pub fn setrlimit(resource: u32, limit: usize) -> Result<(), Errno> {
+    // SAFETY: scalar arguments only.
+    unsafe { call(syscall::SYS_SETRLIMIT, resource as u64, limit as u64, 0) }.map(|_| ())
+}

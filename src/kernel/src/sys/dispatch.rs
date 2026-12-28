@@ -127,6 +127,37 @@ pub(super) fn dispatch(
     super::fixtures::record(f.rax);
     let multi = pool.multiple();
     match f.rax {
+        SYS_GETRANDOM => {
+            use snake_user_abi::layout::MAX_RANDOM_BYTES;
+            let mut bytes = [0; MAX_RANDOM_BYTES];
+            let Some(out) = bytes.get_mut(..f.rsi as usize) else {
+                return Outcome::Return(Err(EINVAL));
+            };
+            if out.is_empty() {
+                return Outcome::Return(Ok(0));
+            }
+            match crate::arch::cpu::hardware_random(out) {
+                None => Outcome::Return(Err(ENOSYS)),
+                Some(false) => Outcome::Return(Err(snake_user_abi::errno::EAGAIN)),
+                Some(true) => user_copy(space.write_record(f.rdi, out).map(|_| f.rsi as i64)),
+            }
+        }
+        SYS_GETRLIMIT | SYS_SETRLIMIT => {
+            use snake_user_abi::layout::{MAX_FDS, MAX_THREADS};
+            let (limit, max) = match f.rdi as u32 {
+                RLIMIT_NOFILE => (&mut files.limit, MAX_FDS),
+                RLIMIT_THREADS => (&mut pool.limit, MAX_THREADS),
+                _ => return Outcome::Return(Err(EINVAL)),
+            };
+            if f.rax == SYS_GETRLIMIT {
+                return Outcome::Return(Ok(*limit as i64));
+            }
+            if f.rsi == 0 || f.rsi > max as u64 {
+                return Outcome::Return(Err(EINVAL));
+            }
+            *limit = f.rsi as usize;
+            Outcome::Return(Ok(0))
+        }
         SYS_FUTEX_WAIT => pool.futex_wait(space, f.rdi, f.rsi as u32, f.rdx as i64),
         SYS_FUTEX_WAKE => Outcome::Return(pool.futex_wake(space, f.rdi, f.rsi as u32)),
         SYS_FUTEX_CANCEL => Outcome::Return(pool.futex_cancel(f.rdi)),
@@ -172,6 +203,7 @@ pub(super) fn dispatch(
         SYS_KILL => Outcome::Return(process::kill(pid, f.rdi as i64)),
         SYS_SLEEP_MS => Outcome::Return(process::sleep_ms(pid, f.rdi as i64)),
         SYS_FORK | SYS_FORKPG => Outcome::Return(super::fork(
+            pool.limit,
             (f.rax == SYS_FORKPG).then_some(f.rdi as i64),
             pid,
             resources,

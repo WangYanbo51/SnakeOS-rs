@@ -54,6 +54,7 @@ pub(super) struct Pool {
     others: Vec<Slot>,
     cursor: usize,
     last: u64,
+    pub(super) limit: usize,
 }
 
 fn now() -> u64 {
@@ -67,6 +68,7 @@ impl Pool {
             others: Vec::new(),
             cursor: 0,
             last: 1,
+            limit: snake_user_abi::layout::MAX_THREADS,
         }
     }
     pub(super) fn id(&self) -> u64 {
@@ -186,7 +188,7 @@ impl Pool {
         space: &mut AddressSpace,
         user: &UserThread,
     ) -> Result<i64, Errno> {
-        if self.others.len() >= 15 {
+        if self.others.len() + 1 >= self.limit {
             return Err(EAGAIN);
         }
         let f = &user.context.frame;

@@ -15,6 +15,7 @@ snake_user_libc::entry!(main);
 
 mod exec_stack;
 mod io;
+mod resources;
 mod threads;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 static BSS: AtomicU64 = AtomicU64::new(0);
@@ -560,6 +561,11 @@ fn initial_stage() -> ! {
     check_file();
     check_jobs();
     threads::check();
+    resources::random();
+    resources::limits();
+    resources::shared_file();
+    snake_user_libc::setrlimit(RLIMIT_NOFILE, 12).unwrap();
+    snake_user_libc::setrlimit(RLIMIT_THREADS, 3).unwrap();
     snake_user_libc::chdir(b"/tmp").unwrap();
     let child = fork().unwrap();
     if child != 0 {
@@ -580,6 +586,8 @@ fn initial_stage() -> ! {
         say(1, b"fork exec wait ok\n");
         exit(0)
     }
+    assert_eq!(snake_user_libc::getrlimit(RLIMIT_NOFILE), Ok(12));
+    assert_eq!(snake_user_libc::getrlimit(RLIMIT_THREADS), Ok(3));
     let child_pid = getpid().unwrap();
     assert_ne!(child_pid, pid);
     BSS.store(45, SeqCst);
@@ -600,6 +608,8 @@ fn initial_stage() -> ! {
 }
 
 fn after_empty_exec() -> ! {
+    assert_eq!(snake_user_libc::getrlimit(RLIMIT_NOFILE), Ok(12));
+    assert_eq!(snake_user_libc::getrlimit(RLIMIT_THREADS), Ok(3));
     say(1, b"Hello from FAT32 on SnakeOS!\n");
     say(1, b"exec argc0 ok\n");
     exit(0)
