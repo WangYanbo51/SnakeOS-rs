@@ -70,7 +70,10 @@ pub(crate) use event::{Event, POLL};
 mod jobs;
 mod signals;
 pub(crate) use jobs::*;
-pub(crate) use signals::{finish_handler, reset_handlers, sigaction, sigmask, Delivery};
+pub(crate) use signals::{
+    child_mask, exchange_mask, finish_handler, reset_handlers, sigaction, sigmask, Delivery,
+    ThreadMask,
+};
 struct Process {
     job: jobs::Job,
     signals: signals::Signals,
@@ -453,7 +456,7 @@ fn reserve_exit(parent: i64, target: i64) -> Result<Option<(i64, i32)>, Errno> {
 
 // Reserve only after a matching zombie exists. No reference or IRQ lock
 // spans the fallible copy. A competing try_wait must never block.
-fn wait_inner(
+pub(crate) fn wait_inner(
     parent: i64,
     target: i64,
     nonblocking: bool,

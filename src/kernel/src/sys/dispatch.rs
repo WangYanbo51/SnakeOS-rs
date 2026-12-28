@@ -21,6 +21,8 @@ use snake_user_abi::{
 };
 
 pub(super) enum Outcome {
+    Park,
+    Retry,
     Return(Result<i64, Errno>),
     Replaced,
     Killed,
@@ -116,13 +118,32 @@ pub(super) fn dispatch(
     pid: i64,
     resources: &mut super::ProcessResources,
     user: &mut UserThread,
+    pool: &mut super::threads::Pool,
 ) -> Outcome {
     assert!(crate::task::sync::blocking_allowed());
     let f = &user.context.frame;
     let super::ProcessResources { space, files } = resources;
     #[cfg(feature = "selftest")]
     super::fixtures::record(f.rax);
+    let multi = pool.multiple();
     match f.rax {
+        SYS_GETTID => Outcome::Return(Ok(pool.id() as i64)),
+        SYS_THREAD_CREATE => Outcome::Return(pool.create(pid, space, user)),
+        SYS_THREAD_JOIN => pool.join(f.rdi),
+        SYS_THREAD_EXIT => pool.finish(f.rdi as u32),
+        SYS_SET_TLS => {
+            if f.rdi != 0 {
+                if let Err(e) = space.check_output(f.rdi, 8) {
+                    return Outcome::Return(Err(e));
+                }
+            }
+            user.context.fs_base = f.rdi;
+            Outcome::Return(Ok(0))
+        }
+        SYS_FORK | SYS_FORKPG | SYS_EXEC | SYS_EXECVE if multi => {
+            Outcome::Return(Err(snake_user_abi::errno::EBUSY))
+        }
+        SYS_SLEEP_MS if multi => pool.sleep(f.rdi as i64),
         SYS_SIGACTION => {
             use crate::mm::address_space::Access;
             if (f.rsi == 0) != (f.rdx == 0) {
@@ -176,13 +197,14 @@ pub(super) fn dispatch(
             Outcome::Return(Ok(0))
         }
         SYS_EXIT => Outcome::Exit(f.rdi as i32),
-        SYS_WAIT => match process::wait(pid, f.rdi as i64, |raw| {
+        SYS_WAIT => match process::wait_inner(pid, f.rdi as i64, multi, |raw| {
             if f.rsi != 0 {
                 debug_assert!(crate::task::sync::blocking_allowed());
                 space.write_record(f.rsi, &raw.to_le_bytes())?;
             }
             Ok(())
         }) {
+            Ok(Some(0)) => Outcome::Retry,
             Ok(Some(child)) => {
                 #[cfg(feature = "selftest")]
                 super::fixtures::sample_wait();
@@ -225,6 +247,16 @@ pub(super) fn dispatch(
             Outcome::Return(op(path).map(|_| 0).map_err(|e| fs_errno(e.kind())))
         }),
         SYS_PIPE => io(files.pipe(f.rsi as u32, space, f.rdi)),
+        SYS_POLL if multi => {
+            let timeout = f.rdx as i64;
+            if timeout < -1 || (f.rsi == 0 && timeout < 0) {
+                return Outcome::Return(Err(EINVAL));
+            }
+            match poll(pid, files, space, f.rdi, f.rsi, 0) {
+                Outcome::Return(Ok(0)) if pool.poll_pending(timeout) => Outcome::Retry,
+                result => result,
+            }
+        }
         SYS_POLL => poll(pid, files, space, f.rdi, f.rsi, f.rdx as i64),
         SYS_FSYNC => Outcome::Return(files.sync(f.rdi as i32)),
         SYS_TIME_MS => Outcome::Return(match f.rdi as u32 {
@@ -283,8 +315,25 @@ pub(super) fn dispatch(
         SYS_FCNTL => Outcome::Return(files.fcntl(f.rdi as i32, f.rsi as u32, f.rdx as u32)),
         SYS_LSEEK => Outcome::Return(files.seek(f.rdi as i32, f.rsi as i64, f.rdx as u32)),
         SYS_EXEC | SYS_EXECVE => exec::exec(pid, resources, user),
-        SYS_READ => io(files.read(pid, f.rdi as i32, space, f.rsi, f.rdx)),
-        SYS_WRITE => io(files.write(pid, f.rdi as i32, space, f.rsi, f.rdx)),
+        SYS_READ | SYS_WRITE => {
+            let fd = f.rdi as i32;
+            let result = if f.rax == SYS_READ {
+                files.read(multi, pid, fd, space, f.rsi, f.rdx)
+            } else {
+                files.write(multi, pid, fd, space, f.rsi, f.rdx)
+            };
+            match result {
+                Err(IoError::File(snake_user_abi::errno::EAGAIN))
+                    if multi
+                        && files
+                            .fcntl(fd, F_GETFL, 0)
+                            .is_ok_and(|flags| flags as u32 & O_NONBLOCK == 0) =>
+                {
+                    Outcome::Retry
+                }
+                other => io(other),
+            }
+        }
         _ => {
             #[cfg(feature = "selftest")]
             super::fixtures::unknown();

@@ -30,8 +30,8 @@
 | 10 | `SYS_BRK` | stable | `brk(addr: Ptr)` | 新的 program break | `EINVAL` `ENOMEM` |
 | 11 | `SYS_MMAP` | stable | `mmap(addr: Ptr, len: U64, prot: U32, flags: U32)` | 映射基址 | `EINVAL` `ENOMEM` |
 | 12 | `SYS_MUNMAP` | stable | `munmap(addr: Ptr, len: U64)` | 0 | `EINVAL` |
-| 13 | `SYS_FORK` | stable | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` |
-| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
+| 13 | `SYS_FORK` | stable | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` `EBUSY` |
+| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` |
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` `EINTR` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
@@ -53,16 +53,21 @@
 | 33 | `SYS_MMAP_FILE` | stable | `mmap_file(fd: I32, offset: U64, len: U64, prot: U32)` | 映射地址 | `EINVAL` `EBADF` `ENOMEM` `EIO` |
 | 34 | `SYS_CHDIR` | stable | `chdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
 | 35 | `SYS_GETCWD` | stable | `getcwd(buf: Ptr, len: U64)` | 字节数 | `EFAULT` `E2BIG` |
-| 36 | `SYS_EXECVE` | stable | `execve(path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
+| 36 | `SYS_EXECVE` | stable | `execve(path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` |
 | 37 | `SYS_SETSID` | stable | `setsid()` | 会话 ID | `EPERM` |
 | 38 | `SYS_GETPGID` | stable | `getpgid()` | 进程组 ID | — |
-| 39 | `SYS_FORKPG` | stable | `forkpg(pgid: I64)` | 父进程为子 pid，子进程为 0 | `EINVAL` `EPERM` `ESRCH` `ENOMEM` |
+| 39 | `SYS_FORKPG` | stable | `forkpg(pgid: I64)` | 父进程为子 pid，子进程为 0 | `EINVAL` `EPERM` `ESRCH` `ENOMEM` `EBUSY` |
 | 40 | `SYS_TCSETPGRP` | stable | `tcsetpgrp(pgid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 41 | `SYS_SIGNAL` | stable | `signal(target: I64, sig: I32)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 42 | `SYS_TRY_WAIT` | stable | `try_wait(pid: I64, status: Ptr)` | 子 pid 或 0 | `EINVAL` `ECHILD` `EFAULT` |
 | 43 | `SYS_SIGACTION` | stable | `sigaction(sig: I32, handler: Ptr, entry: Ptr)` | 0 | `EINVAL` `EFAULT` `ENOMEM` |
 | 44 | `SYS_SIGMASK` | stable | `sigmask(mask: U64)` | 旧掩码 | `EINVAL` |
 | 45 | `SYS_SIGRETURN` | stable | `sigreturn()` | 成功不返回 | `EINVAL` |
+| 46 | `SYS_GETTID` | stable | `gettid()` | 当前线程 ID | 无 |
+| 47 | `SYS_THREAD_CREATE` | stable | `thread_create(entry: Ptr, stack_top: Ptr, tls: Ptr, arg: U64, data: U64)` | 新线程 ID | `EINVAL` `EFAULT` `ENOMEM` `EAGAIN` |
+| 48 | `SYS_THREAD_EXIT` | stable | `thread_exit(code: U32)` | 成功不返回 | `EINVAL` |
+| 49 | `SYS_THREAD_JOIN` | stable | `thread_join(tid: U64)` | 线程退出值 | `EINVAL` `ESRCH` `EBUSY` |
+| 50 | `SYS_SET_TLS` | stable | `set_tls(base: Ptr)` | 0 | `EFAULT` `ENOMEM` |
 
 ## 指针参数安全前提表
 
@@ -240,7 +245,7 @@
 - **What**：复制当前进程（地址空间 COW，FD 表复制；`O_CLOEXEC` 只在 `exec` 生效）。
 - **Args**：无。
 - **Returns**：父进程得到子 pid，子进程得到 0。
-- **Errors**：`ENOMEM`（进程槽、页表或内核栈不足；原进程保持可运行）。
+- **Errors**：`EBUSY`（仍有未回收的工作线程） `ENOMEM`（进程槽、页表或内核栈不足；原进程保持可运行）。
 - **Stability**：stable。
 
 ### 14. `SYS_EXEC` — exec
@@ -248,7 +253,7 @@
 - **What**：用磁盘上的 ELF 映像替换当前进程映像（仅静态非 PIE `ET_EXEC`，相对路径基于进程工作目录，加载器要求映像带 ABI note，见 `arch/x86_64.md`）。
 - **Args**：`path`、`path_len`、`argv`（用户指针数组，`argc == 0` 时可为 0）、`argc`（完整 `u64`，要求 `< MAX_ARGS`）。
 - **Returns**：成功不返回；失败时旧映像保持完整。ELF `PT_LOAD` 段（含 BSS 零尾）在装载时直接映射并清零/写入初值（按页合并权限、W^X）；内核写入结尾 NULL 并构造初始栈（`argc/argv/NULL/envp NULL/auxv`，见 `arch/x86_64.md`），进入 `e_entry` 时 `rsp % 16 == 0`，故 `e_entry` 须为汇编 `_start` 蹦床（推荐 `snake_user_libc::entry!`）；成功时关闭带 `O_CLOEXEC` 的 FD。
-- **Errors**：`EFAULT`（非法用户地址）、`EINVAL`（路径非 UTF-8、含 NUL、为空、超过 `MAX_PATH`，或 `argc > 0` 且 `argv == 0`）、`ENAMETOOLONG`（分量或解析后的路径超限）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
+- **Errors**：`EBUSY`（仍有未回收的工作线程） `EFAULT`（非法用户地址）、`EINVAL`（路径非 UTF-8、含 NUL、为空、超过 `MAX_PATH`，或 `argc > 0` 且 `argv == 0`）、`ENAMETOOLONG`（分量或解析后的路径超限）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
 - **Safety**：先复制指针数组，再逐页读到各字符串的 NUL。读取旧映像时若合法用户页物化失败，进程以 `faulted(14)` 终止。普通错误保留原映像和全部 FD。
 - **Stability**：stable。
 
@@ -443,7 +448,7 @@
 - **What**：与 `SYS_EXEC` 一样替换进程映像，额外传递环境。旧调用仍提供空环境。
 - **Args**：前四项与 `SYS_EXEC` 相同，`envp` 指向 `envc` 个 NUL 结尾字符串指针。两个向量分别最多 15 项、4096 字节（含 NUL）。用户态约定 `NAME=value`。
 - **Returns**：成功不返回。
-- **Errors**：`EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO`。
+- **Errors**：`EBUSY`（仍有未回收的工作线程） `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO`。
 - **Safety**：依次复制参数和环境，构造新栈成功后才替换旧映像。
 - **Stability**：stable。
 
@@ -468,7 +473,7 @@
 - **What**：仅会话首领可创建暂停的子进程。0 创建以子 PID 命名的组，正数加入本会话已存在的作业组。其余继承规则同 fork。
 - **Args**：`pgid: I64`。
 - **Returns**：父进程为子 pid，子进程为 0。
-- **Errors**：`EINVAL` `EPERM` `ESRCH` `ENOMEM`。
+- **Errors**：`EBUSY`（仍有未回收的工作线程） `EINVAL` `EPERM` `ESRCH` `ENOMEM`。
 - **Stability**：stable。
 
 ### 40. `SYS_TCSETPGRP` — tcsetpgrp
@@ -520,4 +525,44 @@
 - **Args**：无。
 - **Returns**：成功不返回。
 - **Errors**：`EINVAL`。
+- **Stability**：stable。
+
+### 46. `SYS_GETTID` — gettid
+
+- **What**：进程内主线程为 1，新线程 ID 单调分配。
+- **Args**：无。
+- **Returns**：当前线程 ID。
+- **Errors**：无。
+- **Stability**：stable。
+
+### 47. `SYS_THREAD_CREATE` — thread_create
+
+- **What**：同进程最多 16 个线程，含未回收线程。入口可执行，栈顶 16 字节对齐，预留返回地址，TLS 指向可写用户内存。入口按 SysV 接收 arg 和 data，须显式退出。
+- **Args**：`entry: Ptr, stack_top: Ptr, tls: Ptr, arg: U64, data: U64`。
+- **Returns**：新线程 ID。
+- **Errors**：`EINVAL` `EFAULT` `ENOMEM` `EAGAIN`。
+- **Stability**：stable。
+
+### 48. `SYS_THREAD_EXIT` — thread_exit
+
+- **What**：结束当前工作线程并保留结果。主线程不能调用。exit 或未处理故障终止整个进程。
+- **Args**：`code: U32`。
+- **Returns**：成功不返回。
+- **Errors**：`EINVAL`。
+- **Stability**：stable。
+
+### 49. `SYS_THREAD_JOIN` — thread_join
+
+- **What**：等待并回收一次。不能等待自身或主线程。重复等待、循环等待被拒绝。
+- **Args**：`tid: U64`。
+- **Returns**：线程退出值。
+- **Errors**：`EINVAL` `ESRCH` `EBUSY`。
+- **Stability**：stable。
+
+### 50. `SYS_SET_TLS` — set_tls
+
+- **What**：设置当前线程的 FS 基址。0 表示清除，其他值必须指向至少 8 字节可写用户内存。
+- **Args**：`base: Ptr`。
+- **Returns**：0。
+- **Errors**：`EFAULT` `ENOMEM`。
 - **Stability**：stable。

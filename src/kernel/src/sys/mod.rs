@@ -9,6 +9,7 @@ pub(crate) use framebuffer::{install as install_display, Backend as DisplayBacke
 #[cfg(feature = "selftest")]
 mod fixtures;
 mod pipe;
+mod threads;
 #[cfg(feature = "selftest")]
 pub(crate) use fixtures::selftest;
 
@@ -62,6 +63,7 @@ fn execute(
 ) -> i32 {
     let Image { space, mut thread } = image;
     let mut resources = ProcessResources { space, files };
+    let mut pool = threads::Pool::new();
     cpu::irq_save();
     let raw = loop {
         // IF=0 from the last cancellation check through the user transition.
@@ -69,6 +71,10 @@ fn execute(
         match process::prepare_user(pid) {
             Err(()) => break status::killed(),
             Ok(Some(delivery)) => {
+                if pool.retrying() {
+                    pool.complete();
+                    thread.context.frame.rax = neg(snake_user_abi::errno::EINTR) as u64;
+                }
                 if thread
                     .enter_handler(&mut resources.space, delivery)
                     .is_err()
@@ -78,19 +84,27 @@ fn execute(
             }
             Ok(None) => {}
         }
-        match thread.resume(&mut resources.space) {
+        let trap = if pool.retrying() {
+            Trap::Syscall
+        } else {
+            thread.resume(&mut resources.space)
+        };
+        match trap {
             Trap::Irq => irq(pid, &mut thread, &mut resources.space),
             Trap::Fault(vector) => break status::faulted(vector),
             Trap::Syscall => {
                 // Kernel CR3, stack and FX state have been restored. No
                 // landing pointer is live, so this thread can block or yield.
                 cpu::sti();
-                let result = dispatch::dispatch(pid, &mut resources, &mut thread);
+                let result = dispatch::dispatch(pid, &mut resources, &mut thread, &mut pool);
                 let enabled = cpu::irq_save();
                 assert!(enabled, "syscall returned with interrupts masked");
                 match result {
                     Outcome::Killed => break status::killed(),
+                    Outcome::Retry => pool.retry(),
+                    Outcome::Park => thread.context.frame.rax = 0,
                     Outcome::Return(value) => {
+                        pool.complete();
                         thread.context.frame.rax = value.unwrap_or_else(neg) as u64
                     }
                     Outcome::Replaced => continue,
@@ -99,6 +113,7 @@ fn execute(
                 }
             }
         }
+        pool.schedule(pid, &mut thread);
     };
     // Last-close can block on the mount mutex. Check cancellation again
     // after cleanup, before the worker publishes its exit status.

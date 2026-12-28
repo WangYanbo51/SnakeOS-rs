@@ -136,6 +136,11 @@ define_syscalls! {
     43 => SYS_SIGACTION, "sigaction", Stable, (sig: I32, handler: Ptr, entry: Ptr);
     44 => SYS_SIGMASK, "sigmask", Stable, (mask: U64);
     45 => SYS_SIGRETURN, "sigreturn", Stable, ();
+    46 => SYS_GETTID, "gettid", Stable, ();
+    47 => SYS_THREAD_CREATE, "thread_create", Stable, (entry: Ptr, stack_top: Ptr, tls: Ptr, arg: U64, data: U64);
+    48 => SYS_THREAD_EXIT, "thread_exit", Stable, (code: U32);
+    49 => SYS_THREAD_JOIN, "thread_join", Stable, (tid: U64);
+    50 => SYS_SET_TLS, "set_tls", Stable, (base: Ptr);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -316,7 +321,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 45, 6)
+            (28, 29, 50, 6)
         );
     }
 }

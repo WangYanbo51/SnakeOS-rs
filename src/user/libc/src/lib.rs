@@ -1,6 +1,7 @@
 //! Minimal SnakeOS user runtime and typed syscall wrappers.
 #![no_std]
 pub mod env;
+pub mod thread;
 pub use env::Environment;
 
 /// Compare argv[1] without retaining a reference into the startup stack.

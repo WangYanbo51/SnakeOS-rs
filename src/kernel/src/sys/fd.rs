@@ -593,6 +593,7 @@ impl FdTable {
 
     pub(super) fn read(
         &self,
+        probe: bool,
         pid: i64,
         fd: i32,
         space: &mut crate::mm::address_space::AddressSpace,
@@ -618,7 +619,13 @@ impl FdTable {
         let bytes = match target {
             Target::Pipe(end) => {
                 drop(io);
-                return end.transfer(pid, status & O_NONBLOCK != 0, space, addr, len as usize);
+                return end.transfer(
+                    pid,
+                    probe || status & O_NONBLOCK != 0,
+                    space,
+                    addr,
+                    len as usize,
+                );
             }
             Target::File(handle) => {
                 let limit = buf.len().min(len as usize);
@@ -650,7 +657,7 @@ impl FdTable {
                 return super::devices::read(
                     pid,
                     device,
-                    status & O_NONBLOCK != 0,
+                    probe || status & O_NONBLOCK != 0,
                     self.reader(desc.file),
                     space,
                     addr,
@@ -668,6 +675,7 @@ impl FdTable {
 
     pub(super) fn write(
         &self,
+        probe: bool,
         pid: i64,
         fd: i32,
         space: &mut crate::mm::address_space::AddressSpace,
@@ -690,7 +698,13 @@ impl FdTable {
         addr.checked_add(len).ok_or(snake_user_abi::errno::EFAULT)?;
         if let Target::Pipe(end) = target {
             drop(_io);
-            return end.transfer(pid, status & O_NONBLOCK != 0, space, addr, len as usize);
+            return end.transfer(
+                pid,
+                probe || status & O_NONBLOCK != 0,
+                space,
+                addr,
+                len as usize,
+            );
         }
         if matches!(target, Target::Device(Device::Framebuffer)) {
             return Err(EBADF.into());

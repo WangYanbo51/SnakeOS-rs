@@ -46,6 +46,7 @@ pub struct Context {
     pub ss: u64,
     fx: [u8; 512],
     pub cr2: u64,
+    pub(crate) fs_base: u64,
 }
 
 const _: () = assert!(offset_of!(Context, fx) == 22 * 8 && size_of::<ExceptionFrame>() == 20 * 8);
@@ -66,6 +67,7 @@ impl Context {
             ss: 0x1b,
             fx,
             cr2: 0,
+            fs_base: 0,
         }
     }
 
@@ -101,9 +103,14 @@ impl Context {
         let mut landing = [0u128; 32];
         gdt::set_rsp0(landing.as_mut_ptr().add(landing.len()) as u64);
         let kernel = read_cr3();
+        const IA32_FS_BASE: u32 = 0xc0000100;
+        let saved_fs = rdmsr(IA32_FS_BASE);
+        debug_assert!(self.fs_base < USER_LIMIT);
+        wrmsr(IA32_FS_BASE, self.fs_base);
         switch_cr3(root);
         snake_user_enter(self);
         switch_cr3(kernel);
+        wrmsr(IA32_FS_BASE, saved_fs);
         gdt::set_rsp0(0);
     }
 }

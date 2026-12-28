@@ -15,6 +15,7 @@ snake_user_libc::entry!(main);
 
 mod exec_stack;
 mod io;
+mod threads;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 static BSS: AtomicU64 = AtomicU64::new(0);
 static DATA: AtomicU64 = AtomicU64::new(1234);
@@ -558,6 +559,7 @@ fn initial_stage() -> ! {
     check_tmp();
     check_file();
     check_jobs();
+    threads::check();
     snake_user_libc::chdir(b"/tmp").unwrap();
     let child = fork().unwrap();
     if child != 0 {

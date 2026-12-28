@@ -264,7 +264,8 @@ fn wait_oom(pid: i64, mut image: Image) -> i32 {
                 space: image.space,
                 files: fd::FdTable::standard(output)
             },
-            &mut image.thread
+            &mut image.thread,
+            &mut super::threads::Pool::new()
         ),
         Outcome::Fault(14)
     ));

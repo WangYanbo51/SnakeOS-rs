@@ -19,9 +19,27 @@ pub(super) struct Signals {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct ThreadMask {
+pub(crate) struct ThreadMask {
     blocked: u64,
     saved_mask: Option<u64>,
+}
+
+// Only the active Ring 3 context occupies the process worker.
+pub(crate) fn exchange_mask(pid: i64, other: &mut ThreadMask) {
+    let mut guard = TABLE.lock();
+    core::mem::swap(
+        &mut guard.as_mut().unwrap().live_mut(pid).unwrap().leader.mask,
+        other,
+    );
+}
+
+pub(crate) fn child_mask(pid: i64) -> ThreadMask {
+    let mut guard = TABLE.lock();
+    let mask = guard.as_mut().unwrap().live_mut(pid).unwrap().leader.mask;
+    ThreadMask {
+        blocked: mask.blocked,
+        saved_mask: None,
+    }
 }
 
 impl Signals {
