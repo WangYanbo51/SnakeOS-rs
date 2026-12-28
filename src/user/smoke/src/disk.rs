@@ -554,6 +554,7 @@ fn initial_stage() -> ! {
     say(1, b"exec errors preserved\n");
 
     io::check();
+    resources::credentials();
     ipc::check();
     check_devices();
     check_kmsg();

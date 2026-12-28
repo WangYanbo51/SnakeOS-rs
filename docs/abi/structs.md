@@ -20,7 +20,7 @@
 
 - 大小: 40 B，对齐: 8
 - 同一次挂载期间用 `mount_id` 和 `inode` 判断两个现存路径是否指向同一对象。删除后编号可复用。
-- `kind` 取 `FT_*`。只读对象清除 `mode` 的写位。`uid`、`gid` 和 `reserved` 均为零，暂不按用户鉴权。原 `Stat` 保持不变。
+- `kind` 取 `FT_*`。只读对象清除 `mode` 的写位。`uid`、`gid` 和 `reserved` 均为零。文件归属尚未持久化，访客权限由内核单独检查。原 `Stat` 保持不变。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -50,7 +50,7 @@ struct snake_stat {
     uint64_t size;   /* 文件字节数；目录/字符设备为 0 */
     uint64_t mtime;  /* Unix 纪元秒（RTC 按 UTC 解释）；未知为 0 */
     uint32_t kind;   /* FT_* */
-    uint32_t mode;   /* 由 kind 固定（MODE_*），无 uid/权限模型 */
+    uint32_t mode;   /* 由 kind 固定（MODE_*），不反映当前进程的访问权限 */
 };
 ```
 

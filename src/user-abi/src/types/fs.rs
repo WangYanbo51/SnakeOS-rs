@@ -67,7 +67,7 @@ pub const MODE_PIPE: u32 = 0o600;
 /// epoch (0 when unknown), `kind` is one of `FT_*`, and `mode` is fixed by
 /// `kind` (`FT_FILE` -> [`MODE_FILE`], `FT_DIR` -> [`MODE_DIR`],
 /// `FT_CHARDEV` -> [`MODE_CHARDEV`], `FT_PIPE` -> [`MODE_PIPE`],
-/// `FT_UNKNOWN` -> 0): SnakeOS has no uid/permission model in stage 7.
+/// `FT_UNKNOWN` -> 0): these bits do not encode the caller-specific access policy.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {

@@ -24,7 +24,7 @@
 | 4 | `SYS_SLEEP_MS` | stable | `sleep_ms(ms: I64)` | 0 | `EINVAL` `EINTR` |
 | 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` `EINTR` `E2BIG` |
 | 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` `EINTR` `E2BIG` |
-| 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
+| 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` `EACCES` |
 | 8 | `SYS_CLOSE` | stable | `close(fd: I32)` | 0 | `EBADF` |
 | 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
 | 10 | `SYS_BRK` | stable | `brk(addr: Ptr)` | 新的 program break | `EINVAL` `ENOMEM` |
@@ -40,15 +40,15 @@
 | 20 | `SYS_DUP2` | stable | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
 | 21 | `SYS_LSEEK` | stable | `lseek(fd: I32, offset: I64, whence: U32)` | 新文件偏移 | `EBADF` `EINVAL` `ESPIPE` `EOVERFLOW` |
 | 22 | `SYS_FSYNC` | stable | `fsync(fd: I32)` | 0 | `EBADF` |
-| 23 | `SYS_UNLINK` | stable | `unlink(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` |
-| 24 | `SYS_MKDIR` | stable | `mkdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `EEXIST` `ENOENT` `ENOTDIR` `EROFS` |
+| 23 | `SYS_UNLINK` | stable | `unlink(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `EACCES` |
+| 24 | `SYS_MKDIR` | stable | `mkdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `EEXIST` `ENOENT` `ENOTDIR` `EROFS` `EACCES` |
 | 25 | `SYS_FSTAT` | stable | `fstat(fd: I32, stat: Ptr)` | 0 | `EBADF` `EFAULT` |
 | 26 | `SYS_POLL` | stable | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` `EINTR` |
 | 27 | `SYS_FCNTL` | stable | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
 | 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
 | 29 | `SYS_STATX` | stable | `statx(path: Ptr, path_len: U64, statx: Ptr)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
-| 30 | `SYS_LINK` | stable | `link(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO` |
-| 31 | `SYS_RENAME` | stable | `rename(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO` |
+| 30 | `SYS_LINK` | stable | `link(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO` `EACCES` |
+| 31 | `SYS_RENAME` | stable | `rename(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO` `EACCES` |
 | 32 | `SYS_FLOCK` | stable | `flock(fd: I32, mode: U32)` | 0 | `EINVAL` `EBADF` `EAGAIN` `EIO` |
 | 33 | `SYS_MMAP_FILE` | stable | `mmap_file(fd: I32, offset: U64, len: U64, prot: U32)` | 映射地址 | `EINVAL` `EBADF` `ENOMEM` `EIO` |
 | 34 | `SYS_CHDIR` | stable | `chdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
@@ -78,6 +78,9 @@
 | 58 | `SYS_SEND_FD` | stable | `send_fd(channel: I32, fd: I32)` | 0 | `EBADF` `EINVAL` `EPERM` `EAGAIN` `EPIPE` `EINTR` |
 | 59 | `SYS_RECV_FD` | stable | `recv_fd(channel: I32)` | 新 FD | `EBADF` `EINVAL` `EMFILE` `EAGAIN` `EPIPE` `EINTR` |
 | 60 | `SYS_SHM_CREATE` | stable | `shm_create(len: U64)` | 共享内存 FD | `EINVAL` `ENOMEM` `EMFILE` |
+| 61 | `SYS_GETUID` | stable | `getuid()` | 用户 ID | 无 |
+| 62 | `SYS_GETGID` | stable | `getgid()` | 主组 ID | 无 |
+| 63 | `SYS_SETUID` | stable | `setuid(uid: U32)` | 0 | `EINVAL` `EPERM` `EBUSY` |
 
 ## 指针参数安全前提表
 
@@ -192,7 +195,7 @@
 
 ### 6. `SYS_READ` — read
 
-`/dev/kmsg` 是只读 UTF-8 字节流，每行格式为 `等级 [秒.毫秒] 模块: 正文`。独立打开各自从最早保留记录开始，`dup2` 和 `fork` 共享游标，禁止定位。普通读取以打开时的末尾为界，到达后返回 EOF。设置 `O_NONBLOCK` 后继续读新记录，追平时返回 `EAGAIN`。清除此位恢复原快照边界，不回退游标。`poll` 只报告 `POLLIN`，快照模式下 EOF 也可读，跟踪模式下有新数据或发生覆盖时就绪。若未读数据被覆盖，返回 `EIO` 并将游标移至首条保留记录或快照末尾。
+`/dev/kmsg` 仅允许 root 打开，是只读 UTF-8 字节流，每行格式为 `等级 [秒.毫秒] 模块: 正文`。独立打开各自从最早保留记录开始，`dup2` 和 `fork` 共享游标，禁止定位。普通读取以打开时的末尾为界，到达后返回 EOF。设置 `O_NONBLOCK` 后继续读新记录，追平时返回 `EAGAIN`。清除此位恢复原快照边界，不回退游标。`poll` 只报告 `POLLIN`，快照模式下 EOF 也可读，跟踪模式下有新数据或发生覆盖时就绪。若未读数据被覆盖，返回 `EIO` 并将游标移至首条保留记录或快照末尾。
 
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
@@ -203,10 +206,10 @@
 
 ### 7. `SYS_OPEN` — open
 
-- **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`（阶段 7 无目录枚举调用）。
+- **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`。
 - **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_EXCL`（须配合 O_CREATE，否则 EINVAL。可写挂载上目标已存在时返回 EEXIST）/`O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
 - **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭（可用 `SYS_FCNTL` `F_SETFD` 改）；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`（可用 `SYS_FCNTL` `F_SETFL` 改）。`/dev/input` 和 `/dev/kmsg` **仅允许 `O_RDONLY`**（`O_WRONLY`/`O_RDWR` 返回 `EINVAL`，`O_NONBLOCK`/`O_CLOEXEC` 允许叠加），打开后只经 `SYS_READ`/`SYS_POLL`/`SYS_CLOSE`/`SYS_FCNTL` 访问。
-- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 或 `/dev/kmsg` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
+- **Errors**：`EACCES`（访客限制）、`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 或 `/dev/kmsg` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：stable。
 
@@ -343,7 +346,7 @@
 - **What**：删除文件（打开中的文件延迟到最后一次 `close` 释放）；目录一律 `EISDIR`（阶段 7 无 `SYS_RMDIR`）。
 - **Args**：`path`、`path_len`。
 - **Returns**：0。
-- **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`、`EISDIR`（任何目录，空或非空）、`EROFS`。
+- **Errors**：`EACCES`（访客限制）、`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`、`EISDIR`（任何目录，空或非空）、`EROFS`。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：stable。
 
@@ -352,7 +355,7 @@
 - **What**：创建目录。
 - **Args**：`path`、`path_len`。
 - **Returns**：0。
-- **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`EEXIST`、`ENOENT`（父目录不存在）、`ENOTDIR`、`EROFS`。
+- **Errors**：`EACCES`（访客限制）、`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`EEXIST`、`ENOENT`（父目录不存在）、`ENOTDIR`、`EROFS`。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：stable。
 
@@ -405,7 +408,7 @@
 - **What**：创建普通文件的硬链接，目标必须不存在。
 - **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对或相对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
-- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访客限制）、`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
 - **Stability**：stable。
 
@@ -414,7 +417,7 @@
 - **What**：原子移动或替换普通文件。若两路径已指向同一对象则成功且保留两名称。旧目标的打开句柄继续有效。
 - **Args**：`old`、`new` 及各自的字节长度。同一可写挂载内的绝对或相对路径，支持 `/tmp`、可写 `/src` 和持久化根卷。
 - **Returns**：成功返回0。
-- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访客限制）、`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO`。
 - **Safety**：先复制两个路径，在挂载锁内校验并修改名称。
 - **Stability**：stable。
 
@@ -657,3 +660,29 @@
 - **Returns**：共享内存 FD。
 - **Errors**：`EINVAL` `ENOMEM` `EMFILE`。
 - **Stability**：stable。
+
+### 61. `SYS_GETUID` — getuid
+
+- **What**：查询本进程身份。`fork` 复制凭据，`exec` 保留凭据，线程共享凭据。
+- **Args**：无。
+- **Returns**：`UID_ROOT` 或 `UID_GUEST`。
+- **Errors**：无。
+- **Stability**：stable。
+
+### 62. `SYS_GETGID` — getgid
+
+- **What**：查询本进程主组。当前每个内置账户使用同号主组。
+- **Args**：无。
+- **Returns**：主组 ID。
+- **Errors**：无。
+- **Stability**：stable。
+
+### 63. `SYS_SETUID` — setuid
+
+- **What**：单线程进程可保持原身份，或由 root 不可逆地切换为 guest。切换时关闭可写普通文件、内核日志、原始输入及帧缓冲的所有 FD 别名，释放输入和显示独占权。保留普通只读文件、控制台、管道、通道及共享内存。
+- **Args**：`uid` 取低 32 位。
+- **Returns**：0。
+- **Errors**：`EINVAL`（未知身份）、`EPERM`（提权或 PID 1 降权）、`EBUSY`（仍有未回收的工作线程）。
+- **Stability**：stable。
+
+guest 可读取普通文件，可打开控制台和空设备。禁止通过路径写入、创建、删除、链接或改名，禁止打开内核日志、原始输入和帧缓冲。`kill` 和 `signal` 在原有会话、作业控制规则上增加身份检查，访客不能向 root 进程发信号。通过 `recv_fd` 显式接收的文件仍按原访问模式操作。

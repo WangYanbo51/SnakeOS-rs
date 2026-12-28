@@ -227,6 +227,19 @@ pub(super) fn dispatch(
         SYS_MMAP => Outcome::Return(space.mmap(f.rdi, f.rsi, f.rdx as u32, f.r10 as u32)),
         SYS_MUNMAP => Outcome::Return(space.replace(f.rdi, f.rsi, None).map(|_| 0)),
         SYS_GETPID => Outcome::Return(Ok(pid)),
+        SYS_GETUID | SYS_GETGID => Outcome::Return(Ok(process::account(pid).id() as i64)),
+        SYS_SETUID if multi => Outcome::Return(Err(snake_user_abi::errno::EBUSY)),
+        SYS_SETUID => Outcome::Return(process::set_uid(pid, f.rdi as u32).map(|changed| {
+            if changed {
+                files.drop_privileged();
+            }
+            0
+        })),
+        SYS_MKDIR | SYS_UNLINK | SYS_LINK | SYS_RENAME
+            if process::account(pid) == process::Account::Guest =>
+        {
+            Outcome::Return(Err(snake_user_abi::errno::EACCES))
+        }
         SYS_YIELD => {
             thread::yield_now();
             Outcome::Return(Ok(0))
@@ -270,7 +283,11 @@ pub(super) fn dispatch(
             user_copy(space.write_record(f.rdi, path).map(|_| path.len() as i64))
         }
         SYS_OPEN => with_path(space, files, f.rdi, f.rsi, |path, _, files| {
-            Outcome::Return(files.open(path, f.rdx as u32).map(i64::from))
+            Outcome::Return(
+                files
+                    .open(process::account(pid), path, f.rdx as u32)
+                    .map(i64::from),
+            )
         }),
         SYS_MKDIR | SYS_UNLINK => with_path(space, files, f.rdi, f.rsi, |path, _, _| {
             use crate::fs::runtime;

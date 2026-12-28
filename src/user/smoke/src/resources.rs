@@ -1,4 +1,10 @@
-use snake_user_libc::{errno, layout::*, thread, types::*, *};
+use snake_user_libc::{
+    errno::{self, EACCES, EBADF, EINVAL, EPERM},
+    layout::*,
+    thread,
+    types::*,
+    *,
+};
 
 pub(super) fn limits() {
     assert_eq!(getrlimit(RLIMIT_NOFILE), Ok(MAX_FDS));
@@ -85,4 +91,54 @@ pub(super) fn shared_file() {
     close(fd).unwrap();
     unlink(path).unwrap();
     super::say(1, b"thread file stress ok\n");
+}
+
+pub(super) fn credentials() {
+    assert_eq!(getuid(), Ok(UID_ROOT));
+    assert_eq!(getgid(), Ok(UID_ROOT));
+    assert_eq!(setuid(99), Err(EINVAL));
+    let parent = getpid().unwrap() as i64;
+    let log = open(b"/dev/kmsg", O_RDONLY).unwrap();
+    let path = b"/tmp/cred";
+    let file = open(path, O_CREATE | O_EXCL | O_RDWR).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        dup2(log, 19).unwrap();
+        setuid(UID_GUEST).unwrap();
+        assert_eq!(getuid(), Ok(UID_GUEST));
+        assert_eq!(getgid(), Ok(UID_GUEST));
+        assert_eq!(setuid(UID_ROOT), Err(EPERM));
+        assert_eq!(kill(parent), Err(EPERM));
+        for fd in [log, 19, file] {
+            assert_eq!(fcntl(fd, F_GETFL, 0), Err(EBADF));
+        }
+        assert_eq!(open(b"/dev/kmsg", O_RDONLY), Err(EACCES));
+        assert_eq!(open(b"/dev/input", O_RDONLY), Err(EACCES));
+        assert_eq!(open(path, O_RDWR | O_TRUNC), Err(EACCES));
+        assert_eq!(open(b"/tmp/blocked", O_CREATE | O_RDONLY), Err(EACCES));
+        assert_eq!(mkdir(b"/tmp/blocked"), Err(EACCES));
+        assert_eq!(link(path, b"/tmp/link"), Err(EACCES));
+        assert_eq!(rename(path, b"/tmp/link"), Err(EACCES));
+        assert_eq!(unlink(path), Err(EACCES));
+        close(open(path, O_RDONLY).unwrap()).unwrap();
+        let nested = fork().unwrap();
+        if nested == 0 {
+            assert_eq!(getuid(), Ok(UID_GUEST));
+            assert_eq!(setuid(UID_ROOT), Err(EPERM));
+            exit(0)
+        }
+        let mut raw = -1;
+        wait(nested, Some(&mut raw)).unwrap();
+        assert_eq!(raw, status::exited(0));
+        exit(0)
+    }
+    let mut raw = -1;
+    wait(child, Some(&mut raw)).unwrap();
+    assert_eq!(raw, status::exited(0));
+    assert_eq!(getuid(), Ok(UID_ROOT));
+    assert_eq!(write(file, b"root"), Ok(4));
+    close(file).unwrap();
+    close(log).unwrap();
+    unlink(path).unwrap();
+    super::say(1, b"guest credentials ok\n");
 }

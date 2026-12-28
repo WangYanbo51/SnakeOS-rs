@@ -123,9 +123,13 @@ fn permitted(pid: i64, from: Job, target: i64, to: Job) -> bool {
 pub(crate) fn kill(pid: i64, target: i64) -> Result<i64, Errno> {
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
-    let from = table.live_mut(pid)?.job;
+    let caller = table.live_mut(pid)?;
+    let from = caller.job;
+    let account = caller.account;
     if let Some(b) = table.kill_target(target)? {
-        if pid > INIT && pid != target && !permitted(pid, from, target, b.job) {
+        if !account.can_signal(b.account)
+            || (pid > INIT && pid != target && !permitted(pid, from, target, b.job))
+        {
             return Err(EPERM);
         }
         deliver(b, SIGKILL);
@@ -169,16 +173,27 @@ pub(crate) fn signal(pid: i64, target: i64, sig: i32) -> Result<i64, Errno> {
     }
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
-    let from = table.live_mut(pid)?.job;
+    let caller = table.live_mut(pid)?;
+    let from = caller.job;
+    let account = caller.account;
     if from.sid != pid || target.abs() == pid {
         return Err(EPERM);
     }
     if target > 0 {
         let b = table.live_mut(target)?;
-        if !permitted(pid, from, target, b.job) || b.job.pgid == pid {
+        if !account.can_signal(b.account)
+            || !permitted(pid, from, target, b.job)
+            || b.job.pgid == pid
+        {
             return Err(EPERM);
         }
         deliver(b, sig);
+    } else if table.processes().any(|(_, _, member)| {
+        member.is_some_and(|b| {
+            b.job.sid == pid && b.job.pgid == -target && !account.can_signal(b.account)
+        })
+    }) {
+        return Err(EPERM);
     } else if !group_signal(table, pid, -target, sig) {
         return Err(ESRCH);
     }

@@ -151,6 +151,9 @@ define_syscalls! {
     58 => SYS_SEND_FD, "send_fd", Stable, (channel: I32, fd: I32);
     59 => SYS_RECV_FD, "recv_fd", Stable, (channel: I32);
     60 => SYS_SHM_CREATE, "shm_create", Stable, (len: U64);
+    61 => SYS_GETUID, "getuid", Stable, ();
+    62 => SYS_GETGID, "getgid", Stable, ();
+    63 => SYS_SETUID, "setuid", Stable, (uid: U32);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -331,7 +334,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 60, 6)
+            (28, 29, 63, 6)
         );
     }
 }

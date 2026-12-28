@@ -10,6 +10,9 @@ snake_user_libc::entry!(main);
 const PORT: i32 = 3;
 
 extern "C" fn main(_: *const u8) -> ! {
+    assert_eq!(getuid(), Ok(UID_GUEST));
+    assert_eq!(getgid(), Ok(UID_GUEST));
+    assert_eq!(open(b"/dev/kmsg", O_RDONLY), Err(errno::EACCES));
     let mut packet = [0; LIMIT];
     let request = receive_packet(PORT, &mut packet).unwrap().unwrap();
     assert_eq!((request.op, request.data), (1, b"sum".as_slice()));

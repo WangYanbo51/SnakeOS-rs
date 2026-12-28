@@ -85,11 +85,31 @@ fn update_env(sh: &mut Shell, args: &[&[u8]]) -> Result<(), Errno> {
     Ok(())
 }
 
+// Skip redirection targets without opening them. A guest command must
+// drop credentials before even its first redirect is applied.
+fn command_words<'a>(s: &'a Script, part: &'a [Token]) -> impl Iterator<Item = &'a [u8]> {
+    let mut it = part.iter().copied();
+    core::iter::from_fn(move || {
+        while let Some(t) = it.next() {
+            if matches!(t, Token::Word(..)) {
+                return Some(s.word(t));
+            }
+            it.next();
+        }
+        None
+    })
+}
+
 fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
+    let guest = command_words(s, part).next() == Some(b"guest".as_slice());
+    if guest {
+        setuid(UID_GUEST)?;
+        sh.env.set(b"USER", b"guest")?;
+    }
     let cwd = &mut sh.cwd;
     let mut words = [&b""[..]; layout::MAX_ARGS - 1];
     let n = args(s, part, cwd, &mut words, true)?;
-    let args = &words[..n];
+    let args = &words[usize::from(guest)..n];
     match args {
         [] => Err(EINVAL),
         [b"cd", rest @ ..] => cwd.cd(rest),
@@ -108,7 +128,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\nwhoami guest COMMAND\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -124,6 +144,15 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             }
             Ok(())
         }
+        [b"whoami"] => send(
+            1,
+            if getuid()? == UID_ROOT {
+                b"root\n"
+            } else {
+                b"guest\n"
+            },
+        ),
+        [b"whoami" | b"guest", ..] => Err(EINVAL),
         [b"true"] => Ok(()),
         [b"false"] => exit(1),
         [b"which", name] => utils::which(cwd, name, sh.locale, &sh.env),
@@ -169,16 +198,8 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell, background: bool) -> Res
     if !background && !part.contains(&Token::Pipe) {
         // Skip redirect targets when deciding whether locale is a query.
         // Queries use the usual child path so stdout can be redirected.
-        let mut it = part.iter().copied();
-        let mut next_word = || {
-            while let Some(t) = it.next() {
-                if matches!(t, Token::Word(..)) {
-                    return Some(s.word(t));
-                }
-                it.next();
-            }
-            None
-        };
+        let mut words = command_words(s, part);
+        let mut next_word = || words.next();
         let cmd = next_word().ok_or(EINVAL)?;
         if matches!(cmd, b"jobs" | b"fg" | b"bg" | b"kill") {
             if part.len() > 2 || part.iter().any(|t| !matches!(t, Token::Word(..))) {

@@ -145,6 +145,13 @@ def check_shell(mon, serial_log):
     mon.cmd("sendkey ctrl-c")
     expect(b"interrupted")
     expect(b"snakeos:", 3)
+    enter("guest whoami;whoami")
+    expect(b"guest\r\n")
+    expect(b"root\r\n")
+    expect(b"snakeos:", 4)
+    enter("guest echo bad > /tmp/denied")
+    expect(b"EACCES")
+    expect(b"snakeos:", 5)
     enter("exit")
     expect(b"shell exit")
 

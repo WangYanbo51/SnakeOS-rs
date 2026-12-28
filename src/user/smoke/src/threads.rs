@@ -130,6 +130,7 @@ pub(super) fn check() {
     while PROGRESS.load(SeqCst) == 0 {
         core::hint::spin_loop();
     }
+    assert_eq!(setuid(types::UID_GUEST), Err(errno::EBUSY));
     assert_eq!(fork(), Err(errno::EBUSY));
     assert_eq!(exec(b"/BIN/HELLO.ELF", &[]), Err(errno::EBUSY));
     assert_eq!(sigmask(0), Ok(1 << SIGINT));

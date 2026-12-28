@@ -77,6 +77,22 @@ pub fn getpid() -> Result<u64, Errno> {
     unsafe { call(syscall::SYS_GETPID, 0, 0, 0) }
 }
 
+pub fn getuid() -> Result<u32, Errno> {
+    // SAFETY: no arguments.
+    unsafe { call(syscall::SYS_GETUID, 0, 0, 0) }.map(|id| id as u32)
+}
+
+pub fn getgid() -> Result<u32, Errno> {
+    // SAFETY: no arguments.
+    unsafe { call(syscall::SYS_GETGID, 0, 0, 0) }.map(|id| id as u32)
+}
+
+/// Dropping to guest is irreversible and closes privileged descriptors.
+pub fn setuid(uid: u32) -> Result<(), Errno> {
+    // SAFETY: scalar argument only.
+    unsafe { call(syscall::SYS_SETUID, uid as u64, 0, 0) }.map(|_| ())
+}
+
 /// Request termination. A successful self-kill does not return.
 pub fn kill(pid: i64) -> Result<(), Errno> {
     // SAFETY: signed scalar argument.

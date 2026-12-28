@@ -74,7 +74,58 @@ pub(crate) use signals::{
     child_mask, exchange_mask, finish_handler, reset_handlers, sigaction, sigmask, Delivery,
     ThreadMask,
 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Account {
+    Root,
+    Guest,
+}
+
+impl Account {
+    pub(crate) fn id(self) -> u32 {
+        match self {
+            Self::Root => snake_user_abi::types::UID_ROOT,
+            Self::Guest => snake_user_abi::types::UID_GUEST,
+        }
+    }
+
+    fn can_signal(self, other: Self) -> bool {
+        self == Self::Root || self == other
+    }
+}
+
+pub(crate) fn account(pid: i64) -> Account {
+    TABLE
+        .lock()
+        .as_mut()
+        .unwrap()
+        .live_mut(pid)
+        .unwrap()
+        .account
+}
+
+/// Return true only for a real transition. No saved privileged identity.
+pub(crate) fn set_uid(pid: i64, uid: u32) -> Result<bool, Errno> {
+    use snake_user_abi::{
+        errno::EPERM,
+        types::{UID_GUEST, UID_ROOT},
+    };
+    let mut guard = TABLE.lock();
+    let owner = guard.as_mut().unwrap().live_mut(pid)?;
+    if uid == owner.account.id() {
+        return Ok(false);
+    }
+    match uid {
+        UID_GUEST if pid > INIT => {
+            owner.account = Account::Guest;
+            Ok(true)
+        }
+        UID_ROOT | UID_GUEST => Err(EPERM),
+        _ => Err(EINVAL),
+    }
+}
+
 struct Process {
+    account: Account,
     job: jobs::Job,
     signals: signals::Signals,
     name: Name,
@@ -104,6 +155,7 @@ impl ThreadBinding {
 impl Process {
     fn new(tid: u64, pending: Option<Runner>) -> Self {
         Self {
+            account: Account::Root,
             job: jobs::Job::default(),
             signals: signals::Signals::default(),
             name: Name([0; 48]),
@@ -316,6 +368,7 @@ pub(crate) fn spawn_in(
     let table = guard.as_mut().unwrap();
     let owner = table.live_mut(parent)?;
     let inherited = owner.name;
+    let account = owner.account;
     // A group termination can race an in-flight fork before publication.
     let cancelled = owner.killed;
     let signals = owner.signals.inherited();
@@ -326,6 +379,7 @@ pub(crate) fn spawn_in(
         thread::detach(tid).expect("new worker cannot have a joiner");
         let mut binding = Process::new(tid, pending.take());
         binding.name = inherited;
+        binding.account = account;
         binding.killed = cancelled;
         binding.signals = signals;
         binding.leader.mask = mask;

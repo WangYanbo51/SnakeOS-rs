@@ -215,7 +215,34 @@ impl FdTable {
         Err(EMFILE)
     }
 
-    pub(super) fn open(&mut self, path: &str, flags: u32) -> Result<i32, Errno> {
+    // Discard every alias, including inherited descriptors above a lowered
+    // soft limit. Explicit grants via recv_fd remain possible afterwards.
+    pub(super) fn drop_privileged(&mut self) {
+        self.grab = None;
+        self.display = None;
+        for slot in &mut self.slots {
+            let privileged = slot.as_ref().is_some_and(|desc| {
+                let state = desc.file.state.lock();
+                let file = state.as_ref().unwrap();
+                match file.target {
+                    Target::Kmsg { .. }
+                    | Target::Device(Device::Kmsg | Device::Input | Device::Framebuffer) => true,
+                    Target::File(_) => file.status & O_ACCMODE != O_RDONLY,
+                    _ => false,
+                }
+            });
+            if privileged {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn open(
+        &mut self,
+        account: crate::task::process::Account,
+        path: &str,
+        flags: u32,
+    ) -> Result<i32, Errno> {
         use snake_user_abi::errno::{EISDIR, ENOENT};
         let stat = match runtime::stat(path) {
             Ok(stat) if stat.kind == FileKind::Directory => return Err(EISDIR),
@@ -231,6 +258,15 @@ impl FdTable {
             || (mode == O_RDONLY && flags & (O_APPEND | O_TRUNC) != 0)
         {
             return Err(EINVAL);
+        }
+        if account == crate::task::process::Account::Guest {
+            use snake_user_abi::errno::EACCES;
+            match stat.map(|s| s.kind) {
+                Some(FileKind::Device(Device::Console | Device::Null)) => {}
+                Some(FileKind::Device(_)) => return Err(EACCES),
+                _ if mode != O_RDONLY || flags & (O_CREATE | O_TRUNC) != 0 => return Err(EACCES),
+                _ => {}
+            }
         }
         if let Some(FileKind::Device(device)) = stat.map(|s| s.kind) {
             if flags & (O_CREATE | O_TRUNC) != 0

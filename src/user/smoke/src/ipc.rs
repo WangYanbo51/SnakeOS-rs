@@ -54,6 +54,7 @@ pub(super) fn check() {
         for fd in 4..MAX_FDS as i32 {
             let _ = close(fd);
         }
+        setuid(UID_GUEST).unwrap();
         let _ = exec(b"/BIN/IPCSVC.ELF", &[b"ipcsvc"]);
         exit(102)
     }
