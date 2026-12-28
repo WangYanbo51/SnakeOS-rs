@@ -116,7 +116,7 @@ pub(super) fn take(b: &mut Binding) -> Option<Delivery> {
     let action = state.actions[CATCHABLE.iter().position(|&s| s == sig).unwrap()];
     if action.entry == 0 {
         if sig == SIGTSTP {
-            b.job.stopped = true;
+            b.job.set_stopped(true);
         } else {
             b.terminate();
         }

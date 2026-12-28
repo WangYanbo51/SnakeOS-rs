@@ -411,6 +411,8 @@ fn check_jobs() {
     if child == 0 {
         assert_eq!(getpgid().unwrap(), getpid().unwrap() as i64);
         assert_eq!(tcsetpgrp(sid), Err(errno::EPERM));
+        assert_eq!(snake_user_libc::kill(sid), Err(errno::EPERM));
+        assert_eq!(signal(sid, status::SIGTERM), Err(errno::EPERM));
         let group = getpgid().unwrap();
         let nested = fork().unwrap();
         if nested == 0 {
@@ -424,16 +426,28 @@ fn check_jobs() {
         exit(42);
     }
     let mut raw = 0;
+    let mut events = [PollFd {
+        fd: 0,
+        events: POLLCHILD,
+        revents: 0,
+    }];
+    assert_eq!(snake_user_libc::poll(&mut events, 0), Ok(1));
+    assert_eq!(events[0].revents, POLLCHILD);
     assert_eq!(try_wait(child, &mut raw), Ok(child));
+    assert_eq!(snake_user_libc::poll(&mut events, 0), Ok(0));
     assert_eq!(raw, status::STOPPED);
     assert_eq!(try_wait(child, &mut raw), Ok(child));
     assert_eq!(raw, status::STOPPED);
     assert_eq!(signal(-child, 0), Err(errno::EINVAL));
     tcsetpgrp(child).unwrap();
+    assert_eq!(read(0, &mut [0; 1]), Err(errno::EIO));
     signal(-child, status::SIGCONT).unwrap();
+    assert_eq!(snake_user_libc::poll(&mut events, 2000), Ok(1));
+    assert_eq!(events[0].revents, POLLCHILD);
     wait(child, Some(&mut raw)).unwrap();
     assert_eq!(status::exit_code(raw), Some(42));
     assert_eq!(try_wait(child, &mut raw), Err(errno::ECHILD));
+    assert_eq!(snake_user_libc::poll(&mut events, 0), Ok(0));
     tcsetpgrp(sid).unwrap();
     check_handlers();
 }

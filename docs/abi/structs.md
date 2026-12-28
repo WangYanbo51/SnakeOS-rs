@@ -131,7 +131,7 @@ struct snake_pipe_fds {
 ```c
 struct snake_pollfd {
     int32_t fd;       /* < 0: ignored (revents stays 0) */
-    uint16_t events;  /* POLLIN | POLLOUT requested by the caller */
+    uint16_t events;  /* POLLIN | POLLOUT | POLLCHILD requested by the caller */
     uint16_t revents; /* ready/error bits written by the kernel */
 };
 ```
@@ -266,6 +266,7 @@ struct snake_input_event {
 | `POLLIN` | 0x001 | 可读（有数据） |
 | `POLLOUT` | 0x004 | 可写（有空间） |
 | `POLLERR` | 0x008 | 仅结果位：错误（如管道写端无读端） |
+| `POLLCHILD` | 0x040 | 控制台订阅直接子进程退出或尚未确认的暂停 |
 | `POLLHUP` | 0x010 | 仅结果位：挂断/EOF（管道读端的所有写端已关闭） |
 | `POLLNVAL` | 0x020 | 仅结果位：fd 未打开或越界 |
 

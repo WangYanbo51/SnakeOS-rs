@@ -128,10 +128,11 @@ pub(super) fn start(
         }
         let mut input = [PollFd {
             fd: 0,
-            events: POLLIN,
+            events: POLLCHILD,
             revents: 0,
         }];
         loop {
+            refresh(sh)?;
             if job.done(sh.locale)? {
                 return Ok(true);
             }
@@ -140,8 +141,7 @@ pub(super) fn start(
             }
             // Pump the keyboard even when every stage is sleeping. Never
             // consume the foreground program's input or spin on typeahead.
-            poll(&mut input, 0)?;
-            sleep_ms(10)?;
+            poll(&mut input, -1)?;
         }
     })();
     if !background {

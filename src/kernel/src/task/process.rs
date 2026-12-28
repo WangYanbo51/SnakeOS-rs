@@ -65,6 +65,8 @@ pub(crate) fn set_name(pid: i64, name: Name) {
         .name = name;
 }
 
+mod event;
+pub(crate) use event::{Event, POLL};
 mod jobs;
 mod signals;
 pub(crate) use jobs::*;
@@ -101,19 +103,6 @@ impl Binding {
             thread::wake(self.tid);
         }
     }
-}
-
-pub(crate) fn kill(caller: i64, target: i64) -> Result<i64, Errno> {
-    let mut guard = TABLE.lock();
-    let table = guard.as_mut().unwrap();
-    let sid = table.live_mut(caller)?.job.sid;
-    if let Some(binding) = table.kill_target(target)? {
-        if caller > INIT && binding.job.sid != sid {
-            return Err(snake_user_abi::errno::EPERM);
-        }
-        binding.terminate();
-    }
-    Ok(0)
 }
 
 pub(crate) fn killed(pid: i64) -> bool {
@@ -404,6 +393,7 @@ fn exit(pid: i64, raw: i32) -> ! {
     assert_eq!(binding.tid, thread::current_tid());
     assert!(binding.pending.is_none());
     // Reparenting may also make an orphan immediately waitable by PID 1.
+    POLL.notify();
     WAITERS.lock().wake_all();
     // Still IF=0. Waiters cannot run until this stack has been switched out.
     thread::exit()

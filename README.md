@@ -166,6 +166,7 @@ python tools/mkuser.py --build
 .\scripts\run.ps1 -UserElf build/user/INIT.ELF -AsInit
 ```
 
+- 等待子进程时可以在控制台 fd 上请求 `POLLCHILD`，随后用 `try_wait` 查询状态。管道读写和关闭会唤醒阻塞的对端。
 - 用户程序可以用 `sigaction` 捕获 `SIGINT`、`SIGTERM` 和 `SIGTSTP`，用 `sigmask` 屏蔽信号。被回调打断的等待可能返回 `EINTR`。示例见 [check_handlers](src/user/smoke/src/disk.rs)。
 - [DISK.ELF](src/user/smoke/src/disk.rs) 覆盖 ABI v1 全部 45 项调用，包括文件共享偏移、设备、时钟、匿名管道、`poll` 和 `exec` 回滚。脚本配套提供 `/BIN/INIT.ELF`。
 - 程序默认逐字节读取终端。用 `set_tty_mode(0, TTY_ICANON | TTY_ECHO)` 开启整行输入和回显，`set_tty_mode(0, 0)` 恢复。Ctrl+U 清行，Ctrl+D 提交当前内容，空行时表示 EOF。

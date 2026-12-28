@@ -19,9 +19,12 @@ pub const POLLHUP: u16 = 0x010;
 /// reported regardless of the requested `events`.
 pub const POLLNVAL: u16 = 0x020;
 
+/// Console subscription to child exit or an unobserved stop.
+pub const POLLCHILD: u16 = 0x040;
+
 /// One `SYS_POLL` entry (8 bytes, no padding). The caller fills `fd`
 /// (negative means "ignore this entry") and `events` (a mask of `POLLIN` /
-/// `POLLOUT`; unknown bits are ignored); the kernel only writes `revents`
+/// `POLLOUT` / `POLLCHILD`; unknown bits are ignored); the kernel only writes `revents`
 /// with the ready/error bits and preserves `fd`/`events`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -102,7 +102,7 @@
 
 **规范输入**　开启 `TTY_ICANON` 后，read 或 poll 处理终端队列。退格和 Ctrl+H 删一字节，Ctrl+U 清行，Enter 提交并保留换行，Ctrl+D 提交但不追加字节，空行 Ctrl+D 使一次读取返回 0。最多 255 个 ASCII 字节加换行。完整行或 EOF 才可读，短读保留余下内容。`TTY_ECHO` 独立控制回显。
 
-**作业控制**　每终端最多一个会话。普通 `fork` 继承 SID 和 PGID，`exec` 保留两者。独占输入期间由程序解释按键。否则，前台为作业组时，Ctrl+C 和 Ctrl+Z 分别向整组发送 `SIGINT` 和 `SIGTSTP`，不再排入字节流。提示符下仍交给行编辑器。后台组读终端或申请输入、显示独占权时整组暂停，恢复后重新检查。终端输出不受限制。会话首领退出时内核终止剩余成员。
+**作业控制**　每终端最多一个会话。普通 `fork` 继承 SID 和 PGID，`exec` 保留两者。独占输入期间由程序解释按键。否则，前台为作业组时，Ctrl+C 和 Ctrl+Z 分别向整组发送 `SIGINT` 和 `SIGTSTP`，不再排入字节流。提示符下仍交给行编辑器。后台作业组读终端或申请输入、显示独占权时整组暂停，恢复后重新检查。终端输出不受限制。会话首领退出时内核终止剩余成员。
 
 **读（`SYS_READ`）**：只处理按键按下事件（`value == 1`；松开事件不产生字节；阶段 7 无键盘自动重复）。读方向是**字节流而非消息流**：`SYS_READ` 允许短读，返回值是实际复制的字节数，可能小于 `len`，也可能只包含一条转义序列的前缀；调用方（`sh`/libc）必须用增量解析状态机跨多次 `read` 拼装转义序列。键盘 Backspace 在控制台输入流中产生 `0x7F`，回写到 `/dev/console` 时按上表 `0x08` 同样做退格擦除。`len == 0` 返回 0 且不消费输入。阶段 7 无行规程/规范模式（始终 raw）与 termios。键盘布局仅 US（ASCII），未列出的键（F1–F12、小键盘、媒体键、修饰键本身）丢弃。
 
@@ -181,7 +181,7 @@
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），默认按字节读取，内核默认不回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
+- **Errors**：`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录，或控制组交出前台后尝试读取终端）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：stable。
 
@@ -266,7 +266,7 @@
 - **What**：请求终止指定进程，包括调用者自身。PID 1 受保护。
 - **Args**：`pid`（必须为正）。
 - **Returns**：成功返回 0。目标以 `status::killed()` 退出。内核立即唤醒可中断等待，其他内核操作完成后在返回用户态前终止。`kill(getpid())` 成功时不返回。僵尸保留原状态，重复请求成功。`wait`、`sleep_ms`、阻塞读写和 `poll` 等待均可中断。
-- **Errors**：`EINVAL`（`pid <= 0`）、`EPERM`（目标为 PID 1，或非 init 调用者与存活目标属于不同会话）、`ESRCH`（不存在或已回收）。
+- **Errors**：`EINVAL`（`pid <= 0`）、`EPERM`（目标为 PID 1，或目标存活且超出权限。PID 1 可管理其他进程，会话首领可管理本会话，普通作业限本组且不能终止首领。除 PID 1 外可终止自己）、`ESRCH`（不存在或已回收）。
 - **Stability**：stable。
 
 ### 17. `SYS_PIPE` — pipe
@@ -351,7 +351,7 @@
 
 ### 26. `SYS_POLL` — poll
 
-- **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`、`/dev/kmsg`）；子进程退出不是可 poll 事件。
+- **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`、`/dev/kmsg`）；控制台 fd 可请求 `POLLCHILD`。直接子进程有未回收的退出状态或未确认的暂停时置位。`poll` 不消费状态，成功 `try_wait` 确认暂停，继续运行取消暂停通知。
 - **Args**：`fds`（`*mut PollFd` 数组，每项 8 B）、`nfds`（完整 `u64`，要求 `<= MAX_FDS`；仅当 64 位 `nfds` 真正等于 0 且 `timeout_ms >= 0` 时纯睡眠至多 `timeout_ms` 后返回 0，`0x1_0000_0000` 之类高位非零值因 `> MAX_FDS` 返回 `EINVAL`）、`timeout_ms: i64`（`0` 立即轮询、`-1` 无限等待、正值最多等待该毫秒数；`< -1` 为 `EINVAL`；正超时按 `TICK_HZ` tick 计时，与 `SYS_SLEEP_MS` 同粒度，实际可能多等至多一个 tick）。
 - **Returns**：`revents != 0` 的条目数（超时为 0）；每项的 `fd`/`events` 保持调用方传入值，内核只写 `revents`。就绪规则：普通文件与 `/dev/null` 对请求的 `POLLIN`/`POLLOUT` 恒就绪；`/dev/console` 在前台有可读字节时置 `POLLIN`（规范模式需完整行或 EOF）、恒置 `POLLOUT`；`/dev/input` 在查询时刻有事件时置 `POLLIN`（两者均在同一终端内共享，就绪到 `read` 之间可能被其他读者消费，见“设备队列与多读者共享”）；管道读端有数据置 `POLLIN`、所有写端关闭后置 `POLLHUP`；管道写端有空间置 `POLLOUT`、无读端置 `POLLERR`。`fd < 0` 忽略（`revents = 0`）；非负但越界或未打开置 `POLLNVAL`；`POLLERR`/`POLLHUP`/`POLLNVAL` 与请求的 `events` 无关，未知 `events` 位忽略。等待可被 `SYS_KILL` 中断。
 - **Errors**：`EINTR`（等待被用户回调打断）、`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。

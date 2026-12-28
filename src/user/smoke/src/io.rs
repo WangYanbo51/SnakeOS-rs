@@ -183,5 +183,19 @@ pub fn check() {
     assert_eq!(broken[0].revents, POLLERR);
     assert_eq!(write(w, b"x"), Err(EPIPE));
     close(w).unwrap();
+    // Close of the last writer wakes an otherwise indefinite read.
+    let [r, w] = pipe(0).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        close(r).unwrap();
+        sleep_ms(30).unwrap();
+        close(w).unwrap();
+        exit(0)
+    }
+    close(w).unwrap();
+    assert_eq!(read(r, &mut [0; 1]), Ok(0));
+    close(r).unwrap();
+    wait(child, Some(&mut code)).unwrap();
+    assert_eq!(code, status::exited(0));
     super::say(1, b"pipes and poll ok\n");
 }

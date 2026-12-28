@@ -13,6 +13,7 @@ pub(super) struct Job {
     terminal: usize,
     foreground: i64,
     pub(super) stopped: bool,
+    reported: bool,
 }
 
 type Table = ProcessTable<Binding>;
@@ -34,6 +35,7 @@ pub(crate) fn setsid(pid: i64, terminal: usize) -> Result<i64, Errno> {
         terminal,
         foreground: pid,
         stopped: false,
+        reported: false,
     };
     Ok(pid)
 }
@@ -58,6 +60,7 @@ fn group_exists(table: &Table, sid: i64, group: i64) -> bool {
 pub(super) fn inherit(table: &mut Table, parent: i64, group: Option<i64>) -> Result<Job, Errno> {
     let mut job = table.live_mut(parent)?.job;
     job.foreground = 0;
+    job.reported = false;
     job.stopped |= group.is_some();
     if let Some(group) = group {
         if group < 0 {
@@ -90,13 +93,53 @@ pub(crate) fn foreground(pid: i64, group: i64) -> Result<i64, Errno> {
     Ok(0)
 }
 
+impl Job {
+    pub(super) fn set_stopped(&mut self, value: bool) {
+        if self.stopped != value {
+            self.stopped = value;
+            self.reported = false;
+            super::POLL.notify();
+        }
+    }
+}
+
+pub(crate) fn child_ready(pid: i64) -> bool {
+    TABLE
+        .lock()
+        .as_ref()
+        .unwrap()
+        .processes()
+        .any(|(_, parent, b)| {
+            parent == pid && b.is_none_or(|b| b.job.stopped && !b.job.reported && !b.killed)
+        })
+}
+
+// Legacy kill also accepts self, the supervisor and PID 1 as callers.
+// A job can never target its controller or a sibling process group.
+fn permitted(pid: i64, from: Job, target: i64, to: Job) -> bool {
+    from.sid == to.sid && target != from.sid && (pid == from.sid || from.pgid == to.pgid)
+}
+
+pub(crate) fn kill(pid: i64, target: i64) -> Result<i64, Errno> {
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let from = table.live_mut(pid)?.job;
+    if let Some(b) = table.kill_target(target)? {
+        if pid > INIT && pid != target && !permitted(pid, from, target, b.job) {
+            return Err(EPERM);
+        }
+        deliver(b, SIGKILL);
+    }
+    Ok(0)
+}
+
 fn deliver(b: &mut Binding, sig: i32) {
     if super::signals::post(b, sig) {
         return;
     }
     match sig {
         SIGCONT | SIGSTOP | SIGTSTP => {
-            b.job.stopped = sig != SIGCONT;
+            b.job.set_stopped(sig != SIGCONT);
             if b.interruptible {
                 thread::wake(b.tid);
             }
@@ -128,12 +171,13 @@ pub(crate) fn signal(pid: i64, target: i64, sig: i32) -> Result<i64, Errno> {
     }
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
-    if table.live_mut(pid)?.job.sid != pid || target.abs() == pid {
+    let from = table.live_mut(pid)?.job;
+    if from.sid != pid || target.abs() == pid {
         return Err(EPERM);
     }
     if target > 0 {
         let b = table.live_mut(target)?;
-        if b.job.sid != pid || b.job.pgid == pid {
+        if !permitted(pid, from, target, b.job) || b.job.pgid == pid {
             return Err(EPERM);
         }
         deliver(b, sig);
@@ -200,6 +244,13 @@ pub(crate) fn allow_input(pid: i64) -> bool {
             if table.live_mut(pid).unwrap().killed {
                 break;
             }
+            // Only the controller can restore the foreground. Stopping
+            // its own group would leave no process able to do that.
+            if job.pgid == job.sid {
+                drop(guard);
+                cpu::irq_restore(was);
+                return false;
+            }
             group_signal(table, job.sid, job.pgid, SIGSTOP);
         }
         suspend_point(pid);
@@ -231,6 +282,9 @@ pub(crate) fn try_wait(
         Some(false) => Ok(Some(0)),
         Some(true) => {
             copy(STOPPED)?;
+            if let Ok(child) = TABLE.lock().as_mut().unwrap().live_mut(target) {
+                child.job.reported = true;
+            }
             Ok(Some(target))
         }
     }

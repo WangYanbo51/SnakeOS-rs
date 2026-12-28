@@ -83,10 +83,11 @@ pub(super) fn read_line(sh: &mut Shell) -> Option<Line> {
             super::jobs::refresh(sh).ok()?;
             let mut input = [PollFd {
                 fd: 0,
-                events: POLLIN,
+                events: POLLIN | POLLCHILD,
                 revents: 0,
             }];
-            if snake_user_libc::poll(&mut input, 100).ok()? == 0 {
+            snake_user_libc::poll(&mut input, -1).ok()?;
+            if input[0].revents & POLLIN == 0 {
                 continue;
             }
         }

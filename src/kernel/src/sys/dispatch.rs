@@ -385,8 +385,12 @@ fn poll(
         }
     }
     let entries = bytes.as_chunks_mut::<8>().0;
+    let pump = entries
+        .iter()
+        .any(|e| files.needs_pump(i32::from_le_bytes(e[..4].try_into().unwrap())));
     let start = time::uptime_us() / 1000;
     loop {
+        let seen = process::POLL.snapshot();
         let mut count = 0;
         for entry in &mut *entries {
             let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
@@ -407,8 +411,12 @@ fn poll(
         if process::killed(pid) {
             return Outcome::Killed;
         }
-        let delay = if n == 0 { remaining.min(600_000) } else { 1 };
-        if let Err(e) = process::sleep_ms(pid, delay as i64) {
+        let delay = if pump {
+            Some(remaining.min(10))
+        } else {
+            (timeout >= 0).then_some(remaining)
+        };
+        if let Err(e) = process::POLL.wait(pid, seen, delay) {
             return Outcome::Return(Err(e));
         }
     }

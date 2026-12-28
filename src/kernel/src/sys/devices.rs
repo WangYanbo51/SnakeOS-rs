@@ -362,7 +362,7 @@ pub(super) fn read(
     };
     loop {
         if !process::allow_input(pid) {
-            return Ok(0);
+            return Err(snake_user_abi::errno::EIO.into());
         }
         let done = {
             let mut streams = STREAMS.lock();

@@ -279,6 +279,14 @@ impl FdTable {
         Ok(self.get(fd)?.target())
     }
 
+    // USB/PS2 and the diagnostic ring still need a thread-context pump.
+    pub(super) fn needs_pump(&self, fd: i32) -> bool {
+        matches!(
+            self.target(fd),
+            Ok(Target::Device(Device::Input | Device::Console) | Target::Kmsg { .. })
+        )
+    }
+
     pub(super) fn ready(&self, pid: i64, fd: i32, events: u16) -> u16 {
         if fd < 0 {
             return 0;
@@ -300,7 +308,16 @@ impl FdTable {
                     0
                 }
             }
-            Target::Device(d) => devices::ready(pid, d, events, self.reader(desc.file)),
+            Target::Device(d) => {
+                let mut ready = devices::ready(pid, d, events, self.reader(desc.file));
+                if d == Device::Console
+                    && events & POLLCHILD != 0
+                    && crate::task::process::child_ready(pid)
+                {
+                    ready |= POLLCHILD;
+                }
+                ready
+            }
             _ => events & (POLLIN | POLLOUT),
         }
     }
