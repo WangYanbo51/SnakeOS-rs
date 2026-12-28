@@ -9,7 +9,7 @@ use snake_user_libc::{
     unlink, Errno,
 };
 
-pub(super) struct Path {
+pub struct Path {
     bytes: [u8; MAX_PATH],
     len: usize,
 }
@@ -68,11 +68,7 @@ impl Path {
         Ok(())
     }
 
-    pub fn files(&self, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
-        if cmd == b"pwd" && args.is_empty() {
-            send(1, self.bytes())?;
-            return send(1, b"\n");
-        }
+    pub(crate) fn files(&self, cmd: &[u8], args: &[&[u8]]) -> Result<(), Errno> {
         if cmd == b"ls" {
             let (long, args) = match args {
                 [b"-l", rest @ ..] => (true, rest),
@@ -89,7 +85,7 @@ impl Path {
             (b"mkdir", [b"-p", rest @ ..]) => (true, rest),
             _ => (false, args),
         };
-        if args.is_empty() || cmd == b"pwd" {
+        if args.is_empty() {
             return Err(EINVAL);
         }
         for arg in args {

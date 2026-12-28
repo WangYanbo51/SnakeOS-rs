@@ -159,6 +159,8 @@ def default_entries(user_dir: str = None) -> dict:
         # Friendly greeting name in the shell; runs the small greeting ELF.
         "BIN/HELLO.ELF": "MYAPP.ELF",
     }
+    import mkuser
+    required.update({f"BIN/{name}": name for name in mkuser.TOOL_ELFS})
     entries = {"HELLO.TXT": INITRAMFS_HELLO,
                "docs-\u6587\u6863/Readme-\u8bf4\u660e.txt": b"UTF-8 path OK\n",
                "UTF8.TXT": "\u4f60\u597d\uff0cSnakeOS\uff01\n\u4e2d\u6587\u663e\u793a\u6d4b\u8bd5 ABC 123\n".encode()}

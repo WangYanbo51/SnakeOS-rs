@@ -112,7 +112,10 @@ fn replace(image: &mut Image, files: &mut FdTable, prepared: Result<Image, Errno
     // The owner is on the kernel root. No fallible operations after this point.
     *image = next;
     files.close_on_exec();
-    crate::report!("user.exec", "ok");
+    #[cfg(feature = "selftest")]
+    if super::fixtures::TRACE_DISK.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::report!("user.exec", "ok");
+    }
     Outcome::Replaced
 }
 

@@ -153,7 +153,16 @@ def main():
                 ("tty", b"/sys sysfs ro", b""),
                 ("tty", b"ID NAME BLOCKS BLOCK_BYTES", b""),
                 ("tty", b"BDF VENDOR:DEVICE", b""),
-                ("tty", b"Architecture: x86_64", b"cd /tmp;echo keep > msg;cp msg MSG && cat MSG\r"),
+                ("tty", b"Architecture: x86_64", b"which ls;which edit;cd /tmp;edit code.rs\r"),
+                ("tty", b"/BIN/LS.ELF", b""),
+                ("tty", b"/BIN/EDIT.ELF", b""),
+                ("tty", b"Ctrl+S save", b"fn main() {}\x13"),
+                ("tty", b"Saved  Ctrl+Q", b"\x11"),
+                ("tty", b"snakeos:\x1b[94m/tmp\x1b[0m$ ", b"edit code.rs\r"),
+                ("twice", b"edit - /tmp/code.rs\x1b[2;1H\x1b[Kfn main() {}", b"\x1b[F\x1b[D \x13"),
+                ("twice", b"Saved  Ctrl+Q", b"\x11"),
+                ("twice", b"snakeos:\x1b[94m/tmp\x1b[0m$ ", b"cat code.rs\r"),
+                ("tty", b"\r\nfn main() { }", b"echo keep > msg;cp msg MSG && cat MSG\r"),
                 ("tty", b"\r\nkeep\r\n", b"echo newer > msg;cp msg MSG && cat MSG\r"),
                 ("tty", b"\r\nnewer\r\n", b"cp msg ./msg || cat msg\r"),
                 ("tty", b"\r\nEINVAL\r\nnewer\r\n", b"cat mS\t\t\x03")]
@@ -162,7 +171,12 @@ def main():
             if args.resident:
                 steps.append(("tty", b"\r\n/BIN\r\n", b"cat /utf8\t\r"))
                 steps.extend([
-                    ("tty", "\u4f60\u597d\uff0cSnakeOS".encode(), b"poweroff | cat;reboot extra || echo safe\r"),
+                    ("tty", "\u4f60\u597d\uff0cSnakeOS".encode(), b"edit /UTF8.TXT;echo released\r"),
+                    ("tty", b"edit - /UTF8.TXT", b"\x1b[C\x7f\x13"),
+                    ("tty", b"EROFS", b""),
+                    ("tty", "\x1b[K\u597d\uff0cSnakeOS".encode(), b"\x11"),
+                    ("tty", b"Ctrl+Q again to discard", b"\x11"),
+                    ("tty", b"released\r\n", b"poweroff | cat;reboot extra || echo safe\r"),
                     ("tty", b"\r\nsafe\r\n", b"reboot\r"),
                     ("log", b"[report] acpi.action=reboot", b""),
                     ("rebooted", b"SnakeOS sh - type help", b"shutdown\r"),

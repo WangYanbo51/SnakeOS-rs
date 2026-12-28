@@ -169,7 +169,7 @@
 ### 7. `SYS_OPEN` — open
 
 - **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`（阶段 7 无目录枚举调用）。
-- **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
+- **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_EXCL`（须配合 O_CREATE，否则 EINVAL。可写挂载上目标已存在时返回 EEXIST）/`O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
 - **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭（可用 `SYS_FCNTL` `F_SETFD` 改）；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`（可用 `SYS_FCNTL` `F_SETFL` 改）。`/dev/input` **仅允许 `O_RDONLY`**（`O_WRONLY`/`O_RDWR` 返回 `EINVAL`，`O_NONBLOCK`/`O_CLOEXEC` 允许叠加），打开后只经 `SYS_READ`/`SYS_POLL`/`SYS_CLOSE`/`SYS_FCNTL` 访问。
 - **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空/相对路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。

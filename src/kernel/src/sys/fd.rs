@@ -177,9 +177,10 @@ impl FdTable {
             Err(e) => return Err(fs_errno(e.kind())),
         };
         let mode = flags & O_ACCMODE;
-        let known = O_ACCMODE | O_APPEND | O_CREATE | O_TRUNC | O_CLOEXEC | O_NONBLOCK;
+        let known = O_ACCMODE | O_APPEND | O_CREATE | O_EXCL | O_TRUNC | O_CLOEXEC | O_NONBLOCK;
         if flags & !known != 0
             || mode == O_ACCMODE
+            || (flags & O_EXCL != 0 && flags & O_CREATE == 0)
             || (mode == O_RDONLY && flags & (O_APPEND | O_TRUNC) != 0)
         {
             return Err(EINVAL);
@@ -202,7 +203,8 @@ impl FdTable {
         if self.slots.iter().all(Option::is_some) {
             return Err(EMFILE);
         }
-        let handle = runtime::open_user(path, access).map_err(|e| fs_errno(e.kind()))?;
+        let handle = runtime::open_checked(path, access, flags & O_EXCL != 0)
+            .map_err(|e| fs_errno(e.kind()))?;
         self.install(Target::File(handle), flags).inspect_err(|_| {
             runtime::close_file(handle).expect("uninstalled VFS handle");
         })

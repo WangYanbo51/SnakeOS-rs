@@ -67,6 +67,12 @@ cd ..
 
 [文字绘制](src/user/libgfx/src/text.rs) 支持 `canvas.draw_text(8, 32, "你好，SnakeOS！", 2, 0xffcb7d)`。ASCII 使用内置 8×16 Spleen，中文使用 16×16 [GNU Unifont 16.0.04](https://unifoundry.com/pub/unifont/unifont-16.0.04/) 子集，缺字显示 `?`。点阵和 [OFL 许可](tools/fonts/SnakeCJK-LICENSE.txt) 随镜像分发，离线构建无需下载。[生成脚本](tools/gen_cjk.py) 记录了原始版本和校验值。
 
+## 编辑源码
+
+在 Shell 输入 `edit /tmp/main.rs`，写入 `fn main() {}`，按 Ctrl+S 保存、Ctrl+Q 退出，然后用 `cat /tmp/main.rs` 查看。方向键、Home/End、Delete、退格和 Tab 可用。未保存时连按两次 Ctrl+Q 放弃更改。Ctrl+C 会强制中断前台程序。
+
+支持不含 NUL 的 UTF-8 文本，最大 512 KiB。保存需要同目录临时空间。Live 模式的 `/tmp` 重启即清空，持久化启动可用 `/home/main.rs`，挂载可写源码卷后也能编辑 `/src` 下的文件。
+
 ## 查看系统信息
 
 命令可直接在 Shell 使用，也能接管道或重定向。`mount` 只列出现有挂载。

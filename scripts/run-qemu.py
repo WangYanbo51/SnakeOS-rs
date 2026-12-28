@@ -64,7 +64,13 @@ def run(ap, args, interrupt):
             mkuser.validate_user_elf(program, args.user_elf)
             shell = os.path.join(ROOT, "build", "user", "SH.ELF")
             app = None
+            tools = {}
             if os.path.isfile(shell) and os.path.samefile(args.user_elf, shell):
+                for name in mkuser.TOOL_ELFS:
+                    path = os.path.join(os.path.dirname(shell), name)
+                    with open(path, "rb") as binary:
+                        tools[name] = binary.read()
+                    mkuser.validate_user_elf(tools[name], path)
                 path = os.path.join(os.path.dirname(shell), "MYAPP.ELF")
                 with open(path, "rb") as source:
                     app = source.read(mkuser.MAX_USER_IMAGE + 1)
@@ -82,7 +88,7 @@ def run(ap, args, interrupt):
             program_dir = tempfile.TemporaryDirectory(dir=run_dir, prefix="elf-")
             disk = os.path.join(program_dir.name, "program.img")
             mkdisk.create_program_disk(disk, "mbr" if args.sata_disk else "gpt", program, init=args.as_init,
-                                       exec_target=exec_target, app=app)
+                                       exec_target=exec_target, app=app, tools=tools)
         except (OSError, ValueError) as error:
             ap.error(str(error))
         if args.sata_disk:

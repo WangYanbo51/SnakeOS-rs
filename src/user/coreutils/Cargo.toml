@@ -1,0 +1,10 @@
+[package]
+name = "snake-coreutils"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+snake-user-libc = { path = "../libc" }
+snake-user-liblocale = { path = "../liblocale" }
+snake-font = { path = "../../font" }

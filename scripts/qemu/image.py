@@ -18,7 +18,7 @@ def stage_initrd(stage):
     user_dir = os.path.join(BUILD, "user")
     needed = [
         os.path.join(user_dir, name)
-        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF", "GFXTEST.ELF", "SNAKE.ELF")
+        for name in ("INITD.ELF", "SH.ELF", "MYAPP.ELF", "GFXTEST.ELF", "SNAKE.ELF", *mkuser.TOOL_ELFS)
     ]
     if any(not os.path.isfile(p) for p in needed):
         mkuser.build_user_workspace()

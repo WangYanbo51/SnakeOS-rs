@@ -127,7 +127,9 @@ fn check_workspace() {
     let a = b"/tmp/a";
     let b = b"/tmp/b";
     let c = b"/tmp/c";
-    let x = open(a, O_CREATE | O_RDWR).unwrap();
+    assert_eq!(open(a, O_EXCL), Err(errno::EINVAL));
+    let x = open(a, O_CREATE | O_EXCL | O_RDWR).unwrap();
+    assert_eq!(open(a, O_CREATE | O_EXCL | O_RDWR), Err(errno::EEXIST));
     write(x, b"hello").unwrap();
     link(a, b).unwrap();
     assert_eq!(link(a, b), Err(errno::EEXIST));

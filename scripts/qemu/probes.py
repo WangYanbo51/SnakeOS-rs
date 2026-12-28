@@ -338,7 +338,7 @@ def check_initrd_shell(mon, serial_log, args):
         if output:
             expect(output)
         expect(b"snakeos:", prompt)
-    # Tab-complete a builtin and insert a missing letter in the middle.
+    # Tab-complete echo from /BIN and insert a missing letter in the middle.
     for key in ("e", "c", "tab", "e", "d", "t", "left", "i", "ret"):
         mon.cmd(f"sendkey {key}")
     expect(b"edit")

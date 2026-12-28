@@ -3,11 +3,11 @@
 #![no_main]
 
 use snake_user_libc::{
-    errno::{E2BIG, EINVAL, EIO},
+    errno::{E2BIG, EINVAL},
     types::*,
     *,
 };
-mod files;
+
 mod interactive;
 mod messages;
 use snake_user_liblocale::Locale;
@@ -21,33 +21,11 @@ struct Shell {
     history: History,
     raw: i32,
 }
-use files::Path;
+use snake_coreutils::{send, Path};
 snake_user_libc::entry!(main);
-
-fn send(fd: i32, mut bytes: &[u8]) -> Result<(), Errno> {
-    while !bytes.is_empty() {
-        let n = write(fd, bytes)?;
-        if n == 0 {
-            return Err(EIO);
-        }
-        bytes = &bytes[n..];
-    }
-    Ok(())
-}
 
 fn say(bytes: &[u8]) {
     let _ = send(2, bytes);
-}
-
-fn cat(fd: i32) -> Result<(), Errno> {
-    let mut buf = [0; 512];
-    loop {
-        let n = read(fd, &mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        send(1, &buf[..n])?;
-    }
 }
 
 fn args<'a>(
@@ -107,7 +85,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [b"help"] => {
             send(
                 1,
-                b"cd pwd ls [-l] mkdir [-p] touch rm cat echo sleep exit\n\
+                b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
                      clear history which ln mv cp wc head stat uptime true false help locale\nps free mount lsblk lspci lscpu\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
@@ -126,32 +104,12 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         }
         [b"true"] => Ok(()),
         [b"false"] => exit(1),
-        [cmd @ (b"which" | b"ln" | b"mv" | b"cp" | b"wc" | b"head" | b"stat" | b"uptime"), rest @ ..] => {
-            utils::run(cwd, cmd, rest, sh.locale)
-        }
-        [b"echo", tail @ ..] => {
-            for (i, arg) in tail.iter().enumerate() {
-                if i > 0 {
-                    send(1, b" ")?;
-                }
-                send(1, arg)?;
-            }
+        [b"which", name] => utils::which(cwd, name, sh.locale),
+        [b"pwd"] => {
+            send(1, cwd.bytes())?;
             send(1, b"\n")
         }
-        [cmd @ (b"ps" | b"free" | b"mount" | b"lsblk" | b"lspci" | b"lscpu")] => {
-            let path: &[u8] = match *cmd {
-                b"ps" => b"/proc/processes",
-                b"free" => b"/proc/meminfo",
-                b"mount" => b"/proc/mounts",
-                b"lsblk" => b"/sys/block",
-                b"lspci" => b"/sys/pci",
-                _ => b"/sys/cpu",
-            };
-            cat(open(path, O_RDONLY)?)
-        }
-        [b"cat"] => cat(0),
-        [b"cat", path] => cat(open(cwd.resolve(path)?.bytes(), O_RDONLY)?),
-        [cmd @ (b"ls" | b"pwd" | b"mkdir" | b"rm" | b"touch"), rest @ ..] => cwd.files(cmd, rest),
+        [b"which" | b"pwd", ..] => Err(EINVAL),
         [b"sleep", ms] => {
             let ms = core::str::from_utf8(ms)
                 .unwrap()
@@ -160,7 +118,9 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             say(sh.locale.get(messages::SLEEPING));
             sleep_ms(ms)
         }
-        [name, ..] => exec(utils::program(cwd, name)?.bytes(), args),
+        [name, ..] => {
+            snake_coreutils::launch(utils::program(cwd, name)?.bytes(), args, cwd, sh.locale)
+        }
     }
 }
 

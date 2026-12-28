@@ -501,10 +501,23 @@ impl Mounted {
     }
 }
 
-pub(crate) fn open_user(path: &str, flags: OpenFlags) -> Result<FileHandle> {
+#[cfg(feature = "selftest")]
+fn open_user(path: &str, flags: OpenFlags) -> Result<FileHandle> {
+    open_checked(path, flags, false)
+}
+
+pub(crate) fn open_checked(path: &str, flags: OpenFlags, exclusive: bool) -> Result<FileHandle> {
     with_mounted(|m| {
         if flags.write || flags.create || flags.truncate {
             m.writable_mount(path, false)?;
+        }
+        // Existence check and creation share the mount lock.
+        if exclusive {
+            match m.table.stat(path) {
+                Ok(_) => return Err(Error::conflict("file exists")),
+                Err(e) if e.kind() == Kind::Missing => (),
+                Err(e) => return Err(e),
+            }
         }
         m.table.open(path, flags)
     })

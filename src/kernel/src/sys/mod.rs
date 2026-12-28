@@ -133,11 +133,15 @@ pub(crate) unsafe fn run_disk(
             interrupts::irq_dispatch(&mut image.context.frame)
         })
     };
+    #[cfg(feature = "selftest")]
+    fixtures::TRACE_DISK.store(true, core::sync::atomic::Ordering::Relaxed);
     let result = if init {
         process::run_init(image, run)
     } else {
         process::supervise(image, run)
     };
+    #[cfg(feature = "selftest")]
+    fixtures::TRACE_DISK.store(false, core::sync::atomic::Ordering::Relaxed);
     devices::reset();
     let raw = result.map_err(|e| {
         if e == ENOMEM {

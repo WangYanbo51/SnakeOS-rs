@@ -69,6 +69,10 @@ pub(super) fn record(nr: u64) {
     }
 }
 
+// Disk stress tests count individual execs. Never print over a resident shell.
+pub(super) static TRACE_DISK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn take_coverage() -> u32 {
     CALLS.swap(0, SeqCst).count_ones()
 }

@@ -68,7 +68,10 @@ def check(folder, port, case):
         report = session(work, port, "resident", True, [
             ("tty", b"snakeos:", b"cat /src/probe\r"),
             ("tty", b"\r\nanother mount\r\n", b"touch /BIN/no;echo bad > /init\r"),
-            ("tty", b"EROFS", b"echo kept > /home/file;echo reset > /tmp/session;echo zh_CN > /etc/locale;cat /home/file\r"),
+            ("tty", b"EROFS", b"edit /home/file;echo finished\r"),
+            ("tty", b"Ctrl+S save", b"kept\r\x13"),
+            ("tty", b"Saved  Ctrl+Q", b"\x11"),
+            ("tty", b"finished\r\n", b"echo reset > /tmp/session;echo zh_CN > /etc/locale;cat /home/file\r"),
             ("tty", b"\r\nkept\r\n", b"reboot\r"),
             ("log", b"[report] acpi.action=reboot", b""),
             ("tty", "SnakeOS sh - 输入 help".encode(), b"locale;cat /home/file;cat /tmp/session || echo cleared\r"),
@@ -80,7 +83,8 @@ def check(folder, port, case):
             raise RuntimeError("expected both persistent root and source mounts")
         with root.open("rb") as disk:
             files = tree(disk)
-            if (files["etc/locale"].read(disk) != b"zh_CN\n" or
+            if (files["home/file"].read(disk) != b"kept\n" or
+                    files["etc/locale"].read(disk) != b"zh_CN\n" or
                     set(files) != {"etc", "home", "etc/locale", "home/file"}):
                 raise RuntimeError("unexpected persistent files")
         return

@@ -10,6 +10,8 @@ pub const O_RDWR: u32 = 2;
 pub const O_ACCMODE: u32 = 3;
 /// Create the file if it does not exist.
 pub const O_CREATE: u32 = 1 << 8;
+/// Fail if the destination exists. Requires O_CREATE.
+pub const O_EXCL: u32 = 1 << 13;
 /// Truncate the file to zero length when opening for writing.
 pub const O_TRUNC: u32 = 1 << 9;
 /// Writes append at end of file (requires write access; `SYS_OPEN` returns

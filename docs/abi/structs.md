@@ -180,6 +180,7 @@ struct snake_input_event {
 | `O_TRUNC` | 0x200 | 写打开时截断为 0 |
 | `O_APPEND` | 0x400 | 写入追加到末尾（无写权限时 `SYS_OPEN` 返回 `EINVAL`） |
 | `O_CLOEXEC` | 0x800 | 描述符标志：在 `SYS_EXEC` 成功时关闭；可在 `open`/`SYS_PIPE` 的 `flags` 设置，或用 `SYS_FCNTL` 的 `F_SETFD` 修改（`SYS_DUP2` 会清除） |
+| `O_EXCL` | 0x2000 | 配合 O_CREATE 独占创建，已存在则返回 EEXIST |
 | `O_NONBLOCK` | 0x1000 | 非阻塞模式（属打开文件描述）：`/dev/console`、`/dev/input` 与管道无数据（或管道写满）时返回 `EAGAIN` 而不阻塞；普通文件与 `/dev/null` 不受影响；可在 `open`/`SYS_PIPE` 的 `flags` 设置或用 `SYS_FCNTL` 的 `F_SETFL` 修改 |
 
 ### `SYS_PIPE` 的 `flags`

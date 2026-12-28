@@ -202,12 +202,15 @@ def format_data_volume(path: str, start: int, count: int, *, bin_files=None) -> 
 
 
 def create_program_disk(path: str, scheme: str, elf: bytes, *, init: bool = False,
-                        exec_target: bytes | None = None, app: bytes | None = None) -> None:
+                        exec_target: bytes | None = None, app: bytes | None = None,
+                        tools: dict[str, bytes] | None = None) -> None:
     """Create a new, disposable FAT32 fixture. Never reuse an existing disk."""
     partition = {"gpt": format_gpt, "mbr": format_mbr}[scheme]
     bin_files = {"INIT.ELF" if init else "HELLO.ELF": elf}
     if app is not None:
         bin_files["MYAPP.ELF"] = app
+    if tools:
+        bin_files.update(tools)
     if exec_target is not None:
         if init or exec_target == elf:
             raise ValueError("exec smoke test requires two distinct programs")

@@ -1,7 +1,7 @@
-//! Small utilities executed in pipeline children. Exit closes their private FDs.
+//! Shell-only commands and executable lookup.
 use super::{messages, send, Path};
 use snake_user_libc::{
-    errno::{E2BIG, EINVAL, ENOENT},
+    errno::{E2BIG, EINVAL},
     types::*,
     *,
 };
@@ -9,30 +9,11 @@ use snake_user_liblocale::Locale;
 pub(super) const BUILTINS: &[&[u8]] = &[
     b"cd",
     b"pwd",
-    b"ls",
-    b"mkdir",
-    b"touch",
-    b"rm",
-    b"cat",
-    b"echo",
     b"sleep",
     b"exit",
     b"clear",
     b"history",
     b"which",
-    b"ln",
-    b"mv",
-    b"cp",
-    b"wc",
-    b"head",
-    b"stat",
-    b"uptime",
-    b"ps",
-    b"free",
-    b"mount",
-    b"lsblk",
-    b"lspci",
-    b"lscpu",
     b"true",
     b"false",
     b"help",
@@ -65,133 +46,15 @@ pub(super) fn program(cwd: &Path, name: &[u8]) -> Result<Path, Errno> {
     path.make_ascii_uppercase();
     cwd.resolve(&path[..end + suffix.len()])
 }
-fn number(mut n: u64) -> Result<(), Errno> {
-    let mut bytes = [0; 20];
-    let mut i = bytes.len();
-    loop {
-        i -= 1;
-        bytes[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            return send(1, &bytes[i..]);
-        }
+pub(super) fn which(cwd: &Path, name: &[u8], locale: Locale) -> Result<(), Errno> {
+    if BUILTINS.contains(&name) {
+        send(1, name)?;
+        return send(1, locale.get(messages::BUILTIN));
     }
-}
-pub(super) fn run(cwd: &Path, cmd: &[u8], args: &[&[u8]], locale: Locale) -> Result<(), Errno> {
-    match (cmd, args) {
-        (b"which", [name]) => {
-            if BUILTINS.contains(name) {
-                send(1, name)?;
-                return send(1, locale.get(messages::BUILTIN));
-            }
-            let path = program(cwd, name)?;
-            if stat(path.bytes())?.kind != FT_FILE {
-                return Err(EINVAL);
-            }
-            send(1, path.bytes())?;
-            send(1, b"\n")
-        }
-        (b"uptime", []) => {
-            number(time_ms(CLOCK_MONOTONIC)? / 1000)?;
-            send(1, locale.get(messages::SECONDS))
-        }
-        (b"stat", [name]) => {
-            let info = statx(cwd.resolve(name)?.bytes())?;
-            send(
-                1,
-                match info.kind {
-                    FT_DIR => locale.get(messages::DIRECTORY),
-                    FT_FILE => locale.get(messages::FILE),
-                    _ => locale.get(messages::DEVICE),
-                },
-            )?;
-            number(info.size)?;
-            send(1, locale.get(messages::BYTES))?;
-            send(1, b"mount=")?;
-            number(info.mount_id.into())?;
-            send(1, b" inode=")?;
-            number(info.inode)?;
-            send(1, b" uid=")?;
-            number(info.uid.into())?;
-            send(1, b" gid=")?;
-            number(info.gid.into())?;
-            send(1, b" mode=0")?;
-            for shift in [6, 3, 0] {
-                send(1, &[b'0' + ((info.mode >> shift) & 7) as u8])?;
-            }
-            send(1, b"\n")
-        }
-        (b"ln" | b"mv", [from, to]) => {
-            let op = if cmd == b"ln" {
-                snake_user_libc::link
-            } else {
-                snake_user_libc::rename
-            };
-            op(cwd.resolve(from)?.bytes(), cwd.resolve(to)?.bytes())
-        }
-        (b"cp", [from, to]) => {
-            let src = cwd.resolve(from)?;
-            let dst = cwd.resolve(to)?;
-            let source = statx(src.bytes())?;
-            if source.kind != FT_FILE {
-                return Err(EINVAL);
-            }
-            match statx(dst.bytes()) {
-                Ok(target) if source.same_file(&target) => return Err(EINVAL),
-                Err(e) if e != ENOENT => return Err(e),
-                _ => {}
-            }
-            let input = open(src.bytes(), O_RDONLY)?;
-            let output = open(dst.bytes(), O_WRONLY | O_CREATE | O_TRUNC)?;
-            let mut buf = [0; 512];
-            loop {
-                let n = read(input, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                send(output, &buf[..n])?
-            }
-            fsync(output)
-        }
-        (b"wc" | b"head", [] | [_]) => {
-            let fd = match args {
-                [name] => open(cwd.resolve(name)?.bytes(), O_RDONLY)?,
-                _ => 0,
-            };
-            let (mut lines, mut words, mut bytes, mut inside) = (0, 0, 0, false);
-            let mut buf = [0; 512];
-            loop {
-                let n = read(fd, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                for (i, c) in buf[..n].iter().enumerate() {
-                    if *c == b'\n' {
-                        lines += 1;
-                        if cmd == b"head" && lines == 10 {
-                            return send(1, &buf[..=i]);
-                        }
-                    }
-                    if !inside && !c.is_ascii_whitespace() {
-                        words += 1
-                    }
-                    inside = !c.is_ascii_whitespace();
-                }
-                bytes += n as u64;
-                if cmd == b"head" {
-                    send(1, &buf[..n])?
-                }
-            }
-            if cmd == b"wc" {
-                number(lines)?;
-                send(1, b" ")?;
-                number(words)?;
-                send(1, b" ")?;
-                number(bytes)?;
-                send(1, b"\n")?
-            }
-            Ok(())
-        }
-        _ => Err(EINVAL),
+    let path = program(cwd, name)?;
+    if stat(path.bytes())?.kind != FT_FILE {
+        return Err(EINVAL);
     }
+    send(1, path.bytes())?;
+    send(1, b"\n")
 }
