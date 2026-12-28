@@ -287,7 +287,7 @@ pub(crate) fn selftest() -> Result<()> {
     let rsp = original.context.rsp;
     let was = cpu::irq_save();
     thread::fail_next_tcb();
-    let result = super::fork(process::SUPERVISOR, &mut original, &fds);
+    let result = super::fork(None, process::SUPERVISOR, &mut original, &fds);
     cpu::irq_restore(was);
     assert_eq!(result, Err(ENOMEM));
     original
@@ -352,10 +352,10 @@ pub(crate) fn selftest() -> Result<()> {
         thread::yield_now();
     }
     assert!(process::parked(waiter) && process::parked(sleeper));
-    assert_eq!(process::kill(waiter), Ok(0));
+    assert_eq!(process::kill(process::SUPERVISOR, waiter), Ok(0));
     assert_eq!(reap(waiter)?, status::killed());
     assert!(process::parked(sleeper));
-    assert_eq!(process::kill(sleeper), Ok(0));
+    assert_eq!(process::kill(process::SUPERVISOR, sleeper), Ok(0));
     assert_eq!(reap(sleeper)?, status::killed());
     process::assert_idle();
     fd::assert_idle();

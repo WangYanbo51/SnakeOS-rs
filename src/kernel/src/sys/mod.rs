@@ -29,6 +29,7 @@ use snake_user_abi::{
 type Output = fn(usize, &[u8]);
 
 fn fork(
+    group: Option<i64>,
     pid: i64,
     image: &mut Image,
     files: &fd::FdTable,
@@ -40,7 +41,7 @@ fn fork(
         space: image.space.fork()?,
     };
     let inherited = files.try_clone()?;
-    process::spawn(pid, child, move |pid, image| {
+    process::spawn_in(pid, child, group, move |pid, image| {
         execute(pid, image, inherited, |_, image| {
             interrupts::irq_dispatch(&mut image.context.frame)
         })
@@ -57,6 +58,7 @@ fn execute(
     let raw = loop {
         // IF=0 from the last cancellation check through the user transition.
         // This also covers a new child killed before its first dispatch.
+        process::suspend_point(pid);
         if process::killed(pid) {
             break status::killed();
         }

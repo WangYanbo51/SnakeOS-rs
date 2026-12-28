@@ -119,9 +119,28 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
     #[cfg(feature = "selftest")]
     super::fixtures::record(f.rax);
     match f.rax {
-        SYS_KILL => Outcome::Return(process::kill(f.rdi as i64)),
+        SYS_KILL => Outcome::Return(process::kill(pid, f.rdi as i64)),
         SYS_SLEEP_MS => Outcome::Return(process::sleep_ms(pid, f.rdi as i64)),
-        SYS_FORK => Outcome::Return(super::fork(pid, image, files)),
+        SYS_FORK | SYS_FORKPG => Outcome::Return(super::fork(
+            (f.rax == SYS_FORKPG).then_some(f.rdi as i64),
+            pid,
+            image,
+            files,
+        )),
+        SYS_SETSID => Outcome::Return(process::setsid(pid, files.terminal)),
+        SYS_GETPGID => Outcome::Return(Ok(process::getpgid(pid))),
+        SYS_TCSETPGRP => Outcome::Return(process::foreground(pid, f.rdi as i64)),
+        SYS_SIGNAL => Outcome::Return(process::signal(pid, f.rdi as i64, f.rsi as i32)),
+        SYS_TRY_WAIT => match process::try_wait(pid, f.rdi as i64, |raw| {
+            if f.rsi != 0 {
+                space.write_record(f.rsi, &raw.to_le_bytes())?;
+            }
+            Ok(())
+        }) {
+            Ok(Some(child)) => Outcome::Return(Ok(child)),
+            Ok(None) => Outcome::Killed,
+            Err(e) => user_copy(Err(e)),
+        },
         SYS_BRK => Outcome::Return(space.brk(f.rdi)),
         SYS_MMAP => Outcome::Return(space.mmap(f.rdi, f.rsi, f.rdx as u32, f.r10 as u32)),
         SYS_MUNMAP => Outcome::Return(space.replace(f.rdi, f.rsi, None).map(|_| 0)),

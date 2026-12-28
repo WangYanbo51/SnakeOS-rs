@@ -14,6 +14,7 @@ pub enum Token {
     Write,
     Append,
     Pipe,
+    Background,
     And,
     Or,
     End,
@@ -99,7 +100,7 @@ impl Script {
                     i += 1;
                     And
                 }
-                b'&' => return Err(EINVAL),
+                b'&' => Background,
                 b'<' => Read,
                 b'>' if next == Some(b'>') => {
                     i += 1;
@@ -155,7 +156,7 @@ impl Script {
             s.tokens[s.len] = token;
             s.len += 1;
         }
-        if s.len > 0 && s.tokens[s.len - 1] != End {
+        if s.len > 0 && !matches!(s.tokens[s.len - 1], End | Background) {
             s.len += 1
         }
         let (mut argc, mut stages, mut target) = (0, 1, false);
@@ -193,6 +194,18 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_separator() {
+        let s = Script::parse(b"echo '&' | cat & sleep 100 &").unwrap();
+        assert_eq!(
+            s.tokens()
+                .iter()
+                .filter(|t| **t == Token::Background)
+                .count(),
+            2
+        );
+        assert_eq!(s.tokens().last(), Some(&Token::Background));
+    }
     #[test]
     fn variables_are_data() {
         let mut e = snake_user_libc::Environment::EMPTY;
@@ -239,7 +252,8 @@ mod tests {
             "cat >",
             "echo a &&",
             "echo x || | a",
-            "x &",
+            "&",
+            "x & &",
             "a;;b",
             "'a",
             "a\\",

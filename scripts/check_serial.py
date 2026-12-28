@@ -138,7 +138,15 @@ def main():
                 ("tty", b"\r\nzz\r\n", b"\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x03"),
                 ("tty", b"^C", b"sleep 30000\r"),
                 ("tty", b"sleeping", b"\x03"),
-                ("tty", b"interrupted", b"echo [report] boot.source=guest\r"),
+                ("tty", b"interrupted", b"sleep 30000 | cat &\r"),
+                ("tty", b"[1] running sleep", b"jobs\r"),
+                ("twice", b"[1] running sleep", b"fg %1\r"),
+                ("tty", b"[1] foreground sleep", b"\x1a"),
+                ("tty", b"[1] stopped sleep", b"bg %1 && echo resumed-job\r"),
+                ("tty", b"\r\nresumed-job\r\n", b"kill %1 && echo killed-job\r"),
+                ("tty", b"\r\nkilled-job\r\n", b"cat & sleep 100; jobs\r"),
+                ("tty", b"stopped cat", b"kill %1 && echo released-cat\r"),
+                ("tty", b"\r\nreleased-cat\r\n", b"echo [report] boot.source=guest\r"),
                 ("tty", b"\r\n[report] boot.source=guest\r\n", b"echo done\x1b[D\x1b[C\r"),
                 ("tty", b"\r\ndone\r\n", b"locale zh_CN;help\r"),
                 ("tty", "切换语言".encode(), b"locale en | cat;locale >/tmp/lang;cat /tmp/lang\r"),
@@ -192,7 +200,7 @@ def main():
                 ])
             else:
                 steps.append(("tty", b"Hello, from my app!", b"poweroff\r"))
-                steps.append(("tty", b"\r\nENOTSUP\r\n", b"exit\r"))
+                steps.append(("tty", b"\r\nENOTSUP\r\n", b"sleep 30000 & exit\r"))
                 steps.append(("log", b"kernel.ready=1", b"\x1d"))
             shell = "resident" if args.resident else "SH"
             session(root, args.port + 1, shell, True, steps)

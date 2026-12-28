@@ -211,10 +211,13 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 - 常驻 Shell 与 PID 1 通过约定的正常退出码请求关机（240）或重启（241）。PID 1 只转交受监督 Shell 的请求，孤儿和管道子进程的退出码不会触发电源操作。生产内核回收所有剩余进程后再执行 ACPI 操作。验证模式和单独启动的磁盘 Shell 不启用该协议。
 - 每个终端独立维护 UTF-8、CSI、光标、彩色网格和 128 行环形历史。查看历史时新输出继续更新实时网格。输入泵将键盘字节和原始事件送入当前终端的队列，Alt+F1/F2 切换，Shift+PageUp/PageDown 翻页。显示或输入独占期间不切换，后台终端无法申请独占。
 - `log` 原有 32 KiB 回放环保留串口与控制台的原始格式。另一个 32 KiB 文本环按整行淘汰，存储 `/dev/kmsg` 的等级、启动时间、模块路径和正文。未标注的调用默认 `info`。时钟由启动代码注入，读端仅在日志临界区内复制最多 512 字节到内核缓冲，再向用户空间复制。用户终端输出不写回该环。
-- devfs 提供设备标识，`sys::fd` 按设备分发。控制台字节和原始事件各有一个全局队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
+- devfs 提供设备标识，`sys::fd` 按设备分发。每个终端分别维护控制台字节队列和原始事件队列，完成复制后才出队。空队列非阻塞读返回 `EAGAIN`，阻塞读释放锁后可中断地睡眠 10 ms，再轮询 PS/2 和 USB。
+- 每个 Shell 用 `setsid` 绑定一个终端。`task::process` 保存会话、进程组与暂停状态。`forkpg` 在发布子进程时将其暂停，Shell 建完管道后用 `tcsetpgrp` 交出前台，再向整组发送 `SIGCONT`。普通 `fork` 继承进程组。
+- `sys::devices` 将前台作业的 Ctrl+C / Ctrl+Z 转为整组终止或暂停。后台读终端或申请独占权会暂停，输出仍可用。信号只唤醒可中断等待，进程在安全点暂停，睡眠期限按原时钟计算。
+- Ring 3 Shell 用 `try_wait` 回收各段并按末段判断结果，暂停通知不消耗退出状态。等待前台时 `poll` 驱动键盘但不读走输入。首领退出会终止会话剩余进程，孤儿由 PID 1 或监督者回收。
 - 控制台在用户输出流上增量解析 CSI，保留每格前景色。`libline` 管理编辑状态和历史，`sh` 根据 `tty_size` 重绘，按目录枚举补全。整行语法校验通过后才打开重定向文件，管道按末段退出码判断成功。单独的 `cd`、`exit` 在 Shell 中执行，管道内只影响子进程。
 - Tab 只补全光标前的最后一个路径分量，优先按原大小写匹配前缀，回退到 ASCII 忽略大小写匹配。执行时保持路径原样。`cp` 截断目标前用 `statx` 比较挂载号和文件编号，拒绝复制到源文件的别名。
-- `/dev/input` 可单独申请独占。FD 表按进程和打开文件记录持有者，其他读取者（包括 Shell 的 Ctrl+C 监听进程）等待释放。独占期间保留修饰键状态更新，暂停向终端写入新按键。图形程序自行处理退出快捷键，最后一个持有副本关闭、成功 `exec` 或进程终止后自动释放。
+- `/dev/input` 可单独申请独占。FD 表按进程和打开文件记录持有者，其他读取者等待释放。独占期间保留修饰键状态更新，暂停向终端写入新按键。图形程序自行处理退出快捷键，最后一个持有副本关闭、成功 `exec` 或进程终止后自动释放。
 - `/dev/fb0` 的显示权由进程 FD 表持有，绑定同一次打开的文件。启动时注入显示后端，`sys` 分块复制用户像素，完整复制后才刷新目标矩形。独占期间控制台继续维护文字网格，释放时重绘。用户态 `libgfx` 用借用切片或匿名映射作为后缓冲。
 - Snake 用 `libgfx::FrameClock` 计算输入等待超时，运行时目标为 30 FPS，暂停时阻塞等待输入。最高分交替写入 `SNAKE.A` 和 `SNAKE.B`，写后同步并读回校验，加载时取有效记录的最大值。
 - `snake-font` 提供 UTF-8 解码、列宽和点阵扫描。Spleen 8×16 ASCII 字形内置。中文点阵来自只读 initramfs 的 `/share/fonts/SnakeCJK.bin`，内核借用已验证归档中的静态切片，`libgfx` 按需读字。缺字或文件不可用时回退到 `?`。
@@ -284,7 +287,7 @@ BAR 探测先保存 command、关闭 IO/MEM/BusMaster 解码再写全 1 探测�
 | C-SYS-1.3 | 用户指针与嵌套数据校验 | `vmem.user_copy`、`proc.table`、`user.exec`（`SYS_EXEC` 先复制指针数组，再按页读取 NUL 字符串）。`user.fork` 覆盖 COW 写回 | 部分强制 |
 | C-SYS-1.4 | 路径、短传输与非阻塞等待 | `input_read_capacity`、`user.devices`、`DISK.ELF` 与 `TTY.ELF` | 部分强制 |
 | C-SYS-1.5 | 内存调用与写时复制 | `vma` 宿主测试、`vmem.cow`、`user.fork`、`proc.fork_rollback` | 已强制 |
-| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=36` 与 ABI 守卫 | 部分强制 |
+| C-SYS-1.6 | 文件、设备与时间调用语义 | `DISK.ELF`、`TTY.ELF`、`syscall.disk_coverage=42` 与 ABI 守卫 | 部分强制 |
 | C-SYS-2 | 错误码与未知调用语义 | `errno` 单测，`syscall.unknown` 检查零号、超界号及未实现调用 | 部分强制 |
 | C-USER-1 | 用户程序映像与加载 | `elf::user` 和 `stack` 单测、`validate_user_elf`、`user.rust`、`user.argv`、`user.disk`、`user.exec`、`user.exec_rollback` | 部分强制 |
 | C-IO-1.1 | 设备节点与挂载布局 | `DISK.ELF`、`tty-usb`、`tty-ps2`、`fs.root`/`initrd.state`/`fs.initramfs` 与 `initrd-*` 链路断言 | 已强制 |

@@ -418,6 +418,13 @@ struct snake_input_event {
 | --- | --- | --- |
 | `EXIT_KILLED` | 0x100 | 被 `SYS_KILL` 终止 |
 | `EXIT_FAULTED` | 0x200 | 被 CPU 异常终止（低字节为异常向量） |
+| `STOPPED` | 0x300 | 仅 try_wait 暂停通知，不是退出码 |
+| `SIGINT` | 2 | 中断 |
+| `SIGKILL` | 9 | 强制终止 |
+| `SIGTERM` | 15 | 终止 |
+| `SIGCONT` | 18 | 继续 |
+| `SIGSTOP` | 19 | 暂停 |
+| `SIGTSTP` | 20 | 终端暂停 |
 | `EXIT_KIND_MASK` | 0x300 | 选择状态种类的位 |
 | `EXIT_CODE_MASK` | 0xFF | 低字节：退出码或异常向量 |
 

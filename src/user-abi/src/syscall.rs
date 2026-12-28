@@ -127,6 +127,12 @@ define_syscalls! {
     34 => SYS_CHDIR, "chdir", Stable, (path: Ptr, path_len: U64);
     35 => SYS_GETCWD, "getcwd", Stable, (buf: Ptr, len: U64);
     36 => SYS_EXECVE, "execve", Stable, (path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64);
+    37 => SYS_SETSID, "setsid", Stable, ();
+    38 => SYS_GETPGID, "getpgid", Stable, ();
+    39 => SYS_FORKPG, "forkpg", Stable, (pgid: I64);
+    40 => SYS_TCSETPGRP, "tcsetpgrp", Stable, (pgid: I64);
+    41 => SYS_SIGNAL, "signal", Stable, (target: I64, sig: I32);
+    42 => SYS_TRY_WAIT, "try_wait", Stable, (pid: I64, status: Ptr);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -307,7 +313,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 36, 6)
+            (28, 29, 42, 6)
         );
     }
 }

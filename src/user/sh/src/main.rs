@@ -1,4 +1,4 @@
-//! Foreground shell. Explicit paths bypass PATH search.
+//! Interactive shell. Explicit paths bypass PATH search.
 #![no_std]
 #![no_main]
 
@@ -9,6 +9,7 @@ use snake_user_libc::{
 };
 
 mod interactive;
+mod jobs;
 mod messages;
 use snake_user_liblocale::Locale;
 mod utils;
@@ -20,7 +21,7 @@ struct Shell {
     resident: bool,
     cwd: Path,
     history: History,
-    raw: i32,
+    jobs: [Option<jobs::Job>; 8],
 }
 use snake_coreutils::{send, Path};
 snake_user_libc::entry!(main);
@@ -107,7 +108,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }
@@ -162,46 +163,10 @@ fn child(
     command(s, part, sh)
 }
 
-// wait() is blocking in ABI v1. Watch the independent key stream so a
-// foreground program still owns stdin, even while the shell waits.
-fn watch(raw: i32, children: &[i64]) -> ! {
-    let mut ctrl = 0;
-    let mut events = [PollFd {
-        fd: raw,
-        events: POLLIN,
-        revents: 0,
-    }];
-    while poll(&mut events, -1).is_ok() {
-        while let Ok(ev) = read_event(raw) {
-            if ev.kind != EV_KEY {
-                continue;
-            }
-            let mask = match ev.code {
-                KEY_LEFT_CTRL => 1,
-                KEY_RIGHT_CTRL => 2,
-                KEY_C if ctrl != 0 && ev.value != 0 => {
-                    for &pid in children {
-                        let _ = kill(pid);
-                    }
-                    exit(0)
-                }
-                _ => continue,
-            };
-            if ev.value != 0 {
-                ctrl |= mask
-            } else {
-                ctrl &= !mask
-            }
-        }
-    }
-    exit(1)
-}
-
-fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
-    let raw = sh.raw;
-    let mut children = [0; 8];
+fn pipeline(s: &Script, part: &[Token], sh: &mut Shell, background: bool) -> Result<bool, Errno> {
+    jobs::refresh(sh)?;
     // Parent builtins affect the current shell only outside pipelines.
-    if !part.contains(&Token::Pipe) {
+    if !background && !part.contains(&Token::Pipe) {
         // Skip redirect targets when deciding whether locale is a query.
         // Queries use the usual child path so stdout can be redirected.
         let mut it = part.iter().copied();
@@ -215,6 +180,12 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
             None
         };
         let cmd = next_word().ok_or(EINVAL)?;
+        if matches!(cmd, b"jobs" | b"fg" | b"bg" | b"kill") {
+            if part.len() > 2 || part.iter().any(|t| !matches!(t, Token::Word(..))) {
+                return Err(EINVAL);
+            }
+            return jobs::builtin(sh, cmd, next_word());
+        }
         if matches!(cmd, b"poweroff" | b"shutdown" | b"reboot") {
             if part.len() != 1 {
                 return Err(EINVAL);
@@ -248,18 +219,25 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
             return Ok(true);
         }
     }
-    while read_event(raw).is_ok() {}
-    let mut used = 0;
+    let index = sh.jobs.iter().position(Option::is_none).ok_or(E2BIG)?;
+    let mut job = jobs::Job::new(
+        s.word(
+            *part
+                .iter()
+                .find(|t| matches!(t, Token::Word(..)))
+                .ok_or(EINVAL)?,
+        ),
+    );
     let mut input = None;
     let mut parts = part.split(|t| *t == Token::Pipe).peekable();
-    let result: Result<i64, Errno> = (|| {
+    let result: Result<(), Errno> = (|| {
         while let Some(part) = parts.next() {
             let next = if parts.peek().is_some() {
                 Some(pipe(O_CLOEXEC)?)
             } else {
                 None
             };
-            let spawned = fork();
+            let spawned = forkpg(job.group());
             if spawned == Ok(0) {
                 match child(s, part, sh, input, next) {
                     Ok(()) => exit(0),
@@ -276,40 +254,18 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell) -> Result<bool, Errno> {
                 close(w)?;
                 input = Some(r);
             }
-            children[used] = spawned?;
-            used += 1;
+            job.add(spawned?);
         }
-        match fork()? {
-            0 => watch(raw, &children[..used]),
-            pid => Ok(pid),
-        }
+        Ok(())
     })();
     if let Some(r) = input {
         let _ = close(r);
     }
-    if result.is_err() {
-        for &pid in &children[..used] {
-            let _ = kill(pid);
-        }
+    if let Err(e) = result {
+        job.abort();
+        return Err(e);
     }
-    let mut interrupted = false;
-    let mut success = false;
-    for &pid in &children[..used] {
-        let mut code = 0;
-        wait(pid, Some(&mut code))?;
-        if status::is_faulted(code) {
-            say(sh.locale.get(messages::FAULT));
-        }
-        success = status::exit_code(code) == Some(0);
-        interrupted |= status::is_killed(code);
-    }
-    let watcher = result?;
-    let _ = kill(watcher);
-    wait(watcher, None)?;
-    if interrupted {
-        say(sh.locale.get(messages::INTERRUPTED));
-    }
-    Ok(success && !interrupted)
+    jobs::start(sh, index, job, background)
 }
 
 fn execute(s: &mut Script, sh: &mut Shell) {
@@ -318,13 +274,13 @@ fn execute(s: &mut Script, sh: &mut Shell) {
     let mut success = true;
     for i in 0..s.tokens().len() {
         let t = s.tokens()[i];
-        if !matches!(t, Token::And | Token::Or | Token::End) {
+        if !matches!(t, Token::And | Token::Or | Token::End | Token::Background) {
             continue;
         }
         if run {
             success = match s
                 .expand(start, i, &sh.env)
-                .and_then(|_| pipeline(s, &s.tokens()[start..i], sh))
+                .and_then(|_| pipeline(s, &s.tokens()[start..i], sh, t == Token::Background))
             {
                 Ok(ok) => ok,
                 Err(e) => {
@@ -355,7 +311,7 @@ fn configured_locale() -> Option<Locale> {
 }
 
 extern "C" fn main(stack: *const u8) -> ! {
-    let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK | O_CLOEXEC).unwrap();
+    setsid().unwrap_or_else(|_| exit(2));
     // SAFETY: stack comes directly from the ELF entry point.
     let mut env = unsafe { Environment::from_stack(stack) }.unwrap_or_else(|_| exit(2));
     if env.get(b"PATH").is_none() {
@@ -371,13 +327,13 @@ extern "C" fn main(stack: *const u8) -> ! {
         env,
         // SAFETY: stack comes directly from the ELF entry point.
         resident: unsafe { first_arg_is(stack, b"--resident") },
-        raw,
+        jobs: core::array::from_fn(|_| None),
         cwd: Path::current().unwrap(),
         history: History::EMPTY,
     };
     say(sh.locale.get(messages::WELCOME));
     loop {
-        let Some(line) = interactive::read_line(&sh) else {
+        let Some(line) = interactive::read_line(&mut sh) else {
             exit(0)
         };
         sh.history.push(line);

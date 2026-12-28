@@ -121,6 +121,15 @@ pub const fn fault_vector(status: i32) -> Option<u8> {
     }
 }
 
+/// Non-terminal result returned by try_wait only.
+pub const STOPPED: i32 = 0x300;
+pub const SIGINT: i32 = 2;
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+pub const SIGTSTP: i32 = 20;
+
 #[cfg(test)]
 mod tests {
     use super::*;

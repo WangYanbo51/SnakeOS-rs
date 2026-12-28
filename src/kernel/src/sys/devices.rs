@@ -118,6 +118,12 @@ impl Streams {
                             }
                         }
                     }
+                    if n == 1
+                        && matches!(seq[0], 3 | 26)
+                        && process::terminal_signal(self.active, seq[0])
+                    {
+                        return;
+                    }
                     if n != 0 {
                         framebuffer::view(View::Live);
                     }
@@ -284,6 +290,9 @@ pub(super) fn read(
         len
     };
     loop {
+        if !process::allow_input(pid) {
+            return Ok(0);
+        }
         let done = {
             let mut streams = STREAMS.lock();
             pump(&mut streams, reader.poll);

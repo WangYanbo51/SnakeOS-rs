@@ -347,6 +347,44 @@ fn decimal4(mut n: usize) -> [u8; 4] {
     digits
 }
 
+fn check_jobs() {
+    use snake_user_libc::{forkpg, getpgid, setsid, signal, tcsetpgrp, try_wait};
+    let sid = getpid().unwrap() as i64;
+    assert_eq!(getpgid(), Ok(0));
+    assert_eq!(setsid(), Ok(sid));
+    assert_eq!(setsid(), Err(errno::EPERM));
+    assert_eq!(tcsetpgrp(-1), Err(errno::EINVAL));
+    assert_eq!(signal(-sid, status::SIGSTOP), Err(errno::EPERM));
+    let child = forkpg(0).unwrap();
+    if child == 0 {
+        assert_eq!(getpgid().unwrap(), getpid().unwrap() as i64);
+        assert_eq!(tcsetpgrp(sid), Err(errno::EPERM));
+        let group = getpgid().unwrap();
+        let nested = fork().unwrap();
+        if nested == 0 {
+            assert_eq!(getpgid(), Ok(group));
+            assert_eq!(setsid(), Err(errno::EPERM));
+            exit(7);
+        }
+        let mut raw = 0;
+        wait(nested, Some(&mut raw)).unwrap();
+        assert_eq!(status::exit_code(raw), Some(7));
+        exit(42);
+    }
+    let mut raw = 0;
+    assert_eq!(try_wait(child, &mut raw), Ok(child));
+    assert_eq!(raw, status::STOPPED);
+    assert_eq!(try_wait(child, &mut raw), Ok(child));
+    assert_eq!(raw, status::STOPPED);
+    assert_eq!(signal(-child, 0), Err(errno::EINVAL));
+    tcsetpgrp(child).unwrap();
+    signal(-child, status::SIGCONT).unwrap();
+    wait(child, Some(&mut raw)).unwrap();
+    assert_eq!(status::exit_code(raw), Some(42));
+    assert_eq!(try_wait(child, &mut raw), Err(errno::ECHILD));
+    tcsetpgrp(sid).unwrap();
+}
+
 fn check_file() {
     let path = b"/BIN/HELLO.ELF";
     let info = snake_user_libc::statx(path).unwrap();
@@ -452,6 +490,7 @@ fn initial_stage() -> ! {
     check_workspace();
     check_tmp();
     check_file();
+    check_jobs();
     snake_user_libc::chdir(b"/tmp").unwrap();
     let child = fork().unwrap();
     if child != 0 {

@@ -110,7 +110,7 @@ pub(super) struct FdTable {
     grab: Option<(&'static Slot, devices::Grab)>,
     display: Option<(&'static Slot, framebuffer::Lease)>,
     output: Output,
-    terminal: usize,
+    pub(super) terminal: usize,
     pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
     // Empty denotes the initial root without an allocation.
@@ -327,6 +327,14 @@ impl FdTable {
             self.terminal = arg as usize - 1;
             devices::enable(self.terminal);
             return Ok(0);
+        }
+        if matches!(
+            (target, request),
+            (Target::Device(Device::Input), IOCTL_INPUT_GRAB)
+                | (Target::Device(Device::Framebuffer), IOCTL_FB_ACQUIRE)
+        ) && !crate::task::process::allow_input(pid)
+        {
+            return Err(EPERM.into());
         }
         if matches!(target, Target::Device(Device::Input)) && request == IOCTL_INPUT_GRAB {
             if !self.reader(file).owner {

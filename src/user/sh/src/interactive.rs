@@ -75,18 +75,27 @@ impl Display {
         self.len = n;
     }
 }
-pub(super) fn read_line(sh: &Shell) -> Option<Line> {
+pub(super) fn read_line(sh: &mut Shell) -> Option<Line> {
     let mut e = Editor::new(&sh.history);
     let mut d = Display::start(sh);
     loop {
+        if sh.jobs.iter().any(Option::is_some) {
+            super::jobs::refresh(sh).ok()?;
+            let mut input = [PollFd {
+                fd: 0,
+                events: POLLIN,
+                revents: 0,
+            }];
+            if snake_user_libc::poll(&mut input, 100).ok()? == 0 {
+                continue;
+            }
+        }
         let mut b = [0];
         if read(0, &mut b) != Ok(1) {
             return None;
         }
         let action = e.feed(b[0], &sh.history);
         match action {
-            // Ctrl+C is mirrored through stdin after the foreground watcher
-            // interrupts a program. Do not print a second empty prompt.
             Event::Cancel if e.line.bytes().is_empty() => continue,
             Event::Ignore => continue,
             Event::Accept | Event::Cancel | Event::Eof => {

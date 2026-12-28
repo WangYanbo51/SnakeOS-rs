@@ -572,3 +572,36 @@ pub fn fb_present(
         )
     }
 }
+
+pub fn setsid() -> Result<i64, Errno> {
+    // SAFETY: only scalar arguments are passed.
+    unsafe { call(syscall::SYS_SETSID, 0, 0, 0) }.map(|v| v as i64)
+}
+pub fn getpgid() -> Result<i64, Errno> {
+    // SAFETY: only scalar arguments are passed.
+    unsafe { call(syscall::SYS_GETPGID, 0, 0, 0) }.map(|v| v as i64)
+}
+pub fn forkpg(pgid: i64) -> Result<i64, Errno> {
+    // SAFETY: only scalar arguments are passed.
+    unsafe { call(syscall::SYS_FORKPG, pgid as u64, 0, 0) }.map(|v| v as i64)
+}
+pub fn tcsetpgrp(pgid: i64) -> Result<i64, Errno> {
+    // SAFETY: only scalar arguments are passed.
+    unsafe { call(syscall::SYS_TCSETPGRP, pgid as u64, 0, 0) }.map(|v| v as i64)
+}
+pub fn signal(target: i64, sig: i32) -> Result<i64, Errno> {
+    // SAFETY: only scalar arguments are passed.
+    unsafe { call(syscall::SYS_SIGNAL, target as u64, sig as u64, 0) }.map(|v| v as i64)
+}
+pub fn try_wait(pid: i64, status: &mut i32) -> Result<i64, Errno> {
+    // SAFETY: status is writable for the duration of the call.
+    unsafe {
+        call(
+            syscall::SYS_TRY_WAIT,
+            pid as u64,
+            status as *mut i32 as u64,
+            0,
+        )
+    }
+    .map(|v| v as i64)
+}

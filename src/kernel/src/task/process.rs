@@ -65,7 +65,10 @@ pub(crate) fn set_name(pid: i64, name: Name) {
         .name = name;
 }
 
+mod jobs;
+pub(crate) use jobs::*;
 struct Binding {
+    job: jobs::Job,
     name: Name,
     tid: u64,
     killed: bool,
@@ -77,6 +80,7 @@ struct Binding {
 impl Binding {
     fn new(tid: u64, pending: Option<(Image, Runner)>) -> Self {
         Self {
+            job: jobs::Job::default(),
             name: Name([0; 48]),
             tid,
             killed: false,
@@ -95,8 +99,14 @@ impl Binding {
     }
 }
 
-pub(crate) fn kill(target: i64) -> Result<i64, Errno> {
-    if let Some(binding) = TABLE.lock().as_mut().unwrap().kill_target(target)? {
+pub(crate) fn kill(caller: i64, target: i64) -> Result<i64, Errno> {
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let sid = table.live_mut(caller)?.job.sid;
+    if let Some(binding) = table.kill_target(target)? {
+        if caller > INIT && binding.job.sid != sid {
+            return Err(snake_user_abi::errno::EPERM);
+        }
         binding.terminate();
     }
     Ok(0)
@@ -154,7 +164,10 @@ pub(crate) fn sleep_ms(pid: i64, ms: i64) -> Result<i64, Errno> {
     let was = cpu::irq_save();
     let deadline = time::ticks().saturating_add(ticks);
     while time::ticks() < deadline && !killed(pid) {
-        park(pid, Some(deadline));
+        suspend_point(pid);
+        if !killed(pid) && time::ticks() < deadline {
+            park(pid, Some(deadline));
+        }
     }
     cpu::irq_restore(was);
     Ok(0)
@@ -184,6 +197,7 @@ pub(crate) fn snapshot() -> crate::error::Result<alloc::vec::Vec<ProcessInfo>> {
                 state: match binding {
                     None => "zombie",
                     Some(b) if b.killed => "killed",
+                    Some(b) if b.job.stopped => "stopped",
                     Some(b) if b.interruptible => "waiting",
                     Some(_) => "live",
                 },
@@ -240,19 +254,38 @@ pub(crate) fn spawn(
     image: Image,
     run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
 ) -> Result<i64, Errno> {
+    spawn_in(parent, image, None, run)
+}
+
+pub(crate) fn spawn_in(
+    parent: i64,
+    image: Image,
+    group: Option<i64>,
+    run: impl FnOnce(i64, Image) -> i32 + Send + 'static,
+) -> Result<i64, Errno> {
     let run: Runner = crate::mm::heap::try_box(run).ok_or(ENOMEM)?;
     // The table guard keeps IF clear until both the TID and image are
     // published. A failed stack allocation consumes neither PID nor slot.
     let mut guard = TABLE.lock();
     let table = guard.as_mut().unwrap();
-    let inherited = table.live_mut(parent)?.name;
-    table.spawn(parent, || {
+    let owner = table.live_mut(parent)?;
+    let inherited = owner.name;
+    // A group termination can race an in-flight fork before publication.
+    let cancelled = owner.killed;
+    let job = jobs::inherit(table, parent, group)?;
+    let pid = table.spawn(parent, || {
         let tid = thread::spawn(worker).map_err(|_| ENOMEM)?;
         thread::detach(tid).expect("new worker cannot have a joiner");
         let mut binding = Binding::new(tid, Some((image, run)));
         binding.name = inherited;
+        binding.killed = cancelled;
+        binding.job = job;
         Ok(binding)
-    })
+    })?;
+    if group == Some(0) {
+        table.live_mut(pid).unwrap().job.pgid = pid;
+    }
+    Ok(pid)
 }
 
 // PID 1 has no parent. Its boot joiner collects the status and powers
@@ -328,6 +361,13 @@ fn take_image() -> (i64, (Image, Runner)) {
 fn exit(pid: i64, raw: i32) -> ! {
     assert!(!cpu::interrupts_enabled());
     let binding = TABLE.lock().as_mut().unwrap().exit(pid, raw).unwrap();
+    if binding.job.sid == pid {
+        for b in TABLE.lock().as_mut().unwrap().survivors() {
+            if b.job.sid == pid {
+                b.terminate();
+            }
+        }
+    }
     assert_eq!(binding.tid, thread::current_tid());
     assert!(binding.pending.is_none());
     // Reparenting may also make an orphan immediately waitable by PID 1.
