@@ -23,6 +23,8 @@ pub const EPERM: Errno = 1;
 pub const ENOENT: Errno = 2;
 /// No such process.
 pub const ESRCH: Errno = 3;
+/// Interrupted by a caught signal.
+pub const EINTR: Errno = 4;
 /// I/O error.
 pub const EIO: Errno = 5;
 /// Argument list too long (`exec` argv exceeds `MAX_ARGS` / `MAX_ARG_BYTES`).
@@ -130,6 +132,7 @@ pub const fn errno_name(e: Errno) -> &'static str {
         EPERM => "EPERM",
         ENOENT => "ENOENT",
         ESRCH => "ESRCH",
+        EINTR => "EINTR",
         EIO => "EIO",
         E2BIG => "E2BIG",
         ENOEXEC => "ENOEXEC",
@@ -165,10 +168,11 @@ pub const fn errno_name(e: Errno) -> &'static str {
 
 /// Every defined errno: produced by the kernel or explicitly reserved (used
 /// by the self-tests below).
-pub const ALL: [Errno; 32] = [
+pub const ALL: [Errno; 33] = [
     EPERM,
     ENOENT,
     ESRCH,
+    EINTR,
     EIO,
     E2BIG,
     ENOEXEC,
@@ -252,6 +256,7 @@ mod tests {
     /// `USER_ABI_VERSION` and rebuild every user binary).
     #[test]
     fn error_numbers_are_frozen() {
+        assert_eq!(EINTR, 4);
         assert_eq!(
             (
                 EPERM, ENOENT, ESRCH, EIO, E2BIG, ENOEXEC, EBADF, ECHILD, EAGAIN, ENOMEM, EACCES,

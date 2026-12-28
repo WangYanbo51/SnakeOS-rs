@@ -127,12 +127,18 @@ def main():
                 return
             if not args.resident:
                 session(root, args.port, "TTY", False, [
-                    ("tty", b"Type a line", b"Hello\r\n"),
+                    ("tty", b"Type a line", b"Hex\x08llo\r"),
+                    ("tty", b"line: Hello\r\n", b""),
                     ("tty", b"console and raw input ok", b""),
                     ("log", b"kernel.ready=1", b"\x1d")])
                 session(root, args.port + 2, "TTY", False, [
-                    ("tty", b"Type a line", b"Hello\r\n"),
-                    ("tty", b"console and raw input ok", b"")], as_init=True)
+                    ("tty", b"Type a line", b"discard\x15kept\x04"),
+                    ("tty", b"line: kept\r\n", b"")], as_init=True)
+                eof = root / "empty-line"
+                eof.mkdir()
+                session(eof, args.port + 2, "TTY", False, [
+                    ("tty", b"Type a line", b"\x04"),
+                    ("tty", b"EOF\r\n", b"")], as_init=True)
             steps = [
                 ("tty", b"snakeos:", b"echo xx\recho y\recho zz\r"),
                 ("tty", b"\r\nzz\r\n", b"\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\x03"),

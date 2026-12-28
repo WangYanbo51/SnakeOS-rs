@@ -5,6 +5,10 @@ use core::mem::{align_of, size_of};
 pub const IOCTL_TTY_GETSIZE: u32 = 1;
 /// PID 1 binds its process to a one-based terminal number before fork.
 pub const IOCTL_TTY_BIND: u32 = 0x5401;
+pub const IOCTL_TTY_GETMODE: u32 = 0x5402;
+pub const IOCTL_TTY_SETMODE: u32 = 0x5403;
+pub const TTY_ICANON: u32 = 1;
+pub const TTY_ECHO: u32 = 2;
 pub const TTY_COUNT: usize = 2;
 
 /// Console geometry returned by [`IOCTL_TTY_GETSIZE`].

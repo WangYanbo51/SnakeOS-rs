@@ -119,6 +119,29 @@ pub(super) fn dispatch(pid: i64, image: &mut Image, files: &mut FdTable) -> Outc
     #[cfg(feature = "selftest")]
     super::fixtures::record(f.rax);
     match f.rax {
+        SYS_SIGACTION => {
+            use crate::mm::address_space::Access;
+            if (f.rsi == 0) != (f.rdx == 0) {
+                return Outcome::Return(Err(EINVAL));
+            }
+            if f.rsi != 0 {
+                for ptr in [f.rsi, f.rdx] {
+                    if let Err(e) = space.resolve(ptr, Access::Execute) {
+                        return Outcome::Return(Err(e));
+                    }
+                }
+            }
+            Outcome::Return(process::sigaction(pid, f.rdi as i32, f.rsi, f.rdx))
+        }
+        SYS_SIGMASK => Outcome::Return(process::sigmask(pid, f.rdi)),
+        SYS_SIGRETURN => {
+            let Some(saved) = image.suspended.take() else {
+                return Outcome::Return(Err(EINVAL));
+            };
+            image.context = *saved;
+            process::finish_handler(pid);
+            Outcome::Replaced
+        }
         SYS_KILL => Outcome::Return(process::kill(pid, f.rdi as i64)),
         SYS_SLEEP_MS => Outcome::Return(process::sleep_ms(pid, f.rdi as i64)),
         SYS_FORK | SYS_FORKPG => Outcome::Return(super::fork(
@@ -368,7 +391,7 @@ fn poll(
         for entry in &mut *entries {
             let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
             let events = u16::from_le_bytes([entry[4], entry[5]]);
-            let ready = files.ready(fd, events);
+            let ready = files.ready(pid, fd, events);
             entry[6..].copy_from_slice(&ready.to_le_bytes());
             count += i64::from(ready != 0);
         }

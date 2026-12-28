@@ -66,9 +66,12 @@ pub(crate) fn set_name(pid: i64, name: Name) {
 }
 
 mod jobs;
+mod signals;
 pub(crate) use jobs::*;
+pub(crate) use signals::{finish_handler, reset_handlers, sigaction, sigmask, Delivery};
 struct Binding {
     job: jobs::Job,
+    signals: signals::Signals,
     name: Name,
     tid: u64,
     killed: bool,
@@ -81,6 +84,7 @@ impl Binding {
     fn new(tid: u64, pending: Option<(Image, Runner)>) -> Self {
         Self {
             job: jobs::Job::default(),
+            signals: signals::Signals::default(),
             name: Name([0; 48]),
             tid,
             killed: false,
@@ -156,6 +160,29 @@ fn park(pid: i64, deadline: Option<u64>) {
     mark(false);
 }
 
+/// With IF clear, claim one callback or apply a newly unmasked default
+/// action before resuming. No guard survives a stop or a user transition.
+pub(crate) fn prepare_user(pid: i64) -> Result<Option<Delivery>, ()> {
+    debug_assert!(!cpu::interrupts_enabled());
+    loop {
+        {
+            let mut guard = TABLE.lock();
+            let b = guard.as_mut().unwrap().live_mut(pid).unwrap();
+            if b.killed {
+                return Err(());
+            }
+            if !b.job.stopped {
+                let delivery = signals::take(b);
+                if !b.job.stopped && !b.killed {
+                    return Ok(delivery);
+                }
+                continue;
+            }
+        }
+        park(pid, None);
+    }
+}
+
 pub(crate) fn sleep_ms(pid: i64, ms: i64) -> Result<i64, Errno> {
     if !(0..=600_000).contains(&ms) {
         return Err(EINVAL);
@@ -165,6 +192,10 @@ pub(crate) fn sleep_ms(pid: i64, ms: i64) -> Result<i64, Errno> {
     let deadline = time::ticks().saturating_add(ticks);
     while time::ticks() < deadline && !killed(pid) {
         suspend_point(pid);
+        if signals::interrupted(pid) {
+            cpu::irq_restore(was);
+            return Err(snake_user_abi::errno::EINTR);
+        }
         if !killed(pid) && time::ticks() < deadline {
             park(pid, Some(deadline));
         }
@@ -272,6 +303,7 @@ pub(crate) fn spawn_in(
     let inherited = owner.name;
     // A group termination can race an in-flight fork before publication.
     let cancelled = owner.killed;
+    let signals = owner.signals.inherited();
     let job = jobs::inherit(table, parent, group)?;
     let pid = table.spawn(parent, || {
         let tid = thread::spawn(worker).map_err(|_| ENOMEM)?;
@@ -279,6 +311,7 @@ pub(crate) fn spawn_in(
         let mut binding = Binding::new(tid, Some((image, run)));
         binding.name = inherited;
         binding.killed = cancelled;
+        binding.signals = signals;
         binding.job = job;
         Ok(binding)
     })?;
@@ -393,6 +426,7 @@ pub(crate) fn wait(
         match attempt {
             Ok(Some(saved)) => break Ok(Some(saved)),
             Err(error) => break Err(error),
+            Ok(None) if signals::interrupted(parent) => break Err(snake_user_abi::errno::EINTR),
             Ok(None) => {
                 #[cfg(feature = "selftest")]
                 if parent != SUPERVISOR {

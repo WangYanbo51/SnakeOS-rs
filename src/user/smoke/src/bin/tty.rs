@@ -12,12 +12,19 @@ fn print(bytes: &[u8]) {
 
 extern "C" fn main(_: *const u8) -> ! {
     let raw = open(b"/dev/input", O_RDONLY | O_NONBLOCK).unwrap();
+    snake_user_libc::set_tty_mode(0, TTY_ICANON | TTY_ECHO).unwrap();
     print(b"Type a line, then press Enter: ");
-    let mut byte = [0];
+    let mut line = [0; 256];
+    // Poll both streams so a long line cannot fill the raw queue before
+    // the canonical read becomes ready.
+    let mut events = [0, raw].map(|fd| PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    });
     let mut enter = None;
     loop {
-        assert_eq!(read(0, &mut byte), Ok(1));
-        print(&byte);
+        snake_user_libc::poll(&mut events, -1).unwrap();
         loop {
             match read_event(raw) {
                 Ok(event) => {
@@ -29,9 +36,21 @@ extern "C" fn main(_: *const u8) -> ! {
                 _ => exit(2),
             }
         }
-        if byte[0] == b'\n' {
+        if events[0].revents & POLLIN != 0 {
             break;
         }
+    }
+    let n = read(0, &mut line).unwrap();
+    snake_user_libc::set_tty_mode(0, 0).unwrap();
+    if n == 0 {
+        print(b"EOF\n");
+        exit(0);
+    }
+    print(b"line: ");
+    print(&line[..n]);
+    if line[n - 1] != b'\n' {
+        print(b"\n");
+        exit(0);
     }
     match enter {
         Some(SRC_USB) => print(b"Enter from USB\n"),

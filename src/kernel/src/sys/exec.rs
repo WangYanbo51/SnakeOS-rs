@@ -104,6 +104,7 @@ pub(super) fn exec(pid: i64, image: &mut Image, files: &mut FdTable) -> Outcome 
     );
     if matches!(result, Outcome::Replaced) {
         use crate::task::process;
+        process::reset_handlers(pid);
         process::set_name(pid, process::Name::new(path_str));
     }
     result

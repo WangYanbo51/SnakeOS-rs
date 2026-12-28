@@ -88,6 +88,7 @@ fn check_devices() {
     assert_eq!(write(null, b"discard"), Ok(7));
     assert_eq!(read(null, &mut [0; 1]), Ok(0));
     assert_eq!(lseek(null, 0, SEEK_CUR), Err(errno::ESPIPE));
+    assert_eq!(snake_user_libc::tty_mode(null), Err(errno::ENOTTY));
     close(null).unwrap();
 
     let input = open(b"/dev/input", O_NONBLOCK).unwrap();
@@ -98,6 +99,13 @@ fn check_devices() {
     close(input).unwrap();
 
     let tty = open(b"/dev/console", O_RDWR | O_NONBLOCK).unwrap();
+    use snake_user_libc::{set_tty_mode, tty_mode};
+    assert_eq!(tty_mode(tty), Ok(0));
+    assert_eq!(set_tty_mode(tty, 4), Err(errno::EINVAL));
+    set_tty_mode(tty, TTY_ICANON | TTY_ECHO).unwrap();
+    assert_eq!(tty_mode(0), Ok(TTY_ICANON | TTY_ECHO));
+    assert_eq!(read(tty, &mut [0; 1]), Err(errno::EAGAIN));
+    set_tty_mode(tty, 0).unwrap();
     assert_eq!(read(tty, &mut []), Ok(0));
     assert_eq!(read(tty, &mut [0; 1]), Err(errno::EAGAIN));
     assert_eq!(write(tty, b"\x1b\xff"), Ok(2));
@@ -347,6 +355,50 @@ fn decimal4(mut n: usize) -> [u8; 4] {
     digits
 }
 
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+extern "C" fn caught(sig: i32) {
+    // A mask change inside a callback must not leak past sigreturn.
+    let _ = snake_user_libc::sigmask(1 << status::SIGINT);
+    CAUGHT.fetch_add(sig as u64, SeqCst);
+}
+
+fn check_handlers() {
+    use snake_user_libc::{forkpg, sigaction, sigmask, signal, sleep_ms};
+    use status::{SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM};
+    assert_eq!(sigaction(SIGKILL, Some(caught)), Err(errno::EINVAL));
+    assert_eq!(sigmask(1 << SIGSTOP), Err(errno::EINVAL));
+    sigaction(SIGTERM, Some(caught)).unwrap();
+    sigaction(SIGINT, Some(caught)).unwrap();
+    assert_eq!(sigmask(1 << SIGTERM), Ok(0));
+    let [r, w] = snake_user_libc::pipe(0).unwrap();
+    let child = forkpg(0).unwrap();
+    if child == 0 {
+        close(r).unwrap();
+        assert_eq!(CAUGHT.load(SeqCst), 0);
+        assert_eq!(sigmask(0), Ok(1 << SIGTERM));
+        assert_eq!(CAUGHT.load(SeqCst), SIGTERM as u64);
+        assert_eq!(sigmask(0), Ok(0));
+        write(w, b"r").unwrap();
+        assert_eq!(sleep_ms(5000), Err(errno::EINTR));
+        assert_eq!(CAUGHT.load(SeqCst), (SIGINT + SIGTERM) as u64);
+        exit(0);
+    }
+    close(w).unwrap();
+    signal(child, SIGTERM).unwrap();
+    signal(child, SIGTERM).unwrap();
+    signal(child, SIGCONT).unwrap();
+    assert_eq!(read(r, &mut [0; 1]), Ok(1));
+    close(r).unwrap();
+    sleep_ms(40).unwrap();
+    signal(child, SIGINT).unwrap();
+    let mut raw = -1;
+    wait(child, Some(&mut raw)).unwrap();
+    assert_eq!(status::exit_code(raw), Some(0));
+    assert_eq!(sigmask(0), Ok(1 << SIGTERM));
+    sigaction(SIGTERM, None).unwrap();
+    sigaction(SIGINT, None).unwrap();
+}
+
 fn check_jobs() {
     use snake_user_libc::{forkpg, getpgid, setsid, signal, tcsetpgrp, try_wait};
     let sid = getpid().unwrap() as i64;
@@ -383,6 +435,7 @@ fn check_jobs() {
     assert_eq!(status::exit_code(raw), Some(42));
     assert_eq!(try_wait(child, &mut raw), Err(errno::ECHILD));
     tcsetpgrp(sid).unwrap();
+    check_handlers();
 }
 
 fn check_file() {

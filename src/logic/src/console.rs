@@ -1,5 +1,6 @@
 //! US keyboard translation for the raw console byte stream.
 pub mod csi;
+pub mod line;
 pub mod viewport;
 use crate::input::{key_hid_usage, KeyEvent, Source};
 

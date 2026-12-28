@@ -605,3 +605,52 @@ pub fn try_wait(pid: i64, status: &mut i32) -> Result<i64, Errno> {
     }
     .map(|v| v as i64)
 }
+
+/// Flags are scoped to the process and inherited by fork and exec.
+pub fn tty_mode(fd: i32) -> Result<u32, Errno> {
+    // SAFETY: scalar arguments and return value only.
+    unsafe {
+        call(
+            syscall::SYS_IOCTL,
+            fd as u64,
+            types::IOCTL_TTY_GETMODE as u64,
+            0,
+        )
+    }
+    .map(|v| v as u32)
+}
+
+pub fn set_tty_mode(fd: i32, flags: u32) -> Result<(), Errno> {
+    // SAFETY: the mode is passed by value.
+    unsafe {
+        call(
+            syscall::SYS_IOCTL,
+            fd as u64,
+            types::IOCTL_TTY_SETMODE as u64,
+            flags as u64,
+        )
+    }
+    .map(|_| ())
+}
+
+pub fn sigmask(mask: u64) -> Result<u64, Errno> {
+    // SAFETY: scalar argument only.
+    unsafe { call(syscall::SYS_SIGMASK, mask, 0, 0) }
+}
+
+extern "C" fn signal_entry(sig: i32, handler: extern "C" fn(i32)) -> ! {
+    handler(sig);
+    // SAFETY: the kernel owns the suspended context. No user frame is trusted.
+    let _ = unsafe { call(syscall::SYS_SIGRETURN, 0, 0, 0) };
+    exit(127)
+}
+
+/// Handlers run asynchronously on the interrupted user stack. Use only
+/// reentrant operations, e.g. an atomic flag. None restores the default.
+pub fn sigaction(sig: i32, handler: Option<extern "C" fn(i32)>) -> Result<(), Errno> {
+    let (callback, entry) = handler.map_or((0, 0), |f| {
+        (f as usize as u64, signal_entry as *const () as u64)
+    });
+    // SAFETY: both addresses refer to static code with the specified ABI.
+    unsafe { call(syscall::SYS_SIGACTION, sig as u64, callback, entry) }.map(|_| ())
+}

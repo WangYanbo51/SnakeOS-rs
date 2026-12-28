@@ -243,13 +243,71 @@ impl Drop for Grab {
     }
 }
 
-pub(super) struct Reader {
+pub(super) struct Reader<'a> {
+    pub mode: u32,
+    pub output: super::Output,
+    pub line: &'a core::cell::RefCell<snake_logic::console::line::Line>,
     pub poll: fn(),
     pub owner: bool,
     pub terminal: usize,
 }
 
-pub(super) fn ready(device: Device, events: u16, reader: Reader) -> u16 {
+impl Reader<'_> {
+    fn echo(&self, bytes: &[u8]) {
+        if self.mode & TTY_ECHO != 0 {
+            (self.output)(self.terminal, bytes);
+        }
+    }
+    // None means not ready. Some(0) is a consumed canonical EOF.
+    fn read_console(
+        &self,
+        queue: &mut Queue<1, 256>,
+        space: &mut AddressSpace,
+        addr: u64,
+        limit: u64,
+    ) -> Result<Option<usize>, IoError> {
+        if self.mode & TTY_ICANON != 0 {
+            if !self.canonical(queue) {
+                return Ok(None);
+            }
+            let mut line = self.line.borrow_mut();
+            let n = line.remaining().len().min(limit as usize);
+            let done = if n == 0 {
+                0
+            } else {
+                space
+                    .copy_to_user(addr, &line.remaining()[..n])
+                    .map_err(IoError::UserCopy)?
+            };
+            line.consume(done);
+            return Ok(Some(done));
+        }
+        let start = queue.head;
+        let done = queue.deliver(space, addr, limit)?;
+        if self.mode & TTY_ECHO != 0 {
+            for i in 0..done {
+                let b = queue.data[(start + i) % queue.data.len()][0];
+                if matches!(b, 8..=10 | 13 | 32..=126) {
+                    self.echo(&[b]);
+                }
+            }
+        }
+        Ok((done != 0).then_some(done))
+    }
+
+    fn canonical(&self, queue: &mut Queue<1, 256>) -> bool {
+        let mut line = self.line.borrow_mut();
+        while !line.ready() && queue.count != 0 {
+            let byte = queue.data[queue.head][0];
+            queue.head = (queue.head + 1) % queue.data.len();
+            queue.count -= 1;
+            line.push(byte, |text| self.echo(text));
+        }
+        line.ready()
+    }
+}
+
+pub(super) fn ready(pid: i64, device: Device, events: u16, reader: Reader<'_>) -> u16 {
     if device == Device::Null {
         return events & (POLLIN | POLLOUT);
     }
@@ -261,10 +319,23 @@ pub(super) fn ready(device: Device, events: u16, reader: Reader) -> u16 {
     if device == Device::Input && streams.grabbed && !reader.owner {
         return 0;
     }
+    if !process::foreground_reader(pid) {
+        return if device == Device::Console {
+            events & POLLOUT
+        } else {
+            0
+        };
+    }
     let (count, output) = if device == Device::Input {
         (streams.events[reader.terminal].count, 0)
     } else {
-        (streams.console[reader.terminal].count, POLLOUT)
+        let queue = &mut streams.console[reader.terminal];
+        let count = if reader.mode & TTY_ICANON != 0 && events & POLLIN != 0 {
+            usize::from(reader.canonical(queue))
+        } else {
+            queue.count
+        };
+        (count, POLLOUT)
     };
     events & (output | if count != 0 { POLLIN } else { 0 })
 }
@@ -273,7 +344,7 @@ pub(super) fn read(
     pid: i64,
     device: Device,
     nonblocking: bool,
-    reader: Reader,
+    reader: Reader<'_>,
     space: &mut AddressSpace,
     addr: u64,
     len: u64,
@@ -301,7 +372,15 @@ pub(super) fn read(
             } else if device == Device::Input {
                 streams.events[reader.terminal].deliver(space, addr, limit)?
             } else {
-                streams.console[reader.terminal].deliver(space, addr, limit)?
+                match reader.read_console(
+                    &mut streams.console[reader.terminal],
+                    space,
+                    addr,
+                    limit,
+                )? {
+                    Some(n) => return Ok(n as i64),
+                    None => 0,
+                }
             }
         };
         if done != 0 || process::killed(pid) {

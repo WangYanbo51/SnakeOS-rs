@@ -12,6 +12,7 @@ use snake_user_abi::Errno;
 pub(crate) struct Image {
     pub(crate) space: AddressSpace,
     pub(crate) context: Context,
+    pub(crate) suspended: Option<alloc::boxed::Box<Context>>,
 }
 
 pub(crate) enum Trap {
@@ -40,7 +41,32 @@ impl Image {
         })?;
         let mut context = Context::new(entry, rsp);
         context.frame.rflags = 0x202;
-        Ok(Self { space, context })
+        Ok(Self {
+            space,
+            context,
+            suspended: None,
+        })
+    }
+
+    /// Enter a SysV non-returning trampoline. Keep the interrupted red
+    /// zone untouched and never restore registers from user-controlled data.
+    pub(crate) fn enter_handler(&mut self, d: super::process::Delivery) -> Result<(), Errno> {
+        use crate::mm::address_space::Access;
+        use snake_user_abi::errno::{EFAULT, ENOMEM};
+        let rsp = (self.context.rsp.checked_sub(128).ok_or(EFAULT)? & !15)
+            .checked_sub(8)
+            .ok_or(EFAULT)?;
+        self.space.resolve(d.entry, Access::Execute)?;
+        self.space.resolve(d.callback, Access::Execute)?;
+        self.space.write_record(rsp, &0u64.to_le_bytes())?;
+        self.suspended = Some(crate::mm::heap::try_box(self.context.clone()).ok_or(ENOMEM)?);
+        self.context.rsp = rsp;
+        let f = &mut self.context.frame;
+        f.rip = d.entry;
+        f.rdi = d.sig as u64;
+        f.rsi = d.callback;
+        f.rflags = 0x202;
+        Ok(())
     }
 
     /// Resume only a trusted image on its owning thread. The CPU entry

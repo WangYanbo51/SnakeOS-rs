@@ -133,6 +133,9 @@ define_syscalls! {
     40 => SYS_TCSETPGRP, "tcsetpgrp", Stable, (pgid: I64);
     41 => SYS_SIGNAL, "signal", Stable, (target: I64, sig: I32);
     42 => SYS_TRY_WAIT, "try_wait", Stable, (pid: I64, status: Ptr);
+    43 => SYS_SIGACTION, "sigaction", Stable, (sig: I32, handler: Ptr, entry: Ptr);
+    44 => SYS_SIGMASK, "sigmask", Stable, (mask: U64);
+    45 => SYS_SIGRETURN, "sigreturn", Stable, ();
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -313,7 +316,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 42, 6)
+            (28, 29, 45, 6)
         );
     }
 }

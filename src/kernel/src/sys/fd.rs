@@ -110,6 +110,8 @@ pub(super) struct FdTable {
     grab: Option<(&'static Slot, devices::Grab)>,
     display: Option<(&'static Slot, framebuffer::Lease)>,
     output: Output,
+    mode: u32,
+    line: core::cell::RefCell<snake_logic::console::line::Line>,
     pub(super) terminal: usize,
     pub(super) geometry: (u16, u16),
     pub(super) poll: fn(),
@@ -136,6 +138,8 @@ impl FdTable {
             grab: None,
             display: None,
             output: self.output,
+            mode: self.mode,
+            line: Default::default(),
             terminal: self.terminal,
             geometry: self.geometry,
             poll: self.poll,
@@ -151,6 +155,8 @@ impl FdTable {
             display: None,
             output,
             terminal: 0,
+            mode: 0,
+            line: Default::default(),
             poll: || {},
             geometry: (0, 0),
             cwd: alloc::string::String::new(),
@@ -273,7 +279,7 @@ impl FdTable {
         Ok(self.get(fd)?.target())
     }
 
-    pub(super) fn ready(&self, fd: i32, events: u16) -> u16 {
+    pub(super) fn ready(&self, pid: i64, fd: i32, events: u16) -> u16 {
         if fd < 0 {
             return 0;
         }
@@ -294,7 +300,7 @@ impl FdTable {
                     0
                 }
             }
-            Target::Device(d) => devices::ready(d, events, self.reader(desc.file)),
+            Target::Device(d) => devices::ready(pid, d, events, self.reader(desc.file)),
             _ => events & (POLLIN | POLLOUT),
         }
     }
@@ -311,6 +317,23 @@ impl FdTable {
         let desc = self.get(fd)?;
         let file = desc.file;
         let target = desc.target();
+        if matches!(request, IOCTL_TTY_GETMODE | IOCTL_TTY_SETMODE) {
+            if !matches!(target, Target::Device(Device::Console)) {
+                return Err(ENOTTY.into());
+            }
+            if request == IOCTL_TTY_GETMODE {
+                return Ok(self.mode as i64);
+            }
+            if arg & !u64::from(TTY_ICANON | TTY_ECHO) != 0 {
+                return Err(EINVAL.into());
+            }
+            let mode = arg as u32;
+            if (self.mode ^ mode) & TTY_ICANON != 0 {
+                *self.line.get_mut() = Default::default();
+            }
+            self.mode = mode;
+            return Ok(0);
+        }
         if request == IOCTL_TTY_BIND {
             if !matches!(target, Target::Device(Device::Console)) {
                 return Err(ENOTTY.into());
@@ -324,6 +347,7 @@ impl FdTable {
             if self.grab.is_some() || self.display.is_some() {
                 return Err(snake_user_abi::errno::EBUSY.into());
             }
+            *self.line.get_mut() = Default::default();
             self.terminal = arg as usize - 1;
             devices::enable(self.terminal);
             return Ok(0);
@@ -367,8 +391,11 @@ impl FdTable {
         }
     }
 
-    fn reader(&self, file: &Slot) -> devices::Reader {
+    fn reader(&self, file: &Slot) -> devices::Reader<'_> {
         devices::Reader {
+            output: self.output,
+            mode: self.mode,
+            line: &self.line,
             poll: self.poll,
             terminal: self.terminal,
             owner: self

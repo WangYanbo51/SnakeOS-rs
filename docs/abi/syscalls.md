@@ -21,9 +21,9 @@
 | 1 | `SYS_YIELD` | stable | `yield()` | 0 | — |
 | 2 | `SYS_EXIT` | stable | `exit(code: U8)` | 不返回 | — |
 | 3 | `SYS_GETPID` | stable | `getpid()` | 当前 pid（> 0） | — |
-| 4 | `SYS_SLEEP_MS` | stable | `sleep_ms(ms: I64)` | 0 | `EINVAL` |
-| 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` |
-| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` |
+| 4 | `SYS_SLEEP_MS` | stable | `sleep_ms(ms: I64)` | 0 | `EINVAL` `EINTR` |
+| 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` `EINTR` |
+| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` `EINTR` |
 | 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
 | 8 | `SYS_CLOSE` | stable | `close(fd: I32)` | 0 | `EBADF` |
 | 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
@@ -32,10 +32,10 @@
 | 12 | `SYS_MUNMAP` | stable | `munmap(addr: Ptr, len: U64)` | 0 | `EINVAL` |
 | 13 | `SYS_FORK` | stable | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` |
 | 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` |
-| 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` |
+| 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` `EINTR` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
-| 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 0 | `EBADF` `EFAULT` `ENOTTY` `EBUSY` `EPERM` `EINVAL` `ENOTSUP` |
+| 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 模式位或 0 | `EBADF` `EFAULT` `ENOTTY` `EBUSY` `EPERM` `EINVAL` `ENOTSUP` |
 | 19 | `SYS_TIME_MS` | stable | `time_ms(clock_id: U32)` | 毫秒数 | `EINVAL` `ENOSYS` |
 | 20 | `SYS_DUP2` | stable | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
 | 21 | `SYS_LSEEK` | stable | `lseek(fd: I32, offset: I64, whence: U32)` | 新文件偏移 | `EBADF` `EINVAL` `ESPIPE` `EOVERFLOW` |
@@ -43,7 +43,7 @@
 | 23 | `SYS_UNLINK` | stable | `unlink(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` |
 | 24 | `SYS_MKDIR` | stable | `mkdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `EEXIST` `ENOENT` `ENOTDIR` `EROFS` |
 | 25 | `SYS_FSTAT` | stable | `fstat(fd: I32, stat: Ptr)` | 0 | `EBADF` `EFAULT` |
-| 26 | `SYS_POLL` | stable | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` |
+| 26 | `SYS_POLL` | stable | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` `EINTR` |
 | 27 | `SYS_FCNTL` | stable | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
 | 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
 | 29 | `SYS_STATX` | stable | `statx(path: Ptr, path_len: U64, statx: Ptr)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
@@ -60,6 +60,9 @@
 | 40 | `SYS_TCSETPGRP` | stable | `tcsetpgrp(pgid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 41 | `SYS_SIGNAL` | stable | `signal(target: I64, sig: I32)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 42 | `SYS_TRY_WAIT` | stable | `try_wait(pid: I64, status: Ptr)` | 子 pid 或 0 | `EINVAL` `ECHILD` `EFAULT` |
+| 43 | `SYS_SIGACTION` | stable | `sigaction(sig: I32, handler: Ptr, entry: Ptr)` | 0 | `EINVAL` `EFAULT` `ENOMEM` |
+| 44 | `SYS_SIGMASK` | stable | `sigmask(mask: U64)` | 旧掩码 | `EINVAL` |
+| 45 | `SYS_SIGRETURN` | stable | `sigreturn()` | 成功不返回 | `EINVAL` |
 
 ## 指针参数安全前提表
 
@@ -96,6 +99,8 @@
 `/dev/console` 读方向提供翻译后的键盘字节流（当前为 US ASCII），原始键码经 `/dev/input`。写方向接受 UTF-8。
 
 两个设备均按进程的终端绑定路由。新输入只进入正在显示的终端，切换后原终端保留已排队的输入。后台写入更新对应终端的网格和历史。显示与输入均未独占时，Alt+F1/F2 选择已启用的终端，Shift+PageUp/PageDown 浏览滚屏历史，这些快捷键不产生控制台字节。
+
+**规范输入**　开启 `TTY_ICANON` 后，read 或 poll 处理终端队列。退格和 Ctrl+H 删一字节，Ctrl+U 清行，Enter 提交并保留换行，Ctrl+D 提交但不追加字节，空行 Ctrl+D 使一次读取返回 0。最多 255 个 ASCII 字节加换行。完整行或 EOF 才可读，短读保留余下内容。`TTY_ECHO` 独立控制回显。
 
 **作业控制**　每终端最多一个会话。普通 `fork` 继承 SID 和 PGID，`exec` 保留两者。独占输入期间由程序解释按键。否则，前台为作业组时，Ctrl+C 和 Ctrl+Z 分别向整组发送 `SIGINT` 和 `SIGTSTP`，不再排入字节流。提示符下仍交给行编辑器。后台组读终端或申请输入、显示独占权时整组暂停，恢复后重新检查。终端输出不受限制。会话首领退出时内核终止剩余成员。
 
@@ -157,7 +162,7 @@
 - **What**：让当前进程睡眠 `ms` 毫秒（tick 精度，`TICK_HZ`）。
 - **Args**：`ms`，`0 <= ms <= 600_000`。
 - **Returns**：0。
-- **Errors**：`EINVAL`（负值或超过上限）。
+- **Errors**：`EINTR`（等待被用户回调打断）、`EINVAL`（负值或超过上限）。
 - **Stability**：stable。
 
 ### 5. `SYS_WRITE` — write
@@ -165,7 +170,7 @@
 - **What**：向 FD 写字节；允许短写，返回实际写入数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len` 实际写入字节数（`buf + len` 区间溢出或完全在用户地址空间外返回 `EFAULT`；跨页部分非法时允许部分传输后返回已写数）；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则返回 0 且不触碰缓冲区或设备）；管道满时阻塞到至少 1 字节可写即返回写入数（允许短写），带 `O_NONBLOCK` 时满则 `-EAGAIN`；写端关闭/无读端的管道返回 `EPIPE`；`/dev/console` 按上表最小控制集合绘制，其余字节忽略；只读 FAT32 挂载返回 `EROFS`；ramfs 单文件超限 `EFBIG`、总容量或文件数超限 `ENOSPC`。
-- **Errors**：`EBADF`（fd 无效或不可写，如 `/dev/input` 不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
+- **Errors**：`EINTR`（等待被用户回调打断）、`EBADF`（fd 无效或不可写，如 `/dev/input` 不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_from_user`。
 - **Stability**：stable。
 
@@ -175,8 +180,8 @@
 
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
-- **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），按字节读取，内核不回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`EIO`（`/dev/kmsg` 游标落后于保留记录）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
+- **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），默认按字节读取，内核默认不回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
+- **Errors**：`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：stable。
 
@@ -252,7 +257,7 @@
 - **What**：阻塞等待并回收一个子进程；已退出的子进程立即回收不阻塞。
 - **Args**：`pid`（按 `i64` 解释：`-1` 任一子进程，正数必须是直接子进程，`0` 或 `< -1` 返回 `EINVAL`）、`*mut i32`（`status`，可为 NULL）。
 - **Returns**：被回收子进程的 pid；状态按 `snake_user_abi::status` 编码（`exited`/`killed`/`faulted`，见 `structs.md`）；先写 `status` 再释放子进程槽，写失败时子进程保持僵尸、调用返回 `EFAULT`，调用方可用有效指针重试；孤儿重挂到 PID 1。
-- **Errors**：`ECHILD`（无子进程或正数 pid 不是直接子进程）、`EINVAL`（`pid == 0` 或 `< -1`）、`EFAULT`（`status` 指针非法；子进程保持僵尸）。
+- **Errors**：`EINTR`（等待被用户回调打断）、`ECHILD`（无子进程或正数 pid 不是直接子进程）、`EINVAL`（`pid == 0` 或 `< -1`）、`EFAULT`（`status` 指针非法；子进程保持僵尸）。
 - **Safety**：`status` 可为 NULL，非 NULL 时内核写 `i32`（见上表）。
 - **Stability**：stable。
 
@@ -277,8 +282,9 @@
 
 - **What**：`IOCTL_TTY_GETSIZE` 查询终端行列数。`IOCTL_INPUT_GRAB` 独占 `/dev/input`。`/dev/fb0` 支持查询、独占和矩形提交，见 [请求表](structs.md)。
 - **Args**：`fd`、`request`、`arg`。
+- `IOCTL_TTY_GETMODE` 直接返回当前进程的模式位。`IOCTL_TTY_SETMODE` 按值传入 `TTY_ICANON` 与 `TTY_ECHO` 的组合，未知位返回 `EINVAL`。仅适用于控制台。默认 0，切换规范模式或重绑终端会丢弃该进程暂存的行。fork 继承模式但不复制暂存行，exec 沿用模式。
 - `IOCTL_TTY_BIND` 只允许 PID 1 在控制台 fd 上传入终端编号 1 或 2。绑定作用于进程的控制台与原始输入，随 fork 继承、exec 保留，不切换屏幕。非 PID 1 返回 `EPERM`，编号越界返回 `EINVAL`，持有显示或输入独占权时返回 `EBUSY`。只有当前显示的终端能获取独占权。
-- **Returns**：0。获取显示权需可写 fd，同一进程的同一打开文件及其副本可重复获取。`fork` 不继承显示权或输入独占权，最后一个持有者副本关闭、成功 `exec` 或进程终止时恢复终端。
+- **Returns**：`IOCTL_TTY_GETMODE` 返回模式位，其余请求返回 0。获取显示权需可写 fd，同一进程的同一打开文件及其副本可重复获取。`fork` 不继承显示权或输入独占权，最后一个持有者副本关闭、成功 `exec` 或进程终止时恢复终端。
 - `IOCTL_INPUT_GRAB` 绑定到当前进程的打开文件，重复获取成功，其他打开文件或进程获取时返回 `EBUSY`。独占期间只有持有者的描述符及副本能读取原始事件，其他读取阻塞或返回 `EAGAIN`，`poll` 不报告可读。新按键不进入终端字节流。获取和释放时清空待处理的原始事件，显示权独立管理。
 - **Errors**：`EBADF`（无效 fd 或只读获取）、`EFAULT`（非法地址）、`ENOTTY`（请求不适用）、`EBUSY`（已占用）、`EPERM`（无权提交）、`EINVAL`（矩形或步长非法）、`ENOTSUP`（无显示后端）。
 - **Safety**：内核复制全部有效行后才更新屏幕，失败不会显示部分矩形。`/dev/fb0` 不支持流式读写，非空读写返回 `EBADF`。
@@ -347,8 +353,8 @@
 
 - **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`、`/dev/kmsg`）；子进程退出不是可 poll 事件。
 - **Args**：`fds`（`*mut PollFd` 数组，每项 8 B）、`nfds`（完整 `u64`，要求 `<= MAX_FDS`；仅当 64 位 `nfds` 真正等于 0 且 `timeout_ms >= 0` 时纯睡眠至多 `timeout_ms` 后返回 0，`0x1_0000_0000` 之类高位非零值因 `> MAX_FDS` 返回 `EINVAL`）、`timeout_ms: i64`（`0` 立即轮询、`-1` 无限等待、正值最多等待该毫秒数；`< -1` 为 `EINVAL`；正超时按 `TICK_HZ` tick 计时，与 `SYS_SLEEP_MS` 同粒度，实际可能多等至多一个 tick）。
-- **Returns**：`revents != 0` 的条目数（超时为 0）；每项的 `fd`/`events` 保持调用方传入值，内核只写 `revents`。就绪规则：普通文件与 `/dev/null` 对请求的 `POLLIN`/`POLLOUT` 恒就绪；`/dev/console` 在查询时刻有输入字节时置 `POLLIN`、恒置 `POLLOUT`；`/dev/input` 在查询时刻有事件时置 `POLLIN`（两者均在同一终端内共享，就绪到 `read` 之间可能被其他读者消费，见“设备队列与多读者共享”）；管道读端有数据置 `POLLIN`、所有写端关闭后置 `POLLHUP`；管道写端有空间置 `POLLOUT`、无读端置 `POLLERR`。`fd < 0` 忽略（`revents = 0`）；非负但越界或未打开置 `POLLNVAL`；`POLLERR`/`POLLHUP`/`POLLNVAL` 与请求的 `events` 无关，未知 `events` 位忽略。等待可被 `SYS_KILL` 中断（阶段 7 无 `EINTR`）。
-- **Errors**：`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。
+- **Returns**：`revents != 0` 的条目数（超时为 0）；每项的 `fd`/`events` 保持调用方传入值，内核只写 `revents`。就绪规则：普通文件与 `/dev/null` 对请求的 `POLLIN`/`POLLOUT` 恒就绪；`/dev/console` 在前台有可读字节时置 `POLLIN`（规范模式需完整行或 EOF）、恒置 `POLLOUT`；`/dev/input` 在查询时刻有事件时置 `POLLIN`（两者均在同一终端内共享，就绪到 `read` 之间可能被其他读者消费，见“设备队列与多读者共享”）；管道读端有数据置 `POLLIN`、所有写端关闭后置 `POLLHUP`；管道写端有空间置 `POLLOUT`、无读端置 `POLLERR`。`fd < 0` 忽略（`revents = 0`）；非负但越界或未打开置 `POLLNVAL`；`POLLERR`/`POLLHUP`/`POLLNVAL` 与请求的 `events` 无关，未知 `events` 位忽略。等待可被 `SYS_KILL` 中断。
+- **Errors**：`EINTR`（等待被用户回调打断）、`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。
 - **Safety**：`fds` 数组先整体拷入内核缓冲，等待结束后只写回每项 `revents`（见上表）；`PollFd` 无 padding。
 - **Stability**：stable。
 
@@ -488,4 +494,30 @@
 - **Returns**：子 pid 或 0。
 - **Errors**：`EINVAL` `ECHILD` `EFAULT`。
 - **Safety**：状态指针可为空，否则须可写 4 字节。
+- **Stability**：stable。
+
+**信号递送**　相同信号合并，不嵌套回调。fork 继承设置和屏蔽字，待处理集合从空开始。exec 成功重置回调，保留屏蔽字和待处理信号。KILL、STOP、CONT 始终执行默认动作。CONT 清除待处理的终端暂停请求。内核以 SysV 调用约定进入 `entry(sig, handler)`，在原栈红区以下建立入口，返回地址为 0。入口必须调用 `sigreturn`，不得直接返回。寄存器、浮点状态由内核保存。回调宜只更新原子标志。
+
+### 43. `SYS_SIGACTION` — sigaction
+
+- **What**：设置 INT、TERM、TSTP 的用户回调和入口。两个地址都为 0 时恢复默认动作，否则都必须可执行。
+- **Args**：`sig: I32, handler: Ptr, entry: Ptr`。
+- **Returns**：0。
+- **Errors**：`EINVAL` `EFAULT` `ENOMEM`。
+- **Stability**：stable。
+
+### 44. `SYS_SIGMASK` — sigmask
+
+- **What**：替换当前屏蔽字。仅允许 INT、TERM、TSTP 的位，信号 n 对应 1 << n。解除屏蔽后在返回用户态前递送。
+- **Args**：`mask: U64`。
+- **Returns**：旧掩码。
+- **Errors**：`EINVAL`。
+- **Stability**：stable。
+
+### 45. `SYS_SIGRETURN` — sigreturn
+
+- **What**：仅在处理函数内可用。恢复内核保存的完整上下文和先前的屏蔽字。
+- **Args**：无。
+- **Returns**：成功不返回。
+- **Errors**：`EINVAL`。
 - **Stability**：stable。

@@ -212,7 +212,11 @@ fn probe() -> Image {
     space.install_fixture(program()).unwrap();
     let mut context = Context::new(USER_MMAP_BASE, USER_STACK_TOP);
     context.frame.rflags = 0x202;
-    Image { space, context }
+    Image {
+        space,
+        context,
+        suspended: None,
+    }
 }
 
 fn elf(bytes: &[u8]) -> Image {

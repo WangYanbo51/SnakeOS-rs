@@ -37,6 +37,13 @@ fn fork(
     let mut context = image.context.clone();
     context.frame.rax = 0;
     let child = Image {
+        suspended: image
+            .suspended
+            .as_deref()
+            .map(|saved| {
+                crate::mm::heap::try_box(saved.clone()).ok_or(snake_user_abi::errno::ENOMEM)
+            })
+            .transpose()?,
         context,
         space: image.space.fork()?,
     };
@@ -58,9 +65,14 @@ fn execute(
     let raw = loop {
         // IF=0 from the last cancellation check through the user transition.
         // This also covers a new child killed before its first dispatch.
-        process::suspend_point(pid);
-        if process::killed(pid) {
-            break status::killed();
+        match process::prepare_user(pid) {
+            Err(()) => break status::killed(),
+            Ok(Some(delivery)) => {
+                if image.enter_handler(delivery).is_err() {
+                    break status::faulted(14);
+                }
+            }
+            Ok(None) => {}
         }
         match image.resume() {
             Trap::Irq => irq(pid, &mut image),

@@ -247,6 +247,10 @@ struct snake_input_event {
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
+| `IOCTL_TTY_GETMODE` | 0x5402 | 查询当前进程终端模式 |
+| `IOCTL_TTY_SETMODE` | 0x5403 | 设置模式位 |
+| `TTY_ICANON` | 1 | 规范行输入 |
+| `TTY_ECHO` | 2 | 输入回显 |
 | `IOCTL_TTY_BIND` | 0x5401 | PID 1 选择进程终端，`arg` 直接传编号 1 或 2 |
 | `TTY_COUNT` | 2 | 虚拟终端数量 |
 | `IOCTL_INPUT_GRAB` | 0x4900 | 独占 `/dev/input`，`arg` 传 0 |
@@ -452,6 +456,7 @@ struct snake_input_event {
 | `EPERM` | 1 | 操作不允许（如 `kill(1)`） |
 | `ENOENT` | 2 | 路径不存在 |
 | `ESRCH` | 3 | 进程不存在或已回收 |
+| `EINTR` | 4 | 等待被信号打断 |
 | `EIO` | 5 | I/O 错误 |
 | `E2BIG` | 7 | `exec` 的 argv 超过 `MAX_ARGS` 或 `MAX_ARG_BYTES` |
 | `ENOEXEC` | 8 | 坏的或不支持的 ELF 映像 |

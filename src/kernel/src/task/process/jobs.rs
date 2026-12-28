@@ -91,6 +91,9 @@ pub(crate) fn foreground(pid: i64, group: i64) -> Result<i64, Errno> {
 }
 
 fn deliver(b: &mut Binding, sig: i32) {
+    if super::signals::post(b, sig) {
+        return;
+    }
     match sig {
         SIGCONT | SIGSTOP | SIGTSTP => {
             b.job.stopped = sig != SIGCONT;
@@ -166,6 +169,16 @@ pub(crate) fn suspend_point(pid: i64) {
     {
         park(pid, None);
     }
+}
+
+pub(crate) fn foreground_reader(pid: i64) -> bool {
+    let mut guard = TABLE.lock();
+    let table = guard.as_mut().unwrap();
+    let job = table.live_mut(pid).unwrap().job;
+    job.sid == 0
+        || table
+            .live_mut(job.sid)
+            .is_ok_and(|b| b.job.foreground == job.pgid)
 }
 
 // A background read stops the entire pipeline. Recheck after CONT, since
