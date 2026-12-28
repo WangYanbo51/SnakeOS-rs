@@ -34,6 +34,7 @@ impl From<Errno> for IoError {
 enum Target {
     File(FileHandle),
     Pipe(super::pipe::End),
+    Channel(super::channel::End),
     Device(Device),
     Kmsg {
         snapshot_end: u64,
@@ -96,6 +97,9 @@ impl Drop for Descriptor {
             let target = file.target;
             *slot = None;
             drop(slot);
+            if let Target::Channel(end) = target {
+                end.close();
+            }
             if let Target::Pipe(end) = target {
                 end.close();
             }
@@ -250,8 +254,9 @@ impl FdTable {
         })
     }
 
-    pub(super) fn pipe(
+    pub(super) fn pair(
         &mut self,
+        channel: bool,
         flags: u32,
         space: &mut crate::mm::address_space::AddressSpace,
         out: u64,
@@ -267,14 +272,19 @@ impl FdTable {
         {
             return Err(EMFILE.into());
         }
-        let [r, w] = super::pipe::create()?;
+        let [(first, left), (second, right)] = if channel {
+            super::channel::create()?.map(|end| (Target::Channel(end), O_RDWR))
+        } else {
+            let [r, w] = super::pipe::create()?;
+            [(Target::Pipe(r), O_RDONLY), (Target::Pipe(w), O_WRONLY)]
+        };
         // The global description pool covers every slot of every process.
         let a = self
-            .install(Target::Pipe(r), flags | O_RDONLY)
-            .expect("reserved reader");
+            .install(first, flags | left)
+            .expect("reserved first endpoint");
         let b = self
-            .install(Target::Pipe(w), flags | O_WRONLY)
-            .expect("reserved writer");
+            .install(second, flags | right)
+            .expect("reserved second endpoint");
         let mut pair = [0; 8];
         pair[..4].copy_from_slice(&a.to_le_bytes());
         pair[4..].copy_from_slice(&b.to_le_bytes());
@@ -307,6 +317,7 @@ impl FdTable {
         };
         match desc.target() {
             Target::Pipe(end) => end.ready(events),
+            Target::Channel(end) => end.ready(events),
             Target::Kmsg { .. } => {
                 let (offset, status) = {
                     let slot = desc.file.state.lock();
@@ -473,7 +484,7 @@ impl FdTable {
 
     pub(super) fn metadata(&self, fd: i32) -> Result<(u64, u32), Errno> {
         Ok(match self.target(fd)? {
-            Target::Pipe(_) => (0, FT_PIPE),
+            Target::Pipe(_) | Target::Channel(_) => (0, FT_PIPE),
             Target::Kmsg { .. } | Target::Device(_) => (0, FT_CHARDEV),
             Target::Bytes(b) => (b.len() as u64, FT_FILE),
             Target::File(h) => (runtime::size(h).map_err(|e| fs_errno(e.kind()))?, FT_FILE),
@@ -588,7 +599,9 @@ impl FdTable {
             (file.target, file.offset)
         };
         let size = match target {
-            Target::Kmsg { .. } | Target::Pipe(_) | Target::Device(_) => return Err(ESPIPE),
+            Target::Kmsg { .. } | Target::Pipe(_) | Target::Channel(_) | Target::Device(_) => {
+                return Err(ESPIPE)
+            }
             Target::Bytes(bytes) => bytes.len() as u64,
             Target::File(h) if whence == SEEK_END => {
                 runtime::size(h).map_err(|e| fs_errno(e.kind()))?
@@ -631,6 +644,16 @@ impl FdTable {
         addr.checked_add(len).ok_or(EFAULT)?;
         let mut buf = [0; 512];
         let bytes = match target {
+            Target::Channel(end) => {
+                drop(io);
+                return end.receive(
+                    pid,
+                    probe || status & O_NONBLOCK != 0,
+                    space,
+                    addr,
+                    len as usize,
+                );
+            }
             Target::Pipe(end) => {
                 drop(io);
                 return end.transfer(
@@ -710,6 +733,16 @@ impl FdTable {
             return Ok(0);
         }
         addr.checked_add(len).ok_or(snake_user_abi::errno::EFAULT)?;
+        if let Target::Channel(end) = target {
+            drop(_io);
+            return end.send(
+                pid,
+                probe || status & O_NONBLOCK != 0,
+                space,
+                addr,
+                len as usize,
+            );
+        }
         if let Target::Pipe(end) = target {
             drop(_io);
             return end.transfer(
@@ -753,6 +786,7 @@ impl FdTable {
             }
             Target::Device(Device::Null) => Ok(n as i64),
             Target::Pipe(_)
+            | Target::Channel(_)
             | Target::Kmsg { .. }
             | Target::Device(Device::Input | Device::Framebuffer | Device::Kmsg)
             | Target::Bytes(_) => Err(EBADF.into()),
@@ -824,5 +858,6 @@ pub(super) fn counts() -> (usize, usize) {
 #[cfg(feature = "selftest")]
 pub(super) fn assert_idle() {
     super::pipe::assert_idle();
+    super::channel::assert_idle();
     assert_eq!(counts(), (0, 0));
 }

@@ -70,6 +70,7 @@ pub fn check() {
         dup2(1, fd).unwrap();
     }
     assert_eq!(pipe(0), Err(EMFILE));
+    assert_eq!(channel(0), Err(EMFILE));
     for fd in 5..MAX_FDS as i32 - 1 {
         close(fd).unwrap();
     }
@@ -198,4 +199,97 @@ pub fn check() {
     wait(child, Some(&mut code)).unwrap();
     assert_eq!(code, status::exited(0));
     super::say(1, b"pipes and poll ok\n");
+    check_channels();
+}
+
+fn check_channels() {
+    // SAFETY: test failed pair copy-out and rollback of both descriptors.
+    assert_eq!(unsafe { raw(SYS_CHANNEL, 0, 0, 0) }, Err(EFAULT));
+    assert_eq!(channel(O_APPEND), Err(EINVAL));
+    let [a, b] = channel(O_NONBLOCK | O_CLOEXEC).unwrap();
+    assert_eq!([a, b], [5, 6]);
+    assert_eq!(fcntl(a, F_GETFD, 0), Ok(O_CLOEXEC));
+    assert_eq!(fcntl(b, F_GETFL, 0), Ok(O_RDWR | O_NONBLOCK));
+    assert_eq!(fstat(a).unwrap().kind, FT_PIPE);
+    assert_eq!(lseek(a, 0, SEEK_SET), Err(ESPIPE));
+    let mut buf = [0; CHANNEL_MESSAGE_MAX];
+    assert_eq!(write(a, &[]), Ok(0));
+    assert_eq!(write(a, &[0; CHANNEL_MESSAGE_MAX + 1]), Err(E2BIG));
+    // SAFETY: invalid addresses must never publish or consume a message.
+    assert_eq!(unsafe { raw(SYS_WRITE, a as u64, 0, 1) }, Err(EFAULT));
+    assert_eq!(read(b, &mut buf), Err(EAGAIN));
+    for i in 0..CHANNEL_DEPTH {
+        assert_eq!(write(a, &[i as u8; CHANNEL_MESSAGE_MAX]), Ok(buf.len()));
+    }
+    assert_eq!(write(a, b"x"), Err(EAGAIN));
+    assert_eq!(poll(&mut [event(a, POLLOUT)], 0), Ok(0));
+    assert_eq!(write(b, b"reply"), Ok(5));
+    assert_eq!(read(a, &mut buf), Ok(5));
+    assert_eq!(&buf[..5], b"reply");
+    assert_eq!(read(b, &mut buf[..1]), Err(E2BIG));
+    assert_eq!(
+        unsafe { raw(SYS_READ, b as u64, 0, buf.len() as u64) },
+        Err(EFAULT)
+    );
+    let alias = dup2(a, 7).unwrap();
+    close(a).unwrap();
+    assert_eq!(poll(&mut [event(b, 0)], 0), Ok(0));
+    close(alias).unwrap();
+    let mut events = [event(b, POLLIN | POLLOUT)];
+    assert_eq!(poll(&mut events, 0), Ok(1));
+    assert_eq!(events[0].revents, POLLIN | POLLHUP);
+    for i in 0..CHANNEL_DEPTH {
+        assert_eq!(read(b, &mut buf), Ok(buf.len()));
+        assert_eq!(buf, [i as u8; CHANNEL_MESSAGE_MAX]);
+    }
+    assert_eq!(read(b, &mut buf), Ok(0));
+    assert_eq!(write(b, b"x"), Err(EPIPE));
+    close(b).unwrap();
+
+    let [a, b] = channel(0).unwrap();
+    for _ in 0..CHANNEL_DEPTH {
+        write(a, b"x").unwrap();
+    }
+    let child = fork().unwrap();
+    if child == 0 {
+        close(a).unwrap();
+        sleep_ms(10).unwrap();
+        for _ in 0..CHANNEL_DEPTH {
+            assert_eq!(read(b, &mut buf), Ok(1));
+        }
+        assert_eq!(read(b, &mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"ping");
+        write(b, b"pong").unwrap();
+        sleep_ms(10).unwrap();
+        exit(0)
+    }
+    close(b).unwrap();
+    assert_eq!(write(a, b"ping"), Ok(4));
+    assert_eq!(read(a, &mut buf), Ok(4));
+    assert_eq!(&buf[..4], b"pong");
+    let mut hung = [event(a, 0)];
+    assert_eq!(poll(&mut hung, 2000), Ok(1));
+    assert_eq!(hung[0].revents, POLLHUP);
+    assert_eq!(read(a, &mut buf), Ok(0));
+    let mut code = -1;
+    wait(child, Some(&mut code)).unwrap();
+    assert_eq!(code, status::exited(0));
+    close(a).unwrap();
+    // A blocked writer must also wake if the peer exits without reading.
+    let [a, b] = channel(0).unwrap();
+    for _ in 0..CHANNEL_DEPTH {
+        write(a, b"x").unwrap();
+    }
+    let child = fork().unwrap();
+    if child == 0 {
+        close(a).unwrap();
+        sleep_ms(10).unwrap();
+        exit(0)
+    }
+    close(b).unwrap();
+    assert_eq!(write(a, b"blocked"), Err(EPIPE));
+    close(a).unwrap();
+    wait(child, Some(&mut code)).unwrap();
+    assert_eq!(code, status::exited(0));
+    super::say(1, b"channel messages and hangup ok\n");
 }

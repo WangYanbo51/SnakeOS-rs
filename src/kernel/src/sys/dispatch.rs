@@ -281,7 +281,7 @@ pub(super) fn dispatch(
             };
             Outcome::Return(op(path).map(|_| 0).map_err(|e| fs_errno(e.kind())))
         }),
-        SYS_PIPE => io(files.pipe(f.rsi as u32, space, f.rdi)),
+        SYS_PIPE | SYS_CHANNEL => io(files.pair(f.rax == SYS_CHANNEL, f.rsi as u32, space, f.rdi)),
         SYS_POLL if multi => {
             let timeout = f.rdx as i64;
             if timeout < -1 || (f.rsi == 0 && timeout < 0) {

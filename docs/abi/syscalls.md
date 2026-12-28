@@ -11,7 +11,7 @@
 - **错误码列**：只列契约明确写出的 `-errno`；“—”表示该调用不定义错误（总是成功或永不返回）。所有列出的名字都属于 `snake_user_abi::errno::ALL`。
 - **寄存器解码**：签名按寄存器传参顺序列出。`U8`、`U32`、`I32` 取低 8 或 32 位，`I32` 再按有符号数解释。`U64` 与 `I64` 使用完整 64 位。`Ptr` 是完整 64 位的用户地址值，不是 Rust 引用。只有实际访问内存的参数才执行用户复制检查，`brk`、`mmap`、`munmap` 的地址按各自区间规则处理。`ioctl.arg` 是指针，`fcntl.arg` 是低 32 位标量。未使用的寄存器不参与校验。
 - **数值边界**：先按签名解码，再检查范围，最后才允许缩窄。长度、数组字节数、地址末端、页对齐与超时换算不得回绕。PID 使用 `1..=i64::MAX`，成功返回值必须可由非负 `i64` 表示。等待使用单调时间，长超时可分段等待，禁止因换算溢出变成零等待或无限等待。
-- **阻塞与非阻塞**：`/dev/console`、`/dev/input` 与管道在无数据（或管道写满）时阻塞；若打开文件带 `O_NONBLOCK`（`SYS_OPEN` 或 `SYS_PIPE` 的 `flags` 设置，或事后经 `SYS_FCNTL` `F_SETFL` 修改），这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
+- **阻塞与非阻塞**：`/dev/console`、`/dev/input` 、管道与消息通道在无数据（或队列写满）时阻塞；若打开文件带 `O_NONBLOCK`（`SYS_OPEN`、`SYS_PIPE` 或 `SYS_CHANNEL` 的 `flags` 设置，或事后经 `SYS_FCNTL` `F_SETFL` 修改），这些调用返回 `-EAGAIN` 而不阻塞；需要同时等待多个描述符时用 `SYS_POLL`。
 - **设备队列与多读者共享**：`/dev/console` 输入队列与 `/dev/input` 事件队列是**每终端独立的设备队列，同一终端的多个打开者/描述符共享消费**（不是每 fd 一份副本，同一进程开两次或父子继承读到的是同一份竞争队列）。`SYS_POLL` 的 `POLLIN` 只表示**查询时刻**队列非空；从 `poll` 返回到 `read` 之间数据可能被另一个读者消费掉，因此 `poll` 后 `read` 仍应处理阻塞或 `-EAGAIN`。
 
 ## 总表
@@ -22,8 +22,8 @@
 | 2 | `SYS_EXIT` | stable | `exit(code: U8)` | 不返回 | — |
 | 3 | `SYS_GETPID` | stable | `getpid()` | 当前 pid（> 0） | — |
 | 4 | `SYS_SLEEP_MS` | stable | `sleep_ms(ms: I64)` | 0 | `EINVAL` `EINTR` |
-| 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` `EINTR` |
-| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` `EINTR` |
+| 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` `EINTR` `E2BIG` |
+| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` `EINTR` `E2BIG` |
 | 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
 | 8 | `SYS_CLOSE` | stable | `close(fd: I32)` | 0 | `EBADF` |
 | 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
@@ -35,6 +35,7 @@
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` `EINTR` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
+| `SYS_CHANNEL` | `*mut [i32; 2]`（输出）、`flags` | 内核 → 用户 | 写入两个双向 FD，复制失败时回收两端。 |
 | 18 | `SYS_IOCTL` | stable | `ioctl(fd: I32, request: U32, arg: Ptr)` | 模式位或 0 | `EBADF` `EFAULT` `ENOTTY` `EBUSY` `EPERM` `EINVAL` `ENOTSUP` |
 | 19 | `SYS_TIME_MS` | stable | `time_ms(clock_id: U32)` | 毫秒数 | `EINVAL` `ENOSYS` |
 | 20 | `SYS_DUP2` | stable | `dup2(oldfd: I32, newfd: I32)` | `newfd` | `EBADF` |
@@ -74,6 +75,7 @@
 | 54 | `SYS_GETRANDOM` | stable | `getrandom(buf: Ptr, len: U64)` | 写入字节数 | `EINVAL` `EFAULT` `ENOSYS` `EAGAIN` |
 | 55 | `SYS_GETRLIMIT` | stable | `getrlimit(resource: U32)` | 当前软限制 | `EINVAL` |
 | 56 | `SYS_SETRLIMIT` | stable | `setrlimit(resource: U32, limit: U64)` | 0 | `EINVAL` |
+| 57 | `SYS_CHANNEL` | stable | `channel(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
 
 ## 指针参数安全前提表
 
@@ -91,8 +93,8 @@
 
 | 调用 | 指针参数 | 方向 | 校验与前提 | 失败 |
 | --- | --- | --- | --- | --- |
-| `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 逐页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
-| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 按传输提交规则逐页写出；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
+| `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 通道整条发送，其他按页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
+| `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 通道整条接收，其他按传输提交规则逐页写出；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
 | `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对或相对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc` 按完整 `u64` 判定且 `argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `EINVAL` `E2BIG` |
@@ -181,7 +183,7 @@
 - **What**：向 FD 写字节；允许短写，返回实际写入数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len` 实际写入字节数（`buf + len` 区间溢出或完全在用户地址空间外返回 `EFAULT`；跨页部分非法时允许部分传输后返回已写数）；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则返回 0 且不触碰缓冲区或设备）；管道满时阻塞到至少 1 字节可写即返回写入数（允许短写），带 `O_NONBLOCK` 时满则 `-EAGAIN`；写端关闭/无读端的管道返回 `EPIPE`；`/dev/console` 按上表最小控制集合绘制，其余字节忽略；只读 FAT32 挂载返回 `EROFS`；ramfs 单文件超限 `EFBIG`、总容量或文件数超限 `ENOSPC`。
-- **Errors**：`EINTR`（等待被用户回调打断）、`EBADF`（fd 无效或不可写，如 `/dev/input` 不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
+- **Errors**：`E2BIG`（通道消息超过单条上限）、`EINTR`（等待被用户回调打断）、`EBADF`（fd 无效或不可写，如 `/dev/input` 不可写）、`EFAULT`（缓冲区非法且首字节前即失败）、`EAGAIN`（`O_NONBLOCK` 且管道写满）、`EPIPE`、`EROFS`、`EFBIG`、`ENOSPC`。
 - **Safety**：`buf` 为用户缓冲区（见上表），内核逐页 `copy_from_user`。
 - **Stability**：stable。
 
@@ -192,7 +194,7 @@
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），默认按字节读取，内核默认不回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录，或控制组交出前台后尝试读取终端）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
+- **Errors**：`E2BIG`（通道非空缓冲区容不下队首消息）、`EINTR`（等待被用户回调打断）、`EIO`（`/dev/kmsg` 游标落后于保留记录，或控制组交出前台后尝试读取终端）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：stable。
 
@@ -619,4 +621,12 @@
 - **Args**：`resource: U32, limit: U64`。
 - **Returns**：0。
 - **Errors**：`EINVAL`。
+- **Stability**：stable。
+
+### 57. `SYS_CHANNEL` — channel
+
+- **What**：创建两个 `O_RDWR` 消息端点，`fstat` 返回 `FT_PIPE`。每方向独立 FIFO，最多 `CHANNEL_DEPTH` 条，每条最多 `CHANNEL_MESSAGE_MAX` 字节。每次非空 `write` 完整发送一条，`read` 最多取一条。长度为 0 时无操作。缓冲区过小返回 `E2BIG`，用户复制失败返回 `EFAULT`，均不改变队列。
+- **Args**：`fds` 指向两个 `i32`，`flags` 仅支持 `O_NONBLOCK` 和 `O_CLOEXEC`。
+- **Returns**：0。空读或满写会等待，非阻塞时返回 `EAGAIN`。`poll` 按消息和空位报告 `POLLIN`、`POLLOUT`。对端最后一个引用关闭时报告 `POLLHUP`，可同时有 `POLLIN`。读完积压消息后返回 EOF，写入返回 `EPIPE`。
+- **Errors**：`EFAULT` `EINVAL` `EMFILE` `ENOMEM`。
 - **Stability**：stable。

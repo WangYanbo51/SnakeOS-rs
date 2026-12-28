@@ -147,6 +147,7 @@ define_syscalls! {
     54 => SYS_GETRANDOM, "getrandom", Stable, (buf: Ptr, len: U64);
     55 => SYS_GETRLIMIT, "getrlimit", Stable, (resource: U32);
     56 => SYS_SETRLIMIT, "setrlimit", Stable, (resource: U32, limit: U64);
+    57 => SYS_CHANNEL, "channel", Stable, (fds: Ptr, flags: U32);
 }
 
 pub const SYSCALL_MAX: u64 = SYSCALLS.len() as u64;
@@ -327,7 +328,7 @@ mod tests {
         assert_eq!((SYS_FSTAT, SYS_POLL, SYS_FCNTL), (25, 26, 27));
         assert_eq!(
             (SYS_READDIR, SYS_STATX, SYSCALL_MAX, SYSCALL_ARG_COUNT),
-            (28, 29, 56, 6)
+            (28, 29, 57, 6)
         );
     }
 }

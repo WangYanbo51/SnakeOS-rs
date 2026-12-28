@@ -458,11 +458,20 @@ pub fn fstat(fd: i32) -> Result<types::Stat, Errno> {
 }
 
 pub fn pipe(flags: u32) -> Result<types::PipeFds, Errno> {
+    fd_pair(syscall::SYS_PIPE, flags)
+}
+
+/// Both ends support read/write. Each nonempty write sends one message.
+pub fn channel(flags: u32) -> Result<[i32; 2], Errno> {
+    fd_pair(syscall::SYS_CHANNEL, flags)
+}
+
+fn fd_pair(nr: u64, flags: u32) -> Result<[i32; 2], Errno> {
     let mut value = core::mem::MaybeUninit::uninit();
     let out = value.as_mut_ptr() as u64;
     // SAFETY: all buffers live until return. Success initializes the entire record.
     unsafe {
-        call(syscall::SYS_PIPE, out, flags as u64, 0)?;
+        call(nr, out, flags as u64, 0)?;
         Ok(value.assume_init())
     }
 }

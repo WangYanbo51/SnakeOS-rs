@@ -6,6 +6,7 @@ mod exec;
 mod fd;
 mod framebuffer;
 pub(crate) use framebuffer::{install as install_display, Backend as DisplayBackend};
+mod channel;
 #[cfg(feature = "selftest")]
 mod fixtures;
 mod pipe;
