@@ -412,7 +412,7 @@ pub fn selftest(phys: &mut dyn PageAlloc, root: u64) -> Result<()> {
         if ty.pte_bits().is_err() {
             // Only WC can be unavailable (PAT missing); skip it gracefully.
             if *ty == MemType::Wc {
-                kprintln!("[kernel] vmem: WC attribute skipped (PAT entry 4 unavailable)");
+                kprintln!(Warn; "[kernel] vmem: WC attribute skipped (PAT entry 4 unavailable)");
                 continue;
             }
             return Err(Error::unsupported("vmem selftest: attribute unavailable"));

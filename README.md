@@ -52,7 +52,7 @@ cd ..
 - `stat /tmp` 显示挂载号、文件编号、UID、GID 和权限位。路径最多 1024 个 UTF-8 字节，每个分量最多 255 字节。
 - 每行最多 256 个 UTF-8 字节，单条命令最多 15 个参数（含命令名），管道最多 8 段。支持 `$NAME` 展开，单引号和反斜杠可阻止展开。暂不支持通配符和后台作业。
 
-根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；最多四个 FAT32 数据卷按发现顺序挂在 `/mnt`、`/mnt2`、`/mnt3`、`/mnt4`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
+根 `/` 为只读 initramfs（含 `/init`、`/BIN/SH.ELF`、`/BIN/SNAKE.ELF`、`/BIN/GFXTEST.ELF`、`/BIN/MYAPP.ELF`、`/BIN/HELLO.ELF`、`/HELLO.TXT`）；最多四个 FAT32 数据卷按发现顺序挂在 `/mnt`、`/mnt2`、`/mnt3`、`/mnt4`；`/tmp` 为可写 ramfs（重启清空，单文件上限 512 KiB，总计 2 MiB，最多 64 个文件和目录），`/dev` 提供 console/input/null/fb0/kmsg。默认生产镜像的 FAT32 只读；回归开启 `selftest,disk-write` 会修改测试数据盘，请使用脚本生成的镜像。双引导 ISO 可作为光盘、硬盘或 USB 介质启动。写入实体介质会覆盖原数据。
 
 在 Shell 输入 `snake` 启动贪吃蛇。方向键或 WASD 转向，空格、Enter 或鼠标左键开始、暂停和重开，Esc、Q 或 Ctrl+C 返回 Shell。游戏需要至少 640×448 的显示区域。
 
@@ -82,6 +82,17 @@ cat /tmp/logd.log
 `cd` 修改进程工作目录。`PATH` 默认 `/BIN`，显式路径跳过搜索。`export NAME=value` 设置环境，`unset NAME` 删除，环境最多 15 项、共 4096 字节。`LC_ALL`、`LC_MESSAGES`、`LANG` 按顺序选择语言。`TZ` 目前仅传递给程序，不修改时钟显示。
 
 `logger` 启动独立的 `logd` 进程，通过两条管道逐条发送日志和接收结果。每个参数对应一行，服务随客户端关闭管道退出。日志位于 `/tmp`，重启清空。见 [用户态服务设计](docs/DESIGN.md#新服务的边界)。
+
+## 查看内核日志
+
+```sh
+dmesg
+dmesg -l error
+dmesg -w -l warn
+dmesg > /tmp/boot.log
+```
+
+`dmesg` 读取本次启动保留的内核记录。`-l` 精确选择 `info`、`warn` 或 `error`，没有匹配项时不输出。`-w` 先显示历史，再等待新记录，按 Ctrl+C 退出。每行包含等级、启动后秒数（毫秒精度）、内核模块和正文，定时器启动前时间为 0。只读 `/dev/kmsg` 保留最近 32 KiB，重启清空。当前所有进程均可读取，分享日志前请检查设备信息和地址。`logger` 写入的用户态日志仍在 `/tmp/logd.log`。
 
 ## 编辑源码
 

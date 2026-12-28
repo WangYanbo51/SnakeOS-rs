@@ -360,7 +360,7 @@ pub fn probe_all() -> Result<()> {
                 );
             }
             Err(e) => {
-                kprintln!("[storage] {}: partition probe failed: {}", name, e);
+                kprintln!(Error; "[storage] {}: partition probe failed: {}", name, e);
             }
         }
         if index == 0 {

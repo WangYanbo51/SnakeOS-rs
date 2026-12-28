@@ -23,7 +23,7 @@
 | 3 | `SYS_GETPID` | stable | `getpid()` | 当前 pid（> 0） | — |
 | 4 | `SYS_SLEEP_MS` | stable | `sleep_ms(ms: I64)` | 0 | `EINVAL` |
 | 5 | `SYS_WRITE` | stable | `write(fd: I32, buf: Ptr, len: U64)` | 实际写入字节数 | `EBADF` `EFAULT` `EAGAIN` `EPIPE` `EROFS` `EFBIG` `ENOSPC` |
-| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` |
+| 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` |
 | 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` |
 | 8 | `SYS_CLOSE` | stable | `close(fd: I32)` | 0 | `EBADF` |
 | 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
@@ -162,10 +162,12 @@
 
 ### 6. `SYS_READ` — read
 
+`/dev/kmsg` 是只读 UTF-8 字节流，每行格式为 `等级 [秒.毫秒] 模块: 正文`。独立打开各自从最早保留记录开始，`dup2` 和 `fork` 共享游标，禁止定位。普通读取以打开时的末尾为界，到达后返回 EOF。设置 `O_NONBLOCK` 后继续读新记录，追平时返回 `EAGAIN`。清除此位恢复原快照边界，不回退游标。`poll` 只报告 `POLLIN`，快照模式下 EOF 也可读，跟踪模式下有新数据或发生覆盖时就绪。若未读数据被覆盖，返回 `EIO` 并将游标移至首条保留记录或快照末尾。
+
 - **What**：从 FD 读字节；允许短读，返回实际读取数。
 - **Args**：`fd`（低 32 位 `i32`）、`buf`、`len`（完整 `u64`）。
 - **Returns**：`0..=len`；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则返回 0，不消费输入、不触碰设备与缓冲区）；`/dev/console` 返回内核翻译的 ASCII 字符流（见上节：US 布局、Shift/CapsLock/Ctrl、固定转义序列），无行规程/无回显，无输入时阻塞到至少 1 字节可用后返回可用字节（**允许短读，可拆开转义序列**，调用方用增量状态机拼装），带 `O_NONBLOCK` 时无数据返回 `-EAGAIN`；`/dev/input` 返回整条 `InputEvent`（原始 HID 键码；`len == 0` 返回 0，其余 `len < 24` 返回 `EINVAL`，否则按 24 向下取整），无事件阻塞或 `O_NONBLOCK` 下 `-EAGAIN`（`/dev/input` 为全局共享队列，多个读者竞争消费，不保证每个读者看到全部事件）；管道空且有写端时阻塞（`O_NONBLOCK` 下 `-EAGAIN`），写端全关后 EOF；普通文件到末尾返回 0；`/dev/null` 返回 0。
-- **Errors**：`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
+- **Errors**：`EIO`（`/dev/kmsg` 游标落后于保留记录）、`EBADF`（fd 无效或不可读）、`EFAULT`、`EAGAIN`（`O_NONBLOCK` 且无数据）、`EINVAL`（`/dev/input` 的 `0 < len < 24`）。
 - **Safety**：`buf` 为用户缓冲区（见上表），按本节前的传输提交规则执行 `copy_to_user`，仅消费并报告已成功写出的字节或完整记录。
 - **Stability**：stable。
 
@@ -173,8 +175,8 @@
 
 - **What**：按路径打开文件并返回 FD；打开目录返回 `EISDIR`（阶段 7 无目录枚举调用）。
 - **Args**：`path`、`path_len`、`flags`（访问模式 `O_RDONLY` 默认 / `O_WRONLY` / `O_RDWR`，可选 `O_EXCL`（须配合 O_CREATE，否则 EINVAL。可写挂载上目标已存在时返回 EEXIST）/`O_CREATE`/`O_TRUNC`/`O_APPEND`/`O_CLOEXEC`/`O_NONBLOCK`）。
-- **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭（可用 `SYS_FCNTL` `F_SETFD` 改）；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`（可用 `SYS_FCNTL` `F_SETFL` 改）。`/dev/input` **仅允许 `O_RDONLY`**（`O_WRONLY`/`O_RDWR` 返回 `EINVAL`，`O_NONBLOCK`/`O_CLOEXEC` 允许叠加），打开后只经 `SYS_READ`/`SYS_POLL`/`SYS_CLOSE`/`SYS_FCNTL` 访问。
-- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
+- **Returns**：新 fd（`0..MAX_FDS`），带 `O_CLOEXEC` 时该标志记在描述符上，`SYS_EXEC` 成功时关闭（可用 `SYS_FCNTL` `F_SETFD` 改）；`O_NONBLOCK` 记在打开文件上，影响后续 `SYS_READ`/`SYS_WRITE`（可用 `SYS_FCNTL` `F_SETFL` 改）。`/dev/input` 和 `/dev/kmsg` **仅允许 `O_RDONLY`**（`O_WRONLY`/`O_RDWR` 返回 `EINVAL`，`O_NONBLOCK`/`O_CLOEXEC` 允许叠加），打开后只经 `SYS_READ`/`SYS_POLL`/`SYS_CLOSE`/`SYS_FCNTL` 访问。
+- **Errors**：`EFAULT`（路径或内核缓冲拷贝失败）、`EINVAL`（空路径、嵌入 NUL、未知 flags 位、`O_TRUNC` 或 `O_APPEND` 未带写权限、`O_CREATE`/`O_TRUNC` 作用于已有非普通文件如 `/dev/*`；`/dev/input` 或 `/dev/kmsg` 访问模式非 `O_RDONLY`）、`ENAMETOOLONG`（总长超 `MAX_PATH` 或组件超 `MAX_NAME`）、`ENOENT`、`EISDIR`（目录，优先于标志检查）、`ENOTDIR`、`EROFS`（只读挂载上创建/截断/写打开）、`EMFILE`（FD 表满）。
 - **Safety**：`path` 为长度定界用户缓冲区（见上表）。
 - **Stability**：stable。
 
@@ -334,7 +336,7 @@
 
 ### 26. `SYS_POLL` — poll
 
-- **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`）；子进程退出不是可 poll 事件（前台命令用阻塞 `SYS_WAIT`）。
+- **What**：同时等待多个描述符就绪（`/dev/console`、`/dev/input`、管道读写端、普通文件、`/dev/null`、`/dev/kmsg`）；子进程退出不是可 poll 事件（前台命令用阻塞 `SYS_WAIT`）。
 - **Args**：`fds`（`*mut PollFd` 数组，每项 8 B）、`nfds`（完整 `u64`，要求 `<= MAX_FDS`；仅当 64 位 `nfds` 真正等于 0 且 `timeout_ms >= 0` 时纯睡眠至多 `timeout_ms` 后返回 0，`0x1_0000_0000` 之类高位非零值因 `> MAX_FDS` 返回 `EINVAL`）、`timeout_ms: i64`（`0` 立即轮询、`-1` 无限等待、正值最多等待该毫秒数；`< -1` 为 `EINVAL`；正超时按 `TICK_HZ` tick 计时，与 `SYS_SLEEP_MS` 同粒度，实际可能多等至多一个 tick）。
 - **Returns**：`revents != 0` 的条目数（超时为 0）；每项的 `fd`/`events` 保持调用方传入值，内核只写 `revents`。就绪规则：普通文件与 `/dev/null` 对请求的 `POLLIN`/`POLLOUT` 恒就绪；`/dev/console` 在查询时刻有输入字节时置 `POLLIN`、恒置 `POLLOUT`；`/dev/input` 在查询时刻有事件时置 `POLLIN`（两者均为全局共享队列，就绪到 `read` 之间可能被其他读者消费，见“设备队列与多读者共享”）；管道读端有数据置 `POLLIN`、所有写端关闭后置 `POLLHUP`；管道写端有空间置 `POLLOUT`、无读端置 `POLLERR`。`fd < 0` 忽略（`revents = 0`）；非负但越界或未打开置 `POLLNVAL`；`POLLERR`/`POLLHUP`/`POLLNVAL` 与请求的 `events` 无关，未知 `events` 位忽略。等待可被 `SYS_KILL` 中断（阶段 7 无 `EINTR`）。
 - **Errors**：`EFAULT`（`fds` 非法）、`EINVAL`（`nfds > MAX_FDS`、`timeout_ms < -1`、或 `nfds == 0` 且 `timeout_ms == -1`）。

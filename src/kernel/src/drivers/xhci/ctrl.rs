@@ -287,7 +287,7 @@ pub fn init() -> Result<()> {
         }
         match bring_up(t) {
             Ok(s) => sums.push(s),
-            Err(e) => kprintln!(
+            Err(e) => kprintln!(Error;
                 "[xhci] {:02x}:{:02x}.{} init failed: {}",
                 t.pci.bus,
                 t.pci.dev,
@@ -525,10 +525,10 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
                     }
                     Err(e) => {
                         crate::error::best_effort(interrupts::free_vector_with_handler(v));
-                        kprintln!("[xhci] MSI-X setup failed ({}), trying MSI/polling", e);
+                        kprintln!(Warn; "[xhci] MSI-X setup failed ({}), trying MSI/polling", e);
                     }
                 },
-                Err(e) => kprintln!(
+                Err(e) => kprintln!(Warn;
                     "[xhci] MSI-X vector allocation failed ({}), trying MSI/polling",
                     e
                 ),
@@ -543,10 +543,10 @@ pub(super) fn bring_up_inner(t: &Target, ci: usize) -> Result<CtrlSummary> {
                     }
                     Err(e) => {
                         crate::error::best_effort(interrupts::free_vector_with_handler(v));
-                        kprintln!("[xhci] MSI setup failed ({}), falling back to polling", e);
+                        kprintln!(Warn; "[xhci] MSI setup failed ({}), falling back to polling", e);
                     }
                 },
-                Err(e) => kprintln!(
+                Err(e) => kprintln!(Warn;
                     "[xhci] MSI vector allocation failed ({}), falling back to polling",
                     e
                 ),

@@ -178,7 +178,7 @@ fn output(_: usize, bytes: &[u8]) {
     // dispatch still ran on the IF=0 trap path.
     static CONSOLE: Mutex<()> = Mutex::new(());
     let _guard = CONSOLE.lock();
-    crate::log::write_fmt(format_args!("{}", core::str::from_utf8(bytes).unwrap()));
+    crate::kprint!("{}", core::str::from_utf8(bytes).unwrap());
     if bytes == MESSAGE {
         OUTPUTS.fetch_add(1, SeqCst);
     }

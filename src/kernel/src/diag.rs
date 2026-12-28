@@ -17,6 +17,7 @@ use crate::kprintln;
 /// Verify the static log ring captured the boot log and replays exactly its
 /// current occupancy; report capacity/bytes/lost.
 pub fn selftest_log() -> crate::error::Result<()> {
+    crate::log::check_history();
     let stats = crate::log::ring_stats();
     if stats.bytes == 0 || stats.capacity != crate::log::RING_SIZE {
         return Err(crate::error::Error::corrupt(

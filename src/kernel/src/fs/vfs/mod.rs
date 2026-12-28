@@ -227,7 +227,7 @@ impl MountTable {
             .all(|p| live.stat(p).is_ok_and(|s| s.kind == FileKind::File))
             || live.readdir("/", &mut entries).is_err()
         {
-            crate::report!("fs.root_fallback", "live");
+            crate::report!(Warn; "fs.root_fallback", "live");
             self.mount("/", Box::new(live))?;
             return Ok(None);
         }

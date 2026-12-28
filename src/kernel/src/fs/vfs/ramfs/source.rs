@@ -101,7 +101,7 @@ impl RamFs {
         for (id, end, h) in Self::candidates(b"SNAKESRC") {
             match Self::load(id, end, &h, Volume::Source) {
                 Ok(fs) => return Some(fs),
-                Err(_) => crate::report!("fs.source", "invalid"),
+                Err(_) => crate::report!(Warn; "fs.source", "invalid"),
             }
         }
         None
@@ -115,11 +115,11 @@ impl RamFs {
         }
         let mut disks = Self::candidates(b"SNAKERO1");
         let Some((id, end, h)) = disks.next() else {
-            crate::report!("fs.root_fallback", "missing");
+            crate::report!(Warn; "fs.root_fallback", "missing");
             return None;
         };
         if disks.next().is_some() {
-            crate::report!("fs.root_fallback", "ambiguous");
+            crate::report!(Warn; "fs.root_fallback", "ambiguous");
             return None;
         }
         if let Ok(mut fs) = Self::load(id, end, &h, Volume::Root) {
@@ -130,7 +130,7 @@ impl RamFs {
                 return Some(fs);
             }
         }
-        crate::report!("fs.root_fallback", "invalid");
+        crate::report!(Warn; "fs.root_fallback", "invalid");
         None
     }
 

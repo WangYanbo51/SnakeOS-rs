@@ -107,7 +107,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }

@@ -35,6 +35,9 @@ enum Target {
     File(FileHandle),
     Pipe(super::pipe::End),
     Device(Device),
+    Kmsg {
+        snapshot_end: u64,
+    },
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Bytes(&'static [u8]),
 }
@@ -163,6 +166,10 @@ impl FdTable {
 
     // The caller validates open flags against the backend before installation.
     fn install(&mut self, target: Target, flags: u32) -> Result<i32, Errno> {
+        self.install_at(target, flags, 0)
+    }
+
+    fn install_at(&mut self, target: Target, flags: u32, offset: u64) -> Result<i32, Errno> {
         let fd = self.slots.iter().position(Option::is_none).ok_or(EMFILE)?;
         for file in &FILES {
             let mut slot = file.state.lock();
@@ -171,7 +178,7 @@ impl FdTable {
                     refs: 1,
                     target,
                     status: flags & (O_ACCMODE | O_APPEND | O_NONBLOCK),
-                    offset: 0,
+                    offset,
                 });
                 self.slots[fd] = Some(Descriptor {
                     file,
@@ -201,8 +208,14 @@ impl FdTable {
             return Err(EINVAL);
         }
         if let Some(FileKind::Device(device)) = stat.map(|s| s.kind) {
-            if flags & (O_CREATE | O_TRUNC) != 0 || (device == Device::Input && mode != O_RDONLY) {
+            if flags & (O_CREATE | O_TRUNC) != 0
+                || (matches!(device, Device::Input | Device::Kmsg) && mode != O_RDONLY)
+            {
                 return Err(EINVAL);
+            }
+            if device == Device::Kmsg {
+                let (start, snapshot_end) = crate::log::bounds();
+                return self.install_at(Target::Kmsg { snapshot_end }, flags, start);
             }
             return self.install(Target::Device(device), flags);
         }
@@ -269,6 +282,18 @@ impl FdTable {
         };
         match desc.target() {
             Target::Pipe(end) => end.ready(events),
+            Target::Kmsg { .. } => {
+                let (offset, status) = {
+                    let slot = desc.file.state.lock();
+                    let file = slot.as_ref().unwrap();
+                    (file.offset, file.status)
+                };
+                if status & O_NONBLOCK == 0 || offset < crate::log::bounds().1 {
+                    events & POLLIN
+                } else {
+                    0
+                }
+            }
             Target::Device(d) => devices::ready(d, events, self.reader(desc.file)),
             _ => events & (POLLIN | POLLOUT),
         }
@@ -386,7 +411,7 @@ impl FdTable {
     pub(super) fn metadata(&self, fd: i32) -> Result<(u64, u32), Errno> {
         Ok(match self.target(fd)? {
             Target::Pipe(_) => (0, FT_PIPE),
-            Target::Device(_) => (0, FT_CHARDEV),
+            Target::Kmsg { .. } | Target::Device(_) => (0, FT_CHARDEV),
             Target::Bytes(b) => (b.len() as u64, FT_FILE),
             Target::File(h) => (runtime::size(h).map_err(|e| fs_errno(e.kind()))?, FT_FILE),
         })
@@ -497,7 +522,7 @@ impl FdTable {
             (file.target, file.offset)
         };
         let size = match target {
-            Target::Pipe(_) | Target::Device(_) => return Err(ESPIPE),
+            Target::Kmsg { .. } | Target::Pipe(_) | Target::Device(_) => return Err(ESPIPE),
             Target::Bytes(bytes) => bytes.len() as u64,
             Target::File(h) if whence == SEEK_END => {
                 runtime::size(h).map_err(|e| fs_errno(e.kind()))?
@@ -552,6 +577,21 @@ impl FdTable {
             Target::Bytes(data) => {
                 let tail = data.get(offset as usize..).unwrap_or_default();
                 &tail[..tail.len().min(len as usize).min(4096)]
+            }
+            Target::Kmsg { snapshot_end } => {
+                let follow = status & O_NONBLOCK != 0;
+                let end = if follow { u64::MAX } else { snapshot_end };
+                let limit = buf.len().min(len as usize);
+                // Copy only into the kernel bounce buffer while holding the
+                // log guard. User faults must not consume successful reads.
+                match crate::log::read(offset, end, &mut buf[..limit]) {
+                    Ok(0) if follow => return Err(snake_user_abi::errno::EAGAIN.into()),
+                    Ok(n) => &buf[..n],
+                    Err(resume) => {
+                        desc.file.state.lock().as_mut().unwrap().offset = resume;
+                        return Err(snake_user_abi::errno::EIO.into());
+                    }
+                }
             }
             Target::Device(device) => {
                 drop(io);
@@ -633,7 +673,8 @@ impl FdTable {
             }
             Target::Device(Device::Null) => Ok(n as i64),
             Target::Pipe(_)
-            | Target::Device(Device::Input | Device::Framebuffer)
+            | Target::Kmsg { .. }
+            | Target::Device(Device::Input | Device::Framebuffer | Device::Kmsg)
             | Target::Bytes(_) => Err(EBADF.into()),
         }
     }

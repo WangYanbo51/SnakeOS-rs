@@ -150,7 +150,7 @@ pub(super) fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16
         write32(op, off, PORTSC_PP | PORTSC_CHANGE_BITS);
         kprintln!("[xhci] port {} connect ({})", port_num, speed_name(speed));
         if speed == 0 || sc & PORTSC_PED == 0 {
-            kprintln!(
+            kprintln!(Error;
                 "[xhci] port {} reset failed (no speed, pls {}, portsc {:#010x})",
                 port_num,
                 pls,
@@ -164,7 +164,7 @@ pub(super) fn enumerate_ports(ci: usize) -> (usize, usize, usize, usize, u8, u16
                 usable.extend(out.hids);
             }
             Err(e) => {
-                kprintln!("[xhci] port {} enumerate failed: {}", port_num, e);
+                kprintln!(Error; "[xhci] port {} enumerate failed: {}", port_num, e);
             }
         }
     }
@@ -510,7 +510,7 @@ pub(super) fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<E
                 }
                 Err(e) => {
                     if info.generic {
-                        kprintln!(
+                        kprintln!(Error;
                             "[usb] HID generic iface {} report descriptor read failed: {}",
                             info.interface,
                             e
@@ -640,7 +640,7 @@ pub(super) fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<E
                     usable.push(info);
                 }
                 Err(e) => {
-                    kprintln!(
+                    kprintln!(Error;
                         "[usb] HID generic iface {} setup failed: {}",
                         info.interface,
                         e
@@ -722,7 +722,7 @@ pub(super) fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<E
                         usable.push(info);
                     }
                     Err(e) => {
-                        kprintln!(
+                        kprintln!(Error;
                             "[usb] HID {} iface {} setup failed: {}",
                             label,
                             info.interface,
@@ -775,7 +775,7 @@ pub(super) fn enumerate_device(ci: usize, path: DevPath, speed: u32) -> Result<E
                 usable.push(info);
             }
             Err(e) => {
-                kprintln!(
+                kprintln!(Error;
                     "[usb] HID boot {} iface {} setup failed: {}",
                     kind,
                     info.interface,

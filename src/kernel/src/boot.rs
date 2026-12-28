@@ -63,7 +63,7 @@ pub struct BootContext {
 }
 
 pub(crate) fn fatal(msg: impl core::fmt::Display) -> ! {
-    kprintln!("[kernel] FATAL: {}", msg);
+    kprintln!(Error; "[kernel] FATAL: {}", msg);
     cpu::halt_loop();
 }
 
@@ -152,7 +152,7 @@ fn stage_initrd(cfg: &BootConfig) -> (Option<&'static [u8]>, bool, &'static str)
                 ParseError::TrailingData => "parse-trailing-data",
                 ParseError::NoMemory => "parse-no-memory",
             };
-            kprintln!(
+            kprintln!(Error;
                 "[kernel] staged initrd parse error {:?}, first bytes {:?}",
                 e,
                 &bytes[..bytes.len().min(8)]
@@ -172,6 +172,7 @@ impl BootContext {
         // line is also kept in the static log ring; the console replays it on
         // `attach()` and `show()`.
         log::set_irq_guard(cpu::irq_save, cpu::irq_restore);
+        log::set_clock(crate::task::time::uptime_us);
         // Sink registration cannot fail on a fresh boot (fixed table); if it
         // ever did, there is no output path left to report it, so halt.
         if !log::register_sink(serial::sink) || !log::register_sink(ui::console::sink) {
@@ -347,7 +348,7 @@ impl BootContext {
             // Only a missing PAT write-combining entry justifies the UC fallback;
             // any other mapping failure is a real error and stops the boot.
             Err(e) if e.kind() == error::Kind::Unsupported => {
-                kprintln!(
+                kprintln!(Warn;
                     "[kernel] vmem: framebuffer WC mapping unavailable ({}), using UC",
                     e
                 );
@@ -460,8 +461,8 @@ impl BootContext {
         let init = action == boot_abi::POST_ACTION_USER_INIT;
         if init || action == boot_abi::POST_ACTION_USER_ELF {
             if let Err(e) = run_disk_elf(init) {
-                kprintln!("[user] disk ELF unavailable: {}", e);
-                report!("user.disk", "error");
+                kprintln!(Warn; "[user] disk ELF unavailable: {}", e);
+                report!(Error; "user.disk", "error");
             }
             if init {
                 // Dedicated init boots never fall through to the kernel console.
@@ -482,9 +483,9 @@ impl BootContext {
                 report!("acpi.action", "poweroff");
                 acpi::poweroff(&boot.acpi);
             }
-            report!("initrd.pid1", "failed");
+            report!(Error; "initrd.pid1", "failed");
             report!("boot.recovery", "console");
-            kprintln!("[init] initrd PID 1 verification unavailable; entering console");
+            kprintln!(Warn; "[init] initrd PID 1 verification unavailable; entering console");
         } else if action == boot_abi::POST_ACTION_NONE && !cfg!(feature = "selftest") {
             // run_init has already terminated and joined all surviving tasks.
             use snake_user_abi::status::PowerRequest;
@@ -504,13 +505,13 @@ impl BootContext {
                             acpi::reboot(&boot.acpi);
                         }
                         None => {
-                            kprintln!("[init] resident PID 1 exited unexpectedly (raw {raw:#x})")
+                            kprintln!(Error; "[init] resident PID 1 exited unexpectedly (raw {raw:#x})")
                         }
                     },
-                    Err(e) => kprintln!("[init] resident PID 1 failed to start: {e}"),
+                    Err(e) => kprintln!(Error; "[init] resident PID 1 failed to start: {e}"),
                 }
             }
-            report!("initrd.pid1", "failed");
+            report!(Error; "initrd.pid1", "failed");
             report!("boot.recovery", "console");
         }
         boot.diagnostics()
@@ -634,7 +635,7 @@ impl BootContext {
             corrupt_hint,
             fat_root,
         }) {
-            kprintln!("[fs] runtime mount failed: {}", e);
+            kprintln!(Error; "[fs] runtime mount failed: {}", e);
         }
         selftest!(runtime::selftest_api());
     }

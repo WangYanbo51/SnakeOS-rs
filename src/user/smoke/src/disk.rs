@@ -23,6 +23,57 @@ fn say(fd: i32, bytes: &[u8]) {
     assert_eq!(write(fd, bytes), Ok(bytes.len()));
 }
 
+fn check_kmsg() {
+    use snake_user_libc::{fstat, poll};
+    let path = b"/dev/kmsg";
+    assert_eq!(open(path, O_WRONLY), Err(errno::EINVAL));
+    assert_eq!(open(path, O_RDWR), Err(errno::EINVAL));
+    let snapshot = open(path, O_RDONLY).unwrap();
+    let live = open(path, O_NONBLOCK).unwrap();
+    assert_eq!(fstat(snapshot).unwrap().kind, FT_CHARDEV);
+    assert_eq!(lseek(snapshot, 0, SEEK_SET), Err(errno::ESPIPE));
+    assert_eq!(write(live, b"x"), Err(errno::EBADF));
+    // A failed copy must leave the cursor at the start.
+    assert_eq!(unsafe { read_raw(snapshot, 0, 1) }, Err(errno::EFAULT));
+    let mut a = [0; 512];
+    let mut b = [0; 512];
+    let mut total = 0;
+    loop {
+        let n = read(snapshot, &mut a).unwrap();
+        if n == 0 {
+            break;
+        }
+        assert_eq!(read(live, &mut b), Ok(n));
+        assert_eq!(&a[..n], &b[..n]);
+        total += n;
+    }
+    assert!(total > 0);
+    assert_eq!(read(live, &mut b), Err(errno::EAGAIN));
+    let mut events = [PollFd {
+        fd: live,
+        events: POLLIN | POLLOUT,
+        revents: 0,
+    }];
+    assert_eq!(poll(&mut events, 0), Ok(0));
+    let child = fork().unwrap();
+    if child == 0 {
+        // Intentional invalid opcode in an isolated process emits proc.fault.
+        unsafe { core::arch::asm!("ud2", options(noreturn)) }
+    }
+    assert_eq!(poll(&mut events, 3000), Ok(1));
+    assert_eq!(events[0].revents, POLLIN);
+    let n = read(live, &mut b).unwrap();
+    assert!(b[..n].starts_with(b"error ["));
+    assert!(b[..n].windows(10).any(|s| s == b"proc.fault"));
+    assert_eq!(read(snapshot, &mut a), Ok(0));
+    let mut raw = 0;
+    assert_eq!(wait(child, Some(&mut raw)), Ok(child));
+    assert_eq!(raw, status::faulted(6));
+    close(snapshot).unwrap();
+    close(live).unwrap();
+    say(2, b"kmsg snapshot and follow ok\n");
+}
+
 fn check_devices() {
     assert_eq!(open(b"/dev", O_RDONLY), Err(errno::EISDIR));
     assert_eq!(open(b"/dev/missing", O_RDONLY), Err(errno::ENOENT));
@@ -189,7 +240,9 @@ fn check_tmp() {
     assert_eq!(readdir(b"/dev", 0, &mut entries), Ok(2));
     assert_eq!(entries[0].kind, FT_CHARDEV);
     assert_eq!(readdir(b"/dev", 2, &mut entries), Ok(2));
-    assert_eq!(readdir(b"/dev", 4, &mut entries), Ok(0));
+    assert_eq!(readdir(b"/dev", 4, &mut entries), Ok(1));
+    assert_eq!(entries[0].name(), b"kmsg");
+    assert_eq!(readdir(b"/dev", 5, &mut entries), Ok(0));
     assert_eq!(readdir(b"/", 0, &mut entries), Ok(2));
     assert_eq!(
         readdir(b"/tmp/missing", 0, &mut entries),
@@ -394,6 +447,7 @@ fn initial_stage() -> ! {
 
     io::check();
     check_devices();
+    check_kmsg();
     check_information();
     check_workspace();
     check_tmp();

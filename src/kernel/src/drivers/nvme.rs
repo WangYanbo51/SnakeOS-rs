@@ -452,7 +452,7 @@ impl NvmeCtrl {
                 .context(core::format_args!("want {} got {}", cid, cqe.cid)));
         }
         if cqe.sc != 0 || cqe.sct != 0 {
-            kprintln!(
+            kprintln!(Error;
                 "[nvme] admin command {:#x} failed: sct {} sc {}",
                 entry[0] & 0xFF,
                 cqe.sct,
@@ -492,7 +492,7 @@ impl NvmeCtrl {
                 .context(core::format_args!("want {} got {}", cid, cqe.cid)));
         }
         if cqe.sc != 0 || cqe.sct != 0 {
-            kprintln!(
+            kprintln!(Error;
                 "[nvme] I/O command {:#x} failed: sct {} sc {}",
                 entry[0] & 0xFF,
                 cqe.sct,
@@ -873,13 +873,13 @@ fn report_failed() {
     crate::report!("nvme.namespaces", "0");
     crate::report!("nvme.nsze", "0");
     crate::report!("nvme.lba_size", "0");
-    crate::report!("nvme.identify", "failed");
+    crate::report!(Error; "nvme.identify", "failed");
     crate::report!("nvme.irq", "none");
     crate::report!("nvme.read", "skipped");
     crate::report!("nvme.write", "skipped");
     crate::report!("nvme.flush", "skipped");
     #[cfg(feature = "selftest")]
-    crate::report!("nvme.selftest", "failed");
+    crate::report!(Error; "nvme.selftest", "failed");
 }
 
 /// Bring up every bound NVMe controller and register each as a block device.
@@ -908,7 +908,7 @@ pub fn init() -> Result<()> {
         let (ctrl, info) = match NvmeCtrl::bring_up(t.bar0.va, t.bar0.len, t.pci, t.msix_table) {
             Ok(pair) => pair,
             Err(e) => {
-                kprintln!(
+                kprintln!(Error;
                     "[nvme] {:02x}:{:02x}.{} init failed: {}",
                     t.pci.bus,
                     t.pci.dev,
@@ -932,7 +932,7 @@ pub fn init() -> Result<()> {
         let idx = match block::register(Box::new(block_dev)) {
             Ok(i) => i,
             Err(e) => {
-                kprintln!("[nvme] {} register failed: {}", name, e);
+                kprintln!(Error; "[nvme] {} register failed: {}", name, e);
                 continue;
             }
         };

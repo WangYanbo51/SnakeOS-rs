@@ -71,16 +71,17 @@ use arch::cpu;
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => {{
-        $crate::log::write_fmt(core::format_args!($($arg)*));
+        $crate::log::emit(module_path!(), $crate::log::Level::Info, core::format_args!($($arg)*), false);
     }};
 }
 
 #[macro_export]
 macro_rules! kprintln {
-    () => { $crate::kprint!("\n") };
-    ($($arg:tt)*) => {{
-        $crate::log::write_line(core::format_args!($($arg)*));
+    () => { $crate::kprintln!("") };
+    ($level:ident; $($arg:tt)*) => {{
+        $crate::log::emit(module_path!(), $crate::log::Level::$level, core::format_args!($($arg)*), true);
     }};
+    ($($arg:tt)*) => { $crate::kprintln!(Info; $($arg)*) };
 }
 
 /// Machine-readable status line: `[report] key=value`.
@@ -91,9 +92,10 @@ macro_rules! kprintln {
 /// these lines into a map and checks keys/values, never prose).
 #[macro_export]
 macro_rules! report {
-    ($key:literal, $($arg:tt)*) => {{
-        $crate::log::report($key, core::format_args!($($arg)*));
+    ($level:ident; $key:literal, $($arg:tt)*) => {{
+        $crate::kprintln!($level; "[report] {}={}", $key, core::format_args!($($arg)*));
     }};
+    ($key:literal, $($arg:tt)*) => { $crate::report!(Info; $key, $($arg)*) };
 }
 
 /// Run a development self-test; compiled to nothing unless `selftest` is on.
@@ -110,11 +112,11 @@ macro_rules! selftest {
 #[panic_handler]
 fn panic_handler(info: &PanicInfo) -> ! {
     kprintln!();
-    kprintln!("[kernel] !!! PANIC !!!");
+    kprintln!(Error; "[kernel] !!! PANIC !!!");
     if let Some(loc) = info.location() {
-        kprintln!("[kernel] at {}:{}", loc.file(), loc.line());
+        kprintln!(Error; "[kernel] at {}:{}", loc.file(), loc.line());
     }
-    kprintln!("[kernel] {}", info.message());
+    kprintln!(Error; "[kernel] {}", info.message());
     cpu::halt_loop();
 }
 

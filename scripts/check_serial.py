@@ -153,7 +153,10 @@ def main():
                 ("tty", b"/sys sysfs ro", b""),
                 ("tty", b"ID NAME BLOCKS BLOCK_BYTES", b""),
                 ("tty", b"BDF VENDOR:DEVICE", b""),
-                ("tty", b"Architecture: x86_64", b"logger first second && cat /tmp/logd.log\r"),
+                ("tty", b"Architecture: x86_64", b"dmesg -l error;dmesg -l info > /tmp/boot.log;head /tmp/boot.log\r"),
+                ("tty", b"\r\ninfo [", b"dmesg -w -l info\r"),
+                ("tty", b"fs::runtime: [report] fs.root=", b"\x03"),
+                ("twice", b"interrupted", b"logger first second && cat /tmp/logd.log\r"),
                 ("tty", b"\r\nfirst\r\nsecond\r\n", b"logger '' || echo rejected\r"),
                 ("tty", b"\r\nrejected\r\n", b"export TZ=UTC;export PATH=/tmp:/BIN;echo tz-$TZ;env\r"),
                 ("tty", b"\r\ntz-UTC\r\n", b""),
@@ -193,13 +196,20 @@ def main():
                 steps.append(("log", b"kernel.ready=1", b"\x1d"))
             shell = "resident" if args.resident else "SH"
             session(root, args.port + 1, shell, True, steps)
-            # Five history changes, then Ctrl+C repaints the final line once.
             tty = (root / shell / "tty.log").read_bytes()
+            if not args.resident and not re.search(rb"\r\nerror \[\d+\.\d{3}\] sys: \[report\] proc\.fault=", tty):
+                raise RuntimeError("dmesg omitted kernel selftest faults")
+            follow = tty.split(b"dmesg -w -l info", 2)[-1].split(b"interrupted", 1)[0]
+            if not re.search(rb"\r\ninfo \[\d+\.\d{3}\] fs::runtime: \[report\] fs.root=", follow):
+                raise RuntimeError("missing timestamped kernel log in follow mode")
+            if re.search(rb"\r\n(?:warn|error) \[", follow):
+                raise RuntimeError("dmesg -l info leaked another level")
             if args.resident:
                 if not re.search(rb"\r\n1 0 \w+ init\r\n", tty):
                     raise RuntimeError("ps omitted init")
                 if len(re.findall(rb"\bSH\.ELF\r\n", tty)) < 2:
                     raise RuntimeError("ps omitted exec or fork names")
+            # Five history changes, then Ctrl+C repaints the final line once.
             recall = tty.split(b"\r\nzz\r\n", 1)[1].split(b"^C", 1)[0]
             plain = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", recall)
             lines = [row.rstrip() for row in plain.split(b"\r")[1:] if row.strip()]

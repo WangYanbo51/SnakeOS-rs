@@ -8,13 +8,15 @@ pub enum Device {
     Framebuffer,
     Input,
     Null,
+    Kmsg,
 }
 
-const NODES: [(&str, Device); 4] = [
+const NODES: [(&str, Device); 5] = [
     ("/fb0", Device::Framebuffer),
     ("/console", Device::Console),
     ("/input", Device::Input),
     ("/null", Device::Null),
+    ("/kmsg", Device::Kmsg),
 ];
 
 pub(in crate::fs) struct DevFs;
@@ -43,7 +45,7 @@ impl Vfs for DevFs {
                     inode: 2 + dev as u64,
                     kind: FileKind::Device(dev),
                     size: 0,
-                    readonly: dev == Device::Input,
+                    readonly: matches!(dev, Device::Input | Device::Kmsg),
                 });
             }
             if snake_logic::path::is_under_mount(path, name) {

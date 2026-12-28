@@ -530,7 +530,7 @@ pub fn init(acpi: &AcpiInfo, hint: ModeHint, ps2: bool) {
         match try_init_apic(acpi, ps2) {
             Ok(()) => return,
             Err(e) => {
-                kprintln!("[kernel] irq: APIC backend unavailable: {}", e);
+                kprintln!(Warn; "[kernel] irq: APIC backend unavailable: {}", e);
                 if hint == ModeHint::Apic {
                     // Explicitly requested APIC-only mode: do not silently
                     // fall back to PIC/PIT, the configuration is invalid.

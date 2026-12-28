@@ -519,7 +519,7 @@ impl AhciCtrl {
         }
         if is & IS_ERR_MASK != 0 || tfd & TFD_ERR != 0 {
             let serr = self.read_port(PX_SERR);
-            kprintln!(
+            kprintln!(Error;
                 "[ahci] command {:#x} failed: is {:#x} tfd {:#x} serr {:#x}",
                 cmd,
                 is,
@@ -782,13 +782,13 @@ fn report_failed(port: u32) {
     crate::report!("ahci.type", "sata");
     crate::report!("ahci.sectors", "0");
     crate::report!("ahci.lba_size", "0");
-    crate::report!("ahci.identify", "failed");
+    crate::report!(Error; "ahci.identify", "failed");
     crate::report!("ahci.irq", "none");
     crate::report!("ahci.read", "skipped");
     crate::report!("ahci.write", "skipped");
     crate::report!("ahci.flush", "skipped");
     #[cfg(feature = "selftest")]
-    crate::report!("ahci.selftest", "failed");
+    crate::report!(Error; "ahci.selftest", "failed");
 }
 
 fn speed_text(spd: u32) -> &'static str {
@@ -841,7 +841,7 @@ pub fn init() -> Result<()> {
                 // A non-ATA device (e.g. the boot CD-ROM) is simply not our disk.
                 Err(e) if e.kind() == Kind::Missing => {}
                 Err(e) => {
-                    kprintln!(
+                    kprintln!(Error;
                         "[ahci] {:02x}:{:02x}.{} port {} init failed: {}",
                         t.pci.bus,
                         t.pci.dev,
@@ -870,7 +870,7 @@ pub fn init() -> Result<()> {
         let idx = match block::register(Box::new(block_dev)) {
             Ok(i) => i,
             Err(e) => {
-                kprintln!("[ahci] {} register failed: {}", name, e);
+                kprintln!(Error; "[ahci] {} register failed: {}", name, e);
                 failed_port = Some(info.port);
                 continue;
             }

@@ -52,6 +52,7 @@ function Add-ModeChecks {
                 ([regex]::Matches($body, '\[report\] user\.exec=ok').Count -eq 65 -and
                  [regex]::Matches($body, '\[report\] proc\.fault=pid=\d+,vector=6\b').Count -eq 16)
         } else {
+            Add-Check $checks "kmsg: snapshot, read fault, poll and live error record" ($Text.Contains("[user] kmsg snapshot and follow ok"))
             Add-Check $checks "ABI: all 36 syscalls exercised" ((Rep $Rep "syscall.disk_coverage") -eq "36")
             Add-Check $checks "ABI: metadata, time, pipe and poll" ($Text.Contains("[user] metadata and clocks ok") -and $Text.Contains("[user] pipes and poll ok"))
             Add-Check $checks "FAT32 ELF: external program wrote to stdout" ($Text.Contains("[user] Hello from FAT32 on SnakeOS!"))

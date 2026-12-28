@@ -25,6 +25,7 @@
 //! as dropped in [`dropped`] for the boot summary. The write path never
 //! panics.
 
+mod kmsg;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 #[cfg(feature = "selftest")]
@@ -54,6 +55,9 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Static byte ring holding the most recent formatted log output.
 struct Ring {
+    history: kmsg::History<RING_SIZE>,
+    // Keep both zero-filled rings in BSS until boot supplies the clock.
+    clock: Option<fn() -> u64>,
     buf: [u8; RING_SIZE],
     /// Index of the oldest valid byte.
     head: usize,
@@ -66,6 +70,8 @@ struct Ring {
 impl Ring {
     const fn new() -> Self {
         Self {
+            history: kmsg::History::new(),
+            clock: None,
             buf: [0; RING_SIZE],
             head: 0,
             len: 0,
@@ -178,13 +184,19 @@ fn enter() -> EmitGuard {
 
 /// `fmt::Write` adapter that appends to the log ring and forwards every
 /// formatted piece to all sinks.
-struct Fanout;
+struct Fanout<'a>(&'a mut Ring);
 
-impl Write for Fanout {
+impl Write for Fanout<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // SAFETY: `Fanout` is only used inside `emit`, which holds `enter()`
-        // (IF=0 + BUSY), the single critical section for the ring.
-        unsafe { (*RING.0.get()).push(s.as_bytes()) };
+        self.0.history.write_str(s)?;
+        self.raw(s);
+        Ok(())
+    }
+}
+
+impl Fanout<'_> {
+    fn raw(&mut self, s: &str) {
+        self.0.push(s.as_bytes());
         let n = SINK_COUNT.load(Ordering::Acquire).min(MAX_SINKS);
         for slot in SINKS.iter().take(n) {
             let raw = slot.load(Ordering::Acquire);
@@ -194,22 +206,67 @@ impl Write for Fanout {
                 sink(s);
             }
         }
-        Ok(())
     }
 }
 
-fn emit(args: fmt::Arguments, prefix: &str, suffix: &str) {
+/// The callback must be lock-free and must never log.
+pub(crate) fn set_clock(clock: fn() -> u64) {
+    let _guard = enter();
+    // SAFETY: all accesses to RING are serialized by enter().
+    unsafe { (*RING.0.get()).clock = Some(clock) };
+}
+
+pub(crate) fn bounds() -> (u64, u64) {
+    let _guard = enter();
+    // SAFETY: serialized by enter().
+    unsafe { (*RING.0.get()).history.bounds() }
+}
+
+pub(crate) fn read(offset: u64, limit: u64, out: &mut [u8]) -> Result<usize, u64> {
+    let _guard = enter();
+    // SAFETY: serialized by enter(). The caller supplies a kernel buffer.
+    unsafe { (*RING.0.get()).history.read(offset, limit, out) }
+}
+
+#[cfg(feature = "selftest")]
+pub(crate) fn check_history() {
+    kmsg::selftest()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+pub(crate) fn emit(source: &str, level: Level, args: fmt::Arguments, newline: bool) {
     let _guard = enter();
     #[cfg(feature = "selftest")]
     if SINK_COUNT.load(Ordering::Acquire) == 0 {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
-    let mut out = Fanout;
-    // Fanout sinks are `fn(&str)`: they cannot report failure, so the
-    // formatting results are structurally infallible.
-    let _ = out.write_str(prefix);
+    // SAFETY: enter() excludes other log readers and writers until return.
+    let ring = unsafe { &mut *RING.0.get() };
+    let ms = ring.clock.map_or(0, |clock| clock() / 1000);
+    let tag = match level {
+        Level::Info => "info",
+        Level::Warn => "warn",
+        Level::Error => "error",
+    };
+    let source = source.split_once("::").map_or(source, |(_, name)| name);
+    let _ = write!(
+        ring.history,
+        "{tag} [{}.{:03}] {source}: ",
+        ms / 1000,
+        ms % 1000
+    );
+    let mut out = Fanout(ring);
     let _ = out.write_fmt(args);
-    let _ = out.write_str(suffix);
+    out.0.history.finish();
+    if newline {
+        out.raw("\n")
+    }
 }
 
 /// Replay the log ring oldest-to-newest as raw byte chunks under the log
@@ -241,19 +298,4 @@ pub fn ring_stats() -> RingStats {
         bytes: ring.len,
         lost: ring.lost,
     }
-}
-
-/// Write formatted text without a trailing newline (`kprint!`).
-pub fn write_fmt(args: fmt::Arguments) {
-    emit(args, "", "");
-}
-
-/// Write formatted text followed by a newline (`kprintln!`).
-pub fn write_line(args: fmt::Arguments) {
-    emit(args, "", "\n");
-}
-
-/// Write one machine-readable status line: `[report] key=value` (`report!`).
-pub fn report(key: &str, args: fmt::Arguments) {
-    write_line(format_args!("[report] {}={}", key, args));
 }

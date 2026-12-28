@@ -95,7 +95,7 @@ fn execute(
     };
     drop(image);
     if let Some(vector) = status::fault_vector(raw) {
-        crate::report!("proc.fault", "pid={},vector={}", pid, vector);
+        crate::report!(Error; "proc.fault", "pid={},vector={}", pid, vector);
     }
     raw
 }
