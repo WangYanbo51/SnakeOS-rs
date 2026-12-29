@@ -7,7 +7,7 @@ alignment for names and data, `TRAILER!!!` terminator, zero padding to a
 relative with no `..`, `.` or empty components. Packing is deterministic for
 identical inputs (sorted component order, ino 1..N, uid/gid/mtime/check = 0).
 
-CLI: python tools/mkinitramfs.py OUT [--user-dir DIR]
+CLI: python tools/mkinitramfs.py OUT [--user-dir DIR] [--accounts FILE]
 """
 import argparse
 import os
@@ -147,11 +147,11 @@ def parse(data: bytes) -> dict:
             raise ValueError(f"unsupported mode {mode:#o} or nonzero dir size")
 
 
-def default_entries(user_dir: str = None) -> dict:
+def default_entries(user_dir: str = None, accounts=None) -> dict:
     """Production initramfs contents from staged `mkuser.py --build` ELFs."""
     user_dir = user_dir or os.path.join(ROOT, "build", "user")
     required = {
-        "init": "INITD.ELF",
+        "init": "INITD.ELF" if accounts is None else "LOGIN.ELF",
         "BIN/SH.ELF": "SH.ELF",
         "BIN/SNAKE.ELF": "SNAKE.ELF",
         "BIN/GFXTEST.ELF": "GFXTEST.ELF",
@@ -171,6 +171,9 @@ def default_entries(user_dir: str = None) -> dict:
         src = os.path.join(user_dir, src_name)
         with open(src, "rb") as f:
             entries[dest] = f.read()
+    if accounts is not None:
+        import mkaccounts
+        entries[".accounts"] = mkaccounts.validate(accounts)
     return entries
 
 
@@ -252,6 +255,7 @@ def main(argv=None) -> int:
         action="store_true",
         help="run in-memory roundtrip and malformed-archive rejection tests and exit",
     )
+    parser.add_argument("--accounts", help="select login init and embed this verifier database")
     args = parser.parse_args(argv)
     if args.selftest:
         selftest()
@@ -262,7 +266,11 @@ def main(argv=None) -> int:
     out = args.out
     user_dir = args.user_dir
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    data = build(default_entries(user_dir))
+    accounts = None
+    if args.accounts is not None:
+        with open(args.accounts, "rb") as f:
+            accounts = f.read(105)
+    data = build(default_entries(user_dir, accounts))
     parsed = parse(data)
     if "init" not in parsed or "BIN/SH.ELF" not in parsed:
         raise RuntimeError("initramfs verification failed")

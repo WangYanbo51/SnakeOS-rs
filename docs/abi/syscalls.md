@@ -303,6 +303,7 @@
 
 - **What**：`IOCTL_TTY_GETSIZE` 查询终端行列数。`IOCTL_INPUT_GRAB` 独占 `/dev/input`。`/dev/fb0` 支持查询、独占和矩形提交，见 [请求表](structs.md)。
 - **Args**：`fd`、`request`、`arg`。
+- `IOCTL_TTY_FLUSH_INPUT` 清空所绑定终端排队的字节和原始事件，以及调用进程的暂存行。成功返回 0。非控制台返回 `ENOTTY`，非 root 返回 `EPERM`，非零参数返回 `EINVAL`。
 - `IOCTL_TTY_GETMODE` 直接返回当前进程的模式位。`IOCTL_TTY_SETMODE` 按值传入 `TTY_ICANON` 与 `TTY_ECHO` 的组合，未知位返回 `EINVAL`。仅适用于控制台。默认 0，切换规范模式或重绑终端会丢弃该进程暂存的行。fork 继承模式但不复制暂存行，exec 沿用模式。
 - `IOCTL_TTY_BIND` 只允许 PID 1 在控制台 fd 上传入终端编号 1 或 2。绑定作用于进程的控制台与原始输入，随 fork 继承、exec 保留，不切换屏幕。非 PID 1 返回 `EPERM`，编号越界返回 `EINVAL`，持有显示或输入独占权时返回 `EBUSY`。只有当前显示的终端能获取独占权。
 - **Returns**：`IOCTL_TTY_GETMODE` 返回模式位，其余请求返回 0。获取显示权需可写 fd，同一进程的同一打开文件及其副本可重复获取。`fork` 不继承显示权或输入独占权，最后一个持有者副本关闭、成功 `exec` 或进程终止时恢复终端。

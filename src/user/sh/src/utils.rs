@@ -18,6 +18,7 @@ pub(super) const BUILTINS: &[&[u8]] = &[
     b"kill",
     b"sleep",
     b"exit",
+    b"logout",
     b"clear",
     b"history",
     b"which",

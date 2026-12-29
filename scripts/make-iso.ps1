@@ -25,6 +25,9 @@
     FAT32 data volume is writable (used for Snake score saves). Writes the
     image to build\SnakeOS-saves.iso instead of build\SnakeOS.iso.
 
+.PARAMETER Accounts
+    Use a mkaccounts.py database for the read-only Live image SnakeOS-login.iso.
+
 .PARAMETER Help
     Show this help and exit. Equivalent to `-?` or `Get-Help .\scripts\make-iso.ps1 -Detailed`.
 
@@ -47,6 +50,7 @@ param(
     [switch]$EnableSaves,
     [switch]$EnableSource,
     [switch]$PersistentRoot,
+    [ValidateNotNullOrEmpty()][string]$Accounts,
     [switch]$Help
 )
 if ($Help) {
@@ -64,6 +68,12 @@ if (-not $py) { Write-Error "Python 3 not found (set PYTHON or add it to PATH)";
 $pyExe = $py.Exe
 $pyArgs = $py.Args
 
+$login = $PSBoundParameters.ContainsKey("Accounts")
+$initOptions = @()
+if ($login) {
+    if ($PersistentRoot -or $EnableSource -or $EnableSaves) { throw "Login requires read-only Live" }
+    $initOptions = @("--accounts", (Resolve-Path -LiteralPath $Accounts -ErrorAction Stop).ProviderPath)
+}
 Push-Location $root
 try {
     if (($EnableSource -and $EnableSaves) -or ($PersistentRoot -and ($EnableSource -or $EnableSaves))) { throw "Choose only one writable image type" }
@@ -71,9 +81,9 @@ try {
     & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $stage = Join-Path $root "build\esp"
+    $stage = if ($login) { Join-Path $root "build\esp-login" } else { Join-Path $root "build\esp" }
     $ErrorActionPreference = "Stop"
-    & $pyExe @pyArgs (Join-Path $root "tools\mkinitramfs.py") (Join-Path $stage "initrd.img")
+    & $pyExe @pyArgs (Join-Path $root "tools\mkinitramfs.py") (Join-Path $stage "initrd.img") @initOptions
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     # mkiso packs the whole directory. Do not include unexpected files.
     $expected = @((Join-Path $stage "EFI\BOOT\BOOTX64.EFI"), (Join-Path $stage "kernel.elf"), (Join-Path $stage "initrd.img"))
@@ -88,7 +98,7 @@ try {
     Copy-Item (Join-Path $root "build\target\x86_64-unknown-none\release\snake-kernel") `
         (Join-Path $stage "kernel.elf")
 
-    $name = if ($PersistentRoot) { "SnakeOS-root.iso" } elseif ($EnableSource) { "SnakeOS-source.iso" } elseif ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
+    $name = if ($login) { "SnakeOS-login.iso" } elseif ($PersistentRoot) { "SnakeOS-root.iso" } elseif ($EnableSource) { "SnakeOS-source.iso" } elseif ($EnableSaves) { "SnakeOS-saves.iso" } else { "SnakeOS.iso" }
     $iso = Join-Path $root "build\$name"
     & $pyExe @pyArgs (Join-Path $root "tools\mkiso.py") $stage $iso
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -249,6 +249,7 @@ struct snake_input_event {
 | `IOCTL_TTY_GETSIZE` | 1 | 查询终端行列数，`arg` 指向 `TtySize` |
 | `IOCTL_TTY_GETMODE` | 0x5402 | 查询当前进程终端模式 |
 | `IOCTL_TTY_SETMODE` | 0x5403 | 设置模式位 |
+| `IOCTL_TTY_FLUSH_INPUT` | 0x5404 | root 清空当前终端输入，`arg` 为 0 |
 | `TTY_ICANON` | 1 | 规范行输入 |
 | `TTY_ECHO` | 2 | 输入回显 |
 | `IOCTL_TTY_BIND` | 0x5401 | PID 1 选择进程终端，`arg` 直接传编号 1 或 2 |

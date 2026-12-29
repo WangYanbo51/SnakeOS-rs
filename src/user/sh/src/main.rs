@@ -136,7 +136,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         }
         [b"chmod" | b"chown", ..] => Err(EINVAL),
         [b"cd", rest @ ..] => cwd.cd(rest),
-        [b"exit"] => Ok(()),
+        [b"exit" | b"logout"] => Ok(()),
         [b"export" | b"unset", ..] => update_env(sh, args),
         [b"env"] => {
             for entry in sh.env.iter() {
@@ -150,7 +150,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
         [b"help"] => {
             send(
                 1,
-                b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
+                b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit logout\n\
                      clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\nwhoami guest COMMAND chmod MODE PATH chown USER[:GROUP] PATH\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
@@ -245,7 +245,7 @@ fn pipeline(s: &Script, part: &[Token], sh: &mut Shell, background: bool) -> Res
             say(sh.locale.get(message));
             exit(request as u8)
         }
-        if matches!(cmd, b"cd" | b"exit" | b"export" | b"unset")
+        if matches!(cmd, b"cd" | b"exit" | b"logout" | b"export" | b"unset")
             || (cmd == b"locale" && next_word().is_some())
         {
             let mut words = [&b""[..]; layout::MAX_ARGS - 1];

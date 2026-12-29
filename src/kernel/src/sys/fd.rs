@@ -461,6 +461,20 @@ impl FdTable {
             self.mode = mode;
             return Ok(0);
         }
+        if request == IOCTL_TTY_FLUSH_INPUT {
+            if !matches!(target, Target::Device(Device::Console)) {
+                return Err(ENOTTY.into());
+            }
+            if crate::task::process::account(pid) != crate::task::process::Account::Root {
+                return Err(EPERM.into());
+            }
+            if arg != 0 {
+                return Err(EINVAL.into());
+            }
+            devices::flush_input(self.terminal, self.poll);
+            *self.line.get_mut() = Default::default();
+            return Ok(0);
+        }
         if request == IOCTL_TTY_BIND {
             if !matches!(target, Target::Device(Device::Console)) {
                 return Err(ENOTTY.into());

@@ -167,6 +167,14 @@ pub(super) fn enable(index: usize) {
     streams.enabled = streams.enabled.max(index + 1);
 }
 
+/// Clear the previous session's typeahead and raw key reports on this VT only.
+pub(super) fn flush_input(terminal: usize, poll: fn()) {
+    let mut streams = STREAMS.lock();
+    pump(&mut streams, poll);
+    streams.events[terminal] = Queue::new();
+    streams.console[terminal] = Queue::new();
+}
+
 pub(super) fn reset() {
     let mut streams = STREAMS.lock();
     if streams.active != 0 {

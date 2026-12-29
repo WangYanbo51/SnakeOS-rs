@@ -3,6 +3,11 @@
 use super::*;
 use snake_user_abi::types::{UID_GUEST, UID_ROOT};
 
+// The archive can also be mounted under /live or /initrd (disk ELF tests).
+fn account_database(path: &str) -> bool {
+    matches!(path, "/.accounts" | "/live/.accounts" | "/initrd/.accounts")
+}
+
 fn denied() -> Error {
     Error::new(Kind::Denied, "permission denied")
 }
@@ -36,6 +41,9 @@ impl Mounted {
 
     // Fixed mount roots and non-tmp directories are searchable by everyone.
     pub(super) fn search(&mut self, uid: u32, path: &str) -> Result<()> {
+        if uid != UID_ROOT && account_database(path) {
+            return Err(denied());
+        }
         if uid != UID_ROOT && path.starts_with("/tmp/") {
             for (i, _) in path.match_indices('/').skip(2) {
                 if let Some(p) = self.attrs(&path[..i]) {
@@ -90,6 +98,9 @@ impl Mounted {
     pub(super) fn access_info(&mut self, path: &str, info: FileStat) -> Permissions {
         if let Some(p) = self.attrs(path) {
             return *p;
+        }
+        if account_database(path) {
+            return Permissions::root(0o400);
         }
         let mut mode = match info.kind {
             FileKind::Directory => 0o755,

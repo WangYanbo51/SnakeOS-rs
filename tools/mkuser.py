@@ -73,6 +73,7 @@ USER_BINARIES = (
     ("snake-smoke", "rust-fault", "RUSTBAD.ELF"),
     ("snake-init", "init", "INIT.ELF"),
     ("snake-init", "initd", "INITD.ELF"),
+    ("snake-init", "login-init", "LOGIN.ELF"),
     ("snake-sh", "sh", "SH.ELF"),
     ("snake-game", "snake", "SNAKE.ELF"),
 

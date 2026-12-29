@@ -585,6 +585,12 @@ pub unsafe fn ioctl_raw(fd: i32, request: u32, arg: u64) -> Result<(), Errno> {
     unsafe { call(syscall::SYS_IOCTL, fd as u64, request as u64, arg) }.map(|_| ())
 }
 
+/// Discard pending input on the caller's console (root only).
+pub fn tty_flush_input(fd: i32) -> Result<(), Errno> {
+    // SAFETY: this request does not use a pointer argument.
+    unsafe { ioctl_raw(fd, types::IOCTL_TTY_FLUSH_INPUT, 0) }
+}
+
 /// Bind PID 1 and its future children to a virtual console (1-based).
 pub fn tty_bind(fd: i32, number: usize) -> Result<(), Errno> {
     // SAFETY: the argument is an integer, not a user pointer.
