@@ -132,5 +132,9 @@ def command(args, img, serial_log, tty_log):
                 "-device", "ide-cd,bus=ide.1,drive=cd1,bootindex=3"]
     for spec in args.extra_device:
         cmd += ["-device", spec]
-    cmd += ["-display", "sdl"] if args.gui else ["-display", "none"]
+    # Omitting -display uses the same frontend as a direct QEMU launch.
+    if not args.gui:
+        cmd += ["-display", "none"]
+    elif args.display != "auto":
+        cmd += ["-display", args.display]
     return cmd

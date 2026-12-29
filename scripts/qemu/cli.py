@@ -1,6 +1,7 @@
 import argparse
 
 from . import DEFAULT_QEMU, MON_PORT
+from .profiles import BOOT_MODES
 
 
 def parser():
@@ -22,14 +23,26 @@ def parser():
             "  py -3.15 scripts/run-qemu.py --bios --iso --keys\n"
             "      Legacy SeaBIOS boot from ISO-9660 with screenshot key verification.\n"
             "  py -3.15 scripts/run-qemu.py --prepare-images\n"
-            "      Only stage and pack esp.img + SnakeOS.iso from the current target artifacts.\n\n"
+            "      Only stage and pack esp.img + SnakeOS.iso from the current target artifacts.\n"
+            "  py -3.15 scripts/run-qemu.py --boot live --bios\n"
+            "      Production read-only Live image (build/SnakeOS.iso) via SeaBIOS CD-ROM.\n"
+            "  py -3.15 scripts/run-qemu.py --boot persistent --gui --interactive\n"
+            "      Persistent root: build/SnakeOS-root.iso + build/root.img on NVMe.\n"
+            "  py -3.15 scripts/run-qemu.py --boot source --serial-stdio\n"
+            "      Source volume: build/SnakeOS-source.iso + build/rust-source.img on NVMe.\n"
+            "  py -3.15 scripts/run-qemu.py --boot saves --gui --interactive\n"
+            "      Writable saves: build/SnakeOS-saves.iso + build/nvme.img on NVMe.\n\n"
             "Notes:\n"
-            "  scripts\\run.ps1 -Help wraps the common production cases and builds for you.\n"
+            "  scripts\\run.ps1 opens the boot menu. Select dev to build from source.\n"
             "  build/SnakeOS.iso and esp.img are cached by content hash; --run-dir DIR keeps\n"
-            "  serial.log / report.json / screenshots in DIR instead of build/."
+            "  serial.log / report.json / screenshots in DIR instead of build/.\n"
+            "  --boot MODE boots the prebuilt make-iso.ps1 ISO for that mode (it verifies the\n"
+            "  kernel feature flags inside it) and keeps artifacts in build/boot-<mode>/."
         ),
     )
-    ap.add_argument("--gui", action="store_true", help="show the QEMU window (needs a desktop)")
+    ap.add_argument("--gui", action="store_true", help="show the default QEMU window")
+    ap.add_argument("--display", choices=("auto", "gtk", "sdl"), default="auto",
+                    help="window backend for --gui (auto matches direct QEMU invocation)")
     # 0 = auto: only a safety ceiling. The wait loop stops as soon as the
     # kernel is ready, and a stalled serial log fails early, so a tight fixed
     # deadline is neither needed nor wanted (parallel QEMU runs are slower).
@@ -43,6 +56,20 @@ def parser():
     ap.add_argument("--no-capture", action="store_true",
                     help="skip before/after PPM screenshots and screen pixel-diff capture")
     ap.add_argument("--iso", action="store_true", help="pack build/SnakeOS.iso and boot from CD-ROM")
+    ap.add_argument(
+        "--boot",
+        choices=BOOT_MODES,
+        default=None,
+        metavar="MODE",
+        help="named boot profile that picks the ISO, NVMe disk and expected kernel state "
+             "itself: live = build/SnakeOS.iso (read-only production, initramfs root), "
+             "login = build/SnakeOS-login.iso (login prompt), "
+             "persistent = build/SnakeOS-root.iso + build/root.img, "
+             "source = build/SnakeOS-source.iso + build/rust-source.img, "
+             "saves = build/SnakeOS-saves.iso + build/nvme.img (writable /mnt/SAVES). "
+             "Boots the CD-ROM via UEFI by default (--bios for SeaBIOS), expects the "
+             "resident shell and keeps artifacts in build/boot-<mode>/",
+    )
     ap.add_argument(
         "--usb-iso",
         action="store_true",

@@ -1,18 +1,74 @@
 """Host regressions for the QEMU launcher. No VM or kernel rebuild required."""
 import io
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from qemu import image, build_info
+from qemu import image, build_info, machine, profiles
+from qemu.cli import parser
 from qemu.monitor import Monitor
 from qemu.reports import parse_reports
 from qemu.serial import SerialRelay, TTY_START
 
 
 class LauncherTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_powershell_shortcuts(self):
+        runner = Path(__file__).with_name("run.ps1")
+        def preview(*options):
+            return subprocess.run(
+                ["pwsh", "-NoProfile", "-File", str(runner), *options, "-Preview"],
+                capture_output=True, timeout=20,
+            )
+
+        default = preview("persistent")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn(b"--boot persistent --bios --gui --interactive --display auto", default.stdout)
+        serial = preview("live", "-Uefi", "-SerialStdio")
+        self.assertEqual(serial.returncode, 0, serial.stderr)
+        self.assertIn(b"--boot live --serial-stdio", serial.stdout)
+        self.assertNotIn(b"--bios", serial.stdout)
+        self.assertNotEqual(preview("-Gui", "-Serial").returncode, 0)
+
+    def test_display_selection(self):
+        for options, expected in [
+            ([], "none"), (["--gui"], None),
+            (["--gui", "--display", "gtk"], "gtk"),
+            (["--gui", "--display", "sdl"], "sdl"),
+        ]:
+            with self.subTest(options=options):
+                args = parser().parse_args(["--bios", "--iso", *options])
+                args.resident_shell = args.interactive = True
+                with patch("builtins.print"):
+                    cmd = machine.command(args, "os.iso", "serial.log", "tty.log")
+                self.assertNotIn("-no-reboot", cmd)
+                if expected is None:
+                    self.assertNotIn("-display", cmd)
+                else:
+                    self.assertEqual(cmd[cmd.index("-display") + 1], expected)
+
+    def test_existing_save_disk_is_not_reformatted(self):
+        ap = parser()
+        args = ap.parse_args(["--boot", "saves"])
+        with tempfile.TemporaryDirectory() as folder, patch.object(profiles, "BUILD", folder):
+            path = Path(folder) / "nvme.img"
+            path.write_bytes(b"existing data")
+            with patch.object(profiles.mkdisk, "ensure_disk") as create:
+                self.assertEqual(profiles.prepare_boot_disk(args, ap), str(path))
+                create.assert_not_called()
+            self.assertEqual(path.read_bytes(), b"existing data")
+
+    def test_profile_reports(self):
+        live = {"fs.root": "initramfs", "fs.runtime.mode": "read-only"}
+        self.assertIsNone(profiles.boot_report_problem("login", live))
+        self.assertIsNone(profiles.boot_report_problem("live", live))
+        self.assertIsNotNone(profiles.boot_report_problem("persistent", live))
+        self.assertIsNotNone(profiles.boot_report_problem("source", live))
+
     def test_kernel_section(self):
         data = bytearray(320)
         data[:6] = b"\x7fELF\x02\x01"

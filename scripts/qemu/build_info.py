@@ -34,6 +34,10 @@ def features(elf):
 
 
 def iso_kernel(image):
+    return iso_file(image, b"KERNEL.ELF;1")
+
+
+def iso_file(image, name):
     root, size = struct.unpack_from("<I4xI", image, 16 * 2048 + 158)
     pos = root * 2048
     end = min(len(image), pos + size)
@@ -42,11 +46,11 @@ def iso_kernel(image):
         if not n:
             pos = (pos // 2048 + 1) * 2048
             continue
-        if image[pos + 33:pos + 33 + image[pos + 32]] == b"KERNEL.ELF;1":
+        if image[pos + 33:pos + 33 + image[pos + 32]] == name:
             lba, length = struct.unpack_from("<I4xI", image, pos + 2)
             return image[lba * 2048:lba * 2048 + length]
         pos += n
-    raise ValueError("KERNEL.ELF missing from ISO")
+    raise ValueError(f"{name!r} missing from ISO")
 
 
 def disk_kernel(image):

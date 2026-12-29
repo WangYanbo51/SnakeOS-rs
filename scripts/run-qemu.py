@@ -8,6 +8,7 @@ import time
 
 from qemu import ROOT, BUILD, KERNEL_ELF, LOADER_EFI
 from qemu.cli import parser
+from qemu.profiles import BOOT_MODES, boot_report_problem, check_boot_iso, prepare_boot_disk
 from qemu.image import pack_image, prepare_images, build_initrd_case_iso
 from qemu.keyboard import send_line
 from qemu.machine import command
@@ -18,7 +19,6 @@ from qemu.reports import parse_reports, write_summary
 from qemu.serial import SerialInput, SerialRelay, host_console
 import mkdisk
 import mkuser
-
 
 def main():
     ap = parser()
@@ -40,8 +40,32 @@ def run(ap, args, interrupt):
     if args.prepare_images:
         prepare_images()
         return
-    run_dir = os.path.abspath(args.run_dir) if args.run_dir else BUILD
+    if args.boot:
+        if args.boot == "login" and args.keys:
+            ap.error("--keys requires a shell, not a login prompt")
+        if (args.action or args.user_elf or args.initrd_case or args.shell_test
+                or args.tty_test):
+            ap.error(f"--boot {args.boot} cannot combine with --action/--user-elf/"
+                     "--initrd-case/--shell-test/--tty-test")
+        if args.iso or args.usb_iso or args.hdd_iso or args.sata_disk is not None:
+            ap.error(f"--boot {args.boot} selects the boot medium itself; "
+                     "drop --iso/--usb-iso/--hdd-iso/--sata-disk")
+    run_dir = os.path.abspath(args.run_dir) if args.run_dir else (
+        os.path.join(BUILD, "boot-" + args.boot) if args.boot else BUILD)
     os.makedirs(run_dir, exist_ok=True)
+    if args.boot:
+        boot_spec = BOOT_MODES[args.boot]
+        boot_iso = check_boot_iso(args.boot, ap)
+        boot_disk = prepare_boot_disk(args, ap)
+        args.iso = True
+        args.resident_shell = True
+        if boot_disk:
+            args.nvme_disk = boot_disk
+        print(f"[run] boot: {args.boot} ({boot_spec['what']}), iso: {boot_iso}"
+              + (f", disk: {boot_disk}" if boot_disk else ""))
+        print(f"[run] artifacts: {run_dir}")
+    else:
+        boot_iso = boot_disk = None
     if args.shell_test and (not args.user_elf or args.as_init or args.tty_test):
         ap.error("--shell-test requires --user-elf without --as-init or --tty-test")
     if args.tty_test and (not args.user_elf or args.as_init):
@@ -147,7 +171,7 @@ def run(ap, args, interrupt):
     }
 
     for path in (LOADER_EFI, KERNEL_ELF):
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) and not args.boot:
             sys.exit(f"missing build artifact: {path}\n(run `cargo build --release` first)")
     if not os.path.isfile(args.qemu):
         sys.exit(f"missing QEMU: {args.qemu}")
@@ -155,7 +179,9 @@ def run(ap, args, interrupt):
 
     hybrid = args.usb_iso or args.hdd_iso
     case_stage = None
-    if args.initrd_case:
+    if args.boot:
+        img = boot_iso
+    elif args.initrd_case:
         case_stage = tempfile.TemporaryDirectory(dir=run_dir, prefix="initrd-case-")
         img = build_initrd_case_iso(args.initrd_case, case_stage.name)
     else:
@@ -270,8 +296,10 @@ def run(ap, args, interrupt):
     initrd_mode = args.action == "initrd"
     initrd_interactive_done = False
     initrd_powered_off = False
-    resident_shell_ok = False
-    shell_prompt = "[user] snakeos:"
+    session_ready = False
+    boot_problem = None
+    login = args.boot == "login"
+    shell_prompt = "[user] login: " if login else "[user] snakeos:"
     try:
         started = time.time()
         deadline = started + timeout
@@ -328,11 +356,16 @@ def run(ap, args, interrupt):
                     check_tty_erase(mon, run_dir)
                     for key in ("shift-a", "b", "ret"):
                         mon.cmd(f"sendkey {key}")
-                if (args.resident_shell and not resident_shell_ok
+                if (args.resident_shell and not session_ready
                         and shell_prompt in data and rep.get("boot.source") == expected_source):
+                    if args.boot:
+                        problem = boot_report_problem(args.boot, rep)
+                        if problem:
+                            boot_problem = f"--boot {args.boot}: {problem}"
+                            break
                     if mon is None:
                         mon = Monitor(args.monitor_port)
-                    if not args.interactive or args.keys:
+                    if not login and (not args.interactive or args.keys):
                         check_resident_shell(mon, serial_log)
                         if args.keys:
                             # The resident Shell owns input. Check translated
@@ -344,7 +377,7 @@ def run(ap, args, interrupt):
                             expect_user(serial_log, b"snakeos:", 5)
                             check_virtual_terminals(mon, serial_log)
                             print("[run] shell keyboard check passed")
-                    resident_shell_ok = True
+                    session_ready = True
                     ok = True
                     break
                 if (initrd_mode and args.initrd_case is None and not initrd_interactive_done
@@ -397,7 +430,8 @@ def run(ap, args, interrupt):
                 mon.cmd("sendkey ret")
                 time.sleep(0.3)
             else:
-                print("[run] boot console left on screen" if args.console else "[run] resident shell left running on console")
+                target = "boot console" if args.console else "login prompt" if login else "resident shell"
+                print(f"[run] {target} ready")
 
         if ok and not initrd_powered_off and not args.no_capture:
             keys_ok, mouse_ok = capture(args, mon, serial_log, result)
@@ -465,15 +499,20 @@ def run(ap, args, interrupt):
     result["qemu_exit"] = proc.returncode
     result["ready"] = bool(ok)
     result["initrd_shell"] = bool(initrd_powered_off)
-    result["resident_shell"] = bool(resident_shell_ok)
+    result["resident_shell"] = session_ready and not login
+    if login:
+        result["login_prompt"] = session_ready
     result["keys_ok"] = bool(keys_ok)
     result["mouse_ok"] = bool(mouse_ok)
     write_summary(result, run_dir)
     if input_relay is not None and input_relay.quit_requested and not ok:
         print("[run] closed by user before the program exited")
         return
-    if args.resident_shell and not resident_shell_ok:
-        sys.exit("[run] FAILED: resident shell did not start (boot.recovery fallback or failure)")
+    if boot_problem:
+        sys.exit("[run] FAILED: " + boot_problem)
+    if args.resident_shell and not session_ready:
+        target = "login prompt" if login else "resident shell"
+        sys.exit(f"[run] FAILED: {target} did not start (boot.recovery fallback or failure)")
     if not ok:
         if stalled:
             print(f"[run] FAILED: kernel did not reach the diagnostic console (no serial output progress for {stall_timeout:.0f}s)")

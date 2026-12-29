@@ -18,6 +18,9 @@
     root and recovery cases). Assertions check structured `[report]` values,
     runner/QEMU exit codes, decoded key events and screenshot pixel diffs.
 
+    The serial TTY / COM1-COM2 isolation suite (scripts/check_serial.py) is not
+    part of this baseline; run scripts/check-serial.ps1 separately after a build.
+
     Results, logs, screenshots and report.json copies are written to build\baseline\
     (summary.txt holds per-chain PASS/FAIL and `result: PASS|FAIL`). Exit code is 0
     on success, non-zero on any failure.
@@ -559,17 +562,7 @@ try {
         [void]$summary.Add(("{0,-13} {1}  (QEMU exited 0)" -f $name, $status))
     }
 
-    Write-Host "[baseline] checking serial input and COM1/COM2 isolation"
-    $serial = Invoke-Capture -Exe $pyExe -LogPath (Join-Path $baseline "serial-tests.log") -Arguments @(
-        (Join-Path $root "scripts/check_serial.py")
-    )
-    if ($serial.ExitCode -ne 0) {
-        $failed = $true
-        Write-Host $serial.Text
-        [void]$summary.Add("serial-stdio  FAIL")
-    } else {
-        [void]$summary.Add("serial-stdio  PASS  (UEFI TTY + PID 1, BIOS Shell)")
-    }
+    Write-Host "[baseline] serial-stdio skipped (standalone: scripts\check-serial.ps1)"
 
     $resultWord = "FAIL"
     if (-not $failed) { $resultWord = "PASS" }

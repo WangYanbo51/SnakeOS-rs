@@ -1,141 +1,110 @@
-<#
+﻿<#
 .SYNOPSIS
-    Build the production kernel and boot SnakeOS under QEMU.
-
+    SnakeOS 启动菜单。直接指定模式可跳过菜单。
 .DESCRIPTION
-    Builds snake-loader (x86_64-unknown-uefi) and snake-kernel (x86_64-unknown-none,
-    release profile, NO selftest/disk-write features; FAT32 stays read-only) plus
-    the user programs and initramfs, then launches QEMU via scripts/run-qemu.py.
-    By default it boots via UEFI from a disk image (build\esp.img) into the
-    initramfs resident shell (`snakeos:/$`) and exits once the shell is verified.
-
-    Toolchain: sets RUSTUP_HOME / CARGO_HOME to .tools\toolchain for this process
-    only (see scripts\env.ps1). Requires Python 3 (set PYTHON or put it on PATH).
-
-.PARAMETER Gui
-    Open a QEMU SDL display window and keep it running until the window is closed
-    (or Ctrl+C is pressed in PowerShell). Keys go to the QEMU window. Cannot be
-    combined with -AsInit or -Keys.
-
-.PARAMETER SerialStdio
-    Stream COM2 user output live to this terminal and forward typed keys to the
-    guest keyboard (injected via QEMU monitor sendkey; US ASCII layout only).
-    Stays running at the `snakeos:/$` prompt; Ctrl+C is forwarded to the guest (interrupt
-    foreground commands or cancel the current line); press Ctrl-] to close QEMU.
-    Script diagnostics go to stderr so stdout stays a clean serial stream.
-
-.PARAMETER Iso
-    Boot from a CD-ROM ISO (build\SnakeOS.iso) instead of the default disk image.
-    Note: the runner repacks build\SnakeOS.iso with this build if needed.
-
-.PARAMETER Bios
-    Boot with SeaBIOS (legacy BIOS) from the hybrid ISO instead of OVMF/UEFI.
-    Implies -Iso.
-
-.PARAMETER Keys
-    Inject a preset keyboard test sequence after boot and verify screen pixel
-    changes. Automated input test only; cannot be combined with -AsInit or -Gui.
-
-.PARAMETER UserElf
-    Path to a custom x86-64 Ring-3 ELF executable to run from a disposable FAT32
-    disk instead of booting into the default resident shell.
-
-.PARAMETER AsInit
-    Run -UserElf as PID 1 (/init); QEMU powers off when it exits.
-    Requires -UserElf; incompatible with -Gui and -Keys.
-
-.PARAMETER Timeout
-    Safety ceiling in seconds. 0 (default) = auto: exit as soon as the kernel or
-    shell is ready (generous ceiling only for hangs); a positive value forces a
-    hard time cap.
-
-.PARAMETER Help
-    Show this help and exit. Equivalent to `-?` or `Get-Help .\scripts\run.ps1 -Detailed`.
-
+    persistent / live / login / source / saves 复用生产 ISO，默认 SeaBIOS 和 QEMU 原生窗口。
+    dev 增量构建当前代码，默认 UEFI 磁盘。保留旧的 -Gui、-Iso、-Bios、-Keys 和 -UserElf。
+    -Serial 使用终端，Ctrl+] 退出。-Smoke 无窗口验证启动。-Preview 仅显示启动计划。
 .EXAMPLE
-    .\scripts\run.ps1
-    Build production kernel and verify boot into the resident shell headlessly.
-
+    .\scripts\run.ps1 persistent
 .EXAMPLE
-    .\scripts\run.ps1 -SerialStdio
-    Boot to `snakeos:/$` with live serial output in the terminal; type commands directly,
-    press Ctrl-] to quit.
-
+    .\scripts\run.ps1 live -Uefi -Serial
 .EXAMPLE
-    .\scripts\run.ps1 -Gui
-    Open the QEMU window for interactive keyboard/mouse testing; close window to exit.
-
-.EXAMPLE
-    .\scripts\run.ps1 -Bios -Gui
-    Boot via legacy BIOS (SeaBIOS) from the hybrid ISO in a QEMU window.
-
+    .\scripts\run.ps1 dev -Display sdl
 .EXAMPLE
     .\scripts\run.ps1 -UserElf .\build\user\MYAPP.ELF -AsInit
-    Run a custom ELF as PID 1 from a disposable disk and power off on exit.
-
-.NOTES
-    To rebuild the production USB/real-hardware ISO after running check.ps1 or
-    run.ps1 -Iso, run scripts\make-iso.ps1 again (they can replace build\SnakeOS.iso).
 #>
 param(
+    [Parameter(Position=0)]
+    [ValidateSet('persistent','live','login','source','saves','dev')]
+    [string]$Boot,
+    [switch]$Menu,
     [switch]$Gui,
-    [switch]$Keys,
-    [switch]$Iso,
+    [Alias('SerialStdio')][switch]$Serial,
+    [switch]$Smoke,
+    [ValidateSet('auto','gtk','sdl')][string]$Display = 'auto',
+    [switch]$Uefi,
     [switch]$Bios,
-    [switch]$SerialStdio,
+    [switch]$Iso,
+    [switch]$Keys,
     [string]$UserElf,
     [switch]$AsInit,
-    # 0 = auto (generous safety ceiling; exits as soon as the kernel is ready)
-    [double]$Timeout = 0,
+    [ValidateRange(0,2147483647)][double]$Timeout = 0,
+    [switch]$Preview,
     [switch]$Help
 )
-if ($Help) {
-    Get-Help $PSCommandPath -Detailed
-    return
-}
-$ErrorActionPreference = "Continue"  # cargo prints "Finished ..." on stderr
-$root = Split-Path -Parent $PSScriptRoot
-& (Join-Path $PSScriptRoot "env.ps1")
-$cargo = Join-Path $env:CARGO_HOME "bin\cargo.exe"
+if ($Help) { Get-Help $PSCommandPath -Detailed; return }
 
-# The helper scripts only need the Python standard library; any Python 3 works.
-. (Join-Path $PSScriptRoot "common.ps1")
+if ($Menu -or $PSBoundParameters.Count -eq 0) {
+    if ($Boot -or $UserElf) { throw '菜单不能同时指定启动模式或 ELF。' }
+    $choices = 'persistent','live','login','source','saves','dev'
+    Write-Host @'
+  SnakeOS  |  QEMU
+  1  持久化根盘   root.img，可读写，首次启动自动创建
+  2  Live         只读，直接进入 Shell
+  3  登录         只读，需先制作登录 ISO
+  4  源码卷       可读写，需已导入源码
+  5  存档盘       可读写，使用 nvme.img
+  6  开发版       增量构建并启动当前代码
+  Q  退出
+'@
+    do {
+        $choice = Read-Host '选择模式 [1]'
+        if ($null -eq $choice -or $choice -eq 'q') { return }
+        if ($choice -eq '') { $choice = '1' }
+    } until ($choice -match '^[1-6]$')
+    $Boot = $choices[[int]$choice - 1]
+}
+# Explicit legacy switches keep their original development build path.
+$preferWindow = $Gui -or $Boot -or $PSBoundParameters.ContainsKey('Display')
+if (!$Boot) { $Boot = 'dev' }
+$Boot = $Boot.ToLowerInvariant()
+$production = $Boot -ne 'dev'
+if ($Bios -and $Uefi) { throw '-Bios 和 -Uefi 只能选择一个。' }
+if ($production -and ($UserElf -or $Iso)) { throw '生产模式使用固定 ISO。-UserElf 和 -Iso 仅用于 dev。' }
+if ($AsInit -and (!$UserElf -or $Keys -or $Gui)) { throw '-AsInit 需要 -UserElf，不能与 -Keys 或 -Gui 合用。' }
+if ($Keys -and $Boot -eq 'login') { throw '登录界面不能自动注入 Shell 测试按键。' }
+if (($Serial -and ($Gui -or $Smoke -or $Keys)) -or ($Gui -and ($Smoke -or $Keys))) {
+    throw '窗口、串口和自动测试只能选择一种。'
+}
+$window = $preferWindow -and !($Serial -or $Smoke -or $Keys -or $AsInit)
+if (!$window -and $Display -ne 'auto') { throw '-Display 只适用于窗口模式。' }
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$runArgs = @((Join-Path $PSScriptRoot 'run-qemu.py'))
+if ($production) { $runArgs += @('--boot', $Boot) }
+elseif ($UserElf) { $runArgs += @('--user-elf', (Resolve-Path -LiteralPath $UserElf -ErrorAction Stop).ProviderPath) }
+else { $runArgs += '--resident-shell' }
+if ($Bios -or ($production -and !$Uefi)) { $runArgs += '--bios' }
+elseif ($Iso) { $runArgs += '--iso' }
+if ($window) { $runArgs += @('--gui','--interactive','--display',$Display.ToLowerInvariant()) }
+if ($Serial) { $runArgs += '--serial-stdio' }
+if ($Keys) { $runArgs += '--keys' }
+if ($AsInit) { $runArgs += '--as-init' }
+if ($Timeout) { $runArgs += @('--timeout',$Timeout.ToString([cultureinfo]::InvariantCulture)) }
+if ($Preview) { Write-Output "[$Boot] python $($runArgs -join ' ')"; return }
+
+. (Join-Path $PSScriptRoot 'common.ps1')
 $py = Find-Python
-if (-not $py) { Write-Error "Python 3 not found (set PYTHON or add it to PATH)"; exit 1 }
+if (!$py) { throw '需要 Python 3，请设置 PYTHON 或 PATH。' }
 $pyExe = $py.Exe
 $pyArgs = $py.Args
-if (Test-Path $cargo) {
-    if ($SerialStdio) {
-        Show-Toolchain -Cargo $cargo -Root $root 6>&1 | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
-    } else {
-        Show-Toolchain -Cargo $cargo -Root $root
-    }
-}
-
-if ($AsInit -and (-not $UserElf -or $Gui -or $Keys)) {
-    Write-Error "-AsInit requires -UserElf and powers off after init exits"
-    exit 1
-}
-if ($UserElf) { $UserElf = (Resolve-Path -LiteralPath $UserElf -ErrorAction Stop).Path }
 Push-Location $root
 try {
-    Build-SnakeOS -Cargo $cargo
-    if (-not $UserElf) {
-        # Stage the current init and shell, even when a previous build exists.
-        & $pyExe @pyArgs (Join-Path $root "tools\mkuser.py") "--build" | ForEach-Object {
-            if ($SerialStdio) { [Console]::Error.WriteLine($_) } else { Write-Output $_ }
+    if (!$production) {
+        $ErrorActionPreference = 'Continue'  # Windows PowerShell treats cargo stderr as errors
+        & (Join-Path $PSScriptRoot 'env.ps1')
+        $cargo = Join-Path $env:CARGO_HOME 'bin\cargo.exe'
+        Build-SnakeOS -Cargo $cargo
+        if (!$UserElf) {
+            & $pyExe @pyArgs (Join-Path $root 'tools\mkuser.py') --build | ForEach-Object {
+                if ($Serial) { [Console]::Error.WriteLine($_) } else { Write-Output $_ }
+            }
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    $runArgs = @((Join-Path $root "scripts\run-qemu.py"), "--timeout", $Timeout)
-    if ($UserElf) { $runArgs += @("--user-elf", $UserElf) }
-    else { $runArgs += "--resident-shell" }  # production kernel boots initramfs PID 1 + Shell
-    if ($AsInit) { $runArgs += "--as-init" }
-    if ($Gui) { $runArgs += @("--gui", "--interactive") }
-    if ($SerialStdio) { $runArgs += "--serial-stdio" }
-    if ($Keys) { $runArgs += "--keys" }
-    if ($Bios) { $runArgs += @("--bios", "--iso") }
-    elseif ($Iso) { $runArgs += "--iso" }
+    $ErrorActionPreference = 'Stop'
     & $pyExe @pyArgs @runArgs
     exit $LASTEXITCODE
 } finally {

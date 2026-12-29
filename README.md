@@ -6,15 +6,28 @@
 
 从仓库根目录打开 PowerShell。需要 Python 3、QEMU、OVMF 和 Rust 工具链（含 `x86_64-unknown-uefi`、`x86_64-unknown-none`、Clippy、rustfmt）。本地工具目录为 `.tools/toolchain`、`.tools/qemu` 和 `.tools/ovmf`。
 
+直接运行 `.\scripts\run.ps1` 打开菜单。按回车选择持久化，输入 `Q` 退出。也可以直接指定模式：
+
 ```powershell
-.\scripts\env.ps1               # 当前 PowerShell 会话加载仓库 Rust 工具链
-.\scripts\run.ps1 -Gui          # 直接进入 Shell，等待输入，不注入测试命令
-.\scripts\run.ps1 -SerialStdio  # 在当前终端操作 Shell
-.\scripts\run.ps1 -Iso -Keys   # UEFI 光盘，自动跑 Shell 冒烟、按键和截图
-.\scripts\run.ps1 -Bios -Keys  # BIOS 光盘 Shell 冒烟，也可改用 -Gui
-.\scripts\make-iso.ps1          # 生成生产只读镜像 build/SnakeOS.iso（默认进 Shell）
-.\scripts\check.ps1             # 完整回归（selftest 构建的默认启动仍进诊断控制台）
+.\scripts\run.ps1 persistent       # 持久根盘，等同下方手写命令的启动方式
+.\scripts\run.ps1 live             # 只读 Live
+.\scripts\run.ps1 login            # 登录版，制作方法见 docs/LOGIN.md
+.\scripts\run.ps1 dev              # 增量构建当前源码并启动
+.\scripts\run.ps1 live -Serial     # 在当前 PowerShell 中操作
+.\scripts\run.ps1 live -Uefi -Smoke  # 无窗口验证 UEFI 启动
+.\scripts\run.ps1 persistent -Preview # 仅查看计划，不构建、不启动
 ```
+
+首次构建用户程序前，运行 `. .\scripts\env.ps1` 和 `cargo fetch --locked --manifest-path src/user/Cargo.toml --target x86_64-unknown-none` 缓存依赖。
+
+生产模式复用已有 ISO，默认 SeaBIOS 光盘启动。首次使用请按[模式表](#命名启动模式)制盘。`dev` 默认从 UEFI 磁盘启动，旧参数 `-Gui`、`-SerialStdio`、`-Iso -Keys`、`-UserElf` 仍可用。窗口默认由 QEMU 自选，和手写命令一致。可加 `-Display sdl` 切回旧窗口，或 `-Display gtk` 指定 GTK。
+
+| 脚本 | 用途 |
+| --- | --- |
+| `scripts/env.ps1` | 给当前 PowerShell 加载 Rust 工具链 |
+| `scripts/make-iso.ps1` | 制作生产 ISO，默认只读 Live |
+| `scripts/check.ps1` | 主回归测试 |
+| `scripts/check-serial.ps1` | 独立串口交互和 COM1/COM2 隔离测试 |
 
 Shell 提示符为 `snakeos:/$ `，随 `cd` 更新。输入 `help` 查看命令，`exit` 或空行按 Ctrl+D 会让 PID 1 重新启动 Shell。
 
@@ -131,6 +144,20 @@ python tools/mkroot.py build/root.img
 
 缺失、损坏或重复的根卷会回退 Live。也可直接用默认 `SnakeOS.iso` 启动，忽略根卷。停机后用 `python tools/source_tar.py build/root.img build/root-backup.tar` 导出。根卷使用与源码卷相同的限额和追加日志。要用临时磁盘验收，请在构建持久化版本后运行 `python scripts/check_root.py`。
 
+### 命名启动模式
+
+`.\scripts\run.ps1 模式名` 自动选择 ISO、数据盘和日志目录，并检查内核特性。默认图形交互，加 `-Uefi` 切换固件、`-Serial` 改用终端、`-Smoke` 验证启动后退出。
+
+| 模式 | 镜像 | 磁盘 | 期望状态 |
+| --- | --- | --- | --- |
+| `live` | `build/SnakeOS.iso`（`make-iso.ps1`） | 无（可用 `--nvme-disk` 附加） | `fs.root=initramfs`，`fs.runtime.mode=read-only` |
+| `login` | `build/SnakeOS-login.iso`（[设置账户](docs/LOGIN.md)） | 无 | 停在 `login:`，不注入按键 |
+| `persistent` | `build/SnakeOS-root.iso`（`make-iso.ps1 -PersistentRoot`） | `build/root.img`（缺失时自动创建） | `fs.root=persistent` |
+| `source` | `build/SnakeOS-source.iso`（`make-iso.ps1 -EnableSource`） | `build/rust-source.img`（需先导入） | `fs.source=mounted` |
+| `saves` | `build/SnakeOS-saves.iso`（`make-iso.ps1 -EnableSaves`） | `build/nvme.img`（仅缺失时创建 GPT+FAT32） | `fs.runtime.mode=read-write`，`fs.runtime=mounted` |
+
+底层 `python scripts/run-qemu.py --boot 模式名` 仍默认用 UEFI（OVMF）从 CD-ROM 启动，加 `--bios` 改用 SeaBIOS；默认无窗口冒烟测试到 Shell 后退出，加 `--gui --interactive` 或 `--serial-stdio` 保持交互。每次运行的 `serial.log`、`report.json` 和截图放在 `build/boot-<mode>/`，可用 `--run-dir` 改路径；`--nvme-disk PATH` 可覆盖默认数据盘。
+
 ## 可选源码卷
 
 `ln old new` 创建硬链接。`mv temp target` 原子替换普通文件。两条命令都要求同一可写挂载，支持 `/tmp` 和 `/src`。`/tmp` 重启清空。
@@ -200,6 +227,7 @@ python scripts/run-qemu.py --iso --action initrd --irq apic
 ## 验证与排错
 
 - `scripts/check.ps1` 验证抢占和进程回收。[WAIT.ELF](src/user/smoke/src/wait.rs) 依赖测试框架创建两个子进程，串口出现 `user.wait=ok` 表示阻塞等待、错误地址重试和状态回收通过。
+- 串口交互测试（TTY 行编辑、PID 1 init、常驻 Shell 的作业控制/编辑器/文件操作、COM1 与 COM2 隔离）单独运行：先执行一次 `check.ps1` 或 `run.ps1 dev` 构建产物，再执行 `.\scripts\check-serial.ps1`（或 `python scripts/check_serial.py`）。它不计入 `build\baseline\summary.txt`，因为按键经 QEMU 监视器逐键注入、4 次 QEMU 启动串行，全程约 2 分钟。
 - 快速检查可运行 `cargo test -p snake-logic -p snake-user-abi`。完整回归还检查模块依赖、夹具、ABI 文档、格式、Clippy 和用户 ELF。
 - QEMU 覆盖 UEFI/BIOS、PIC/PIT 和 APIC、5 GiB 内存、PS/2 与 USB Hub、NVMe/GPT 与 AHCI/MBR、FAT32 持久化，以及 ACPI 关机和重启。具体组合见 [测试配置](scripts/lib/check-modes.ps1)。
 - 单次启动查看 `build/serial.log`、`report.json` 和 `screen-*.png`。批量回归先看 `build/baseline/summary.txt`，再查对应链路的串口、报告和截图。`-SkipBuild` 复用构建产物，改过源码后请重新构建。

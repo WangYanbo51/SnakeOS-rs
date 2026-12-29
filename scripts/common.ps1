@@ -7,12 +7,15 @@ function Find-Python {
     if ($env:PYTHON -and (Test-Path $env:PYTHON)) {
         return @{ Exe = $env:PYTHON; Args = @() }
     }
-    foreach ($cand in @("py", "python3", "python")) {
-        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($cmd) {
-            $args = @()
-            if ($cand -eq "py") { $args = @("-3") }
-            return @{ Exe = $cmd.Source; Args = $args }
+    # WindowsApps aliases can exist without a usable interpreter. Prefer a
+    # real executable on PATH, including an activated virtual environment.
+    $fallback = $null
+    foreach ($cand in "py", "python3", "python") {
+        foreach ($cmd in Get-Command $cand -CommandType Application -All -ErrorAction SilentlyContinue) {
+            $python = @{ Exe = $cmd.Source; Args = @() }
+            if ($cand -eq "py") { $python.Args = @("-3") }
+            if ($cmd.Source -notlike "*\Microsoft\WindowsApps\*") { return $python }
+            if (!$fallback) { $fallback = $python }
         }
     }
     $patterns = @()
@@ -29,7 +32,7 @@ function Find-Python {
             Sort-Object FullName -Descending | Select-Object -First 1
         if ($hit) { return @{ Exe = $hit.FullName; Args = @() } }
     }
-    return $null
+    return $fallback
 }
 
 # Print the active rustc version and warn when it differs from the pinned

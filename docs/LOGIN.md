@@ -9,7 +9,7 @@ python tools/mkaccounts.py build/accounts.db
 .\scripts\make-iso.ps1 -Accounts build/accounts.db
 ```
 
-依次为 `root` 和 `guest` 设置不同的密码，各 15–64 个可打印 ASCII 字符。工具不覆盖已有文件。启动 `build/SnakeOS-login.iso`，在 `login:` 输入账户名，密码不回显。用 `whoami` 核对身份，`logout` 或 `exit` 返回该终端的登录提示。另一终端独立登录。仅 root 可请求关机或重启。
+依次为 `root` 和 `guest` 设置不同的密码，各 15–64 个可打印 ASCII 字符。工具不覆盖已有文件。运行 `.\scripts\run.ps1 login` 启动 `build/SnakeOS-login.iso`，在 `login:` 输入账户名，密码不回显。用 `whoami` 核对身份，`logout` 或 `exit` 返回该终端的登录提示。另一终端独立登录。仅 root 可请求关机或重启。
 
 登录版仅支持只读 Live。`/.accounts` 为 root 只读，格式为 `SNAKEAC1` 加 root、guest 各一条记录，每条包含 16 字节随机盐和 32 字节 PBKDF2-HMAC-SHA256 验证值（600,000 轮）。失败重试间隔从 1 秒增至最多 8 秒。镜像持有者可以离线读取验证值，请保管好账户文件、打包目录和 ISO。登录不保护启动介质或磁盘数据。
 

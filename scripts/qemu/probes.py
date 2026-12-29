@@ -50,7 +50,8 @@ def check_resident_shell(mon, serial_log):
     expect_user(serial_log, b"Hello, from my app!")
     expect_user(serial_log, b"snakeos:", 3)
     send_line(mon, "exit")
-    expect_user(serial_log, b"shell exit")
+    # A persistent root may carry /etc/locale=zh_CN from earlier use.
+    expect_user_any(serial_log, [b"shell exit", "退出 Shell".encode()])
     expect_user(serial_log, b"init: respawning shell")
     expect_user(serial_log, b"snakeos:", 4)
     print("[run] resident shell: cat, pipeline, exit and PID 1 respawn OK")
@@ -128,6 +129,19 @@ def expect_user(serial_log, message, count=1, tag=b"[user] "):
                 return
         time.sleep(0.05)
     sys.exit(f"[run] FAILED: user output did not contain {message!r} x{count}")
+
+
+def expect_user_any(serial_log, messages, tag=b"[user] "):
+    """Wait until the user output contains any one of MESSAGES."""
+    deadline = time.monotonic() + 10
+    needles = [tag + message for message in messages]
+    while time.monotonic() < deadline:
+        with open(serial_log, "rb") as source:
+            data = source.read()
+            if any(needle in data for needle in needles):
+                return
+        time.sleep(0.05)
+    sys.exit(f"[run] FAILED: user output did not contain any of {messages!r}")
 
 
 def check_shell(mon, serial_log):
