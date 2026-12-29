@@ -7,6 +7,7 @@ use snake_user_abi::layout::{RAMFS_MAX_FILES, RAMFS_MAX_FILE_BYTES, RAMFS_TOTAL_
 use source::{Edit, Extent, Source};
 
 struct Node {
+    permissions: Permissions,
     inode: u64,
     base: Option<Extent>,
     kind: FileKind,
@@ -123,6 +124,11 @@ impl RamFs {
             Edit::File(&path)
         })?;
         self.nodes[i] = Some(Node {
+            permissions: Permissions::root(if kind == FileKind::Directory {
+                0o755
+            } else {
+                0o644
+            }),
             base: None,
             inode: self.next_inode,
             kind,
@@ -141,6 +147,16 @@ impl RamFs {
 }
 
 impl Vfs for RamFs {
+    fn permissions(&mut self, path: &str) -> Option<&mut Permissions> {
+        let i = self.find(path)?;
+        Some(&mut self.nodes[i].as_mut()?.permissions)
+    }
+
+    fn handle_mode(&self, h: FileHandle) -> Option<u32> {
+        let i = self.handle(h).ok()?.node;
+        Some(self.nodes[i].as_ref()?.permissions.mode)
+    }
+
     fn fs_type(&self) -> &'static str {
         "ramfs"
     }

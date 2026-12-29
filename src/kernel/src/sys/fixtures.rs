@@ -62,10 +62,12 @@ pub(super) fn sample_wait() {
     }
 }
 
-static CALLS: AtomicU64 = AtomicU64::new(0);
+static CALLS: [AtomicU64; (snake_user_abi::syscall::SYSCALL_MAX as usize).div_ceil(64)] =
+    [const { AtomicU64::new(0) }; (snake_user_abi::syscall::SYSCALL_MAX as usize).div_ceil(64)];
 pub(super) fn record(nr: u64) {
     if (1..=snake_user_abi::syscall::SYSCALL_MAX).contains(&nr) {
-        CALLS.fetch_or(1 << (nr - 1), SeqCst);
+        let bit = (nr - 1) as usize;
+        CALLS[bit / 64].fetch_or(1 << (bit % 64), SeqCst);
     }
 }
 
@@ -74,7 +76,10 @@ pub(super) static TRACE_DISK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 pub(super) fn take_coverage() -> u32 {
-    CALLS.swap(0, SeqCst).count_ones()
+    CALLS
+        .iter()
+        .map(|word| word.swap(0, SeqCst).count_ones())
+        .sum()
 }
 
 pub(super) fn unknown() {

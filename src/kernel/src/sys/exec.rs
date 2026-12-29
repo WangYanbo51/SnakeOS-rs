@@ -87,7 +87,11 @@ pub(super) fn exec(pid: i64, resources: &mut ProcessResources, thread: &mut User
         Err(outcome) => return outcome,
     };
     let path_str = path.as_str();
-    let file = match runtime::read_bounded(path_str, MAX_USER_IMAGE) {
+    let file = match runtime::load_bytes(
+        path_str,
+        MAX_USER_IMAGE,
+        Some(crate::task::process::account(pid).id()),
+    ) {
         Ok(BoundedFile::Bytes(file)) => file,
         Ok(BoundedFile::Directory) => return Outcome::Return(Err(EISDIR)),
         Ok(BoundedFile::TooLarge) => return Outcome::Return(Err(ENOEXEC)),

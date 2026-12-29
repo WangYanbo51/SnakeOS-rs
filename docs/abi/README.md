@@ -1,6 +1,6 @@
 # 用户 ABI v1
 
-二进制编码以 [snake-user-abi](../../src/user-abi/src) 为准，调用行为按下列规范定义。ABI v1 的 63 项调用均已由内核实现并通过 libc 暴露，标记为 `stable`。
+二进制编码以 [snake-user-abi](../../src/user-abi/src) 为准，调用行为按下列规范定义。ABI v1 的 65 项调用均已由内核实现并通过 libc 暴露，标记为 `stable`。
 
 | 查询内容 | 规范 |
 | --- | --- |

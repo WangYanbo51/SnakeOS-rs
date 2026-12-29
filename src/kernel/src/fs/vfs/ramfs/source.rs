@@ -226,6 +226,11 @@ impl RamFs {
                         )
                     };
                     fs.nodes.push(Some(Node {
+                        permissions: Permissions::root(if kind == FileKind::Directory {
+                            0o755
+                        } else {
+                            0o644
+                        }),
                         kind,
                         base,
                         inode: i as u64 + 2,

@@ -100,6 +100,14 @@ fn command_words<'a>(s: &'a Script, part: &'a [Token]) -> impl Iterator<Item = &
     })
 }
 
+fn account_id(name: &[u8]) -> Result<u32, Errno> {
+    match name {
+        b"root" | b"0" => Ok(UID_ROOT),
+        b"guest" | b"1000" => Ok(UID_GUEST),
+        _ => Err(EINVAL),
+    }
+}
+
 fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
     let guest = command_words(s, part).next() == Some(b"guest".as_slice());
     if guest {
@@ -112,6 +120,21 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
     let args = &words[usize::from(guest)..n];
     match args {
         [] => Err(EINVAL),
+        [b"chmod", mode, path] => {
+            let bits = u32::from_str_radix(core::str::from_utf8(mode).map_err(|_| EINVAL)?, 8)
+                .map_err(|_| EINVAL)?;
+            chmod(cwd.resolve(path)?.bytes(), bits)
+        }
+        [b"chown", owner, path] => {
+            let mut pair = owner.splitn(2, |b| *b == b':');
+            let user = pair.next().ok_or(EINVAL)?;
+            chown(
+                cwd.resolve(path)?.bytes(),
+                account_id(user)?,
+                account_id(pair.next().unwrap_or(user))?,
+            )
+        }
+        [b"chmod" | b"chown", ..] => Err(EINVAL),
         [b"cd", rest @ ..] => cwd.cd(rest),
         [b"exit"] => Ok(()),
         [b"export" | b"unset", ..] => update_env(sh, args),
@@ -128,7 +151,7 @@ fn command(s: &Script, part: &[Token], sh: &mut Shell) -> Result<(), Errno> {
             send(
                 1,
                 b"cd pwd ls [-l] mkdir [-p] touch rm cat echo edit sleep exit\n\
-                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\nwhoami guest COMMAND\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
+                     clear history which ln mv cp wc head stat uptime true false help locale env export unset logger\nps free mount lsblk lspci lscpu dmesg\nwhoami guest COMMAND chmod MODE PATH chown USER[:GROUP] PATH\njobs fg bg kill  (& background, Ctrl+Z stop, Ctrl+C interrupt)\npoweroff shutdown reboot\n",
             )?;
             send(1, sh.locale.get(messages::HELP))
         }

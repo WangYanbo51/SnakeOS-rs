@@ -26,12 +26,12 @@
 | 6 | `SYS_READ` | stable | `read(fd: I32, buf: Ptr, len: U64)` | 实际读取字节数（EOF 为 0） | `EBADF` `EFAULT` `EAGAIN` `EINVAL` `EIO` `EINTR` `E2BIG` |
 | 7 | `SYS_OPEN` | stable | `open(path: Ptr, path_len: U64, flags: U32)` | 新 fd | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOTDIR` `EROFS` `EMFILE` `EACCES` |
 | 8 | `SYS_CLOSE` | stable | `close(fd: I32)` | 0 | `EBADF` |
-| 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` |
+| 9 | `SYS_STAT` | stable | `stat(path: Ptr, path_len: U64, stat: Ptr)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EACCES` |
 | 10 | `SYS_BRK` | stable | `brk(addr: Ptr)` | 新的 program break | `EINVAL` `ENOMEM` |
 | 11 | `SYS_MMAP` | stable | `mmap(addr: Ptr, len: U64, prot: U32, flags: U32)` | 映射基址 | `EINVAL` `ENOMEM` |
 | 12 | `SYS_MUNMAP` | stable | `munmap(addr: Ptr, len: U64)` | 0 | `EINVAL` |
 | 13 | `SYS_FORK` | stable | `fork()` | 父进程为子 pid，子进程为 0 | `ENOMEM` `EBUSY` |
-| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` |
+| 14 | `SYS_EXEC` | stable | `exec(path: Ptr, path_len: U64, argv: Ptr, argc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` `EACCES` |
 | 15 | `SYS_WAIT` | stable | `wait(pid: I64, status: Ptr)` | 被回收子进程 pid | `ECHILD` `EINVAL` `EFAULT` `EINTR` |
 | 16 | `SYS_KILL` | stable | `kill(pid: I64)` | 0 | `EINVAL` `EPERM` `ESRCH` |
 | 17 | `SYS_PIPE` | stable | `pipe(fds: Ptr, flags: U32)` | 0 | `EFAULT` `EINVAL` `EMFILE` `ENOMEM` |
@@ -45,15 +45,15 @@
 | 25 | `SYS_FSTAT` | stable | `fstat(fd: I32, stat: Ptr)` | 0 | `EBADF` `EFAULT` |
 | 26 | `SYS_POLL` | stable | `poll(fds: Ptr, nfds: U64, timeout_ms: I64)` | 就绪条目数（超时为 0） | `EFAULT` `EINVAL` `EINTR` |
 | 27 | `SYS_FCNTL` | stable | `fcntl(fd: I32, cmd: U32, arg: U32)` | `0` 或标志查询值 | `EBADF` `EINVAL` |
-| 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
-| 29 | `SYS_STATX` | stable | `statx(path: Ptr, path_len: U64, statx: Ptr)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
+| 28 | `SYS_READDIR` | stable | `readdir(path: Ptr, path_len: U64, start: U64, entries: Ptr, count: U64)` | 目录项数 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` `EACCES` |
+| 29 | `SYS_STATX` | stable | `statx(path: Ptr, path_len: U64, statx: Ptr)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` `EACCES` |
 | 30 | `SYS_LINK` | stable | `link(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EEXIST` `EROFS` `ENOSPC` `ENOMEM` `EIO` `EACCES` |
 | 31 | `SYS_RENAME` | stable | `rename(old: Ptr, old_len: U64, new: Ptr, new_len: U64)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `EISDIR` `EROFS` `ENOMEM` `EIO` `EACCES` |
 | 32 | `SYS_FLOCK` | stable | `flock(fd: I32, mode: U32)` | 0 | `EINVAL` `EBADF` `EAGAIN` `EIO` |
 | 33 | `SYS_MMAP_FILE` | stable | `mmap_file(fd: I32, offset: U64, len: U64, prot: U32)` | 映射地址 | `EINVAL` `EBADF` `ENOMEM` `EIO` |
-| 34 | `SYS_CHDIR` | stable | `chdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` |
+| 34 | `SYS_CHDIR` | stable | `chdir(path: Ptr, path_len: U64)` | 0 | `EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO` `EACCES` |
 | 35 | `SYS_GETCWD` | stable | `getcwd(buf: Ptr, len: U64)` | 字节数 | `EFAULT` `E2BIG` |
-| 36 | `SYS_EXECVE` | stable | `execve(path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` |
+| 36 | `SYS_EXECVE` | stable | `execve(path: Ptr, path_len: U64, argv: Ptr, argc: U64, envp: Ptr, envc: U64)` | 成功不返回 | `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO` `EBUSY` `EACCES` |
 | 37 | `SYS_SETSID` | stable | `setsid()` | 会话 ID | `EPERM` |
 | 38 | `SYS_GETPGID` | stable | `getpgid()` | 进程组 ID | — |
 | 39 | `SYS_FORKPG` | stable | `forkpg(pgid: I64)` | 父进程为子 pid，子进程为 0 | `EINVAL` `EPERM` `ESRCH` `ENOMEM` `EBUSY` |
@@ -81,6 +81,8 @@
 | 61 | `SYS_GETUID` | stable | `getuid()` | 用户 ID | 无 |
 | 62 | `SYS_GETGID` | stable | `getgid()` | 主组 ID | 无 |
 | 63 | `SYS_SETUID` | stable | `setuid(uid: U32)` | 0 | `EINVAL` `EPERM` `EBUSY` |
+| 64 | `SYS_CHMOD` | stable | `chmod(path: Ptr, path_len: U64, mode: U32)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EACCES` `EROFS` `EIO` |
+| 65 | `SYS_CHOWN` | stable | `chown(path: Ptr, path_len: U64, uid: U32, gid: U32)` | 0 | `EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EACCES` `EROFS` `EIO` |
 
 ## 指针参数安全前提表
 
@@ -100,7 +102,7 @@
 | --- | --- | --- | --- | --- |
 | `SYS_WRITE` | `buf`（`len` 字节） | 用户 → 内核 | 通道整条发送，其他按页拷贝；跨入非法页时返回已传输字节数，首字节前即非法才返回错误；`len == 0` 返回 0（仍先校验 `fd`：无效或不可写返回 `EBADF`；有效则不触碰 `buf` 与设备） | `EFAULT` |
 | `SYS_READ` | `buf`（`len` 字节） | 内核 → 用户 | 通道整条接收，其他按传输提交规则逐页写出；`len == 0` 返回 0（仍先校验 `fd`：无效或不可读返回 `EBADF`；有效则不消费、不触碰设备与 `buf`）；`/dev/input` 只返回整条 `InputEvent`（其余 `len < 24` 为 `EINVAL`，否则向下取整到 24 的倍数）；`/dev/console` 为字节流，可短读、可拆开转义序列 | `EFAULT` |
-| `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对或相对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
+| `SYS_OPEN` / `SYS_STAT` / `SYS_UNLINK` / `SYS_MKDIR` / `SYS_CHMOD` / `SYS_CHOWN` | `path`（`path_len` 字节） | 用户 → 内核 | 长度定界（不要求 NUL、`path_len` 不含结尾 NUL），`0 < path_len <= MAX_PATH`，绝对或相对路径；内核先拷入内核缓冲再按 `snake-logic::path` 规范化 | `EFAULT` `EINVAL` `ENAMETOOLONG` |
 | `SYS_STAT` / `SYS_FSTAT` | `*mut Stat` | 内核 → 用户 | 整体写出 `Stat`（24 B）；不读取调用方旧内容 | `EFAULT` |
 | `SYS_EXEC` | `path`、`argv`（`argc` 个用户指针 → NUL 结尾字符串） | 用户 → 内核 | 嵌套指针逐级校验：先读指针数组，再逐个字符串；`argv == 0` 仅允许 `argc == 0`；`argc` 按完整 `u64` 判定且 `argc < MAX_ARGS`（含内核写入的结尾 NULL 槽）、字符串总字节（含 NUL）`<= MAX_ARG_BYTES` | `EFAULT` `EINVAL` `E2BIG` |
 | `SYS_TRY_WAIT` | `*mut i32`（`status`） | 内核 → 用户 | 可为 NULL，暂停或退出才写入 | `EFAULT` |
@@ -225,8 +227,8 @@
 
 - **What**：按路径查询文件元数据。
 - **Args**：`path`、`path_len`、`*mut Stat`。
-- **Returns**：0，并向 `Stat` 写入 `size`/`mtime`/`kind`/`mode`（`mode` 由 `kind` 固定，见 `structs.md`；`mtime` 为 RTC 按 UTC 解释的秒数）。
-- **Errors**：`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`。
+- **Returns**：0，并向 `Stat` 写入 `size`/`mtime`/`kind`/`mode`（`/tmp` 返回节点权限，其他挂载保留类型默认值，未知 `mtime` 为 0）。
+- **Errors**：`EACCES`（访问受限）、`EFAULT`、`EINVAL`、`ENAMETOOLONG`、`ENOENT`、`ENOTDIR`。
 - **Safety**：`path` 用户读、`Stat` 内核写（见上表）。
 - **Stability**：stable。
 
@@ -267,7 +269,7 @@
 - **What**：用磁盘上的 ELF 映像替换当前进程映像（仅静态非 PIE `ET_EXEC`，相对路径基于进程工作目录，加载器要求映像带 ABI note，见 `arch/x86_64.md`）。
 - **Args**：`path`、`path_len`、`argv`（用户指针数组，`argc == 0` 时可为 0）、`argc`（完整 `u64`，要求 `< MAX_ARGS`）。
 - **Returns**：成功不返回；失败时旧映像保持完整。ELF `PT_LOAD` 段（含 BSS 零尾）在装载时直接映射并清零/写入初值（按页合并权限、W^X）；内核写入结尾 NULL 并构造初始栈（`argc/argv/NULL/envp NULL/auxv`，见 `arch/x86_64.md`），进入 `e_entry` 时 `rsp % 16 == 0`，故 `e_entry` 须为汇编 `_start` 蹦床（推荐 `snake_user_libc::entry!`）；成功时关闭带 `O_CLOEXEC` 的 FD。
-- **Errors**：`EBUSY`（仍有未回收的工作线程） `EFAULT`（非法用户地址）、`EINVAL`（路径非 UTF-8、含 NUL、为空、超过 `MAX_PATH`，或 `argc > 0` 且 `argv == 0`）、`ENAMETOOLONG`（分量或解析后的路径超限）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
+- **Errors**：`EACCES`（访问受限）、`EBUSY`（仍有未回收的工作线程） `EFAULT`（非法用户地址）、`EINVAL`（路径非 UTF-8、含 NUL、为空、超过 `MAX_PATH`，或 `argc > 0` 且 `argv == 0`）、`ENAMETOOLONG`（分量或解析后的路径超限）、`E2BIG`（参数数量或总字节超限）、`ENOENT`（路径不存在）、`EISDIR`（目录）、`ENOEXEC`（映像格式或配额不符）、`ENOMEM`（准备新映像时分配失败）、`EIO`（设备错误、文件损坏或短读）。
 - **Safety**：先复制指针数组，再逐页读到各字符串的 NUL。读取旧映像时若合法用户页物化失败，进程以 `faulted(14)` 终止。普通错误保留原映像和全部 FD。
 - **Stability**：stable。
 
@@ -390,7 +392,7 @@
 - **What**：按目录顺序枚举直接子项，包含直接挂载点，省略 `.` 和 `..`。
 - **Args**：`path` 和 `path_len` 指定绝对或相对路径，`start` 是从 0 开始的条目序号，`entries` 指向容量为 `count` 的 `Dirent` 数组。
 - **Returns**：本次写出的条目数，最多 64。容量为 0 或到达末尾时返回 0。下次按返回值推进序号，跨调用修改目录可能造成遗漏或重复。
-- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访问受限）、`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：逐条验证整个输出范围，首条地址无效返回 `EFAULT`，后续地址无效返回已写条目数。用户页物化失败按通用规则处理。
 - **Stability**：stable。
 
@@ -399,7 +401,7 @@
 - **What**：查询文件身份、类型、长度、权限位和所有者。
 - **Args**：`path` 和 `path_len` 指定绝对或相对路径，`statx` 指向可写的 `Statx`。
 - **Returns**：成功返回 0。
-- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访问受限）、`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：先复制路径，再验证并写出 40 字节，地址无效返回 `EFAULT`。
 - **Stability**：stable。
 
@@ -444,7 +446,7 @@
 - **What**：更新当前进程的工作目录。初始为 `/`，fork 复制，exec 与 execve 保留。所有路径调用均支持相对路径，按规范化后的目录字符串解析。
 - **Args**：`path` 和 `path_len` 指定 UTF-8 路径。
 - **Returns**：成功返回 0。
-- **Errors**：`EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访问受限）、`EFAULT` `EINVAL` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EIO`。
 - **Safety**：确认目标为目录后才提交修改。
 - **Stability**：stable。
 
@@ -462,7 +464,7 @@
 - **What**：与 `SYS_EXEC` 一样替换进程映像，额外传递环境。旧调用仍提供空环境。
 - **Args**：前四项与 `SYS_EXEC` 相同，`envp` 指向 `envc` 个 NUL 结尾字符串指针。两个向量分别最多 15 项、4096 字节（含 NUL）。用户态约定 `NAME=value`。
 - **Returns**：成功不返回。
-- **Errors**：`EBUSY`（仍有未回收的工作线程） `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO`。
+- **Errors**：`EACCES`（访问受限）、`EBUSY`（仍有未回收的工作线程） `EFAULT` `EINVAL` `E2BIG` `ENAMETOOLONG` `ENOENT` `EISDIR` `ENOEXEC` `ENOMEM` `EIO`。
 - **Safety**：依次复制参数和环境，构造新栈成功后才替换旧映像。
 - **Stability**：stable。
 
@@ -685,4 +687,26 @@
 - **Errors**：`EINVAL`（未知身份）、`EPERM`（提权或 PID 1 降权）、`EBUSY`（仍有未回收的工作线程）。
 - **Stability**：stable。
 
-guest 可读取普通文件，可打开控制台和空设备。禁止通过路径写入、创建、删除、链接或改名，禁止打开内核日志、原始输入和帧缓冲。`kill` 和 `signal` 在原有会话、作业控制规则上增加身份检查，访客不能向 root 进程发信号。通过 `recv_fd` 显式接收的文件仍按原访问模式操作。
+guest 可打开控制台和空设备，禁止打开内核日志、原始输入和帧缓冲。普通文件访问按下述权限规则检查。`kill` 和 `signal` 在原有会话、作业控制规则上增加身份检查，访客不能向 root 进程发信号。通过 `recv_fd` 显式接收的文件仍按原访问模式操作。
+
+### 64. `SYS_CHMOD` — chmod
+
+- **What**：root 或属主可修改 `/tmp` 下已有文件和目录的权限。硬链接共享修改，已打开 FD 保留授权。
+- **Args**：`path`、`path_len` 和低 32 位 `mode`，仅允许八进制 000 至 777。
+- **Returns**：0。
+- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EACCES` `EROFS` `EIO`。
+- **Stability**：stable。
+
+### 65. `SYS_CHOWN` — chown
+
+- **What**：仅 root 可修改 `/tmp` 下已有文件和目录的属主及组。其他挂载和 `/tmp` 根目录使用固定元数据，返回 `EROFS`。
+- **Args**：`path`、`path_len`、`uid`、`gid`。两个 ID 独立取低 32 位，当前支持 0 和 1000。
+- **Returns**：0。
+- **Errors**：`EINVAL` `EFAULT` `ENAMETOOLONG` `ENOENT` `ENOTDIR` `ENOMEM` `EACCES` `EROFS` `EIO`。
+- **Stability**：stable。
+
+## 文件访问规则
+
+- `/tmp` 新文件默认 0644，目录 0755，归创建者及其主组所有。先选属主、组、其他三类中首个匹配的权限位。遍历需要目录 x，列举需要 rx，创建、删除及改名需要相应父目录 wx。访客只能硬链接自己拥有的文件。
+- 打开时按读写方向检查，截断需要写权限。执行需要 x，root 可绕过普通权限检查，但执行时仍需至少一个执行位。`exec` 仍校验 ELF 格式。
+- 其他挂载按 root 所有处理。目录、`/init`、`/live/init` 和以 `.elf` 结尾的普通文件（忽略 ASCII 大小写）默认 0755，其他普通文件 0644。只读挂载清除写位，访客不能写这些挂载。

@@ -14,6 +14,9 @@ use crate::fs::fat32::Fat32;
 use crate::fs::partition;
 use crate::fs::vfs::{DirEntry, FileHandle, FileStat, MountTable, OpenFlags};
 use crate::task::sync::Mutex;
+mod access;
+use super::vfs::{FileKind, Permissions};
+pub(crate) use access::{update, Update};
 
 /// Whether this build may write FAT32.
 ///
@@ -503,11 +506,17 @@ impl Mounted {
 
 #[cfg(feature = "selftest")]
 fn open_user(path: &str, flags: OpenFlags) -> Result<FileHandle> {
-    open_checked(path, flags, false)
+    open_checked(0, path, flags, false)
 }
 
-pub(crate) fn open_checked(path: &str, flags: OpenFlags, exclusive: bool) -> Result<FileHandle> {
+pub(crate) fn open_checked(
+    uid: u32,
+    path: &str,
+    flags: OpenFlags,
+    exclusive: bool,
+) -> Result<FileHandle> {
     with_mounted(|m| {
+        let created = m.check_open(uid, path, flags)?;
         if flags.write || flags.create || flags.truncate {
             m.writable_mount(path, false)?;
         }
@@ -519,7 +528,11 @@ pub(crate) fn open_checked(path: &str, flags: OpenFlags, exclusive: bool) -> Res
                 Err(e) => return Err(e),
             }
         }
-        m.table.open(path, flags)
+        let fd = m.table.open(path, flags)?;
+        if created {
+            m.created(uid, path);
+        }
+        Ok(fd)
     })
 }
 
@@ -564,10 +577,12 @@ pub(crate) fn write_at(
     })
 }
 
-pub(crate) fn user_mkdir(path: &str) -> Result<()> {
+pub(crate) fn user_mkdir(uid: u32, path: &str) -> Result<()> {
     with_mounted(|m| {
+        m.parent_write(uid, path)?;
         let id = m.writable_mount(path, false)?;
         m.table.mkdir(path)?;
+        m.created(uid, path);
         if id != m.tmp {
             m.table.flush(id)?;
         }
@@ -575,8 +590,17 @@ pub(crate) fn user_mkdir(path: &str) -> Result<()> {
     })
 }
 
-pub(crate) fn change_name(old: &str, new: &str, rename: bool) -> Result<()> {
+pub(crate) fn change_name(uid: u32, old: &str, new: &str, rename: bool) -> Result<()> {
     with_mounted(|m| {
+        m.parent_write(uid, new)?;
+        if rename {
+            m.parent_write(uid, old)?;
+        } else if uid != 0 {
+            m.search(uid, old)?;
+            if m.attrs(old).is_none_or(|p| p.uid != uid) {
+                return Err(Error::new(Kind::Denied, "link owner"));
+            }
+        }
         m.writable_mount(old, false)?;
         m.writable_mount(new, false)?;
         m.table.change_name(old, new, rename)
@@ -587,8 +611,9 @@ pub(crate) fn try_lock(h: FileHandle, mode: u32) -> Result<bool> {
     with_mounted(|m| m.table.try_lock(h, mode))
 }
 
-pub(crate) fn user_unlink(path: &str) -> Result<()> {
+pub(crate) fn user_unlink(uid: u32, path: &str) -> Result<()> {
     with_mounted(|m| {
+        m.parent_write(uid, path)?;
         let id = m.writable_mount(path, false)?;
         m.table.unlink(path)?;
         if id != m.tmp {
@@ -665,10 +690,20 @@ pub(crate) enum BoundedFile {
 /// Keep the mount mutex from stat through close. No other runtime caller
 /// can change the file or replace the mount between sizing and reading it.
 pub(crate) fn read_bounded(path: &str, limit: u64) -> Result<BoundedFile> {
+    load_bytes(path, limit, None)
+}
+
+pub(crate) fn load_bytes(path: &str, limit: u64, execute_as: Option<u32>) -> Result<BoundedFile> {
     with_mounted(|m| {
+        if let Some(uid) = execute_as {
+            m.search(uid, path)?;
+        }
         let stat = m.table.stat(path)?;
         if stat.kind == crate::fs::vfs::FileKind::Directory {
             return Ok(BoundedFile::Directory);
+        }
+        if let Some(uid) = execute_as {
+            m.execute(uid, path)?;
         }
         if stat.size > limit {
             return Ok(BoundedFile::TooLarge);
@@ -718,9 +753,40 @@ pub fn stat(path: &str) -> Result<FileStat> {
     with_mounted(|m| m.table.stat(path))
 }
 
-/// Resolve identity and effective read-only state under one namespace lock.
-pub(crate) fn statx(path: &str) -> Result<(u32, FileStat)> {
+pub(crate) fn user_stat(uid: u32, path: &str, enter: bool) -> Result<FileStat> {
     with_mounted(|m| {
+        m.search(uid, path)?;
+        let info = m.table.stat(path)?;
+        if enter && info.kind == FileKind::Directory {
+            m.directory(uid, path, 1)?;
+        }
+        Ok(info)
+    })
+}
+
+// The legacy Stat ABI keeps kind-derived defaults on fixed-mode mounts.
+pub(crate) fn handle_info(h: FileHandle) -> Result<(u64, Option<u32>)> {
+    with_mounted(|m| {
+        let mode = if h.mount == m.tmp {
+            m.table.handle_mode(h)
+        } else {
+            None
+        };
+        Ok((m.table.size(h)?, mode))
+    })
+}
+
+pub(crate) fn path_info(uid: u32, path: &str) -> Result<(FileStat, Option<u32>)> {
+    with_mounted(|m| {
+        m.search(uid, path)?;
+        Ok((m.table.stat(path)?, m.attrs(path).map(|p| p.mode)))
+    })
+}
+
+/// Resolve identity and effective read-only state under one namespace lock.
+pub(crate) fn statx(uid: u32, path: &str) -> Result<(u32, FileStat, Permissions)> {
+    with_mounted(|m| {
+        m.search(uid, path)?;
         let (id, mut info) = m.table.stat_with_mount(path)?;
         if !info.readonly && !matches!(info.kind, crate::fs::vfs::FileKind::Device(_)) {
             match m.require_write(id, path, false) {
@@ -729,13 +795,16 @@ pub(crate) fn statx(path: &str) -> Result<(u32, FileStat)> {
                 Ok(_) => {}
             }
         }
-        Ok((id, info))
+        Ok((id, info, m.access_info(path, info)))
     })
 }
 
 /// Return an owned listing so the mount lock is released before user copy.
-pub(crate) fn list_dir(path: &str) -> Result<Vec<DirEntry>> {
-    with_mounted(|m| m.table.readdir(path))
+pub(crate) fn list_dir(uid: u32, path: &str) -> Result<Vec<DirEntry>> {
+    with_mounted(|m| {
+        m.directory(uid, path, 5)?;
+        m.table.readdir(path)
+    })
 }
 
 /// Create a directory and flush the volume. Requires a writable mount.
@@ -821,10 +890,10 @@ fn selftest_initramfs() -> Result<()> {
         Err(e) if e.kind() == Kind::ReadOnly
     ));
     let mkdir_path = alloc::format!("{prefix}/NEWDIR");
-    assert!(matches!(user_mkdir(&mkdir_path), Err(e) if e.kind() == Kind::ReadOnly));
-    assert!(matches!(user_unlink(&hello_path), Err(e) if e.kind() == Kind::ReadOnly));
+    assert!(matches!(user_mkdir(0, &mkdir_path), Err(e) if e.kind() == Kind::ReadOnly));
+    assert!(matches!(user_unlink(0, &hello_path), Err(e) if e.kind() == Kind::ReadOnly));
     let dir_path = alloc::format!("{prefix}/BIN");
-    if let Ok(dir_entries) = list_dir(&dir_path) {
+    if let Ok(dir_entries) = list_dir(0, &dir_path) {
         let shell = alloc::format!("{dir_path}/SH.ELF");
         assert_eq!(
             dir_entries.iter().any(|e| e.name == "SH.ELF"),
@@ -898,7 +967,7 @@ mod api_impl {
         let st = stat(&api_path)?;
         let mut back = alloc::vec![0u8; 700];
         let rn = read_file(&api_path, &mut back)?;
-        let root = list_dir(fat_mount_point())?;
+        let root = list_dir(0, fat_mount_point())?;
         let listed = root
             .iter()
             .any(|e| e.name.eq_ignore_ascii_case("API.TXT") && e.kind == FileKind::File);

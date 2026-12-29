@@ -152,6 +152,11 @@ def check_shell(mon, serial_log):
     enter("guest echo bad > /tmp/denied")
     expect(b"EACCES")
     expect(b"snakeos:", 5)
+    enter("mkdir /tmp/g;chown guest /tmp/g;guest echo granted > /tmp/g/f")
+    expect(b"snakeos:", 6)
+    enter("guest chmod 600 /tmp/g/f;stat /tmp/g/f;cat /tmp/g/f")
+    expect(b"granted")
+    expect(b"snakeos:", 7)
     enter("exit")
     expect(b"shell exit")
 

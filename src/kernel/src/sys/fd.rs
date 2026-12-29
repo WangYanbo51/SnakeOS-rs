@@ -244,7 +244,7 @@ impl FdTable {
         flags: u32,
     ) -> Result<i32, Errno> {
         use snake_user_abi::errno::{EISDIR, ENOENT};
-        let stat = match runtime::stat(path) {
+        let stat = match runtime::user_stat(account.id(), path, false) {
             Ok(stat) if stat.kind == FileKind::Directory => return Err(EISDIR),
             Ok(stat) => Some(stat),
             Err(e) if e.kind() == crate::error::Kind::Missing => None,
@@ -264,7 +264,6 @@ impl FdTable {
             match stat.map(|s| s.kind) {
                 Some(FileKind::Device(Device::Console | Device::Null)) => {}
                 Some(FileKind::Device(_)) => return Err(EACCES),
-                _ if mode != O_RDONLY || flags & (O_CREATE | O_TRUNC) != 0 => return Err(EACCES),
                 _ => {}
             }
         }
@@ -292,7 +291,7 @@ impl FdTable {
         if self.slots[..self.limit].iter().all(Option::is_some) {
             return Err(EMFILE);
         }
-        let handle = runtime::open_checked(path, access, flags & O_EXCL != 0)
+        let handle = runtime::open_checked(account.id(), path, access, flags & O_EXCL != 0)
             .map_err(|e| fs_errno(e.kind()))?;
         self.install(Target::File(handle), flags).inspect_err(|_| {
             runtime::close_file(handle).expect("uninstalled VFS handle");
@@ -571,13 +570,16 @@ impl FdTable {
         Ok(0)
     }
 
-    pub(super) fn metadata(&self, fd: i32) -> Result<(u64, u32), Errno> {
+    pub(super) fn metadata(&self, fd: i32) -> Result<(u64, u32, Option<u32>), Errno> {
         Ok(match self.target(fd)? {
-            Target::Pipe(_) | Target::Channel(_) => (0, FT_PIPE),
-            Target::Kmsg { .. } | Target::Device(_) => (0, FT_CHARDEV),
-            Target::Shared(len) => (len, FT_FILE),
-            Target::Bytes(b) => (b.len() as u64, FT_FILE),
-            Target::File(h) => (runtime::size(h).map_err(|e| fs_errno(e.kind()))?, FT_FILE),
+            Target::Pipe(_) | Target::Channel(_) => (0, FT_PIPE, None),
+            Target::Kmsg { .. } | Target::Device(_) => (0, FT_CHARDEV, None),
+            Target::Shared(len) => (len, FT_FILE, None),
+            Target::Bytes(b) => (b.len() as u64, FT_FILE, None),
+            Target::File(h) => {
+                let (size, mode) = runtime::handle_info(h).map_err(|e| fs_errno(e.kind()))?;
+                (size, FT_FILE, mode)
+            }
         })
     }
 

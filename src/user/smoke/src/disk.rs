@@ -460,7 +460,7 @@ fn check_file() {
     let info = snake_user_libc::statx(path).unwrap();
     assert_eq!(
         (info.uid, info.gid, info.mode, info.reserved),
-        (0, 0, 0o444, 0)
+        (0, 0, 0o555, 0)
     );
     assert!(info.same_file(&snake_user_libc::statx(b"/bin/hello.elf").unwrap()));
     assert!(!info.same_file(&snake_user_libc::statx(b"/tmp").unwrap()));
@@ -564,6 +564,7 @@ fn initial_stage() -> ! {
     check_file();
     check_jobs();
     threads::check();
+    resources::permissions();
     resources::random();
     resources::limits();
     resources::shared_file();

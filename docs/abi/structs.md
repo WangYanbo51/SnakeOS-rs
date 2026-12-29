@@ -20,7 +20,7 @@
 
 - 大小: 40 B，对齐: 8
 - 同一次挂载期间用 `mount_id` 和 `inode` 判断两个现存路径是否指向同一对象。删除后编号可复用。
-- `kind` 取 `FT_*`。只读对象清除 `mode` 的写位。`uid`、`gid` 和 `reserved` 均为零。文件归属尚未持久化，访客权限由内核单独检查。原 `Stat` 保持不变。
+- `kind` 取 `FT_*`。只读对象清除 `mode` 的写位。`/tmp` 下的 `uid`、`gid` 和 `mode` 来自节点，重启后清空。其余挂载使用固定属主和权限，`reserved` 为零。
 
 | 偏移 | 大小 | 字段 | 类型 |
 | ---: | ---: | --- | --- |
@@ -50,11 +50,11 @@ struct snake_stat {
     uint64_t size;   /* 文件字节数；目录/字符设备为 0 */
     uint64_t mtime;  /* Unix 纪元秒（RTC 按 UTC 解释）；未知为 0 */
     uint32_t kind;   /* FT_* */
-    uint32_t mode;   /* 由 kind 固定（MODE_*），不反映当前进程的访问权限 */
+    uint32_t mode;   /* tmp 节点权限，其他挂载按类型返回默认值 */
 };
 ```
 
-`kind` 取 `FT_UNKNOWN`/`FT_FILE`/`FT_DIR`/`FT_CHARDEV`/`FT_PIPE`；`mode` 由 `kind` 固定（`FT_FILE` → `MODE_FILE`，`FT_DIR` → `MODE_DIR`，`FT_CHARDEV` → `MODE_CHARDEV`，`FT_PIPE` → `MODE_PIPE`，`FT_UNKNOWN` → 0）。
+`kind` 取 `FT_UNKNOWN`/`FT_FILE`/`FT_DIR`/`FT_CHARDEV`/`FT_PIPE`；`mode` 在 `/tmp` 中返回节点权限，其他挂载沿用 `kind` 默认值（`FT_FILE` → `MODE_FILE`，`FT_DIR` → `MODE_DIR`，`FT_CHARDEV` → `MODE_CHARDEV`，`FT_PIPE` → `MODE_PIPE`，`FT_UNKNOWN` → 0）。
 
 ### `FbInfo`
 

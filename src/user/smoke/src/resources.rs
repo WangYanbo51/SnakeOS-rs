@@ -142,3 +142,68 @@ pub(super) fn credentials() {
     unlink(path).unwrap();
     super::say(1, b"guest credentials ok\n");
 }
+
+pub(super) fn permissions() {
+    let dir = b"/tmp/delegated";
+    let path = b"/tmp/delegated/group";
+    let alias = b"/tmp/delegated/alias";
+    let private = b"/tmp/private";
+    let locked = b"/tmp/private/secret";
+    let owned = b"/tmp/delegated/new";
+    mkdir(dir).unwrap();
+    mkdir(private).unwrap();
+    close(open(locked, O_CREATE | O_RDWR).unwrap()).unwrap();
+    chmod(private, 0o700).unwrap();
+    let fd = open(path, O_RDWR | O_CREATE).unwrap();
+    write(fd, b"test").unwrap();
+    link(path, alias).unwrap();
+    chown(alias, UID_ROOT, UID_GUEST).unwrap();
+    chmod(path, 0o640).unwrap();
+    assert_eq!(fstat(fd).unwrap().mode, 0o640);
+    assert_eq!(stat(alias).unwrap().mode, 0o640);
+    assert_eq!(statx(path).unwrap().gid, UID_GUEST);
+    assert_eq!(chmod(path, 0o1000), Err(EINVAL));
+    assert_eq!(chown(dir, 17, 0), Err(EINVAL));
+    assert_eq!(chmod(b"/BIN/HELLO.ELF", 0o777), Err(errno::EROFS));
+    chown(dir, UID_GUEST, UID_GUEST).unwrap();
+    let child = fork().unwrap();
+    if child == 0 {
+        setuid(UID_GUEST).unwrap();
+        assert_eq!(chdir(private), Err(EACCES));
+        assert_eq!(readdir(private, 0, &mut [Dirent::empty()]), Err(EACCES));
+        assert_eq!(statx(locked), Err(EACCES));
+        assert_eq!(exec(b"/tmp/private/missing", &[]), Err(EACCES));
+        assert_eq!(open(locked, O_RDONLY), Err(EACCES));
+        assert_eq!(open(alias, O_WRONLY | O_TRUNC), Err(EACCES));
+        assert_eq!(chmod(path, 0o777), Err(EACCES));
+        assert_eq!(chown(dir, UID_ROOT, UID_ROOT), Err(EACCES));
+        assert_eq!(exec(path, &[]), Err(EACCES));
+        let input = open(alias, O_RDONLY).unwrap();
+        assert_eq!(read(input, &mut [0; 4]), Ok(4));
+        close(input).unwrap();
+        let out = open(owned, O_CREATE | O_WRONLY).unwrap();
+        write(out, b"guest").unwrap();
+        close(out).unwrap();
+        chmod(owned, 0o100).unwrap();
+        assert_eq!(open(owned, O_RDONLY), Err(EACCES));
+        assert_eq!(exec(owned, &[]), Err(errno::ENOEXEC));
+        chmod(owned, 0o600).unwrap();
+        rename(owned, b"/tmp/delegated/moved").unwrap();
+        exit(0)
+    }
+    let mut raw = -1;
+    wait(child, Some(&mut raw)).unwrap();
+    assert_eq!(raw, status::exited(0));
+    let moved = b"/tmp/delegated/moved";
+    let info = statx(moved).unwrap();
+    assert_eq!(
+        (info.uid, info.gid, info.mode),
+        (UID_GUEST, UID_GUEST, 0o600)
+    );
+    assert_eq!(fstat(fd).unwrap().size, 4);
+    close(fd).unwrap();
+    for file in [moved.as_slice(), alias, path, locked] {
+        unlink(file).unwrap();
+    }
+    super::say(1, b"inode permissions ok\n");
+}

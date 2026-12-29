@@ -31,6 +31,7 @@ pub enum Kind {
     NotDirectory,
     IsDirectory,
     ReadOnly,
+    Denied,
     NoSpace,
     FileTooLarge,
     /// Something exists but is malformed, inconsistent or failed a check.

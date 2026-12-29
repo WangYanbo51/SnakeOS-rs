@@ -66,6 +66,7 @@ pub(super) fn fs_errno(kind: Kind) -> Errno {
         Kind::FileTooLarge => EFBIG,
         Kind::NoSpace => ENOSPC,
         Kind::ReadOnly => EROFS,
+        Kind::Denied => snake_user_abi::errno::EACCES,
         Kind::IsDirectory => EISDIR,
         Kind::Missing => ENOENT,
         Kind::NotDirectory => ENOTDIR,
@@ -235,11 +236,19 @@ pub(super) fn dispatch(
             }
             0
         })),
-        SYS_MKDIR | SYS_UNLINK | SYS_LINK | SYS_RENAME
-            if process::account(pid) == process::Account::Guest =>
-        {
-            Outcome::Return(Err(snake_user_abi::errno::EACCES))
-        }
+        SYS_CHMOD | SYS_CHOWN => with_path(space, files, f.rdi, f.rsi, |path, _, _| {
+            use crate::fs::runtime::{update, Update};
+            let change = if f.rax == SYS_CHMOD {
+                Update::Mode(f.rdx as u32)
+            } else {
+                Update::Owner(f.rdx as u32, f.r10 as u32)
+            };
+            Outcome::Return(
+                update(process::account(pid).id(), path, change)
+                    .map(|_| 0)
+                    .map_err(|e| fs_errno(e.kind())),
+            )
+        }),
         SYS_YIELD => {
             thread::yield_now();
             Outcome::Return(Ok(0))
@@ -266,14 +275,16 @@ pub(super) fn dispatch(
                 Ok(p) => p,
                 Err(o) => return o,
             };
-            Outcome::Return(match crate::fs::runtime::stat(&path) {
-                Ok(info) if info.kind == crate::fs::vfs::FileKind::Directory => {
-                    files.cwd = path;
-                    Ok(0)
-                }
-                Ok(_) => Err(ENOTDIR),
-                Err(e) => Err(fs_errno(e.kind())),
-            })
+            Outcome::Return(
+                match crate::fs::runtime::user_stat(process::account(pid).id(), &path, true) {
+                    Ok(info) if info.kind == crate::fs::vfs::FileKind::Directory => {
+                        files.cwd = path;
+                        Ok(0)
+                    }
+                    Ok(_) => Err(ENOTDIR),
+                    Err(e) => Err(fs_errno(e.kind())),
+                },
+            )
         }
         SYS_GETCWD => {
             let path = files.cwd().as_bytes();
@@ -296,7 +307,11 @@ pub(super) fn dispatch(
             } else {
                 runtime::user_unlink
             };
-            Outcome::Return(op(path).map(|_| 0).map_err(|e| fs_errno(e.kind())))
+            Outcome::Return(
+                op(process::account(pid).id(), path)
+                    .map(|_| 0)
+                    .map_err(|e| fs_errno(e.kind())),
+            )
         }),
         SYS_PIPE | SYS_CHANNEL => io(files.pair(f.rax == SYS_CHANNEL, f.rsi as u32, space, f.rdi)),
         SYS_POLL if multi => {
@@ -321,14 +336,19 @@ pub(super) fn dispatch(
         SYS_IOCTL => io(files.ioctl(pid, f.rdi as i32, f.rsi as u32, f.rdx, space)),
         SYS_FSTAT => stat(space, f.rsi, files.metadata(f.rdi as i32)),
         SYS_READDIR => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
-            readdir(space, path, f.rdx, f.r10, f.r8)
+            readdir(process::account(pid).id(), space, path, f.rdx, f.r10, f.r8)
         }),
         SYS_LINK | SYS_RENAME => with_path(space, files, f.rdi, f.rsi, |old, space, files| {
             with_path(space, files, f.rdx, f.r10, |new, _, _| {
                 Outcome::Return(
-                    crate::fs::runtime::change_name(old, new, f.rax == SYS_RENAME)
-                        .map(|_| 0)
-                        .map_err(|e| fs_errno(e.kind())),
+                    crate::fs::runtime::change_name(
+                        process::account(pid).id(),
+                        old,
+                        new,
+                        f.rax == SYS_RENAME,
+                    )
+                    .map(|_| 0)
+                    .map_err(|e| fs_errno(e.kind())),
                 )
             })
         }),
@@ -337,28 +357,26 @@ pub(super) fn dispatch(
             Outcome::Return(files.map_file(space, f.rdi as i32, f.rsi, f.rdx, f.r10 as u32))
         }
         SYS_STATX => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
-            let (mount, info) = match crate::fs::runtime::statx(path) {
-                Ok(v) => v,
-                Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
-            };
+            let (mount, info, perms) =
+                match crate::fs::runtime::statx(process::account(pid).id(), path) {
+                    Ok(v) => v,
+                    Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
+                };
             let kind = file_type(info.kind);
-            let mode = if info.readonly {
-                mode_for(kind) & !0o222
-            } else {
-                mode_for(kind)
-            };
-            // Root ownership and the reserved word are zero in ABI v1.
+            let mode = perms.mode;
             let mut bytes = [0; 40];
             bytes[..8].copy_from_slice(&info.size.to_le_bytes());
             bytes[8..16].copy_from_slice(&info.inode.to_le_bytes());
             bytes[16..20].copy_from_slice(&mount.to_le_bytes());
             bytes[20..24].copy_from_slice(&kind.to_le_bytes());
             bytes[24..28].copy_from_slice(&mode.to_le_bytes());
+            bytes[28..32].copy_from_slice(&perms.uid.to_le_bytes());
+            bytes[32..36].copy_from_slice(&perms.gid.to_le_bytes());
             user_copy(space.write_record(f.rdx, &bytes).map(|_| 0))
         }),
         SYS_STAT => with_path(space, files, f.rdi, f.rsi, |path, space, _| {
-            let info = crate::fs::runtime::stat(path)
-                .map(|s| (s.size, file_type(s.kind)))
+            let info = crate::fs::runtime::path_info(process::account(pid).id(), path)
+                .map(|(s, mode)| (s.size, file_type(s.kind), mode))
                 .map_err(|e| fs_errno(e.kind()));
             stat(space, f.rdx, info)
         }),
@@ -411,11 +429,18 @@ fn file_type(kind: crate::fs::vfs::FileKind) -> u32 {
     }
 }
 
-fn readdir(space: &mut AddressSpace, path: &str, start: u64, out: u64, count: u64) -> Outcome {
+fn readdir(
+    uid: u32,
+    space: &mut AddressSpace,
+    path: &str,
+    start: u64,
+    out: u64,
+    count: u64,
+) -> Outcome {
     if count == 0 {
         return Outcome::Return(Ok(0));
     }
-    let entries = match crate::fs::runtime::list_dir(path) {
+    let entries = match crate::fs::runtime::list_dir(uid, path) {
         Ok(entries) => entries,
         Err(e) => return Outcome::Return(Err(fs_errno(e.kind()))),
     };
@@ -459,12 +484,16 @@ fn mode_for(kind: u32) -> u32 {
     }
 }
 
-fn stat(space: &mut AddressSpace, out: u64, info: Result<(u64, u32), Errno>) -> Outcome {
-    let (size, kind) = match info {
+fn stat(
+    space: &mut AddressSpace,
+    out: u64,
+    info: Result<(u64, u32, Option<u32>), Errno>,
+) -> Outcome {
+    let (size, kind, mode) = match info {
         Ok(v) => v,
         Err(e) => return Outcome::Return(Err(e)),
     };
-    let mode = mode_for(kind);
+    let mode = mode.unwrap_or_else(|| mode_for(kind));
     // VFS currently exposes no modification time. ABI v1 uses zero for unknown.
     let mut bytes = [0; 24];
     bytes[..8].copy_from_slice(&size.to_le_bytes());

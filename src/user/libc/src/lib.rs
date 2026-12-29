@@ -196,6 +196,34 @@ pub fn readdir(path: &[u8], start: u64, entries: &mut [types::Dirent]) -> Result
     .map(|n| n as usize)
 }
 
+/// Set the nine owner/group/other access bits on a mutable inode.
+pub fn chmod(path: &[u8], mode: u32) -> Result<(), Errno> {
+    // SAFETY: the path remains readable throughout this call.
+    unsafe {
+        call(
+            syscall::SYS_CHMOD,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            mode as u64,
+        )
+    }
+    .map(|_| ())
+}
+
+pub fn chown(path: &[u8], uid: u32, gid: u32) -> Result<(), Errno> {
+    // SAFETY: the path remains readable throughout this call.
+    unsafe {
+        call4(
+            syscall::SYS_CHOWN,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            uid as u64,
+            gid as u64,
+        )
+    }
+    .map(|_| ())
+}
+
 pub fn mkdir(path: &[u8]) -> Result<(), Errno> {
     // SAFETY: the path slice stays alive throughout the syscall.
     unsafe {

@@ -33,6 +33,23 @@ pub enum FileKind {
     Directory,
 }
 
+#[derive(Clone, Copy)]
+pub struct Permissions {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl Permissions {
+    pub(super) fn root(mode: u32) -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            mode,
+        }
+    }
+}
+
 /// Metadata returned by `lookup` and `stat`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code)]
@@ -115,6 +132,12 @@ pub struct FileHandle {
 
 /// Filesystem backend interface.
 pub trait Vfs: Send {
+    fn permissions(&mut self, _path: &str) -> Option<&mut Permissions> {
+        None
+    }
+    fn handle_mode(&self, _handle: FileHandle) -> Option<u32> {
+        None
+    }
     fn fs_type(&self) -> &'static str;
     /// Resolve `path` and return its metadata (fails with `Missing` if absent).
     #[allow(dead_code)]
@@ -299,6 +322,17 @@ impl MountTable {
             }
         }
         Ok((idx, rel))
+    }
+
+    pub(super) fn permissions(&mut self, id: u32, relative: &str) -> Option<&mut Permissions> {
+        let i = self.mount_index_by_id(id).ok()?;
+        self.mounts[i].fs.permissions(relative)
+    }
+
+    pub(super) fn handle_mode(&self, h: FileHandle) -> Option<u32> {
+        self.mounts[self.mount_index_by_id(h.mount).ok()?]
+            .fs
+            .handle_mode(h)
     }
 
     pub(super) fn mount_id(&self, path: &str) -> Result<u32> {

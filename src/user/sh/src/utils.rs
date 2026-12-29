@@ -26,6 +26,8 @@ pub(super) const BUILTINS: &[&[u8]] = &[
     b"help",
     b"guest",
     b"whoami",
+    b"chmod",
+    b"chown",
     b"locale",
     b"poweroff",
     b"shutdown",

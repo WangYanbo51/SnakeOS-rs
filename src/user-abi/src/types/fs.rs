@@ -64,7 +64,8 @@ pub const MODE_PIPE: u32 = 0o600;
 
 /// `SYS_STAT` / `SYS_FSTAT` result. `size` is the file size in bytes (0 for
 /// directories and character devices), `mtime` is seconds since the Unix
-/// epoch (0 when unknown), `kind` is one of `FT_*`, and `mode` is fixed by
+/// epoch (0 when unknown), `kind` is one of `FT_*`, and `mode` uses inode bits on tmp.
+/// Fixed mounts retain the legacy defaults by
 /// `kind` (`FT_FILE` -> [`MODE_FILE`], `FT_DIR` -> [`MODE_DIR`],
 /// `FT_CHARDEV` -> [`MODE_CHARDEV`], `FT_PIPE` -> [`MODE_PIPE`],
 /// `FT_UNKNOWN` -> 0): these bits do not encode the caller-specific access policy.
